@@ -21,6 +21,9 @@ Software engineering's inherited vocabulary ("dependencies", "frameworks", "micr
 | **bezel** | CRT monitor casing / hardware switch | The razor-thin fixed outer frame (cartridge slot + `Pause` / `Veil` / `Eject` / `Save`). The *only* unprogrammable visual ground truth. |
 | **screen** | phosphor / emulator window | The live sandboxed viewport where a cast spell manifests — paired beside **Text** in Workbench mode, or full-bleed when the Veil is dropped. |
 | **workbench** *(Cartridge #0)* | craftsman's table | The default programmable two-pane shell (**Left = Text + vertical `#!` lens stack**, **Right = Living Screen**). Replaceable like any other spell. |
+| **VM-SDK** | Virtual Machine Application SDK | Shimu's bounded native hardware substrate (one window, pixels, fonts, audio, raw input, polymorphic modes) substituting for physical silicon so `spell` borrows nothing from a web browser. |
+| **mode** | DOS VGA `INT 10h` (`80×25`, `320×200`) | The hardware personality currently mounted inside the single VM-SDK window — e.g. 80-col Text Mode, Pixel Video Mode, or Forms/Widget Mode. |
+| **UTF-8 machine** | Turing tape of human characters | A virtual machine whose opcodes and registers are plain UTF-8 words that a spell can dynamically redefine mid-stream, turning the exact same machine from an arcade console into a spreadsheet. |
 
 ---
 
