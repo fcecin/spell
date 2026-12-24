@@ -1,0 +1,58 @@
+; ============================================================================
+; ext/spell/iso_worker.shimu — Zero-Capability OS-Isolated Child Worker
+;
+; Spawned by `cloud.shimu` via:
+;   `shimu --allow "" --ipc-fds 3,4 ext/spell/iso_worker.shimu`
+;
+; Runs in a separate OS address space with ZERO host capabilities (`--allow ""`:
+; NO fs-read, NO fs-write, NO net, NO exec, NO gui, NO audio!). Communicates
+; strictly via JSON-lines over parent-brokered core `ipc/read-line` & `ipc/write`.
+; ============================================================================
+
+(let ((running true)
+      (boot-run-fn nil)
+      (boot-tn-fn nil))
+  (while running
+    (let ((line (try (ipc/read-line 5000) (catch _ nil))))
+      (if (nil? line)
+        (set! running false)
+        (let ((req (try (json/parse line) (catch _ nil))))
+          (if (not (map? req))
+            (ipc/write (str (json/encode (map "ok" false "err" "E_IPC: invalid JSON request")) "\n"))
+            (let ((op (get req "op" "")))
+              (cond
+                ((= op "quit")
+                 (try (ipc/write (str (json/encode (map "ok" true "bye" true)) "\n")) (catch _ nil))
+                 (set! running false))
+                ((= op "init")
+                 (let ((bsrc (get req "boot" "")))
+                   (let ((res (try
+                                (let ((pair (eval (concat (list (quote let) (list))
+                                                          (parse bsrc)
+                                                          (list (list (quote list) (quote boot/run) (quote boot/true-name)))))))
+                                  (set! boot-run-fn (nth pair 0))
+                                  (set! boot-tn-fn  (nth pair 1))
+                                  (map "ok" true))
+                                (catch e (map "ok" false "err" (to-str e))))))
+                     (ipc/write (str (json/encode res) "\n")))))
+                ((= op "boot")
+                 (let ((raw  (get req "raw" ""))
+                       (name (get req "name" "isolated.spell"))
+                       (cas  (get req "cas" (map)))
+                       (res-fn (fn (r)
+                                 (let ((clean (str/trim (to-str r))))
+                                   (if (has? cas clean)
+                                     (list clean (get cas clean))
+                                     (error (str "E_NOT_FOUND: isolated worker has no ref '" clean "'")))))))
+                   (let ((out (try
+                                (if (not (fn? boot-run-fn))
+                                  (map "ok" false "err" "E_FLOOR: worker not initialized")
+                                  (let ((v (boot-run-fn raw name (map) "" (map "resolve" res-fn))))
+                                    (map "ok" true
+                                         "true_name" (boot-tn-fn raw)
+                                         "value" (if (or (str? v) (int? v) (bool? v) (nil? v) (list? v)) v (to-str v)))))
+                                (catch e
+                                  (map "ok" false "err" (to-str e))))))
+                     (ipc/write (str (json/encode out) "\n")))))
+                (else
+                 (ipc/write (str (json/encode (map "ok" false "err" (str "E_IPC: unknown op '" op "'"))) "\n")))))))))))

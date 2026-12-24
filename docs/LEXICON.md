@@ -29,6 +29,13 @@ Software engineering's inherited vocabulary ("dependencies", "frameworks", "micr
 | **floor** *(translucent hole)* | glass floor / aperture | The `else` branch of the 8-line Ouroboros (`no #!`): where the Spell spec intentionally stops pretending to own physics and lets bytes fall straight into the host World's native substrate (Shimu, LuaJIT, Wasm, ELF). |
 | **world** | physical universe | A concrete instantiation of the Spell spec on a real machine (one chosen **floor** + one set of physically wired **pins**). Until moved into a world, Spell is only a floating mathematical object. |
 | **world-bound** | grounded in local physics | Behavior at the Floor (not C++ "undefined behavior" — 100% physically defined by the exact cat inside *this* world's electron, while everything above line 1 remains portable across worlds). |
+| **ribosome** | cellular protein factory | The minimal, domain-free host execution substrate (`shimu.wasm`, `boot.shimu`, the 6 orthogonal pins) that reads plain-text **DNA** spells and compiles/runs them without knowing what an amber CRT, profiler, or sidebar shelf is. |
+| **DNA** | plain-text genetic code | Immutable `.spell` text files — languages, AOT compilers, catalog atlases, Sea resolvers, and living worlds — that live above the ribosome and ship with zero pre-compiled binaries. |
+| **Sea** | ocean of references | The content-addressed, multi-origin web of `/c/<sha256>`, `gh:`, `ces:`, and `web:` spells that any World can swim through and pin together. |
+| **surface** | glass pane / viewport | A single unified display+input capability (`blit`, `draw`, `filter`, `present`, `poll`, `sub`) that replaces split-brain `crt`/`wasm` pipes and spawns child OS windows or browser tiles identically. |
+| **Local Cloud** | multi-window local swarm | A single machine running multiple isolated Spell processes and surfaces side-by-side (`surface`, `wasm`, `proc`, `chan`, `cas`, `net`), orchestrated by plain-text Spell grammars. |
+| **Black Hole** | gravitational collapse | Spell's structural tendency to suck surrounding administrivia (GH/CES fetching & publishing, aliases, catalogs, Sea graphs, multi-window layouts) out of bespoke host chrome and into plain-text `#!` grammars. |
+| **Event Horizon** | sharp custody boundary | The irreducible perimeter outside untrusted Spell tapes that NEVER falls into the Black Hole: secret/key custody, per-process VM isolation & watchdogs, untamperable trust chrome, SSRF/origin gates, and `E_INTEGRITY`. |
 
 ---
 

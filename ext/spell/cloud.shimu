@@ -1,0 +1,691 @@
+; ============================================================================
+; ext/spell/cloud.shimu — Portable 6-Pin Local Cloud Kernel (`Shimu-World/2`)
+;
+; Implements the 6 domain-free orthogonal OCap pins shared by native desktop
+; (Wayland/X11/Cocoa/Win32/Headless via `GFX_MAX_WINS=16` & `proc/spawn` IPC)
+; and zero-server browsers (`web/index.html`):
+;   1. `cas`     — Sync local SHA-256 verified Content-Addressed Store (`E_INTEGRITY`)
+;   2. `chan`    — Bounded capability channels (FIFO pipes + pub/sub rooms)
+;   3. `net`     — Origin-allowlisted, SSRF-blocking async HTTP -> `chan`
+;   4. `surface` — Unified display + input + post-filter + multi-window `sub`
+;   5. `proc`    — Multi-process Spell spawner (non-amplifying + OS `isolate`)
+;   6. `clock`   — Explicit monotonic clock capability
+;
+; Also provides `cloud/surface->crt` so all 50 existing `Shimu-World/1` spells
+; run unmodified inside spawned multi-window child surfaces!
+; ============================================================================
+
+; ---- Color Post-Filter Helpers (Shared by Native Surface Uniform Shader) ----
+(defn _cl-hex-nib (b)
+  (cond ((and (>= b 48) (<= b 57)) (- b 48))
+        ((and (>= b 97) (<= b 102)) (+ 10 (- b 97)))
+        ((and (>= b 65) (<= b 70)) (+ 10 (- b 65)))
+        (else 0)))
+
+(defn _cl-byte-hex (n)
+  (let ((digits "0123456789abcdef")
+        (v (max 0 (min 255 (to-int n)))))
+    (str (str/slice digits (/ v 16) (+ (/ v 16) 1))
+         (str/slice digits (% v 16) (+ (% v 16) 1)))))
+
+(defn cloud/apply-ramp (col ramp)
+  (if (or (nil? ramp) (not (list? ramp)) (!= (len ramp) 6) (not (str? col)))
+    col
+    (let ((r0 (nth ramp 0)) (r1 (nth ramp 1))
+          (g0 (nth ramp 2)) (g1 (nth ramp 3))
+          (b0 (nth ramp 4)) (b1 (nth ramp 5)))
+      (defn map-rgb (r g b)
+        (let ((lum (/ (+ (* r 30) (* g 59) (* b 11)) 100)))
+          (list (max 0 (min 255 (+ r0 (/ (* lum r1) 255))))
+                (max 0 (min 255 (+ g0 (/ (* lum g1) 255))))
+                (max 0 (min 255 (+ b0 (/ (* lum b1) 255)))))))
+      (cond
+        ((and (str/starts-with? col "#") (= (str/len col) 7))
+         (let ((bs (str/to-bytes col)))
+           (let ((rv (map-rgb (+ (* (_cl-hex-nib (nth bs 1)) 16) (_cl-hex-nib (nth bs 2)))
+                              (+ (* (_cl-hex-nib (nth bs 3)) 16) (_cl-hex-nib (nth bs 4)))
+                              (+ (* (_cl-hex-nib (nth bs 5)) 16) (_cl-hex-nib (nth bs 6))))))
+             (str "#" (_cl-byte-hex (nth rv 0)) (_cl-byte-hex (nth rv 1)) (_cl-byte-hex (nth rv 2))))))
+        ((and (str/starts-with? col "#") (= (str/len col) 4))
+         (let ((bs (str/to-bytes col)))
+           (let ((rv (map-rgb (* (_cl-hex-nib (nth bs 1)) 17)
+                              (* (_cl-hex-nib (nth bs 2)) 17)
+                              (* (_cl-hex-nib (nth bs 3)) 17))))
+             (str "#" (_cl-byte-hex (nth rv 0)) (_cl-byte-hex (nth rv 1)) (_cl-byte-hex (nth rv 2))))))
+        (else col)))))
+
+; ============================================================================
+; 1. `cas` Pin — Synchronous Local Host-Verified Content-Addressed Store
+; ============================================================================
+(defn cloud/new-cas ()
+  (let ((store (map)))
+    (defn norm-hex (ref)
+      (let ((s (str/trim (to-str ref))))
+        (if (str/starts-with? s "/c/")
+          (let ((h (boot/cas-hex s)))
+            (when (nil? h) (error (str "E_BAD_HEADER: malformed /c/ ref '" s "'")))
+            h)
+          (do
+            (when (not (boot/hex64-lower? s))
+              (error (str "E_BAD_HEADER: malformed CAS digest '" s "'")))
+            s))))
+
+    (defn cas-put! (raw)
+      (let ((h (boot/true-name raw)))
+        (set! store (assoc store h raw))
+        (str "/c/" h)))
+
+    (defn cas-get (ref)
+      (let ((h (norm-hex ref)))
+        (if (not (has? store h))
+          nil
+          (let ((raw (get store h)))
+            (let ((actual (boot/true-name raw)))
+              (when (not (= actual h))
+                (error (str "E_INTEGRITY: CAS corruption on /c/" h " (got " actual ")")))
+              raw)))))
+
+    (defn cas-pin (cmd av)
+      (cond
+        ((and (= cmd "put") (> (len av) 0)) (cas-put! (nth av 0)))
+        ((and (= cmd "get") (> (len av) 0)) (cas-get (nth av 0)))
+        ((and (= cmd "has?") (> (len av) 0)) (has? store (norm-hex (nth av 0))))
+        ((= cmd "list")
+         (let ((out (list)))
+           (for (h (list/sort (keys store))) (set! out (push out (str "/c/" h))))
+           out))
+        (else (error (str "cas pin: unknown command '" cmd "'")))))
+
+    (defn cas-resolver (fallback-fn)
+      (fn (ref)
+        (let ((clean (str/trim (to-str ref))))
+          (let ((h (boot/cas-hex clean)))
+            (if (and (not (nil? h)) (has? store h))
+              (list (str "/c/" (str/slice h 0 12)) (cas-get clean))
+              (if (fn? fallback-fn)
+                (fallback-fn clean)
+                (error (str "E_NOT_FOUND: '" clean "' not in local CAS"))))))))
+
+    (map "pin" cas-pin
+         "resolver" cas-resolver
+         "snapshot" (fn ()
+                      (let ((out (map)))
+                        (for (h (keys store)) (set! out (assoc out (str "/c/" h) (get store h))))
+                        out))
+         "put!" cas-put!
+         "corrupt-for-test!" (fn (h bad-raw) (set! store (assoc store h bad-raw)) true))))
+
+; ============================================================================
+; 2. `chan` Pin — Bounded Capability Channels (FIFO Pipes + Pub/Sub Bus Rooms)
+; ============================================================================
+(defn cloud/new-chan (& opts-arg)
+  (let ((o (if (and (> (len opts-arg) 0) (map? (nth opts-arg 0))) (nth opts-arg 0) (map)))
+        (chans (map))
+        (next-id 1))
+
+    (defn make-chan! (copts)
+      (let ((co (if (map? copts) copts (map)))
+            (cid (str "ch" next-id))
+            (cap (max 1 (min 4096 (to-int (get co "cap" 256)))))
+            (kind (get co "kind" "fifo")))
+        (set! next-id (+ next-id 1))
+        (set! chans (assoc chans cid (map "id" cid "kind" kind "cap" cap "closed" false
+                                          "q" (list) "subs" (map) "sub_seq" 1)))
+        cid))
+
+    (defn send-fifo! (cid msg)
+      (let ((c (get chans cid nil)))
+        (if (or (nil? c) (get c "closed" false))
+          false
+          (let ((q (get c "q")) (cap (get c "cap" 256)))
+            (if (>= (len q) cap)
+              false
+              (do
+                (set! chans (assoc chans cid (assoc c "q" (push q msg))))
+                true))))))
+
+    (defn recv-fifo! (cid max-n)
+      (let ((c (get chans cid nil)))
+        (if (nil? c)
+          (list)
+          (let ((q (get c "q")) (n (len q)))
+            (if (= n 0)
+              (list)
+              (let ((take (if (and (int? max-n) (> max-n 0) (< max-n n)) max-n n)))
+                (let ((out (list/slice q 0 take))
+                      (rem (list/slice q take n)))
+                  (set! chans (assoc chans cid (assoc c "q" rem)))
+                  out)))))))
+
+    ; Pub/Sub bus subscription: each peer gets its own bounded inbox, zero self-echo!
+    (defn sub-bus! (cid)
+      (let ((c (get chans cid nil)))
+        (when (nil? c) (error (str "chan: unknown channel '" cid "'")))
+        (let ((sid (str cid "_s" (get c "sub_seq" 1)))
+              (subs (get c "subs")))
+          (set! chans (assoc chans cid (assoc c "subs" (assoc subs sid (list))
+                                                "sub_seq" (+ (get c "sub_seq" 1) 1))))
+          ; Return a room-compatible attenuated pin `(fn (cmd av) ...)`!
+          (fn (cmd av)
+            (let ((cur (get chans cid nil)))
+              (cond
+                ((and (= cmd "send") (> (len av) 0))
+                 (if (or (nil? cur) (get cur "closed" false))
+                   false
+                   (let ((msg (nth av 0))
+                         (cap (get cur "cap" 256))
+                         (sm (get cur "subs"))
+                         (delivered false))
+                     (for (k (keys sm))
+                       (when (not (= k sid))
+                         (let ((sq (get sm k)))
+                           (when (< (len sq) cap)
+                             (set! sm (assoc sm k (push sq msg)))
+                             (set! delivered true)))))
+                     (set! chans (assoc chans cid (assoc cur "subs" sm)))
+                     delivered)))
+                ((or (= cmd "poll") (= cmd "recv"))
+                 (if (nil? cur)
+                   (list)
+                   (let ((sm (get cur "subs"))
+                         (sq (get sm sid (list))))
+                     (set! chans (assoc chans cid (assoc cur "subs" (assoc sm sid (list)))))
+                     sq)))
+                ((= cmd "close")
+                 (when (not (nil? cur))
+                   (set! chans (assoc chans cid (assoc cur "subs" (dissoc (get cur "subs") sid)))))
+                 true)
+                (else (error (str "chan endpoint: unknown command '" cmd "'")))))))))
+
+    (defn chan-pin (cmd av)
+      (cond
+        ((= cmd "new")   (make-chan! (if (> (len av) 0) (nth av 0) (map))))
+        ((and (= cmd "send") (>= (len av) 2)) (send-fifo! (to-str (nth av 0)) (nth av 1)))
+        ((and (= cmd "recv") (>= (len av) 1))
+         (recv-fifo! (to-str (nth av 0)) (if (>= (len av) 2) (to-int (nth av 1)) 0)))
+        ((and (= cmd "sub") (>= (len av) 1)) (sub-bus! (to-str (nth av 0))))
+        ((and (= cmd "size") (>= (len av) 1))
+         (let ((c (get chans (to-str (nth av 0)) nil)))
+           (if (nil? c) 0 (len (get c "q")))))
+        ((and (= cmd "close") (>= (len av) 1))
+         (let ((cid (to-str (nth av 0))))
+           (when (has? chans cid)
+             (set! chans (assoc chans cid (assoc (get chans cid) "closed" true))))
+           true))
+        (else (error (str "chan pin: unknown command '" cmd "'")))))
+
+    (map "pin" chan-pin)))
+
+; ============================================================================
+; 3. `net` Pin — Origin-Allowlisted, SSRF-Blocking Async HTTP -> `chan`
+; ============================================================================
+(def CLOUD_DEFAULT_ORIGINS
+  (list "https://raw.githubusercontent.com/"
+        "https://fcecin.github.io/spell/"
+        "https://ces.pubcom.org/"))
+
+(defn cloud/net-url-allowed? (url allow-prefixes)
+  (let ((u (str/lower (str/trim (to-str url)))))
+    ; Hard SSRF / local-scheme deny list (always fails closed!)
+    (if (or (str/starts-with? u "file:")
+            (str/starts-with? u "http://localhost")
+            (str/starts-with? u "https://localhost")
+            (str/starts-with? u "http://127.")
+            (str/starts-with? u "https://127.")
+            (str/starts-with? u "http://0.0.0.0")
+            (str/starts-with? u "http://169.254.")
+            (str/starts-with? u "http://10.")
+            (str/starts-with? u "http://192.168.")
+            (str/starts-with? u "http://[::1]"))
+      false
+      (let ((ok false))
+        (for (pfx allow-prefixes)
+          (when (str/starts-with? (to-str url) pfx) (set! ok true)))
+        ok))))
+
+(defn cloud/new-net (chan-pin & opts-arg)
+  (let ((o (if (and (> (len opts-arg) 0) (map? (nth opts-arg 0))) (nth opts-arg 0) (map)))
+        (allow-prefixes (get o "allow_prefixes" CLOUD_DEFAULT_ORIGINS))
+        (transport (get o "transport" nil))
+        (async-host (get o "async_host" false))
+        (req-seq 1))
+
+    (defn default-transport (rmap)
+      (let ((method (str/upper (to-str (get rmap "method" "GET"))))
+            (url    (to-str (get rmap "url" ""))))
+        (if (= method "GET")
+          (try
+            (let ((b (http/get url)))
+              (map "status" 200 "body" (to-str b) "err" nil))
+            (catch e
+              (map "status" 0 "body" "" "err" (to-str e))))
+          (map "status" 0 "body" "" "err" (str "E_NET_UNSUPPORTED: native transport only supports GET (got " method ")")))))
+
+    (defn net-pin (cmd av)
+      (cond
+        ((and (= cmd "req") (> (len av) 0) (map? (nth av 0)))
+         (let ((rmap   (nth av 0))
+               (rid    (str "req" req-seq))
+               (method (str/upper (to-str (get rmap "method" "GET"))))
+               (url    (to-str (get rmap "url" "")))
+               (body   (to-str (get rmap "body" "")))
+               (hdrs   (get rmap "headers" (map)))
+               (reply  (get rmap "reply" nil)))
+           (set! req-seq (+ req-seq 1))
+           (when (nil? reply) (error "net pin: req requires 'reply' channel id"))
+           (if (not (cloud/net-url-allowed? url allow-prefixes))
+             (do
+               (chan-pin "send" (list reply (map "id" rid "url" url "status" 0 "body" ""
+                                                 "err" (str "E_NET_DENIED: origin blocked by host policy (" url ")"))))
+               rid)
+             (if async-host
+               (do
+                 (host/call "net" "req" (list rid method url hdrs body reply))
+                 rid)
+               (let ((fn-tr (if (fn? transport) transport default-transport)))
+                 (let ((resp (try (fn-tr (map "id" rid "method" method "url" url "headers" hdrs "body" body))
+                               (catch e (map "status" 0 "body" "" "err" (to-str e))))))
+                   (chan-pin "send" (list reply (assoc resp "id" rid "url" url)))
+                   rid))))))
+        ((= cmd "allowlist") allow-prefixes)
+        (else (error (str "net pin: unknown command '" cmd "'")))))
+
+    (map "pin" net-pin)))
+
+; ============================================================================
+; 4. `surface` Pin — Unified Viewport + Post-Filter + Multi-Window `sub`
+; ============================================================================
+(defn cloud/surface->crt (surf-pin)
+  ; Adapts ANY `surface` pin into a full `Shimu-World/1` `crt` pin so all 50
+  ; existing cartridges run unmodified inside spawned multi-window surfaces!
+  (let ((info (surf-pin "info" (list)))
+        (vw (get info "w" 640))
+        (vh (get info "h" 400))
+        (mode "video")
+        (tcols 80) (trows 25)
+        (ticks 0))
+    (fn (cmd av)
+      (let ((a0 (if (> (len av) 0) (nth av 0) nil))
+            (a1 (if (> (len av) 1) (nth av 1) nil))
+            (a2 (if (> (len av) 2) (nth av 2) nil))
+            (a3 (if (> (len av) 3) (nth av 3) nil))
+            (a4 (if (> (len av) 4) (nth av 4) nil))
+            (a5 (if (> (len av) 5) (nth av 5) nil)))
+        (cond
+          ((= cmd "mode")
+           (set! mode (str/lower (to-str a0)))
+           (if (= mode "text")
+             (do (set! tcols (to-int a1)) (set! trows (to-int a2)))
+             (do (set! vw (to-int a1)) (set! vh (to-int a2))))
+           true)
+          ((= cmd "clear")  (surf-pin "draw" (list (list (list "clear" (to-str a0))))) true)
+          ((= cmd "pixel")  (surf-pin "draw" (list (list (list "pixel" (to-int a0) (to-int a1) (to-str a2))))) true)
+          ((= cmd "rect")   (surf-pin "draw" (list (list (list "rect" (to-int a0) (to-int a1) (to-int a2) (to-int a3) (to-str a4) (if (nil? a5) true a5))))) true)
+          ((= cmd "line")   (surf-pin "draw" (list (list (list "line" (to-int a0) (to-int a1) (to-int a2) (to-int a3) (to-str a4))))) true)
+          ((= cmd "circle") (surf-pin "draw" (list (list (list "circle" (to-int a0) (to-int a1) (to-int a2) (to-str a3) (if (nil? a4) true a4))))) true)
+          ((= cmd "text")   (surf-pin "draw" (list (list (list "text" (to-int a0) (to-int a1) (to-str a2) (to-str a3) (if (nil? a4) 1 (to-int a4)) (if (nil? a5) "8x8" (to-str a5)))))) true)
+          ((= cmd "tclear") (surf-pin "draw" (list (list (list "clear" (to-str a1))))) true)
+          ((= cmd "tputs")
+           (let ((cw 8) (ch (if (= tcols 80) 16 8)) (fnt (if (= tcols 80) "8x16" "8x8")))
+             (let ((px (* (to-int a0) cw)) (py (* (to-int a1) ch)) (s (to-str a2)))
+               (surf-pin "draw" (list (list (list "rect" px py (* (str/len s) cw) ch (to-str a4) true)
+                                            (list "text" px py s (to-str a3) 1 fnt))))))
+           true)
+          ((= cmd "tcell")
+           (let ((cw 8) (ch (if (= tcols 80) 16 8)) (fnt (if (= tcols 80) "8x16" "8x8")))
+             (let ((px (* (to-int a0) cw)) (py (* (to-int a1) ch)))
+               (surf-pin "draw" (list (list (list "rect" px py cw ch (to-str a4) true)
+                                            (list "text" px py (to-str a2) (to-str a3) 1 fnt))))))
+           true)
+          ((= cmd "tcursor") true)
+          ((= cmd "beep")    true)
+          ((= cmd "title")   (surf-pin "title" (list (to-str a0))) true)
+          ((= cmd "ticks")   (set! ticks (+ ticks 1)) ticks)
+          ((= cmd "info_mode") mode)
+          ((= cmd "vw")      vw)
+          ((= cmd "vh")      vh)
+          (else true))))))
+
+(defn cloud/new-surface-manager (& opts-arg)
+  (let ((o (if (and (> (len opts-arg) 0) (map? (nth opts-arg 0))) (nth opts-arg 0) (map)))
+        (backend (get o "backend" "headless"))
+        (max-surfaces (min 16 (max 1 (to-int (get o "max_surfaces" 8)))))
+        (browser-host (= (get o "backend" "headless") "browser-host"))
+        (surfs (map))
+        (seq 0))
+
+    (defn close-surf! (sid)
+      (let ((s (get surfs sid nil)))
+        (when (and (not (nil? s)) (not (get s "closed" false)))
+          (if browser-host
+            (try (host/call "surface" "close" (list sid)) (catch _ nil))
+            (do
+              (try (gfx/fb-free (get s "fb")) (catch _ nil))
+              (try (gfx/close (get s "win")) (catch _ nil))))
+          (set! surfs (assoc surfs sid (assoc s "closed" true))))
+        true))
+
+    (defn make-surface-pin (sid allow-sub)
+      (fn (cmd av)
+        (let ((s (get surfs sid nil)))
+          (when (or (nil? s) (get s "closed" false))
+            (error (str "E_SURFACE_CLOSED: surface '" sid "' is closed")))
+          (cond
+            ((= cmd "info")
+             (map "id" sid "w" (get s "w") "h" (get s "h")
+                  "title" (get s "title") "kind" (get s "kind")))
+            ((and (= cmd "title") (> (len av) 0))
+             (let ((t (to-str (nth av 0))))
+               (set! surfs (assoc surfs sid (assoc s "title" t)))
+               (if browser-host
+                 (host/call "surface" "title" (list sid t))
+                 (try (gfx/set-title (get s "win") t) (catch _ nil)))
+               true))
+            ((= cmd "filter")
+             (let ((spec (if (> (len av) 0) (nth av 0) nil)))
+               (let ((ramp (if (and (map? spec) (list? (get spec "ramp" nil))) (get spec "ramp") nil)))
+                 (set! surfs (assoc surfs sid (assoc s "ramp" ramp)))
+                 (when browser-host
+                   (host/call "surface" "filter" (list sid ramp)))
+                 true)))
+            ((and (= cmd "draw") (> (len av) 0))
+             (let ((cmds (nth av 0))
+                   (ramp (get s "ramp" nil)))
+               (if browser-host
+                 (host/call "surface" "draw" (list sid cmds))
+                 (let ((fb (get s "fb")))
+                   (for (it cmds)
+                     (when (and (list? it) (>= (len it) 2))
+                       (let ((op (nth it 0)))
+                         (cond
+                           ((= op "clear")
+                            (gfx/clear fb (cloud/apply-ramp (to-str (nth it 1)) ramp)))
+                           ((and (= op "pixel") (>= (len it) 4))
+                            (gfx/pixel fb (to-int (nth it 1)) (to-int (nth it 2))
+                                       (cloud/apply-ramp (to-str (nth it 3)) ramp)))
+                           ((and (= op "rect") (>= (len it) 6))
+                            (gfx/rect fb (to-int (nth it 1)) (to-int (nth it 2))
+                                      (to-int (nth it 3)) (to-int (nth it 4))
+                                      (cloud/apply-ramp (to-str (nth it 5)) ramp)
+                                      (if (>= (len it) 7) (nth it 6) true)))
+                           ((and (= op "line") (>= (len it) 6))
+                            (gfx/line fb (to-int (nth it 1)) (to-int (nth it 2))
+                                      (to-int (nth it 3)) (to-int (nth it 4))
+                                      (cloud/apply-ramp (to-str (nth it 5)) ramp)))
+                           ((and (= op "circle") (>= (len it) 5))
+                            (gfx/circle fb (to-int (nth it 1)) (to-int (nth it 2))
+                                        (to-int (nth it 3))
+                                        (cloud/apply-ramp (to-str (nth it 4)) ramp)
+                                        (if (>= (len it) 6) (nth it 5) true)))
+                           ((and (= op "text") (>= (len it) 5))
+                            (gfx/text fb (to-int (nth it 1)) (to-int (nth it 2))
+                                      (to-str (nth it 3))
+                                      (cloud/apply-ramp (to-str (nth it 4)) ramp)
+                                      (if (>= (len it) 6) (to-int (nth it 5)) 1)
+                                      (if (>= (len it) 7) (to-str (nth it 6)) "8x8")))
+                           (else nil)))))))
+               true))
+            ((and (= cmd "blit") (>= (len av) 4))
+             (when browser-host
+               (host/call "surface" "blit" (list sid (nth av 0) (nth av 1) (nth av 2) (nth av 3))))
+             true)
+            ((= cmd "present")
+             (if browser-host
+               (host/call "surface" "present" (list sid))
+               (gfx/present (get s "win") (get s "fb")))
+             (set! surfs (assoc surfs sid (assoc s "presents" (+ (get s "presents" 0) 1))))
+             true)
+            ((= cmd "poll")
+             (if browser-host
+               (host/call "surface" "poll" (list sid))
+               (let ((evs (list)) (ev (gfx/poll-event (get s "win") 0)))
+                 (while (not (nil? ev))
+                   (set! evs (push evs ev))
+                   (set! ev (gfx/poll-event (get s "win") 0)))
+                 evs)))
+            ((= cmd "bmp-hash")
+             (if browser-host
+               ""
+               (hash/sha256-bytes (gfx/to-bmp (get s "fb")))))
+            ((= cmd "sub")
+             (when (not allow-sub)
+               (error "E_NO_PIN: surface 'sub' capability attenuated"))
+             (open-surface! (if (> (len av) 0) (nth av 0) (map)) false))
+            ((= cmd "close")
+             (close-surf! sid))
+            (else (error (str "surface pin: unknown command '" cmd "'")))))))
+
+    (defn open-surface! (sopts allow-sub)
+      (let ((so (if (map? sopts) sopts (map)))
+            (live-n 0))
+        (for (k (keys surfs))
+          (when (not (get (get surfs k) "closed" false)) (set! live-n (+ live-n 1))))
+        (when (>= live-n max-surfaces)
+          (error (str "E_FUEL: max open surfaces (" max-surfaces ") reached")))
+        (let ((sid (str "s" seq))
+              (w (max 64 (min 1280 (to-int (get so "w" 640)))))
+              (h (max 64 (min 800  (to-int (get so "h" 400)))))
+              (title (to-str (get so "title" (str "spell surface " seq))))
+              (pins-badge (to-str (get so "pins_badge" "")))
+              (kind (if browser-host "tile" (if (= backend "headless") "headless" "window"))))
+          (set! seq (+ seq 1))
+          (if browser-host
+            (do
+              (host/call "surface" "open" (list sid w h title pins-badge))
+              (set! surfs (assoc surfs sid (map "id" sid "w" w "h" h "title" title "kind" kind
+                                                "ramp" nil "presents" 0 "closed" false))))
+            (let ((win (gfx/open w h (map "title" title "backend" backend "titlebar_h" 0 "close_right_w" 0)))
+                  (fb  (gfx/fb w h "#0b0f19")))
+              (set! surfs (assoc surfs sid (map "id" sid "w" w "h" h "title" title "kind" kind
+                                                "win" win "fb" fb "ramp" nil "presents" 0 "closed" false)))))
+          (make-surface-pin sid allow-sub))))
+
+    (defn close-all! ()
+      (for (k (keys surfs)) (close-surf! k))
+      true)
+
+    (defn list-surfaces ()
+      (let ((out (list)))
+        (for (k (list/sort (keys surfs)))
+          (let ((s (get surfs k)))
+            (when (not (get s "closed" false))
+              (set! out (push out (map "id" k "w" (get s "w") "h" (get s "h")
+                                       "title" (get s "title") "kind" (get s "kind")
+                                       "presents" (get s "presents" 0)))))))
+        out))
+
+    (map "open!" open-surface!
+         "close-all!" close-all!
+         "list" list-surfaces)))
+
+; ============================================================================
+; 5. `proc` Pin — Multi-Process Spell Spawner (Non-Amplifying + OS `isolate`)
+; ============================================================================
+(defn cloud/new-proc-manager (opts)
+  (let ((o (if (map? opts) opts (map)))
+        (base-resolve (get o "resolve"))
+        (cas-obj      (get o "cas" nil))
+        (clock-pin    (get o "clock" nil))
+        (shimu-bin    (get o "shimu_bin" ""))
+        (worker-path  (get o "worker_path" ""))
+        (boot-src     (get o "boot_src" ""))
+        (procs (map))
+        (pseq 1))
+
+    (defn now-ms () (if (fn? clock-pin) (clock-pin "mono-ms" (list)) 0))
+
+    (defn stat-one (p)
+      (let ((inst (get p "inst" nil)))
+        (map "pid"       (get p "pid")
+             "name"      (get p "name")
+             "true_name" (get p "true_name")
+             "alive"     (get p "alive")
+             "isolated"  (get p "isolated" false)
+             "clocks"    (if (map? inst) (get inst "clocks" "event-driven") (get p "clocks" "isolated"))
+             "lineage"   (if (and (map? inst) (fn? (get inst "lineage" nil))) ((get inst "lineage")) (list (get p "name")))
+             "pins"      (get p "pin_names" (list))
+             "frames"    (get p "frames" 0)
+             "last_ms"   (get p "last_ms" 0)
+             "reg_list"  (if (and (map? inst) (fn? (get inst "reg_list" nil))) ((get inst "reg_list")) (list))
+             "value"     (get p "value" nil))))
+
+    (defn kill-proc! (pid)
+      (let ((p (get procs pid nil)))
+        (if (nil? p)
+          false
+          (do
+            (let ((inst (get p "inst" nil))
+                  (surf (get p "surface" nil))
+                  (os-h (get p "os_handle" nil)))
+              (when (and (map? inst) (fn? (get inst "dispose!" nil)))
+                (try ((get inst "dispose!")) (catch _ nil)))
+              (when (fn? surf)
+                (try (surf "close" (list)) (catch _ nil)))
+              (when (map? os-h)
+                (try (proc/ipc-write os-h (str (json/encode (map "op" "quit")) "\n")) (catch _ nil))
+                (try (proc/kill os-h) (catch _ nil))
+                (try (proc/wait os-h) (catch _ nil))))
+            (set! procs (assoc procs pid (assoc p "alive" false "inst" nil "os_handle" nil)))
+            true))))
+
+    (defn kill-all! ()
+      (for (pid (keys procs)) (kill-proc! pid))
+      true)
+
+    ; Build an attenuated `proc` pin enforcing P_child <= P_caller (strict non-amplification!)
+    (defn make-pin (caller-cap-set read-only?)
+      (fn (cmd av)
+        (cond
+          ((= cmd "stat")
+           (if (or (= (len av) 0) (nil? (nth av 0)))
+             (let ((out (list)))
+               (for (pid (list/sort (keys procs)))
+                 (set! out (push out (stat-one (get procs pid)))))
+               out)
+             (let ((p (get procs (to-str (nth av 0)) nil)))
+               (if (nil? p) nil (stat-one p)))))
+
+          ((= cmd "spawn")
+           (when read-only?
+             (error "E_NO_PIN: read-only proc pin cannot spawn child processes"))
+           (when (or (= (len av) 0) (not (map? (nth av 0))))
+             (error "proc spawn: expected spec map"))
+           (let ((spec (nth av 0))
+                 (cpins (get spec "pins" (map)))
+                 (surf  (get spec "surface" nil))
+                 (iso   (get spec "isolate" false))
+                 (pid   (str "p" pseq)))
+             (set! pseq (+ pseq 1))
+             ; Enforce strict OCap Non-Amplification: child cannot request host caps caller lacks!
+             (for (pk (keys cpins))
+               (when (and (or (= pk "net") (= pk "proc") (= pk "cas") (= pk "cc") (= pk "wasm"))
+                          (not (has? caller-cap-set pk)))
+                 (error (str "E_NO_PIN: OCap non-amplification violation — caller lacks '" pk "'"))))
+
+             (let ((raw-and-name
+                     (if (has? spec "raw")
+                       (list (get spec "name" (str pid ".spell")) (get spec "raw"))
+                       (boot/verified-resolve base-resolve (get spec "ref")))))
+               (let ((nm (nth raw-and-name 0))
+                     (raw (nth raw-and-name 1))
+                     (tid (boot/true-name raw)))
+                 (if iso
+                   ; True ZERO-CAPABILITY OS-process isolation via `shimu --allow "" --ipc-fds 3,4`!
+                   (do
+                     (when (or (= (str/len shimu-bin) 0) (= (str/len worker-path) 0))
+                       (error "E_FLOOR: isolated OS spawn requires shimu_bin and worker_path"))
+                     (let ((h (proc/spawn (list shimu-bin "--allow" "" "--ipc-fds" "3,4" worker-path)
+                                          (map "ipc" true "stderr" "null")))
+                           (bsrc (if (> (str/len boot-src) 0)
+                                   boot-src
+                                   (fs/read (path/join (path/dirname worker-path) "boot.shimu"))))
+                           (cas-snap (if (and (map? cas-obj) (fn? (get cas-obj "snapshot" nil)))
+                                       ((get cas-obj "snapshot"))
+                                       (map))))
+                       (proc/ipc-write h (str (json/encode (map "op" "init" "boot" bsrc)) "\n"))
+                       (let ((init-line (proc/ipc-read-line h 5000)))
+                         (let ((ires (if (nil? init-line) (map "ok" false "err" "E_FLOOR: isolated worker init EOF")
+                                       (json/parse init-line))))
+                           (when (not (get ires "ok" false))
+                             (try (proc/kill h) (catch _ nil))
+                             (try (proc/wait h) (catch _ nil))
+                             (error (get ires "err" "E_FLOOR: isolated worker init failed")))))
+                       (proc/ipc-write h (str (json/encode (map "op" "boot" "raw" raw "name" nm "cas" cas-snap)) "\n"))
+                       (let ((rline (proc/ipc-read-line h 5000)))
+                         (let ((resp (if (nil? rline) (map "ok" false "err" "E_FLOOR: isolated worker EOF")
+                                       (json/parse rline))))
+                           (when (not (get resp "ok" false))
+                             (try (proc/kill h) (catch _ nil))
+                             (try (proc/wait h) (catch _ nil))
+                             (error (get resp "err" "E_FLOOR: isolated spawn failed")))
+                           (set! procs (assoc procs pid
+                             (map "pid" pid "name" nm "true_name" tid "alive" true "isolated" true
+                                  "os_handle" h "pin_names" (list/sort (keys cpins))
+                                  "frames" 0 "last_ms" 0 "value" (get resp "value" nil)
+                                  "clocks" "OS-isolated (--allow '')")))
+                           pid))))
+                   ; Cooperative Local-Cloud process booted via SPELL/1 `boot/run`
+                   (let ((eff-pins (if (and (fn? surf) (not (has? cpins "crt")))
+                                     (assoc (assoc cpins "surface" surf) "crt" (cloud/surface->crt surf))
+                                     cpins)))
+                     (let ((t0 (now-ms))
+                           (inst (boot/run raw nm eff-pins "" (map "resolve" base-resolve)))
+                           (bms (max 0 (- (now-ms) t0))))
+                       (set! procs (assoc procs pid
+                         (map "pid" pid "name" nm "true_name" tid "alive" true "isolated" false
+                              "inst" inst "surface" surf "pin_names" (list/sort (keys cpins))
+                              "frames" 0 "last_ms" bms "value" (if (map? inst) nil inst))))
+                       pid)))))))
+
+          ((and (= cmd "step") (> (len av) 0))
+           (let ((pid (to-str (nth av 0)))
+                 (do-tick (if (>= (len av) 2) (nth av 1) true)))
+             (let ((p (get procs pid nil)))
+               (if (or (nil? p) (not (get p "alive" false)) (not (map? (get p "inst" nil))))
+                 false
+                 (let ((inst (get p "inst"))
+                       (surf (get p "surface" nil))
+                       (t0 (now-ms)))
+                   (when (and do-tick ((get inst "has-hook?") "tick"))
+                     ((get inst "hook!") "tick" (list)))
+                   (when ((get inst "has-hook?") "draw")
+                     ((get inst "hook!") "draw" (list)))
+                   (when (fn? surf)
+                     (surf "present" (list)))
+                   (let ((dt (max 0 (- (now-ms) t0))))
+                     (set! procs (assoc procs pid (assoc p "frames" (+ (get p "frames" 0) 1) "last_ms" dt))))
+                   true)))))
+
+          ((and (= cmd "event") (>= (len av) 2))
+           (let ((pid (to-str (nth av 0)))
+                 (ev  (nth av 1)))
+             (let ((p (get procs pid nil)))
+               (if (or (nil? p) (not (get p "alive" false)) (not (map? (get p "inst" nil))))
+                 false
+                 (let ((inst (get p "inst"))
+                       (et (if (map? ev) (get ev "type" "") (nth ev 0))))
+                   (cond
+                     ((= et "mouse")
+                      (if (map? ev)
+                        ((get inst "hook!") "mouse" (list (get ev "action" "down") (get ev "button" 1) (get ev "x" 0) (get ev "y" 0)))
+                        ((get inst "hook!") "mouse" (list/slice ev 1 (len ev)))))
+                     ((= et "key")
+                      (if (map? ev)
+                        ((get inst "hook!") "key" (list (get ev "key" "") (get ev "action" "down") (get ev "text" "")))
+                        ((get inst "hook!") "key" (list/slice ev 1 (len ev)))))
+                     (else nil))
+                   true)))))
+
+          ((and (= cmd "kill") (> (len av) 0))
+           (when read-only?
+             (error "E_NO_PIN: read-only proc pin cannot kill processes"))
+           (kill-proc! (to-str (nth av 0))))
+
+          (else (error (str "proc pin: unknown command '" cmd "'"))))))
+
+    (map "make-pin" make-pin
+         "kill-all!" kill-all!
+         "stat-all" (fn ()
+                      (let ((out (list)))
+                        (for (pid (list/sort (keys procs))) (set! out (push out (stat-one (get procs pid)))))
+                        out)))))

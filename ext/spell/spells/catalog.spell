@@ -7,6 +7,7 @@ mandelbrot_hd.c.spell
 life_hd.lua.spell
 jit-fractal.scm.spell
 amber-jit-mandelbrot.c.spell
+cloud-demo.spell
 
 @shelf Language Zoo (Auto-AOT)
 mandelbrot.c.spell

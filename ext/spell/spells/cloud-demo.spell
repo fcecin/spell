@@ -1,0 +1,17 @@
+#! sea
+; The Black Hole in 16 lines of plain text!
+; Declares Sea mounts, content-addressed sealing, a bounded pub/sub channel,
+; and spawns 3 isolated live windows with strictly attenuated OCap pin badges!
+
+mount cas
+mount gh  https://raw.githubusercontent.com/
+mount ces https://ces.pubcom.org/
+
+alias peer    = multi-board.spell
+seal  monitor = #! cloud-monitor\n; unprivileged read-only proc monitor
+seal  note    = #! md\n# Sealed inside #! sea\nContent-addressed straight from plain-text Sea grammar!
+
+chan   lobby
+window peer-a 640x400 "Peer A (RGB + CAS)"    -> peer    [room:lobby, cas]
+window peer-b 640x400 "Peer B (P3 Amber)"     -> peer    [room:lobby, amber]
+window xray   640x400 "Cloud Monitor [ro]"    -> monitor [proc:ro]

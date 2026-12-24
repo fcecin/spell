@@ -1,0 +1,80 @@
+#!/usr/bin/env shimu
+; ============================================================================
+; ext/spell/cloud_runner.shimu — Native Multi-Window Local Cloud Host (`./dev.sh cloud`)
+;
+; Boots any `#! sea` tape (default: `cloud-demo.spell`) natively with real
+; multi-window OS surfaces (`GFX_MAX_WINS=16` on Wayland/X11/Cocoa/Win32/Headless),
+; bounded capability `chan`, origin-allowlisted `net`, local `cas`, and `proc`!
+; ============================================================================
+
+(def _CDIR
+  (let ((sp (try (sys/script-path) (catch _ "")))
+        (sd (try (sys/script-dir) (catch _ ""))))
+    (cond
+      ((and (str? sp) (> (str/len sp) 0)) (path/dirname (try (fs/realpath sp) (catch _ sp))))
+      ((and (str? sd) (> (str/len sd) 0)) sd)
+      (else (sys/cwd)))))
+
+(load (path/join _CDIR "vmsdk.shimu"))
+(load (path/join _CDIR "machine.shimu"))
+(load (path/join _CDIR "boot.shimu"))
+(load (path/join _CDIR "sea.shimu"))
+(load (path/join _CDIR "cloud.shimu"))
+
+(let ((args (sys/args))
+      (backend "auto") (frames -1) (target "cloud-demo.spell") (fps 30) (i 0))
+  (while (< i (len args))
+    (let ((a (nth args i)))
+      (cond
+        ((= a "--backend") (set! backend (nth args (+ i 1))) (set! i (+ i 2)))
+        ((= a "--frames")  (set! frames (to-int (nth args (+ i 1)))) (set! i (+ i 2)))
+        ((= a "--spell")   (set! target (nth args (+ i 1))) (set! i (+ i 2)))
+        ((= a "--fps")     (set! fps (to-int (nth args (+ i 1)))) (set! i (+ i 2)))
+        (else (set! target a) (set! i (+ i 1))))))
+
+  (let ((spells-dir (path/join _CDIR "spells"))
+        (cas-obj    (cloud/new-cas))
+        (ch-obj     (cloud/new-chan))
+        (surf-mgr   (cloud/new-surface-manager (map "backend" backend "max_surfaces" 8)))
+        (clock-pin  (fn (cmd _a) (if (= cmd "mono-ms") (sys/mono-ms) 0))))
+    (let ((cp (get cas-obj "pin"))
+          (ch (get ch-obj "pin"))
+          (net-obj (cloud/new-net ch))
+          (res ((get cas-obj "resolver") (sea/mount (list (sea/driver-dir spells-dir)
+                                                          (sea/driver-gh)
+                                                          (sea/driver-ces "https://ces.pubcom.org")
+                                                          (sea/driver-web))))))
+      (let ((proc-mgr (cloud/new-proc-manager (map "resolve" res "cas" cas-obj "clock" clock-pin))))
+        (try
+          (let ((root-surf ((get surf-mgr "open!") (map "w" 640 "h" 400 "title" (str "spell cloud — " target)) true))
+                (root-proc ((get proc-mgr "make-pin") (map "net" true "proc" true "cas" true "surface" true "chan" true) false)))
+            (let ((pins (map "surface" root-surf
+                             "crt"     (cloud/surface->crt root-surf)
+                             "proc"    root-proc
+                             "chan"    ch
+                             "cas"     cp
+                             "net"     (get net-obj "pin")
+                             "clock"   clock-pin)))
+              (let ((inst (if (fs/file? target)
+                            (boot/run (boot/read-tape-file target) (path/basename target) pins spells-dir (map "resolve" res))
+                            (boot/load target pins spells-dir (map "resolve" res))))
+                    (running true)
+                    (fn-idx 0))
+                (while (and running (or (< frames 0) (< fn-idx frames)))
+                  (for (ev (root-surf "poll" (list)))
+                    (when (= (get ev "type" "") "close") (set! running false))
+                    (when (and (= (get ev "type" "") "key") (= (get ev "action" "") "down") (= (get ev "key" "") "f12"))
+                      (set! running false)))
+                  (when running
+                    ((get inst "hook!") "tick" (list))
+                    ((get inst "hook!") "draw" (list))
+                    (root-surf "present" (list))
+                    (set! fn-idx (+ fn-idx 1))
+                    (when (not (= backend "headless"))
+                      (sys/sleep-ms (/ 1000 (max 1 fps))))))
+                (when (fn? (get inst "dispose!" nil)) ((get inst "dispose!")))
+                (when (= backend "headless")
+                  (println (json/encode (map "ok" true "frames" fn-idx "backend" backend "target" target)))))))
+          (finally
+            ((get proc-mgr "kill-all!"))
+            ((get surf-mgr "close-all!"))))))))

@@ -1,0 +1,201 @@
+#!/usr/bin/env shimu
+; ============================================================================
+; lab/exp19_local_cloud.shimu — Headless Proof of the 6-Pin Local Cloud & Black Hole
+;
+; Proves EVERY structural claim of `docs/architecture/16-LOCAL-CLOUD-6PIN-ABI.md`
+; deterministically in milliseconds with zero GUI flake:
+;   1. `cas` pin: SHA-256 put/get/has/list + fail-closed `E_INTEGRITY` on tampering
+;   2. `chan` pin: bounded FIFO backpressure (zero OOM) + pub/sub bus zero self-echo
+;   3. `net` pin: origin allowlist + hard SSRF block (`127.0.0.1`, `169.254.*`, `file://`)
+;   4. Async `net -> chan -> cas -> proc` pipeline (kills `preResolveSea`!)
+;   5. Multi-window native `surface "sub"` (`GFX_MAX_WINS=16`) + uniform P3 Amber `filter`
+;   6. OCap non-amplification in `proc "spawn"` + read-only `proc:ro` denial
+;   7. True OS-level process isolation via `proc/spawn` (`isolate: true`, IPC fds 3/4)
+;   8. Full `#! sea` Black Hole grammar (`cloud-demo.spell`): 3 live windows,
+;      painting on Peer A syncs live to Peer B over `chan`, monitored by unprivileged
+;      `cloud-monitor.spell` (`proc:ro`), and cleanly reaps all windows on `dispose!`
+; ============================================================================
+
+(def _ROOT
+  (let ((sp (try (sys/script-path) (catch _ "")))
+        (sd (try (sys/script-dir) (catch _ ""))))
+    (path/dirname
+      (cond
+        ((and (str? sp) (> (str/len sp) 0)) (path/dirname (try (fs/realpath sp) (catch _ sp))))
+        ((and (str? sd) (> (str/len sd) 0)) sd)
+        (else (path/join (sys/cwd) "lab"))))))
+
+(def _SPELLS (path/join _ROOT "ext/spell/spells"))
+(def _WORKER (path/join _ROOT "ext/spell/iso_worker.shimu"))
+(def _SHIMU  (or (env/get "SHIMU_BIN" nil)
+                 (if (fs/file? (path/join _ROOT ".deps/shimu/shimu")) (path/join _ROOT ".deps/shimu/shimu") nil)
+                 (if (fs/file? (path/join (path/dirname _ROOT) "shimu/shimu")) (path/join (path/dirname _ROOT) "shimu/shimu") nil)
+                 (sys/which "shimu")
+                 "shimu"))
+
+(load (path/join _ROOT "ext/spell/vmsdk.shimu"))
+(load (path/join _ROOT "ext/spell/machine.shimu"))
+(load (path/join _ROOT "ext/spell/boot.shimu"))
+(load (path/join _ROOT "ext/spell/sea.shimu"))
+(load (path/join _ROOT "ext/spell/cloud.shimu"))
+
+(def PASS 0)
+(def FAIL 0)
+(defn check (label cond)
+  (if cond
+    (set! PASS (+ PASS 1))
+    (do (set! FAIL (+ FAIL 1)) (eprintln (str "FAIL: " label)))))
+(defn check-err (label prefix thunk)
+  (let ((got (try (do (thunk) "OK") (catch e (to-str e)))))
+    (if (str/contains? got prefix)
+      (set! PASS (+ PASS 1))
+      (do (set! FAIL (+ FAIL 1)) (eprintln (str "FAIL [" label "]: expected '" prefix "', got=" (repr got)))))))
+
+(def CLOCK_PIN (fn (cmd _a) (if (= cmd "mono-ms") (sys/mono-ms) 0)))
+
+; ---- 1. `cas` pin: put/get/has/list + fail-closed E_INTEGRITY ----
+(let ((cas-obj (cloud/new-cas)))
+  (let ((cp (get cas-obj "pin")))
+    (let ((ref (cp "put" (list "#! md\n# Hello CAS\n"))))
+      (check "cas put returns canonical /c/<64-hex>" (and (str/starts-with? ref "/c/") (= (str/len ref) 67)))
+      (check "cas has? true for sealed blob" (cp "has?" (list ref)))
+      (check "cas get returns exact bytes" (= (cp "get" (list ref)) "#! md\n# Hello CAS\n"))
+      (check "cas list contains True Name" (list/contains? (cp "list" (list)) ref))
+      ; Tamper storage and prove fail-closed E_INTEGRITY!
+      ((get cas-obj "corrupt-for-test!") (str/slice ref 3) "CORRUPTED")
+      (check-err "cas get detects tampering with E_INTEGRITY" "E_INTEGRITY"
+        (fn () (cp "get" (list ref)))))))
+
+; ---- 2. `chan` pin: bounded FIFO backpressure + pub/sub bus zero self-echo ----
+(let ((ch-obj (cloud/new-chan)))
+  (let ((ch (get ch-obj "pin")))
+    (let ((p (ch "new" (list (map "kind" "fifo" "cap" 2)))))
+      (check "chan fifo accepts msg 1" (ch "send" (list p "m1")))
+      (check "chan fifo accepts msg 2" (ch "send" (list p "m2")))
+      (check "chan fifo backpressures at cap=2 (zero OOM)" (not (ch "send" (list p "m3"))))
+      (check "chan fifo recv drains exact messages" (= (ch "recv" (list p 10)) (list "m1" "m2")))
+      (check "chan fifo empty after drain" (= (ch "size" (list p)) 0)))
+    (let ((bus (ch "new" (list (map "kind" "bus" "cap" 8)))))
+      (let ((ep-a (ch "sub" (list bus)))
+            (ep-b (ch "sub" (list bus))))
+        (check "bus ep-a send delivers to ep-b" (ep-a "send" (list "px 3 4 #5ce1e6")))
+        (check "bus ep-a sees zero self-echo" (= (len (ep-a "poll" (list))) 0))
+        (check "bus ep-b receives peer message" (= (ep-b "poll" (list)) (list "px 3 4 #5ce1e6")))))))
+
+; ---- 3. `net` pin: origin allowlist + hard SSRF block + async net->chan->cas ----
+(let ((cas-obj (cloud/new-cas))
+      (ch-obj  (cloud/new-chan)))
+  (let ((cp (get cas-obj "pin"))
+        (ch (get ch-obj "pin"))
+        (mock-body "#! md\n# Remote Note from GitHub\n"))
+    (let ((net-obj (cloud/new-net ch (map "transport" (fn (rm)
+                                                        (map "status" 200 "body" mock-body "err" nil))))))
+      (let ((np (get net-obj "pin"))
+            (rch (ch "new" (list))))
+        ; SSRF attempts MUST fail closed with E_NET_DENIED!
+        (np "req" (list (map "method" "GET" "url" "http://127.0.0.1:8080/secret" "reply" rch)))
+        (np "req" (list (map "method" "GET" "url" "http://169.254.169.254/latest/meta-data" "reply" rch)))
+        (np "req" (list (map "method" "GET" "url" "file:///etc/passwd" "reply" rch)))
+        (np "req" (list (map "method" "GET" "url" "https://evil.example.com/pwn.spell" "reply" rch)))
+        (let ((denied (ch "recv" (list rch 10))))
+          (check "net blocked all 4 SSRF / non-allowlisted origins" (= (len denied) 4))
+          (check "net delivered E_NET_DENIED on localhost" (str/contains? (to-str (get (nth denied 0) "err")) "E_NET_DENIED"))
+          (check "net delivered E_NET_DENIED on AWS metadata IP" (str/contains? (to-str (get (nth denied 1) "err")) "E_NET_DENIED"))
+          (check "net delivered E_NET_DENIED on file://" (str/contains? (to-str (get (nth denied 2) "err")) "E_NET_DENIED"))
+          (check "net delivered E_NET_DENIED on unknown HTTPS origin" (str/contains? (to-str (get (nth denied 3) "err")) "E_NET_DENIED")))
+        ; Allowlisted raw.githubusercontent.com fetch succeeds & seals into CAS!
+        (np "req" (list (map "method" "GET" "url" "https://raw.githubusercontent.com/fcecin/spell/main/ext/spell/spells/manifesto.md.spell" "reply" rch)))
+        (let ((ok-msgs (ch "recv" (list rch 4))))
+          (check "net allowed raw.githubusercontent.com" (and (= (len ok-msgs) 1) (= (get (nth ok-msgs 0) "status") 200)))
+          (let ((sealed-ref (cp "put" (list (get (nth ok-msgs 0) "body")))))
+            (check "net->chan->cas sealed remote tape to /c/<sha256>" (cp "has?" (list sealed-ref)))))))))
+
+; ---- 4. Multi-window `surface` + uniform P3 Amber `filter` + `proc` Non-Amplification + OS Isolation ----
+(let ((cas-obj  (cloud/new-cas))
+      (ch-obj   (cloud/new-chan))
+      (surf-mgr (cloud/new-surface-manager (map "backend" "headless" "max_surfaces" 8))))
+  (let ((cp (get cas-obj "pin"))
+        (ch (get ch-obj "pin"))
+        (res ((get cas-obj "resolver") (sea/mount (list (sea/driver-dir _SPELLS))))))
+    (let ((proc-mgr (cloud/new-proc-manager (map "resolve" res "cas" cas-obj "clock" CLOCK_PIN
+                                                 "shimu_bin" _SHIMU "worker_path" _WORKER))))
+      (try
+        (do
+          ; 4a. Test OCap non-amplification: caller WITHOUT "net" cannot grant "net" to child!
+          (let ((weak-proc ((get proc-mgr "make-pin") (map "surface" true) false))
+                (ro-proc   ((get proc-mgr "make-pin") (map) true)))
+            (check-err "proc spawn blocks non-amplification of unheld 'net' pin" "E_NO_PIN"
+              (fn () (weak-proc "spawn" (list (map "raw" "(+ 1 2)" "name" "esc.spell" "pins" (map "net" (fn (c a) nil)))))))
+            (check-err "proc:ro denies spawn with E_NO_PIN" "E_NO_PIN"
+              (fn () (ro-proc "spawn" (list (map "raw" "(+ 1 2)" "name" "no.spell" "pins" (map))))))
+            (check-err "proc:ro denies kill with E_NO_PIN" "E_NO_PIN"
+              (fn () (ro-proc "kill" (list "p1")))))
+
+          ; 4b. Test TRUE ZERO-CAPABILITY OS-process isolation (`--allow "" --ipc-fds 3,4`)!
+          (let ((root-proc ((get proc-mgr "make-pin") (map "net" true "proc" true "cas" true "surface" true) false)))
+            (let ((iso-pid (root-proc "spawn" (list (map "raw" "(+ 40 2)" "name" "iso42.spell" "isolate" true)))))
+              (let ((st (root-proc "stat" (list iso-pid))))
+                (check "OS-isolated child process booted via --allow '' --ipc-fds 3,4" (and (get st "alive") (get st "isolated")))
+                (check "OS-isolated child evaluated (+ 40 2) == 42 in separate OS address space" (= (get st "value") 42))
+                (check "OS-isolated child killed & reaped cleanly" (root-proc "kill" (list iso-pid)))))
+            ; Adversarial floor tape trying ambient (fs/read "/etc/passwd") MUST be physically blocked by --allow ""!
+            (check-err "OS-isolated child blocks adversarial floor tape (fs/read \"/etc/passwd\")" "E_FLOOR"
+              (fn () (root-proc "spawn" (list (map "raw" "(fs/read \"/etc/passwd\")" "name" "evil_floor.spell" "isolate" true))))))
+
+          ; 4c. Test FULL `#! sea` Black Hole Grammar (`cloud-demo.spell`) — 3 simultaneous OS windows!
+          (let ((root-surf ((get surf-mgr "open!") (map "w" 640 "h" 400 "title" "Root Sea Host") true))
+                (net-obj   (cloud/new-net ch (map "transport" (fn (rm) (map "status" 200 "body" "#! md\n# Net OK\n" "err" nil)))))
+                (root-proc ((get proc-mgr "make-pin") (map "net" true "proc" true "cas" true "surface" true "chan" true) false)))
+            (let ((sea-pins (map "surface" root-surf
+                                 "crt"     (cloud/surface->crt root-surf)
+                                 "proc"    root-proc
+                                 "chan"    ch
+                                 "cas"     cp
+                                 "net"     (get net-obj "pin")
+                                 "clock"   CLOCK_PIN)))
+              (let ((sea-inst (boot/load "cloud-demo.spell" sea-pins _SPELLS (map "resolve" res))))
+                (let ((wins ((get sea-inst "reg") "windows"))
+                      (smap ((get sea-inst "reg") "sealed")))
+                  (check "#! sea spawned all 3 windows (Peer A, Peer B Amber, Cloud Monitor)" (= (len wins) 3))
+                  (check "#! sea sealed inline tapes to /c/<sha256> in CAS" (and (has? smap "monitor") (has? smap "note")))
+                  (check "surface manager holds 4 simultaneous native headless OS windows (1 root + 3 sub)" (= (len ((get surf-mgr "list"))) 4))
+
+                  ; Step frame 1 (initial draw of all 3 windows!)
+                  ((get sea-inst "hook!") "tick" (list))
+                  ((get sea-inst "hook!") "draw" (list))
+
+                  ; Paint a cyan pixel on Peer A (grid cell (2,2) -> x = 40+2*14+4 = 72, y = 64+2*14+4 = 96)!
+                  (let ((pid-a (get (nth wins 0) "pid"))
+                        (pid-b (get (nth wins 1) "pid"))
+                        (pid-m (get (nth wins 2) "pid"))
+                        (surf-a (get (nth wins 0) "surf"))
+                        (surf-b (get (nth wins 1) "surf")))
+                    (root-proc "event" (list pid-a (map "type" "mouse" "action" "down" "button" 1 "x" 72 "y" 96)))
+                    ; Tick again -> Peer A broadcasts over `chan lobby` -> Peer B receives & renders in P3 Amber!
+                    ((get sea-inst "hook!") "tick" (list))
+                    ((get sea-inst "hook!") "draw" (list))
+
+                    (let ((st-a (root-proc "stat" (list pid-a)))
+                          (st-b (root-proc "stat" (list pid-b)))
+                          (st-m (root-proc "stat" (list pid-m))))
+                      (defn reg-val (st k)
+                        (let ((found nil))
+                          (for (r (get st "reg_list" (list)))
+                            (when (= (nth r 0) k) (set! found (nth r 1))))
+                          found))
+                      (check "Peer A recorded local_edits == 1 after click" (= (reg-val st-a "local_edits") 1))
+                      (check "Peer B received peer stroke over bounded chan (peer_msgs == 1)" (= (reg-val st-b "peer_msgs") 1))
+                      (check "Peer A RGB and Peer B P3 Amber rendered distinct BMP hashes"
+                             (not (= (surf-a "bmp-hash" (list)) (surf-b "bmp-hash" (list)))))
+                      (check "Unprivileged Cloud Monitor [proc:ro] observed >= 3 live processes"
+                             (>= (reg-val st-m "watched_procs") 3))))
+
+                  ; Clean dispose kills all 3 child processes and closes all 3 sub-windows!
+                  ((get sea-inst "dispose!"))
+                  (check "dispose! closed all 3 child surfaces cleanly (only root remains)" (= (len ((get surf-mgr "list"))) 1)))))))
+        (finally
+          ((get proc-mgr "kill-all!"))
+          ((get surf-mgr "close-all!")))))))
+
+(println (str "exp19_local_cloud.shimu: PASSED=" PASS " FAILED=" FAIL " (6-Pin Local Cloud, runtime=" (sys/runtime) ")"))
+(when (> FAIL 0) (sys/exit 1))

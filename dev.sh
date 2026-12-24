@@ -56,6 +56,10 @@ case "$cmd" in
     SHIMU=$(find_shimu) || { echo "shimu not found — run: ./dev.sh bootstrap" >&2; exit 1; }
     exec "$SHIMU" "$ROOT/ext/spell/runner.shimu" "$@"
     ;;
+  cloud)
+    SHIMU=$(find_shimu) || { echo "shimu not found — run: ./dev.sh bootstrap" >&2; exit 1; }
+    exec "$SHIMU" "$ROOT/ext/spell/cloud_runner.shimu" "$@"
+    ;;
   web)
     node "$ROOT/web/build.mjs" "$@"
     echo "Open: file://$ROOT/web/index.html"
@@ -77,6 +81,9 @@ case "$cmd" in
     "$SHIMU" --check "$ROOT/ext/spell/machine.shimu"
     "$SHIMU" --check "$ROOT/ext/spell/boot.shimu"
     "$SHIMU" --check "$ROOT/ext/spell/sea.shimu"
+    "$SHIMU" --check "$ROOT/ext/spell/cloud.shimu"
+    "$SHIMU" --check "$ROOT/ext/spell/iso_worker.shimu"
+    "$SHIMU" --check "$ROOT/ext/spell/cloud_runner.shimu"
     "$SHIMU" --check "$ROOT/ext/spell/runner.shimu"
     "$SHIMU" --check "$ROOT/ext/spell/ext.shimu"
     "$SHIMU" --check "$ROOT/ext.shimu"
@@ -92,6 +99,8 @@ case "$cmd" in
     "$SHIMU" "$ROOT/lab/exp17_language_zoo.shimu"
     echo "=== Running Live Spell->Shimu->C99->WASM32 JIT Suite (exp18) ==="
     "$SHIMU" "$ROOT/lab/exp18_wasm_jit.shimu"
+    echo "=== Running 6-Pin Local Cloud & Black Hole Suite (exp19) ==="
+    "$SHIMU" "$ROOT/lab/exp19_local_cloud.shimu"
     echo "=== Checking JS syntax across lab/ ==="
     for f in "$ROOT"/lab/*.mjs "$ROOT"/lab/r0_ref/*.js "$ROOT"/lab/scratch_01_engine_v2.js; do
       node --check "$f"
