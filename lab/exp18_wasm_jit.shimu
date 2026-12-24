@@ -30,7 +30,14 @@
 
 (def HW (vmsdk/new (map "backend" "headless" "audio" false)))
 (def HW_REF (map "get" (fn () HW) "set" (fn (nh) (set! HW nh) nh)))
-(def PINS (map "crt" (vmsdk/pin HW_REF)))
+(def CC_PIN (fn (cmd args)
+              (cond ((and (= cmd "compile-wasm") (> (len args) 0))
+                     (cc/compile (to-str (nth args 0)) (map "target" "wasm32" "preamble" false)))
+                    (else (error (str "cc pin: unknown command '" cmd "'"))))))
+(def CLOCK_PIN (fn (cmd _args)
+                 (cond ((= cmd "mono-ms") (sys/mono-ms))
+                       (else (error (str "clock pin: unknown command '" cmd "'"))))))
+(def PINS (map "crt" (vmsdk/pin HW_REF) "cc" CC_PIN "clock" CLOCK_PIN))
 
 (defn valid-wasm? (bs)
   (and (list? bs) (>= (len bs) 8)

@@ -1,20 +1,24 @@
 ; spells/spell0.spell — Root Ribosome Machine for the `spell0` Brace/Macro Family
-; Supports true curried SPELL/1 step-by-step delegation (`crt` -> `arcade` -> `invaders`)
-; AND arbitrary Sea resolvers (`#include <hash>` via `/c/<sha256>`, `gh:`, `web:`, aliases)!
+; Supports true curried SPELL/1 step-by-step delegation (`crt` -> `arcade` -> `invaders`),
+; propagates attenuated `pins` and wrapped `resolve` cleanly across every layer,
+; AND lazy-loads `machine.shimu` only when a `spell0` tape actually boots!
 
 (fn (ctx)
   (when (and (not (defined? spell-machine/new)) (fs/exists? "/spell/machine.shimu"))
     (load "/spell/machine.shimu"))
   (let ((pins (get ctx "pins"))
-        (sdir (get ctx "spells_dir"))
         (res-fn (get ctx "resolve" nil)))
-    (let ((m (spell-machine/new sdir (map "pins" pins "resolve" res-fn))))
+    (let ((m (spell-machine/new "" (map "pins" pins "resolve" res-fn))))
       (def wrap-machine nil)
       (set! wrap-machine (fn (inst)
         (assoc inst
           "clocks"  (if ((get inst "has-hook?") "tick") "2-clock (30 FPS)" "2-clock (event-driven)")
           "lineage" (fn () (concat (list "spell0.spell") ((get inst "lineage"))))
           "apply"   (fn (next-ctx)
+                      (when (map? (get next-ctx "pins" nil))
+                        ((get inst "set-pins!") (get next-ctx "pins")))
+                      (when (fn? (get next-ctx "resolve" nil))
+                        ((get inst "set-resolve!") (get next-ctx "resolve")))
                       ((get inst "eval-layer!") (get next-ctx "body") (get next-ctx "name") (get next-ctx "raw"))
                       (wrap-machine inst)))))
       ((get m "eval-layer!") (get ctx "body") (get ctx "name") (get ctx "raw"))

@@ -84,68 +84,6 @@ for (const f of fs.readdirSync(SPELLS_DIR).sort()) {
   }
 }
 
-// Viral ~500-byte starter cartridge demonstrating `#! arcade` + custom sprite in < 1 KB URL
-spells['tiny_1kb.spell'] = `#! arcade
-; Fits in < 750 bytes compressed in a URL! Click '#! arcade' above to walk the stack!
-
-sprite hero #5ce1e6
-...##...
-..####..
-.######.
-##.##.##
-########
-.#....#.
-end
-
-sprite star #ffe066
-..#..
-.###.
-#####
-.###.
-..#..
-end
-
-reg px 148
-reg py 150
-reg vx 0
-reg sx 120
-reg sy 30
-reg caught 0
-
-on key (k act txt) {
-  if (= act "down") {
-    if (or (= k "left") (= k "a"))  { set vx -5 }
-    if (or (= k "right") (= k "d")) { set vx 5 }
-  } else if (= act "up") {
-    if (or (= k "left") (= k "a") (= k "right") (= k "d")) { set vx 0 }
-  }
-}
-
-on tick () {
-  set px (clamp (+ px vx) 6 296)
-  set sy (+ sy 3)
-  if (hit_box px py 16 12 sx sy 10 10) {
-    set caught (+ caught 1)
-    set sx (+ 16 (rand 280))
-    set sy 18
-    sfx_win
-  }
-  if (> sy 196) {
-    set sx (+ 16 (rand 280))
-    set sy 18
-    sfx_boom
-  }
-}
-
-on draw () {
-  hw.clear "#0b0e1a"
-  hw.text 8 6 (str "TINY 1KB URL SPELL   STARS: " caught) "#f7f3e3" 1 "8x8"
-  draw_sprite "star" sx sy 2
-  draw_sprite "hero" px py 2
-  hw.text 28 184 "LEFT/RIGHT TO CATCH - CTRL+CLICK ANY SYMBOL!" "#7bf1a8" 1 "5x7"
-}
-`;
-
 // Build True Name index (name -> sha256)
 const spellHashes = {};
 for (const [fname, content] of Object.entries(spells)) {
@@ -936,10 +874,12 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
   function jsSha256(txt) { return jsSha256U8(new TextEncoder().encode(String(txt))); }
   function vmSha256(txt) { return jsSha256(txt); }
 
-  // ---- Translucent WASM-1 Execution Floor + Content-Addressed RAM Compile Cache ----
-  const wasmModCache = new Map(); // sha256(wasmBytes) -> { mod, bytes, compileMs }
+  // ---- Translucent WASM-1 Execution Floor + Bounded Content-Addressed RAM AOT Cache ----
+  const WASM_MOD_CACHE_MAX = 64;
+  const wasmModCache = new Map(); // sha256(wasmBytes) -> { mod, bytes, compileMs, hits } (LRU bounded)
   const wasmInstances = new Map(); // id -> { inst, bytes, sha256, compileMs, cached }
   let wasmNextId = 1;
+  let casVfsDirty = false;
   let wasmBlittedThisFrame = false;
   let lastBlitWasWasm = false;
   let lastWasmMeta = null;
@@ -1013,7 +953,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
         spellFiles[snapName] = txt;
         vfsSetFn('/spell/spells/' + snapName, txt);
         hashToName.set(h, snapName);
-        renderVfsTree();
+        casVfsDirty = true;
         return '/c/' + h;
       }
       if (cmd === 'get' && args.length > 0) {
@@ -1040,9 +980,16 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
           const mod = new WebAssembly.Module(u8);
           compileMs = performance.now() - t0;
           entry = { mod, bytes: u8, compileMs, hits: 0 };
+          if (wasmModCache.size >= WASM_MOD_CACHE_MAX) {
+            const oldestKey = wasmModCache.keys().next().value;
+            wasmModCache.delete(oldestKey);
+          }
           wasmModCache.set(sha, entry);
         } else {
           entry.hits = (entry.hits || 0) + 1;
+          // Refresh LRU position
+          wasmModCache.delete(sha);
+          wasmModCache.set(sha, entry);
         }
         const inst = new WebAssembly.Instance(entry.mod, {
           wasi_snapshot_preview1: {
@@ -1051,7 +998,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
             proc_exit() {},
           },
         });
-        if (wasmInstances.size >= 16) {
+        if (wasmInstances.size >= 32) {
           const oldest = wasmInstances.keys().next().value;
           wasmInstances.delete(oldest);
         }
@@ -1068,6 +1015,9 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
         };
         updateWasmPill(meta);
         return meta;
+      }
+      if (cmd === 'drop' && args.length >= 1) {
+        return wasmInstances.delete(String(args[0]));
       }
       if (cmd === 'call' && args.length >= 2) {
         const rec = wasmInstances.get(String(args[0]));
@@ -1251,11 +1201,21 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
 
     (def HW (vmsdk/new (map "backend" "browser" "audio" false)))
     (def HW_REF (map "get" (fn () HW) "set" (fn (nh) (set! HW nh) nh)))
-    (def CRT_PIN  (vmsdk/pin HW_REF))
-    (def ROOM_PIN (fn (cmd args) (host/call "room" cmd args)))
-    (def CAS_PIN  (fn (cmd args) (host/call "cas"  cmd args)))
-    (def WASM_PIN (fn (cmd args) (host/call "wasm" cmd args)))
-    (def PINS (map "crt" CRT_PIN "room" ROOM_PIN "cas" CAS_PIN "wasm" WASM_PIN))
+    (def CRT_PIN   (vmsdk/pin HW_REF))
+    (def ROOM_PIN  (fn (cmd args) (host/call "room" cmd args)))
+    (def CAS_PIN   (fn (cmd args) (host/call "cas"  cmd args)))
+    (def WASM_PIN  (fn (cmd args) (host/call "wasm" cmd args)))
+    (def CLOCK_PIN (fn (cmd _args)
+                     (cond ((= cmd "mono-ms") (sys/mono-ms))
+                           (else (error (str "clock pin: unknown command '" cmd "'"))))))
+    (def PINS
+      (let ((base (map "crt" CRT_PIN "room" ROOM_PIN "cas" CAS_PIN "wasm" WASM_PIN "clock" CLOCK_PIN)))
+        (if (defined? cc/compile)
+          (assoc base "cc" (fn (cmd args)
+                             (cond ((and (= cmd "compile-wasm") (> (len args) 0))
+                                    (cc/compile (to-str (nth args 0)) (map "target" "wasm32" "preamble" false)))
+                                   (else (error (str "cc pin: unknown command '" cmd "'"))))))
+          base)))
     (def CUR_M nil)
     (def CUR_MODE nil)
     (def XRAY_M nil)
@@ -1265,8 +1225,12 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
       (let ((clean (str/trim (to-str ref))))
         (let ((cas-h (boot/cas-hex clean)))
           (cond
-            ((and (not (nil? cas-h)) (fs/exists? (str "/spell/cas/" cas-h)))
-             (list (str "/c/" (str/slice cas-h 0 12)) (fs/read (str "/spell/cas/" cas-h))))
+            ((not (nil? cas-h))
+             (if (fs/exists? (str "/spell/cas/" cas-h))
+               (list (str "/c/" (str/slice cas-h 0 12)) (fs/read (str "/spell/cas/" cas-h)))
+               (error (str "E_NOT_FOUND: '" clean "' not in Sea CAS"))))
+            ((or (= (str/len clean) 0) (str/starts-with? clean "/") (str/contains? clean ".."))
+             (error (str "E_NOT_FOUND: unconfined ref '" clean "'")))
             ((fs/exists? (str "/spell/spells/" clean))
              (list clean (fs/read (str "/spell/spells/" clean))))
             ((fs/exists? (str "/spell/spells/" clean ".spell"))
@@ -1283,6 +1247,8 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
         (set! HW (vmsdk/set-mode! HW (nth md 0) (nth md 1) (nth md 2)))))
 
     (defn web/boot-spell! (src name)
+      (when (and (map? CUR_M) (fn? (get CUR_M "dispose!" nil)))
+        (try ((get CUR_M "dispose!")) (catch _ nil)))
       (let ((m (boot/run src name PINS "/spell/spells" (map "resolve" web/resolve))))
         (set! CUR_M m)
         (set! CUR_MODE (capture-mode))
@@ -2021,6 +1987,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
       if (!srcCanvas && hiddenCanvasWrap) srcCanvas = hiddenCanvasWrap.querySelector('canvas');
       if (srcCanvas) ctx.drawImage(srcCanvas, 0, 0);
     }
+    if (casVfsDirty) { casVfsDirty = false; renderVfsTree(); }
     dirty = false;
     return dt;
   }
@@ -2530,11 +2497,12 @@ if (pagesDir) {
 
   const hWasmJit = sha256Hex(spells['wasm-jit.spell']);
   const hProfile = sha256Hex(spells['profile.spell']);
-  const jitFractalCas = `#! /c/${hProfile}\n#! /c/${hWasmJit}\n#! scheme\n` + spells['fractal.scm.spell'].slice(spells['fractal.scm.spell'].indexOf('\n') + 1);
+  const hScheme = sha256Hex(spells['scheme.spell']);
+  const jitFractalCas = `#! /c/${hProfile}\n#! /c/${hWasmJit}\n#! /c/${hScheme}\n` + spells['fractal.scm.spell'].slice(spells['fractal.scm.spell'].indexOf('\n') + 1);
   const hJitFractalCas = sha256Hex(jitFractalCas);
   fs.writeFileSync(path.join(pagesDir, 'c', hJitFractalCas), jitFractalCas, 'utf8');
 
-  const amberJitMandelCas = `#! /c/${hProfile}\n#! /c/${hAmber}\n#! /c/${hWasmJit}\n#! tiny-c\n` + spells['mandelbrot.c.spell'].slice(spells['mandelbrot.c.spell'].indexOf('\n') + 1);
+  const amberJitMandelCas = `#! /c/${hProfile}\n#! /c/${hAmber}\n#! /c/${hWasmJit}\n#! /c/${hTinyC}\n` + spells['mandelbrot.c.spell'].slice(spells['mandelbrot.c.spell'].indexOf('\n') + 1);
   const hAmberJitMandelCas = sha256Hex(amberJitMandelCas);
   fs.writeFileSync(path.join(pagesDir, 'c', hAmberJitMandelCas), amberJitMandelCas, 'utf8');
 

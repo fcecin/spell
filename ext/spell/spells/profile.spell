@@ -1,17 +1,17 @@
 ; ============================================================================
 ; profile.spell — Injectable Curried `#! profile` Live Profiler Layer!
 ;
-; Put `#! profile` on Line 1 of ANY spell (interpreted, `#! wasm-jit`,
-; `#! amber-crt`, `#! arcade`, `#! csv-sheet`, ANYTHING!) — wraps `boot`,
-; `pin "crt"`, `pin "wasm"`, and `hook!` to measure exact boot/tick/draw
-; latency, CRT op counts, WASM binary size & calls, and draws a live
-; microsecond telemetry panel + 48-frame sparkline right on the CRT!
+; Put `#! profile` on Line 1 of ANY spell (320x200 arcade, 640x400 VGA,
+; 80x25/40x25 text mode, or 60 FPS WASM AOT!) — wraps `boot`, `pin "crt"`,
+; `pin "wasm"`, and `hook!` using explicit `pin "clock"` (zero ambient clock!)
+; to render an adaptive live telemetry panel + 40-frame sparkline right on glass!
 ; ============================================================================
 
 (fn (ctx)
   (let ((pins (get ctx "pins"))
-        (orig-crt  (get pins "crt" nil))
-        (orig-wasm (get pins "wasm" nil))
+        (orig-crt   (get pins "crt" nil))
+        (orig-wasm  (get pins "wasm" nil))
+        (orig-clock (get pins "clock" nil))
         (body (get ctx "body"))
         (name (get ctx "name"))
         (sub-boot (get ctx "boot"))
@@ -26,6 +26,9 @@
         (hist (list))
         (used-wasm-blit false))
     (when (nil? orig-crt) (error "E_NO_PIN: profile.spell requires pin 'crt'"))
+
+    (defn now-ms ()
+      (if (fn? orig-clock) (orig-clock "mono-ms" (list)) 0))
 
     (let ((prof-crt (fn (cmd args)
                       (set! crt-ops (+ crt-ops 1))
@@ -48,15 +51,16 @@
           (next-pins (if (nil? prof-wasm)
                        (assoc pins "crt" prof-crt)
                        (assoc (assoc pins "crt" prof-crt) "wasm" prof-wasm)))
-          (tb0 (sys/mono-ms))
+          (tb0 (now-ms))
           (inst (sub-boot body name next-pins))
-          (boot-ms (max 0 (- (sys/mono-ms) tb0))))
+          (boot-ms (max 0 (- (now-ms) tb0))))
 
       (if (not (map? inst))
         inst
         (let ((orig-hook (get inst "hook!" (fn (h a) nil)))
               (orig-lin  (get inst "lineage" (fn () (list name))))
-              (orig-reg  (get inst "reg" (fn (k) nil))))
+              (orig-reg  (get inst "reg" (fn (k) nil)))
+              (orig-rl   (get inst "reg_list" (fn () (list)))))
 
           (defn push-hist! (ms)
             (set! frame-n (+ frame-n 1))
@@ -74,7 +78,7 @@
                         (str "WASM:" wasm-bytes "B (" wasm-calls " calls) | CRT:" crt-ops " ops")
                         (str "INTERP | CRT:" crt-ops " ops | frames:" frame-n))))
               (if (and used-wasm-blit (not (nil? orig-wasm)))
-                ; Draw our own profiler panel & 40-bar sparkline using generic domain-free `draw2d`!
+                ; WASM blit mode (640x400): draw panel & 40-bar sparkline via generic `draw2d`
                 (let ((cmds (list
                         (list "rect" 344 28 288 56 "rgba(8,12,22,0.86)" true)
                         (list "rect" 344 28 288 56 "#7bf1a8" false)
@@ -88,19 +92,40 @@
                       (set! cmds (push cmds (list "rect" (+ 352 (* i 6)) (- 80 bh) 4 bh col true))))
                     (set! i (+ i 1)))
                   (orig-wasm "draw2d" (list cmds)))
-                (do
-                  (orig-crt "rect" (list 348 28 284 54 "#0b101d" true))
-                  (orig-crt "rect" (list 348 28 284 54 "#7bf1a8" false))
-                  (orig-crt "text" (list 354 33 l1 "#7bf1a8" 1 "5x7"))
-                  (orig-crt "text" (list 354 44 l2 "#ffe066" 1 "5x7"))
-                  ; 40-bar sparkline
-                  (let ((nh (len hist)) (i 0))
-                    (while (< i nh)
-                      (let ((v (nth hist i))
-                            (bh (max 2 (min 22 (/ (* v 22) (max 20 max-ms)))))
-                            (col (cond ((<= v 8) "#7bf1a8") ((<= v 16) "#ffe066") (else "#ff6b9d"))))
-                        (orig-crt "rect" (list (+ 356 (* i 6)) (- 78 bh) 4 bh col true)))
-                      (set! i (+ i 1))))))))
+                (let ((mode (try (orig-crt "info_mode" (list)) (catch _ "video")))
+                      (vw   (try (orig-crt "vw" (list)) (catch _ 640))))
+                  (cond
+                    ; Text mode (80x25 or 40x25): render into cell buffer via `tputs` so flush never wipes it!
+                    ((= mode "text")
+                     (let ((tmsg (str " PROF f:" tot "ms ops:" crt-ops " ")))
+                       (orig-crt "tputs" (list 0 0 tmsg "#0b101d" "#7bf1a8"))))
+                    ; Compact 320x200 video mode (e.g. tiny_1kb / invaders): never clip off-screen!
+                    ((<= vw 320)
+                     (let ((px (- vw 176)) (pw 172) (ph 40))
+                       (orig-crt "rect" (list px 4 pw ph "#0b101d" true))
+                       (orig-crt "rect" (list px 4 pw ph "#7bf1a8" false))
+                       (orig-crt "text" (list (+ px 4) 7 (str "PROF f:" tot "ms max:" max-ms) "#7bf1a8" 1 "5x7"))
+                       (orig-crt "text" (list (+ px 4) 16 (str "CRT:" crt-ops " fr:" frame-n) "#ffe066" 1 "5x7"))
+                       (let ((nh (len hist)) (start (max 0 (- (len hist) 26))) (i 0))
+                         (while (< (+ start i) nh)
+                           (let ((v (nth hist (+ start i)))
+                                 (bh (max 2 (min 14 (/ (* v 14) (max 20 max-ms)))))
+                                 (col (cond ((<= v 8) "#7bf1a8") ((<= v 16) "#ffe066") (else "#ff6b9d"))))
+                             (orig-crt "rect" (list (+ px 5 (* i 6)) (- 41 bh) 4 bh col true)))
+                           (set! i (+ i 1))))))
+                    ; Full 640x400 video mode
+                    (else
+                     (orig-crt "rect" (list 348 28 284 54 "#0b101d" true))
+                     (orig-crt "rect" (list 348 28 284 54 "#7bf1a8" false))
+                     (orig-crt "text" (list 354 33 l1 "#7bf1a8" 1 "5x7"))
+                     (orig-crt "text" (list 354 44 l2 "#ffe066" 1 "5x7"))
+                     (let ((nh (len hist)) (i 0))
+                       (while (< i nh)
+                         (let ((v (nth hist i))
+                               (bh (max 2 (min 22 (/ (* v 22) (max 20 max-ms)))))
+                               (col (cond ((<= v 8) "#7bf1a8") ((<= v 16) "#ffe066") (else "#ff6b9d"))))
+                           (orig-crt "rect" (list (+ 356 (* i 6)) (- 78 bh) 4 bh col true)))
+                         (set! i (+ i 1))))))))))
 
           (assoc inst
             "clocks" (str (get inst "clocks" "event-driven") " [prof]")
@@ -108,19 +133,26 @@
             "hook!" (fn (h args)
               (cond
                 ((= h "tick")
-                 (let ((t0 (sys/mono-ms)))
+                 (let ((t0 (now-ms)))
                    (orig-hook h args)
-                   (set! last-tick-ms (max 0 (- (sys/mono-ms) t0)))))
+                   (set! last-tick-ms (max 0 (- (now-ms) t0)))))
                 ((= h "draw")
                  (set! crt-ops 0)
                  (set! wasm-calls 0)
                  (set! used-wasm-blit false)
-                 (let ((t0 (sys/mono-ms)))
+                 (let ((t0 (now-ms)))
                    (orig-hook h args)
-                   (set! last-draw-ms (max 0 (- (sys/mono-ms) t0))))
+                   (set! last-draw-ms (max 0 (- (now-ms) t0))))
                  (push-hist! (+ last-tick-ms last-draw-ms))
                  (draw-overlay!))
                 (else (orig-hook h args))))
+            "reg_list" (fn ()
+              (concat (list (list "prof_boot_ms" boot-ms "profile.spell")
+                            (list "prof_draw_ms" last-draw-ms "profile.spell")
+                            (list "prof_frames" frame-n "profile.spell")
+                            (list "prof_wasm_bytes" wasm-bytes "profile.spell")
+                            (list "prof_crt_ops" crt-ops "profile.spell"))
+                      (orig-rl)))
             "reg" (fn (k)
               (cond ((= k "prof_boot_ms") boot-ms)
                     ((= k "prof_draw_ms") last-draw-ms)

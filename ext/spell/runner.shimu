@@ -1,10 +1,14 @@
 #!/usr/bin/env shimu
 ; ============================================================================
-; ext/spell/runner.shimu — Native Window / Headless Host for the `spell` Machine
+; ext/spell/runner.shimu — Unified Native SPELL/1 Host for `spell`
 ;
-; Usage:
-;   shimu ext/spell/runner.shimu                    (live 4-cartridge native window)
-;   shimu ext/spell/runner.shimu --spell <file>     (run any single .spell file)
+; Boots ANY SPELL/1 world natively (Wayland / X11 / Cocoa / Win32 / Headless)
+; through the exact same `boot.shimu` + `sea.shimu` bootloader as the browser:
+;   shimu ext/spell/runner.shimu                           (live 4-world demo)
+;   shimu ext/spell/runner.shimu --spell budget.csv        (1x CSV sheet)
+;   shimu ext/spell/runner.shimu --spell mandelbrot.c      (Tiny-C Mandelbrot)
+;   shimu ext/spell/runner.shimu --spell manifesto.md      (0-clock Markdown)
+;   shimu ext/spell/runner.shimu --spell gh:fcecin/spell@main/ext/spell/spells/budget.csv.spell
 ;   shimu ext/spell/runner.shimu --backend headless --frames 10
 ; ============================================================================
 
@@ -18,6 +22,8 @@
 
 (load (path/join _RUNNER_DIR "vmsdk.shimu"))
 (load (path/join _RUNNER_DIR "machine.shimu"))
+(load (path/join _RUNNER_DIR "boot.shimu"))
+(load (path/join _RUNNER_DIR "sea.shimu"))
 
 (defn spell-runner/start (opts)
   (let ((o (if (map? opts) opts (map)))
@@ -25,19 +31,48 @@
         (max-frames (get o "frames" -1))
         (single-spell (get o "spell" ""))
         (fps (get o "fps" 30))
+        (enable-cc (get o "cc" false))
         (spells-dir (path/join _RUNNER_DIR "spells"))
         (hw (vmsdk/new (map "backend" backend "audio" (get o "audio" true))))
+        (cas-store (sea/new-cas-store))
         (slots (map))
         (slot-modes (map))
         (active-id 1)
         (last-app-id 1)
         (running true)
+        (dirty true)
         (frame-n 0))
 
     (defn cur-hw () hw)
     (defn put-hw! (h) (set! hw h) h)
     (def hw-ref (map "get" cur-hw "set" put-hw!))
     (def crt-pin (vmsdk/pin hw-ref))
+    (def clock-pin (fn (cmd _args)
+                     (cond ((= cmd "mono-ms") (sys/mono-ms))
+                           (else (error (str "clock pin: unknown command '" cmd "'"))))))
+    (def cas-pin (fn (cmd av)
+                   (cond
+                     ((and (= cmd "put") (> (len av) 0)) ((get cas-store "put!") (nth av 0)))
+                     ((and (= cmd "get") (> (len av) 0))
+                      (let ((k (to-str (nth av 0))))
+                        (let ((ref (if (str/starts-with? k "/c/") k (str "/c/" k))))
+                          (get ((get cas-store "get")) ref nil))))
+                     (else (error (str "cas pin: unknown command '" cmd "'"))))))
+    (def base-pins
+      (let ((p (map "crt" crt-pin "clock" clock-pin "cas" cas-pin)))
+        (if (and enable-cc (defined? cc/compile))
+          (assoc p "cc" (fn (cmd av)
+                          (cond ((and (= cmd "compile-wasm") (> (len av) 0))
+                                 (cc/compile (to-str (nth av 0)) (map "target" "wasm32" "preamble" false)))
+                                (else (error (str "cc pin: unknown command '" cmd "'"))))))
+          p)))
+    (def sea-resolve
+      (sea/mount (list
+        (sea/driver-mem-cas cas-store)
+        (sea/driver-dir spells-dir)
+        (sea/driver-gh)
+        (sea/driver-ces "https://ces.pubcom.org")
+        (sea/driver-web))))
 
     (defn remember-mode! (id)
       (let ((h (cur-hw)))
@@ -51,8 +86,14 @@
           (put-hw! (vmsdk/set-mode! (cur-hw) (nth md 0) (nth md 1) (nth md 2))))))
 
     (defn boot-slot! (id spell-ref)
-      (let ((m (spell-machine/new spells-dir (map "pins" (map "crt" crt-pin)))))
-        ((get m "load!") spell-ref)
+      (let ((m (if (and (fs/file? spell-ref)
+                        (not (str/starts-with? spell-ref "/c/"))
+                        (not (str/starts-with? spell-ref "gh:"))
+                        (not (str/starts-with? spell-ref "web:"))
+                        (not (str/starts-with? spell-ref "https://")))
+                 (boot/run (boot/read-tape-file spell-ref) (path/basename spell-ref) base-pins spells-dir
+                           (map "resolve" sea-resolve))
+                 (boot/load spell-ref base-pins spells-dir (map "resolve" sea-resolve)))))
         (set! slots (assoc slots (to-str id) m))
         (remember-mode! id)
         m))
@@ -66,9 +107,12 @@
           (when (= id 3)
             (let ((xm (get slots "3"))
                   (tm (get slots (to-str last-app-id))))
-              ((get xm "set-inspect!") tm)))
+              (when (fn? (get xm "set-inspect!" nil))
+                ((get xm "set-inspect!") tm))))
+          (set! dirty true)
           (let ((m (get slots k)))
-            (try (gfx/set-title (get (cur-hw) "win") (str "spell — " ((get m "root_name")))) (catch _ nil))))))
+            (when (fn? (get m "root_name" nil))
+              (try (gfx/set-title (get (cur-hw) "win") (str "spell — " ((get m "root_name")))) (catch _ nil)))))))
 
     (try
       (do
@@ -104,21 +148,26 @@
                              ((and (= act "down") (= k "f12")) (set! running false))
                              (else
                               (let ((m (get slots (to-str active-id))))
-                                ((get m "hook!") "key" (list k act txt)))))))
+                                ((get m "hook!") "key" (list k act txt))
+                                (set! dirty true))))))
                         ((= et "mouse")
                          (let ((act (get ev "action" "move"))
                                (btn (get ev "button" 0)))
                            (let ((tev (vmsdk/translate-event (cur-hw) ev)))
                              (let ((m (get slots (to-str active-id))))
-                               ((get m "hook!") "mouse" (list act btn (get tev "vx" 0) (get tev "vy" 0)))))))
+                               ((get m "hook!") "mouse" (list act btn (get tev "vx" 0) (get tev "vy" 0)))
+                               (set! dirty true)))))
                         (else nil)))
                     (when running (set! ev (vmsdk/poll-event (cur-hw) 0)))))
                 (when running
-                  (put-hw! (assoc (cur-hw) "ticks" (+ (get (cur-hw) "ticks" 0) 1)))
-                  (let ((m (get slots (to-str active-id))))
-                    ((get m "hook!") "tick" (list))
-                    ((get m "hook!") "draw" (list))
-                    (put-hw! (vmsdk/present! (cur-hw)))))
+                  (let ((m (get slots (to-str active-id)))
+                        (has-tick ((get m "has-hook?") "tick")))
+                    (when (or has-tick dirty)
+                      (put-hw! (assoc (cur-hw) "ticks" (+ (get (cur-hw) "ticks" 0) 1)))
+                      (when has-tick ((get m "hook!") "tick" (list)))
+                      ((get m "hook!") "draw" (list))
+                      (put-hw! (vmsdk/present! (cur-hw)))
+                      (set! dirty false))))
                 (and running (or (< max-frames 0) (< frame-n max-frames))))))
           (gfx/loop (get (cur-hw) "win") fps step-frame))
         (put-hw! (vmsdk/close! (cur-hw)))
@@ -129,7 +178,7 @@
 
 (when (not (try SPELL_RUNNER_LIB_ONLY (catch _ false)))
   (let ((args (sys/args))
-        (backend "auto") (frames -1) (sp "") (fps 30) (audio true) (i 0))
+        (backend "auto") (frames -1) (sp "") (fps 30) (audio true) (cc false) (i 0))
     (while (< i (len args))
       (let ((a (nth args i)))
         (cond
@@ -138,7 +187,8 @@
           ((= a "--spell")   (set! sp (nth args (+ i 1))) (set! i (+ i 2)))
           ((= a "--fps")     (set! fps (to-int (nth args (+ i 1)))) (set! i (+ i 2)))
           ((= a "--no-audio") (set! audio false) (set! i (+ i 1)))
+          ((= a "--cc")      (set! cc true) (set! i (+ i 1)))
           (else (set! sp a) (set! i (+ i 1))))))
-    (let ((r (spell-runner/start (map "backend" backend "frames" frames "spell" sp "fps" fps "audio" audio))))
+    (let ((r (spell-runner/start (map "backend" backend "frames" frames "spell" sp "fps" fps "audio" audio "cc" cc))))
       (when (= backend "headless")
         (println (json/encode r))))))

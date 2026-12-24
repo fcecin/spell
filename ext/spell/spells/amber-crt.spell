@@ -1,8 +1,8 @@
 ; spells/amber-crt.spell — Curried OCap CRT Hardware Attenuator!
-; Put `#! amber-crt` on line 1 of ANY spell (`#! csv-sheet`, `#! md`, `#! forth`,
-; `#! arcade`, `#! forms`, `#! crt`) — intercepts `pin "crt"` and remaps EVERY
-; RGB color to authentic 1982 P3 Amber Phosphor monochrome with zero changes to
-; the spell underneath!
+; Put `#! amber-crt` on line 1 of ANY spell — intercepts EVERY `pin "crt"`
+; command (`clear`, `pixel`, `rect`, `line`, `circle`, `text`, `sprite_px`,
+; `tclear`, `tcell`, `tputs`) AND `pin "wasm"` (`blit` luminance ramp + `draw2d`)
+; to remap RGB colors (`#rrggbb`, `#rgb`, `rgba(...)`) onto 1982 IBM P3 Amber!
 
 (fn (ctx)
   (let ((pins (get ctx "pins"))
@@ -26,31 +26,54 @@
         (str (str/slice digits (/ v 16) (+ (/ v 16) 1))
              (str/slice digits (% v 16) (+ (% v 16) 1)))))
 
+    (defn rgb->amber-vals (r g b)
+      (let ((lum (/ (+ (* r 30) (* g 59) (* b 11)) 100)))
+        (list (min 255 (+ 12 (/ (* lum 243) 255)))
+              (min 215 (+ 5  (/ (* lum 182) 255)))
+              (min 72  (/ (* lum 32) 255)))))
+
     (defn to-amber (col)
-      (if (and (str? col) (str/starts-with? col "#") (= (str/len col) 7))
-        (let ((bs (str/to-bytes col)))
-          (let ((r (+ (* (hex-nib (nth bs 1)) 16) (hex-nib (nth bs 2))))
-                (g (+ (* (hex-nib (nth bs 3)) 16) (hex-nib (nth bs 4))))
-                (b (+ (* (hex-nib (nth bs 5)) 16) (hex-nib (nth bs 6)))))
-            (let ((lum (/ (+ (* r 30) (* g 59) (* b 11)) 100)))
-              ; Map luminance 0..255 onto authentic P3 Amber Phosphor ramp (#0d0600 .. #ffb81c)
-              (let ((ar (min 255 (+ 12 (/ (* lum 243) 255))))
-                    (ag (min 215 (+ 5  (/ (* lum 182) 255))))
-                    (ab (min 72  (/ (* lum 32) 255))))
-                (str "#" (byte-hex ar) (byte-hex ag) (byte-hex ab))))))
-        col))
+      (cond
+        ((and (str? col) (str/starts-with? col "#") (= (str/len col) 7))
+         (let ((bs (str/to-bytes col)))
+           (let ((r (+ (* (hex-nib (nth bs 1)) 16) (hex-nib (nth bs 2))))
+                 (g (+ (* (hex-nib (nth bs 3)) 16) (hex-nib (nth bs 4))))
+                 (b (+ (* (hex-nib (nth bs 5)) 16) (hex-nib (nth bs 6)))))
+             (let ((av (rgb->amber-vals r g b)))
+               (str "#" (byte-hex (nth av 0)) (byte-hex (nth av 1)) (byte-hex (nth av 2)))))))
+        ((and (str? col) (str/starts-with? col "#") (= (str/len col) 4))
+         (let ((bs (str/to-bytes col)))
+           (let ((r (* (hex-nib (nth bs 1)) 17))
+                 (g (* (hex-nib (nth bs 2)) 17))
+                 (b (* (hex-nib (nth bs 3)) 17)))
+             (let ((av (rgb->amber-vals r g b)))
+               (str "#" (byte-hex (nth av 0)) (byte-hex (nth av 1)) (byte-hex (nth av 2)))))))
+        ((and (str? col) (str/starts-with? col "rgba(") (str/ends-with? col ")"))
+         (let ((parts (str/split (str/slice col 5 (- (str/len col) 1)) ",")))
+           (if (>= (len parts) 4)
+             (let ((r (to-int (str/trim (nth parts 0))))
+                   (g (to-int (str/trim (nth parts 1))))
+                   (b (to-int (str/trim (nth parts 2))))
+                   (a (str/trim (nth parts 3))))
+               (let ((av (rgb->amber-vals r g b)))
+                 (str "rgba(" (nth av 0) "," (nth av 1) "," (nth av 2) "," a ")")))
+             col)))
+        (else col)))
 
     (defn map-color-args (cmd args)
       (cond
-        ((= cmd "clear") (if (> (len args) 0) (list/set args 0 (to-amber (nth args 0))) args))
-        ((= cmd "pixel") (if (> (len args) 2) (list/set args 2 (to-amber (nth args 2))) args))
-        ((= cmd "rect")  (if (> (len args) 4) (list/set args 4 (to-amber (nth args 4))) args))
-        ((= cmd "line")  (if (> (len args) 4) (list/set args 4 (to-amber (nth args 4))) args))
-        ((= cmd "text")  (if (> (len args) 3) (list/set args 3 (to-amber (nth args 3))) args))
-        ((= cmd "put")   (let ((a1 (if (> (len args) 3) (list/set args 3 (to-amber (nth args 3))) args)))
-                           (if (> (len a1) 4) (list/set a1 4 (to-amber (nth a1 4))) a1)))
-        ((= cmd "sprite_def")
-         (if (> (len args) 3) (list/set args 3 (to-amber (nth args 3))) args))
+        ((= cmd "clear")     (if (> (len args) 0) (list/set args 0 (to-amber (nth args 0))) args))
+        ((= cmd "pixel")     (if (> (len args) 2) (list/set args 2 (to-amber (nth args 2))) args))
+        ((= cmd "rect")      (if (> (len args) 4) (list/set args 4 (to-amber (nth args 4))) args))
+        ((= cmd "line")      (if (> (len args) 4) (list/set args 4 (to-amber (nth args 4))) args))
+        ((= cmd "circle")    (if (> (len args) 3) (list/set args 3 (to-amber (nth args 3))) args))
+        ((= cmd "text")      (if (> (len args) 3) (list/set args 3 (to-amber (nth args 3))) args))
+        ((= cmd "sprite_px") (if (> (len args) 3) (list/set args 3 (to-amber (nth args 3))) args))
+        ((= cmd "tclear")    (let ((a1 (if (> (len args) 0) (list/set args 0 (to-amber (nth args 0))) args)))
+                               (if (> (len a1) 1) (list/set a1 1 (to-amber (nth a1 1))) a1)))
+        ((or (= cmd "tcell") (= cmd "tputs"))
+         (let ((a1 (if (> (len args) 3) (list/set args 3 (to-amber (nth args 3))) args)))
+           (if (> (len a1) 4) (list/set a1 4 (to-amber (nth a1 4))) a1)))
         (else args)))
 
     (let ((orig-wasm (get pins "wasm" nil))
@@ -60,7 +83,7 @@
                         nil
                         (fn (cmd args)
                           (cond
-                            ; Generic 6-number P3 luminance ramp [r0, r1, g0, g1, b0, b1] — zero "amber" in Ribosome!
+                            ; Generic 6-number P3 luminance ramp [r0, r1, g0, g1, b0, b1]
                             ((= cmd "blit")
                              (orig-wasm "blit" (list (nth args 0) (nth args 1) (nth args 2) (nth args 3) (list 12 243 5 182 0 32))))
                             ((= cmd "draw2d")

@@ -1,9 +1,16 @@
 ; ============================================================================
-; spec/conformance_test.shimu — Normative SPELL/1 Level-1 Conformance Suite
+; spec/conformance_test.shimu — Normative SPELL/1 (1.0-rc.1) Level-1 Suite
 ;
-; Executes ALL 12 mandatory test vectors (`TV-01`..`TV-12`) from
-; `spec/SPELL-1.md` plus curried OCap pin attenuation, 0-pin sealing (`E_NO_PIN`),
-; `E_NOT_MACHINE`, and multi-hop `/c/<sha256>` delegation!
+; Executes ALL 14 mandatory test vectors (`TV-01`..`TV-14`) from
+; `spec/SPELL-1.md` plus:
+;   - Delegated binary bodies with `0x00` NUL bytes (`TV-04b`)
+;   - `H_max = 4096` header bound, DEL (`0x7F`), invalid UTF-8, HTAB WSP
+;   - Reserved `/c/` namespace fail-closed (`TV-13`) & fs confinement (`TV-14`)
+;   - `sub-boot` re-entry `E_CYCLE` & monotonic `d_max` enforcement
+;   - Canonical `E_*` non-masking & `apply_W` `E_FLOOR` wrapping
+;   - `sea/driver-alias` `E_INTEGRITY` verification & alias cycle protection
+;   - OCap non-amplification (`#! interp` -> `#! wasm-jit` -> `E_NO_PIN`)
+;   - `amber-crt` real `vmsdk/pin` interception (`tputs`, `sprite_px`, `circle`, `#rgb`)
 ; ============================================================================
 
 (def _CONF_ROOT
@@ -18,6 +25,7 @@
 (load (path/join _CONF_ROOT "ext/spell/vmsdk.shimu"))
 (load (path/join _CONF_ROOT "ext/spell/machine.shimu"))
 (load (path/join _CONF_ROOT "ext/spell/boot.shimu"))
+(load (path/join _CONF_ROOT "ext/spell/sea.shimu"))
 
 (def _P 0)
 (def _F 0)
@@ -31,11 +39,11 @@
 
 (defn check-err (label err-prefix thunk)
   (let ((got (try (do (thunk) "OK") (catch e (to-str e)))))
-    (if (str/contains? got err-prefix)
+    (if (str/starts-with? got err-prefix)
       (set! _P (+ _P 1))
       (do
         (set! _F (+ _F 1))
-        (eprintln (str "FAIL [" label "]: expected error containing '" err-prefix "', got=" (repr got)))))))
+        (eprintln (str "FAIL [" label "]: expected error starting with '" err-prefix "', got=" (repr got)))))))
 
 ; ---- TV-01: Empty 0-octet tape -> floor-tape ----
 (let ((h (boot/parse-header "")))
@@ -52,11 +60,23 @@
   (let ((h (boot/parse-header bom-tape)))
     (check "TV-03 BOM-prefixed #! is floor-tape" (get h "kind") "floor")))
 
-; ---- TV-04: Binary payload (\x00asm\x01\x00\x00\x00) -> floor-tape untouched ----
+; ---- TV-04: Binary floor tape AND delegated binary body with 0x00 NUL ----
 (let ((wasm-magic (list 0 97 115 109 1 0 0 0)))
   (let ((h (boot/parse-header wasm-magic)))
-    (check "TV-04 binary wasm magic is floor-tape" (get h "kind") "floor")
-    (check "TV-04 binary payload preserved verbatim" (get h "body") (list 0 97 115 109 1 0 0 0))))
+    (check "TV-04a binary wasm magic is floor-tape" (get h "kind") "floor")
+    (check "TV-04a binary payload preserved verbatim" (get h "body") (list 0 97 115 109 1 0 0 0)))
+  (check-err "TV-04a boot/run on raw binary floor fails closed with E_FLOOR" "E_FLOOR"
+    (fn () (boot/run wasm-magic "bin.wasm" (map) _SPELLS_DIR)))
+  ; Delegated tape carrying NUL-bearing binary body (`#! bin-m\n\x00asm\x01\x00\x00\x00`)!
+  (let ((del-bin (concat (str/to-bytes "#! bin-m\n") wasm-magic)))
+    (let ((hb (boot/parse-header del-bin)))
+      (check "TV-04b delegated binary body kind=delegated" (get hb "kind") "delegated")
+      (check "TV-04b delegated binary body marked binary=true" (get hb "binary") true)
+      (check "TV-04b delegated binary body preserves exact 0x00 octets" (get hb "body") wasm-magic))
+    (let ((bin-res (fn (r) (list r "(fn (ctx) (list (get ctx \"binary\") (get ctx \"body\")))"))))
+      (check "TV-04b boot/run delivers exact binary body bytes to Machine"
+             (boot/run del-bin "mod.spell" (map) _SPELLS_DIR (map "resolve" bin-res))
+             (list true wasm-magic)))))
 
 ; ---- TV-05: Empty ref ("#!\nhello" and "#!   \r\nhello") -> E_BAD_HEADER (never hits FLOOR!) ----
 (check-err "TV-05a empty #! ref fails closed" "E_BAD_HEADER"
@@ -66,19 +86,22 @@
 (check-err "TV-05c bare #! EOF fails closed" "E_BAD_HEADER"
   (fn () (boot/run "#!" "bare.spell" (map) _SPELLS_DIR)))
 
-; ---- TV-06: Forbidden NUL / mid-line CR / C0 / C1 controls in Line 0 -> E_BAD_HEADER ----
+; ---- TV-06: Forbidden NUL / mid-line CR / DEL / C1 / bad UTF-8 / H_max -> E_BAD_HEADER ----
 (let ((nul-hdr (concat (str/to-bytes "#! m") (list 0) (str/to-bytes "x\nbody")))
       (cr-hdr  (str "#! m" (str/from-bytes (list 13)) "x\nbody"))
-      (c1-hdr  (str "#! m" (str/from-bytes (list 194 133)) "x\nbody")))
-  (check-err "TV-06a NUL in line 0 -> E_BAD_HEADER" "E_BAD_HEADER"
-    (fn () (boot/parse-header nul-hdr)))
-  (check-err "TV-06b mid-line CR -> E_BAD_HEADER" "E_BAD_HEADER"
-    (fn () (boot/parse-header cr-hdr)))
-  (check-err "TV-06c C1 control U+0085 -> E_BAD_HEADER" "E_BAD_HEADER"
-    (fn () (boot/parse-header c1-hdr))))
+      (del-hdr (concat (str/to-bytes "#! m") (list 127) (str/to-bytes "\nbody")))
+      (c1-hdr  (str "#! m" (str/from-bytes (list 194 133)) "x\nbody"))
+      (bad-u8  (concat (str/to-bytes "#! m") (list 255) (str/to-bytes "\nbody")))
+      (big-hdr (str "#! " (str/join (list/repeat 4100 "a") "") "\nbody")))
+  (check-err "TV-06a NUL in line 0 -> E_BAD_HEADER" "E_BAD_HEADER" (fn () (boot/parse-header nul-hdr)))
+  (check-err "TV-06b mid-line CR -> E_BAD_HEADER" "E_BAD_HEADER" (fn () (boot/parse-header cr-hdr)))
+  (check-err "TV-06c DEL 0x7F -> E_BAD_HEADER" "E_BAD_HEADER" (fn () (boot/parse-header del-hdr)))
+  (check-err "TV-06d C1 control U+0085 -> E_BAD_HEADER" "E_BAD_HEADER" (fn () (boot/parse-header c1-hdr)))
+  (check-err "TV-06e invalid UTF-8 lead 0xFF -> E_BAD_HEADER" "E_BAD_HEADER" (fn () (boot/parse-header bad-u8)))
+  (check-err "TV-06f line 0 > H_max (4096) -> E_BAD_HEADER" "E_BAD_HEADER" (fn () (boot/parse-header big-hdr))))
 
-; ---- TV-07: Trimmed ref + opaque param + verbatim CRLF body ----
-(let ((h (boot/parse-header "#!  m   p1 p2  \r\nA\r\nB")))
+; ---- TV-07: Trimmed ref + HTAB/SP WSP + opaque param + verbatim CRLF body ----
+(let ((h (boot/parse-header "#!  m \t p1 p2  \r\nA\r\nB")))
   (check "TV-07 kind=delegated" (get h "kind") "delegated")
   (check "TV-07 ref='m'" (get h "ref") "m")
   (check "TV-07 param='p1 p2'" (get h "param") "p1 p2")
@@ -91,24 +114,31 @@
   (check "TV-08 param=''" (get h "param") "")
   (check "TV-08 body=''" (get h "body") ""))
 
-; ---- TV-09: Direct AND Aliased Cycle Detection by True Name SHA-256 -> E_CYCLE ----
-(let ((cyc-store (map "A" "#! B\n" "B" "#! A\n" "C" "#! alias_of_C\n" "alias_of_C" "#! alias_of_C\n")))
+; ---- TV-09: Direct, Aliased, AND `sub-boot` Re-Entry Cycle Detection -> E_CYCLE ----
+(let ((cyc-store (map "A" "#! B\n" "B" "#! A\n" "C" "#! alias_of_C\n" "alias_of_C" "#! alias_of_C\n"
+                      "reenter" "(fn (ctx) ((get ctx \"boot\") (get ctx \"raw\") \"loop\" (get ctx \"pins\")))")))
   (let ((res-cyc (fn (r)
                    (if (has? cyc-store r) (list r (get cyc-store r))
                      (error (str "E_NOT_FOUND: " r))))))
     (check-err "TV-09a 2-cycle A->B->A -> E_CYCLE" "E_CYCLE"
       (fn () (boot/run "#! B\n" "A" (map) _SPELLS_DIR (map "resolve" res-cyc))))
     (check-err "TV-09b aliased self-cycle -> E_CYCLE" "E_CYCLE"
-      (fn () (boot/run "#! alias_of_C\n" "C" (map) _SPELLS_DIR (map "resolve" res-cyc))))))
+      (fn () (boot/run "#! alias_of_C\n" "C" (map) _SPELLS_DIR (map "resolve" res-cyc))))
+    (check-err "TV-09c sub-boot re-entry cycle -> E_CYCLE" "E_CYCLE"
+      (fn () (boot/run "#! reenter\nhello" "top" (map) _SPELLS_DIR (map "resolve" res-cyc))))))
 
-; ---- TV-10: Finite Depth Limit D_max -> E_DEPTH ----
+; ---- TV-10: Finite Depth Limit D_max + Monotonic `sub-boot` d_max Enforcement -> E_DEPTH ----
 (let ((deep-res (fn (r)
                   (let ((n (to-int (str/slice r 1))))
-                    (list r (str "#! d" (+ n 1) "\n"))))))
-  (check-err "TV-10 chain > D_max -> E_DEPTH" "E_DEPTH"
-    (fn () (boot/run "#! d1\n" "d0" (map) _SPELLS_DIR (map "resolve" deep-res "d_max" 16)))))
+                    (list r (str "#! d" (+ n 1) "\n")))))
+      (esc-res  (fn (r)
+                  (list r "(fn (ctx) ((get ctx \"boot\") (str \"#! esc\\n\" (get ctx \"body\") \"x\") \"n\" (get ctx \"pins\") (map \"d_max\" 99999)))"))))
+  (check-err "TV-10a chain > D_max -> E_DEPTH" "E_DEPTH"
+    (fn () (boot/run "#! d1\n" "d0" (map) _SPELLS_DIR (map "resolve" deep-res "d_max" 16))))
+  (check-err "TV-10b sub-boot cannot escalate d_max -> E_DEPTH" "E_DEPTH"
+    (fn () (boot/run "#! esc\na" "top" (map) _SPELLS_DIR (map "resolve" esc-res "d_max" 4)))))
 
-; ---- TV-11 & TV-12: Level-1 /c/<sha256> Verification & E_INTEGRITY ----
+; ---- TV-11 & TV-12: Level-1 /c/<sha256> Verification & E_INTEGRITY (direct + via sea/driver-alias) ----
 (let ((echo-machine "(fn (ctx) (str \"echo:\" (get ctx \"param\") \":\" (get ctx \"body\")))"))
   (let ((echo-hash (boot/true-name echo-machine)))
     (let ((good-res (fn (r) (list r echo-machine)))
@@ -117,18 +147,75 @@
              (boot/run (str "#! /c/" echo-hash " mode=strict\nhello") "top.spell" (map) _SPELLS_DIR
                        (map "resolve" good-res))
              "echo:mode=strict:hello")
-      (check-err "TV-12 tampered /c/<sha256> fails closed with E_INTEGRITY" "E_INTEGRITY"
+      (check-err "TV-12a tampered /c/<sha256> fails closed with E_INTEGRITY" "E_INTEGRITY"
         (fn () (boot/run (str "#! /c/" echo-hash "\nhello") "top.spell" (map) _SPELLS_DIR
-                         (map "resolve" evil-res)))))))
+                         (map "resolve" evil-res))))
+      ; Aliased `/c/` MUST ALSO verify SHA-256!
+      (let ((aliased-evil (sea/mount (list (sea/driver-alias (map "myecho" (str "/c/" echo-hash)) evil-res)))))
+        (check-err "TV-12b tampered /c/ behind sea/driver-alias fails closed with E_INTEGRITY" "E_INTEGRITY"
+          (fn () (boot/run "#! myecho\nhello" "top.spell" (map) _SPELLS_DIR
+                           (map "resolve" aliased-evil))))))))
 
-; ---- Extra Normative Invariants: E_NOT_MACHINE, 0-Pin E_NO_PIN, Curried Attenuation ----
-(let ((not-m-res (fn (r) (list r "(map \"just\" \"data\")"))))
+; ---- TV-13: Reserved `/c/` namespace rejects uppercase / malformed digests ----
+(check-err "TV-13a uppercase /c/<HEX> fails closed with E_BAD_HEADER" "E_BAD_HEADER"
+  (fn () (boot/run (str "#! /c/" (str/join (list/repeat 64 "A") "") "\nhi") "up.spell" (map) _SPELLS_DIR)))
+(check-err "TV-13b short /c/deadbeef fails closed with E_BAD_HEADER" "E_BAD_HEADER"
+  (fn () (boot/run "#! /c/deadbeef\nhi" "short.spell" (map) _SPELLS_DIR)))
+
+; ---- TV-14: Strict filesystem resolver confinement (absolute / `..` escapes -> E_NOT_FOUND) ----
+(check-err "TV-14a absolute path /etc/passwd rejected with E_NOT_FOUND" "E_NOT_FOUND"
+  (fn () (boot/run "#! /etc/passwd\nhi" "abs.spell" (map) _SPELLS_DIR)))
+(check-err "TV-14b relative traversal ../boot.shimu rejected with E_NOT_FOUND" "E_NOT_FOUND"
+  (fn () (boot/run "#! ../boot.shimu\nhi" "trav.spell" (map) _SPELLS_DIR)))
+
+; ---- Extra Normative Invariants: E_NOT_MACHINE, 0-Pin E_NO_PIN, Non-Masking E_FLOOR, OCap Non-Amplification ----
+(let ((not-m-res (fn (r) (list r "(map \"just\" \"data\")")))
+      (boom-res  (fn (r) (list r "(fn (ctx) (error \"boom inside machine\"))"))))
   (check-err "E_NOT_MACHINE rejects delegating to non-machine map" "E_NOT_MACHINE"
-    (fn () (boot/run "#! data\nbody" "x.spell" (map) _SPELLS_DIR (map "resolve" not-m-res)))))
+    (fn () (boot/run "#! data\nbody" "x.spell" (map) _SPELLS_DIR (map "resolve" not-m-res))))
+  (check-err "apply_W unclassified error wrapped cleanly as E_FLOOR" "E_FLOOR"
+    (fn () (boot/run "#! boom\nbody" "x.spell" (map) _SPELLS_DIR (map "resolve" boom-res)))))
 
-; 0-pin sealing on csv-sheet -> E_NO_PIN
-(check-err "0-pin sealing rejects csv-sheet needing crt pin" "E_NO_PIN"
+; 0-pin sealing on csv-sheet -> E_NO_PIN (NOT masked into E_FLOOR!)
+(check-err "0-pin sealing rejects csv-sheet with canonical E_NO_PIN" "E_NO_PIN"
   (fn () (boot/load "budget.csv" (map) _SPELLS_DIR)))
+
+; OCap Non-Amplification: outer `#! interp` revokes `cc`/`wasm`; inner `#! wasm-jit` MUST fail closed with E_NO_PIN!
+(let ((hw (vmsdk/new (map "backend" "headless" "audio" false))))
+  (let ((href (map "get" (fn () hw) "set" (fn (nh) (set! hw nh) nh)))
+        (cc-pin (fn (cmd av) (cc/compile (to-str (nth av 0)) (map "target" "wasm32" "preamble" false)))))
+    (let ((pins (map "crt" (vmsdk/pin href) "cc" cc-pin)))
+      (check-err "OCap non-amplification: #! interp -> #! wasm-jit fails closed with E_NO_PIN" "E_NO_PIN"
+        (fn () (boot/run "#! interp\n#! wasm-jit\n#! tiny-c\nvoid draw(){}" "amp.spell" pins _SPELLS_DIR)))
+      ; Real `amber-crt` interception on `tputs`, `sprite_px`, `circle`, `#rgb`!
+      (let ((seen-cols (list))
+            (spy-crt (fn (cmd av)
+                       (cond ((= cmd "tputs")     (set! seen-cols (push seen-cols (list "tputs" (nth av 3) (nth av 4)))))
+                             ((= cmd "sprite_px") (set! seen-cols (push seen-cols (list "sprite_px" (nth av 3)))))
+                             ((= cmd "circle")    (set! seen-cols (push seen-cols (list "circle" (nth av 3)))))
+                             (else nil))
+                       true))
+            (probe-m "(fn (ctx)
+                        (let ((c (get (get ctx \"pins\") \"crt\")))
+                          (c \"tputs\" (list 0 0 \"hi\" \"#fff\" \"#0000ff\"))
+                          (c \"sprite_px\" (list \"s\" 0 0 \"#00ffff\"))
+                          (c \"circle\" (list 10 10 5 \"#00ff00\" true))
+                          \"ok\"))"))
+        (let ((probe-res (fn (r)
+                           (if (= r "probe") (list "probe" probe-m)
+                             (boot/resolve-file _SPELLS_DIR r)))))
+          (boot/run "#! amber-crt\n#! probe\n" "amb.spell" (map "crt" spy-crt) _SPELLS_DIR (map "resolve" probe-res))
+          (check "amber-crt remapped #fff & #0000ff in tputs (no cyan/blue leak)"
+                 (and (not (= (nth (nth seen-cols 0) 1) "#fff"))
+                      (not (= (nth (nth seen-cols 0) 2) "#0000ff")))
+                 true)
+          (check "amber-crt remapped #00ffff in sprite_px"
+                 (not (= (nth (nth seen-cols 1) 1) "#00ffff"))
+                 true)
+          (check "amber-crt remapped #00ff00 in circle"
+                 (not (= (nth (nth seen-cols 2) 1) "#00ff00"))
+                 true))))
+    (vmsdk/close! hw)))
 
 ; Curried OCap attenuation: outer layer intercepts pin "log" and tags every message!
 (let ((log-out (list)))

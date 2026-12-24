@@ -1,17 +1,18 @@
-; spells/interp.spell — Curried OCap Layer that Disables AOT Compilation!
-; Put `#! interp` on Line 1 of ANY spell to bypass the automatic Content-Addressed
-; AOT WASM32 compiler and run the pure AST interpreter instead (great for
-; side-by-side profiling & debugging!).
+; spells/interp.spell — Pure OCap AOT Revocation Layer (SPELL/1 §7.2)!
+; Put `#! interp` on Line 1 of ANY spell to permanently revoke `pin "cc"` and
+; `pin "wasm"` from the subtree below it — forcing pure AST interpretation with
+; mathematical non-amplification (inner layers CANNOT re-enable AOT!).
 
 (fn (ctx)
   (let ((pins (get ctx "pins"))
         (body (get ctx "body"))
         (name (get ctx "name"))
         (sub-boot (get ctx "boot")))
-    (let ((inst (sub-boot body name (assoc pins "no-aot" true))))
-      (if (map? inst)
-        (let ((olin (get inst "lineage" (fn () (list name)))))
-          (assoc inst
-            "clocks" (str (get inst "clocks" "event-driven") " [interp]")
-            "lineage" (fn () (concat (list "interp.spell") (olin)))))
-        inst))))
+    (let ((revoked (dissoc (dissoc pins "cc") "wasm")))
+      (let ((inst (sub-boot body name revoked)))
+        (if (map? inst)
+          (let ((olin (get inst "lineage" (fn () (list name)))))
+            (assoc inst
+              "clocks" (str (get inst "clocks" "event-driven") " [interp]")
+              "lineage" (fn () (concat (list "interp.spell") (olin)))))
+          inst)))))

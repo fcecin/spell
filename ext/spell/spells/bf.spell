@@ -16,9 +16,7 @@
         (out-str "")
         (max-run 320000))
     (when (nil? crt) (error "E_NO_PIN: bf.spell requires pin 'crt'"))
-    (if (and (defined? cc/compile)
-             (not (get pins "no-aot" false))
-             (or (not (nil? (get pins "wasm" nil))) (get pins "force-aot" false))
+    (if (and (fn? (get pins "cc" nil))
              (not (nil? sub-boot)))
       (sub-boot (str "#! bf-wasm\n" body) name pins)
       (do

@@ -19,39 +19,43 @@
 (fn (ctx)
   (let ((pins (get ctx "pins"))
         (crt  (get pins "crt" nil))
+        (cc   (get pins "cc" nil))
         (wasm (get pins "wasm" nil))
+        (clock (get pins "clock" nil))
         (body (get ctx "body"))
         (name (get ctx "name"))
         (raw  (get ctx "raw")))
     (when (nil? crt) (error "E_NO_PIN: c-wasm requires pin \"crt\""))
 
-    (if (not (defined? cc/compile))
+    (if (not (fn? cc))
       (map
-        "clocks" "Requires WASM32 Tier-1 (cc/compile)"
+        "clocks" "Requires pin 'cc' (Tier-1 WASM32)"
         "fps" 30
         "has-hook?" (fn (h) (= h "draw"))
         "hook!" (fn (h args)
           (when (= h "draw")
             (crt "mode" (list "video" 640 400))
             (crt "clear" (list "#0d0f18"))
-            (crt "text" (list 24 140 "c-wasm requires Tier-1 Shimu WASM32 (cc/compile)." "#ff6b9d" 1 "8x8"))
+            (crt "text" (list 24 140 "c-wasm requires capability pin 'cc' (Tier-1 Shimu WASM32)." "#ff6b9d" 1 "8x8"))
             (crt "text" (list 24 164 "Click the top-left runtime pill to switch back from ?rt=js." "#ffe066" 1 "8x8"))))
         "root_name" (fn () name)
         "tape"      (fn () raw)
         "lineage"   (fn () (list "c-wasm.spell" name))
-        "pins"      (fn () (keys pins))
-        "readers"   (fn () (list (list "cc/compile->wasm32" "c-wasm.spell")))
+        "pins"      (fn () (list/sort (keys pins)))
+        "readers"   (fn () (list (list "pin:cc->wasm32" "c-wasm.spell")))
         "user_ops"  (fn () (list))
+        "reg_list"  (fn () (list))
         "reg"       (fn (k) nil))
 
-      (let ((full-c (str
+      (let ((now-ms (fn () (if (fn? clock) (clock "mono-ms" (list)) 0)))
+          (full-c (str
             "int fb[256000];\n"
             "int get_fb(void) { return (int)fb; }\n"
             body
             (if (str/contains? body "int main(") "" "\nint main(void) { return 0; }\n")))
-          (t0 (sys/mono-ms))
-          (wasm-bytes (cc/compile full-c (map "target" "wasm32" "preamble" false)))
-          (cc-ms (max 0 (- (sys/mono-ms) t0)))
+          (t0 (now-ms))
+          (wasm-bytes (cc "compile-wasm" (list full-c)))
+          (cc-ms (max 0 (- (now-ms) t0)))
           (wid nil)
           (wmeta (map "bytes" (len wasm-bytes) "cc_ms" cc-ms "cached" false "exports" (list)))
           (fb-ptr 0)
@@ -149,9 +153,11 @@
         "root_name" (fn () name)
         "tape"      (fn () raw)
         "lineage"   (fn () (list "c-wasm.spell" name))
-        "pins"      (fn () (keys pins))
-        "readers"   (fn () (list (list "cc/compile->wasm32" "c-wasm.spell") (list "pin:wasm DMA" "c-wasm.spell")))
+        "pins"      (fn () (list/sort (keys pins)))
+        "readers"   (fn () (list (list "pin:cc->wasm32" "c-wasm.spell") (list "pin:wasm DMA" "c-wasm.spell")))
         "user_ops"  (fn () (list (list "render" name) (list "on_key" name) (list "on_mouse" name)))
+        "reg_list"  (fn () (list (list "wasm_len" (len wasm-bytes) "c-wasm.spell") (list "cc_ms" cc-ms "c-wasm.spell") (list "ticks" ticks name)))
+        "dispose!"  (fn () (when (and (not (nil? wid)) (fn? wasm)) (try (wasm "drop" (list wid)) (catch _ nil)) (set! wid nil)) true)
         "reg"       (fn (k)
           (cond ((= k "wasm_bytes") wasm-bytes)
                 ((= k "wasm_len")   (len wasm-bytes))

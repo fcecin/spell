@@ -135,12 +135,13 @@
             ; [Seal /c/] button
             ((and (>= x 526) (< x 624) (>= y 24) (< y 46))
              (let ((snap (export-tape)))
-               (let ((h (str "/c/" (hash/sha256 snap))))
-                 (when (fn? cas)
-                   (try (cas "put" (list snap)) (catch _ nil)))
-                 (set! last-seal h)
-                 (set! status (str "Sealed snapshot (" (str/len snap) " B) -> " (str/slice h 0 22) ".."))
-                 (crt "beep" (list 880 22)))))
+               (let ((sealed (if (fn? cas) (try (cas "put" (list snap)) (catch _ nil)) nil)))
+                 (let ((h (if (and (str? sealed) (str/starts-with? sealed "/c/"))
+                            sealed
+                            (str "/c/" (hash/sha256 snap)))))
+                   (set! last-seal h)
+                   (set! status (str "Sealed snapshot (" (str/len snap) " B) -> " (str/slice h 0 22) ".."))
+                   (crt "beep" (list 880 22))))))
             ; Grid click
             ((and (>= x ox) (< x (+ ox (* cols cell))) (>= y oy) (< y (+ oy (* rows cell))))
              (let ((gx (/ (- x ox) cell))

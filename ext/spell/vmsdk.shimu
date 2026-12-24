@@ -217,7 +217,8 @@
         (set! r (+ r 1)))
       (let ((cc (get hw "tcur_c" -1)) (cr (get hw "tcur_r" -1)))
         (when (and (>= cc 0) (< cc cols) (>= cr 0) (< cr rows))
-          (gfx/rect fb (* cc cw) (+ (* cr ch) (- ch 2)) cw 2 "#ffd166" true)))))
+          (let ((cur-col (nth tfg (+ (* cr cols) cc))))
+            (gfx/rect fb (* cc cw) (+ (* cr ch) (- ch 2)) cw 2 cur-col true))))))
   (assoc hw "tdirty" false))
 
 ; ---- Hardware Audio Synth (Square-Wave Bleeps) ----

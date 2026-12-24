@@ -1,15 +1,16 @@
-; spells/wasm-jit.spell — Pure 20-Line Curried AOT Combinator Layer!
-; Inject `#! wasm-jit` on Line 1 of ANY spell to explicitly require Content-Addressed
-; AOT WASM32 compilation on the language below it (clears `no-aot`, sets `force-aot`).
-; Zero hardcoded languages — every language owns its own AOT compiler!
+; spells/wasm-jit.spell — Pure Fail-Closed AOT Capability Guard (SPELL/1 §7.2)!
+; Put `#! wasm-jit` on Line 1 of ANY spell to REQUIRE `pin "cc"` (never silently
+; falling back to an interpreter, and NEVER amplifying revoked capabilities:
+; `#! interp` above `#! wasm-jit` fails closed with `E_NO_PIN`!).
 
 (fn (ctx)
   (let ((pins (get ctx "pins"))
         (body (get ctx "body"))
         (name (get ctx "name"))
-        (sub-boot (get ctx "boot"))
-        (aot-pins (assoc (assoc pins "no-aot" false) "force-aot" true)))
-    (let ((inst (sub-boot body name aot-pins)))
+        (sub-boot (get ctx "boot")))
+    (when (not (fn? (get pins "cc" nil)))
+      (error "E_NO_PIN: wasm-jit.spell requires capability pin 'cc' (revoked or unavailable)"))
+    (let ((inst (sub-boot body name pins)))
       (if (map? inst)
         (let ((olin (get inst "lineage" (fn () (list name)))))
           (assoc inst "lineage" (fn () (concat (list "wasm-jit.spell") (olin)))))

@@ -1,16 +1,14 @@
 ; spells/scheme.spell — Self-Optimizing Scheme on SPELL/1
-; - AOT mode (default when `pin "wasm"` or `force-aot` is present): compiles
-;   Scheme via `scheme-aot.spell` (beta-reducing closure factories -> \x00asm!).
-; - Interpreter mode (`#! interp` or headless without `pin "wasm"`): delegates
-;   cleanly to `scheme-spell0.spell` (4-layer Scheme bootstrapped inside `spell0`).
+; - AOT mode (when capability `pin "cc"` is present): compiles Scheme via
+;   `scheme-aot.spell` (beta-reducing closure factories -> \x00asm!).
+; - Interpreter mode (`#! interp` revoking `cc`/`wasm`, or headless without `cc`):
+;   delegates cleanly to `scheme-spell0.spell` (4-layer Scheme inside `spell0`).
 
 (fn (ctx)
   (let ((pins (get ctx "pins"))
         (body (get ctx "body"))
         (name (get ctx "name"))
         (sub-boot (get ctx "boot")))
-    (if (and (defined? cc/compile)
-             (not (get pins "no-aot" false))
-             (or (not (nil? (get pins "wasm" nil))) (get pins "force-aot" false)))
+    (if (fn? (get pins "cc" nil))
       (sub-boot (str "#! scheme-aot\n" body) name pins)
       (sub-boot (str "#! scheme-spell0\n" body) name pins))))

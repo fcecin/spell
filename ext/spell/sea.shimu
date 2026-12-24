@@ -2,13 +2,13 @@
 ; ext/spell/sea.shimu — Composable Mounted Sea Resolver for SPELL/1
 ;
 ; Fuses drivers and resolution order cleanly via pluggable resolver functions:
-;   - `sea/driver-dir`     : local filesystem directory (`spells/`)
+;   - `sea/driver-dir`     : root-confined binary-safe local filesystem directory
 ;   - `sea/driver-mem-cas` : in-memory content-addressed store (`/c/<sha256>`)
-;   - `sea/driver-alias`   : alias table mapping human names -> `/c/` or `gh:`
+;   - `sea/driver-alias`   : cycle-safe, SHA-256-verifying alias table
 ;   - `sea/driver-gh`      : live GitHub (`gh:owner/repo@ref/path` -> raw.githubusercontent.com)
 ;   - `sea/driver-ces`     : live CES `/c/<sha256>` HTTP gateway (`https://ces.pubcom.org` etc.)
 ;   - `sea/driver-web`     : arbitrary CORS/HTTPS web origins (`web:https://...` / `https://...`)
-;   - `sea/mount`          : composes drivers in ANY chosen priority order with per-boot caching
+;   - `sea/mount`          : composes drivers in ANY chosen priority order
 ; ============================================================================
 
 (defn sea/cas-put! (store-box raw)
@@ -41,27 +41,34 @@
 (defn sea/driver-dir (dir)
   (fn (ref)
     (let ((clean (str/trim (to-str ref))))
-      (if (or (= (str/len clean) 0)
-              (str/contains? clean "..")
+      (if (or (not (boot/safe-rel-ref? clean))
               (str/starts-with? clean "/c/")
               (str/starts-with? clean "gh:")
               (str/starts-with? clean "web:")
               (str/starts-with? clean "https://"))
         nil
-        (let ((fp (cond
-                    ((fs/file? (path/join dir clean)) (path/join dir clean))
-                    ((fs/file? (path/join dir (str clean ".spell"))) (path/join dir (str clean ".spell")))
-                    (else nil))))
-          (if (nil? fp) nil (list (path/basename fp) (fs/read fp))))))))
+        (let ((fp (or (boot/confined-path dir clean)
+                      (boot/confined-path dir (str clean ".spell")))))
+          (if (nil? fp) nil (list (path/basename fp) (boot/read-tape-file fp))))))))
 
+; Cycle-safe & Level-1 integrity-preserving alias driver (closes aliased `/c/` bypass!)
 (defn sea/driver-alias (alias-map next-resolve)
   (fn (ref)
     (let ((clean (str/trim (to-str ref))))
-      (if (has? alias-map clean)
-        (let ((target (get alias-map clean)))
-          (let ((pr (next-resolve target)))
-            (if (nil? pr) nil (list clean (nth pr 1)))))
-        nil))))
+      (if (not (has? alias-map clean))
+        nil
+        (let ((cur clean) (seen (map)))
+          (while (has? alias-map cur)
+            (when (has? seen cur)
+              (error (str "E_CYCLE: cyclic alias chain at '" cur "'")))
+            (set! seen (assoc seen cur true))
+            (set! cur (str/trim (to-str (get alias-map cur)))))
+          (let ((pr (if (str/starts-with? cur "/c/")
+                      (boot/verified-resolve next-resolve cur)
+                      (next-resolve cur))))
+            (if (or (nil? pr) (not (list? pr)) (< (len pr) 2))
+              nil
+              (list clean (nth pr 1)))))))))
 
 ; Parse `gh:<owner>/<repo>@<ref>/<path>` or `gh:<owner>/<repo>/<path>` (ref defaults to `main`)
 (defn sea/gh-to-url (ref)
@@ -90,10 +97,10 @@
           (if (nil? url)
             nil
             (let ((body (try (getter url) (catch _ nil))))
-              (if (or (nil? body) (= (str/len (to-str body)) 0))
+              (if (nil? body)
                 nil
                 (let ((ps (str/split ref "/")))
-                  (list (nth ps (- (len ps) 1)) (to-str body)))))))))))
+                  (list (nth ps (- (len ps) 1)) (if (list? body) body (to-str body))))))))))))
 
 (defn sea/driver-ces (gateway-base & opts-arg)
   (let ((o (if (and (> (len opts-arg) 0) (map? (nth opts-arg 0))) (nth opts-arg 0) (map)))
@@ -109,7 +116,7 @@
               (let ((body (try (getter url) (catch _ nil))))
                 (if (nil? body)
                   nil
-                  (list (str "/c/" (str/slice h 0 12)) (to-str body)))))))))))
+                  (list (str "/c/" (str/slice h 0 12)) (if (list? body) body (to-str body))))))))))))
 
 (defn sea/driver-web (& opts-arg)
   (let ((o (if (and (> (len opts-arg) 0) (map? (nth opts-arg 0))) (nth opts-arg 0) (map))))
@@ -131,9 +138,9 @@
                   (if (nil? body)
                     nil
                     (let ((ps (str/split url "/")))
-                      (list (nth ps (- (len ps) 1)) (to-str body)))))))))))))
+                      (list (nth ps (- (len ps) 1)) (if (list? body) body (to-str body))))))))))))))
 
-; Compose an ordered stack of resolver drivers into one snapshot-consistent SPELL/1 resolver
+; Compose an ordered stack of resolver drivers into one SPELL/1 resolver
 (defn sea/mount (drivers)
   (let ((cache (map)))
     (fn (ref)
