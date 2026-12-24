@@ -9,7 +9,7 @@
 // Usage:
 //   node ces/deploy.mjs                         # Build-only (0 network, 0 spend)
 //   node ces/deploy.mjs --live [--service spell] [--ep ces.pubcom.org:53830]
-//                              [--alias spell] [--deposit 200M] [--use-lichen]
+//                              [--alias my-spell] [--deposit 100M] [--use-lichen]
 // ============================================================================
 
 import { spawnSync } from 'node:child_process';
@@ -361,9 +361,16 @@ runShimu(shimuBin, [
   ...epArgs,
 ]);
 
+let aliasWired = false;
 if (opts.alias) {
-  runShimu(shimuBin, ['-x', 'ces', 'service', 'alias', opts.alias, callTarget, ...epArgs]);
-  console.log(`Wired alias '${opts.alias}' -> '${callTarget}'.`);
+  const ar = runShimu(shimuBin, ['-x', 'ces', 'service', 'alias', opts.alias, callTarget, ...epArgs], { allowFail: true });
+  if (ar.status === 0) {
+    aliasWired = true;
+    console.log(`Wired alias '${opts.alias}' -> '${callTarget}'.`);
+  } else {
+    console.warn(`Warning: could not claim node-wide alias '${opts.alias}' (likely already owned by another key): ${(ar.stderr || ar.stdout || '').trim()}`);
+    console.warn(`Your service is still live under your own /h/<pubkey>/${opts.service} namespace; pick a unique --alias <slug> if you want a short URL.`);
+  }
 }
 
 const resolved = runShimu(shimuBin, ['-x', 'ces', 'service', 'resolve', opts.service, ...epArgs]);
@@ -373,13 +380,12 @@ try {
   const rj = JSON.parse(resolved.stdout.trim());
   const baseUrl = String(rj.url || '').replace(/\/$/, '');
   if (baseUrl) {
-    console.log(`\nHuman Glass URL : ${baseUrl}/`);
-    console.log(`Room URL        : ${baseUrl}/r/commons`);
+    console.log(`\nRoom URL        : ${baseUrl}/r/commons`);
     console.log(`Remote MCP URL  : ${baseUrl}/r/commons/mcp`);
   }
-  if (opts.alias && baseUrl) {
+  if (aliasWired && opts.alias && baseUrl) {
     const origin = new URL(baseUrl).origin;
-    console.log(`Alias Glass URL : ${origin}/service/${opts.alias}/`);
+    console.log(`Alias Room URL  : ${origin}/service/${opts.alias}/r/commons`);
     console.log(`Alias MCP URL   : ${origin}/service/${opts.alias}/r/commons/mcp`);
   }
 } catch {}
