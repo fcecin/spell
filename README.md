@@ -1,35 +1,32 @@
 # spell
 
 > **WARNING: Experimental software — pure chaos, actively under construction, not guaranteed to be usable.**
-> This repository is live-developed almost entirely by AI driven by human voice notes, philosophical detours, and wild experiments. Everything here — rough intuitions, failed prototypes, hardened specs, vocabulary, and runnable demos — is tracked publicly in git history as it evolves.
+> Live-developed almost entirely by AI driven by human voice notes. Everything — rough intuitions, hardened specs, cold audits, and runnable demos — is tracked publicly in git history.
 
-**spell** (*words are spelled; a spell is magic; stay a spell*) is a [`SPELL/1`](spec/SPELL-1.md) language/machine system and [Shimu](https://github.com/fcecin/shimu) extension exploring living, metered, sandboxed `#!` documents — writing software with total grammatical freedom on a single replaceable runtime (`shimu.wasm` / `shimu-native` + CES `/c/` coral + Lichen rooms).
+> **🤖 If you are an AI agent:** Read [**`AI.md`**](AI.md) first (65 lines, strictly operational). Do **not** read `docs/philosophy/` or `docs/audits/` unless the user asks for history.
 
-**Live zero-server Sea Browser & Layer-IDE (0% server CPU):** [**`https://fcecin.github.io/spell/`**](https://fcecin.github.io/spell/)
+**spell** (*words are spelled; a spell is magic*) is a [`SPELL/1`](spec/SPELL-1.md) language/machine system and [Shimu](https://github.com/fcecin/shimu) extension for living, metered, sandboxed `#!` documents running at 60 FPS via client-side C99→WASM32 AOT, CES `/c/` content addressing, and Lichen rooms.
 
-## Install or run
+- **Pure Glass (`magic`, zero IDE chrome):** [**`https://fcecin.github.io/spell/magic/`**](https://fcecin.github.io/spell/magic/) ([`magic/`](magic/README.md))
+- **Engine Room (`spell` Sea Browser & Layer-IDE):** [**`https://fcecin.github.io/spell/`**](https://fcecin.github.io/spell/)
+
+## Run
 
 ```sh
-# Install only ext/spell/ via Shimu 0.2.1+ sparse git install (or full repo on 0.2.0)
-shimu -x ext add https://github.com/fcecin/spell.git#ext/spell
-shimu -x ext run spell machine     # Live native window (Space Invaders / Forms Sheet / VGA X-Ray)
-shimu -x ext run spell test        # Headless deterministic VM-SDK test suite
-
-# Or hack & run directly from a clone (zero touch to ~/shimu)
-./dev.sh machine                   # Landmark #2: zero-browser native self-rewriting UTF-8 machine
-./dev.sh web                       # Rebuild zero-server web/index.html ("The URL Is the Machine")
-./dev.sh showcase                  # Landmark #1: 4-exhibit live browser showcase
-./dev.sh test                      # Full headless VM-SDK + lab verification
+./dev.sh magic                     # Spike 2: zero-chrome Magic Glass (http://127.0.0.1:4319/) + MCP ready
+shimu --mcp magic/mcp.shimu        # Connect any MCP-capable AI (Antigravity, Claude Code, Codex, Cursor)
+./dev.sh cloud                     # 6-Pin Local Cloud: 3 real native OS windows via #! sea
+./dev.sh machine                   # Native SPELL/1 runner (Wayland / X11 / Cocoa / Win32 / Headless)
+./dev.sh web                       # Rebuild Engine Room (web/index.html)
+./dev.sh test                      # Full headless conformance, AOT, Local Cloud & MCP test suite
 ```
 
-## Everything else
+## Specs & Archive
 
-- **Specification:** [**`SPELL/1` — Language & Machine Specification**](spec/SPELL-1.md) ([`spec/`](spec/README.md))
-- **Landmark #4:** [**Into the Sea of Expressibility (`SPELL/1` Level 1 + Live `fcecin.github.io/spell`)**](docs/landmarks/04-THE-SEA-OF-SPELLS.md)
-- **Landmark #3:** [**The 8-Line Ouroboros, 4-Paradigm Pantheon & Navigable Layer-IDE**](docs/landmarks/03-OUROBOROS-LAYER-IDE.md)
-- **Landmark #2:** [**The Self-Rewriting UTF-8 Machine (Zero-Browser Native VM-SDK)**](docs/landmarks/02-SELF-REWRITING-MACHINE.md)
-- **Landmark #1:** [**First Fire — Four-Exhibit Live Browser Showcase**](docs/landmarks/01-FIRST-FIRE-SHOWCASE.md)
-- All philosophy, vocabulary, architecture specs, cold audits, and live laboratory experiments live in [**`docs/`**](docs/INDEX.md) and [**`lab/`**](lab/).
+- **Cold-AI Entry Point:** [`AI.md`](AI.md)
+- **Normative Specification:** [`spec/SPELL-1.md`](spec/SPELL-1.md) (`1.0-rc.1`) & [`spec/worlds/SHIMU-1.md`](spec/worlds/SHIMU-1.md)
+- **6-Pin Local Cloud ABI:** [`docs/architecture/16-LOCAL-CLOUD-6PIN-ABI.md`](docs/architecture/16-LOCAL-CLOUD-6PIN-ABI.md)
+- **All Landmarks, Philosophy, Lexicon, Cold Audits & Lab:** [`docs/INDEX.md`](docs/INDEX.md)
 
 ## License
 

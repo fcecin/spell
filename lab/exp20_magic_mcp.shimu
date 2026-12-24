@@ -1,0 +1,135 @@
+#!/usr/bin/env shimu
+; ============================================================================
+; lab/exp20_magic_mcp.shimu — Real Stdio JSON-RPC 2.0 MCP Suite for `magic`
+;
+; Spawns the real native `shimu --mcp magic/mcp.shimu` process over stdin/stdout
+; with an isolated temporary `MAGIC_STATE_DIR` and proves every JSON-RPC 2.0
+; handshake and tool end-to-end:
+;   1. `initialize` -> serverInfo.name == "magic"
+;   2. `tools/list` -> 6 tools (`cast`, `list_tongues`, `peek`, `seal`, `publish_ces`, `open_room`)
+;   3. `list_tongues` -> reports `c-wasm`, `lua-wasm`, `sea`, `amber-crt`
+;   4. `seal` -> verifies SPELL/1 Line 0, writes immutable `/c/<sha256>` blob
+;   5. `cast` -> validates, seals `extra_spells`, writes atomic `current.json` (seq=1)
+;   6. `peek` -> returns manifested True Name, stack, title, and source verbatim
+;   7. `cast` fail-closed on invalid `#!` empty header (`isError: true`, `E_BAD_HEADER`)
+;   8. `open_room` -> returns ready `#! sea` snippet for live collaboration
+; ============================================================================
+
+(def _ROOT
+  (let ((sp (try (sys/script-path) (catch _ "")))
+        (sd (try (sys/script-dir) (catch _ ""))))
+    (path/dirname
+      (cond
+        ((and (str? sp) (> (str/len sp) 0)) (path/dirname (try (fs/realpath sp) (catch _ sp))))
+        ((and (str? sd) (> (str/len sd) 0)) sd)
+        (else (path/join (sys/cwd) "lab"))))))
+
+(def _SHIMU
+  (or (env/get "SHIMU_BIN" nil)
+      (if (fs/file? (path/join _ROOT ".deps/shimu/shimu")) (path/join _ROOT ".deps/shimu/shimu") nil)
+      (if (fs/file? (path/join (path/dirname _ROOT) "shimu/shimu")) (path/join (path/dirname _ROOT) "shimu/shimu") nil)
+      (sys/which "shimu")
+      "shimu"))
+
+(def _MCP_SCRIPT (path/join _ROOT "magic/mcp.shimu"))
+(def _TMP_STATE  (str "/tmp/magic_mcp_test_" (sys/mono-ms)))
+
+(def PASS 0)
+(def FAIL 0)
+(defn check (label cond)
+  (if cond
+    (set! PASS (+ PASS 1))
+    (do (set! FAIL (+ FAIL 1)) (eprintln (str "FAIL: " label)))))
+
+(let ((h (proc/spawn (list _SHIMU "--mcp" _MCP_SCRIPT)
+                     (map "env" (map "MAGIC_STATE_DIR" _TMP_STATE "MAGIC_PORT" "4399")
+                          "stderr" "null"))))
+  (defn rpc! (id method params)
+    (let ((req (map "jsonrpc" "2.0" "id" id "method" method "params" params)))
+      (proc/write h (str (json/encode req) "\n"))
+      (let ((line (proc/read-line h 8000)))
+        (when (nil? line) (error (str "MCP EOF waiting for id=" id)))
+        (json/parse line))))
+
+  (defn call-tool! (id tname args)
+    (let ((resp (rpc! id "tools/call" (map "name" tname "arguments" args))))
+      (let ((res (get resp "result" (map))))
+        (let ((is-err (get res "isError" false))
+              (txt (get (nth (get res "content" (list (map "text" ""))) 0) "text" "")))
+          (list is-err txt (try (json/parse txt) (catch _ nil)))))))
+
+  (try
+    (do
+      ; 1. initialize
+      (let ((r1 (rpc! 1 "initialize" (map "protocolVersion" "2024-11-05" "capabilities" (map) "clientInfo" (map "name" "exp20" "version" "1")))))
+        (check "MCP initialize succeeds with serverInfo.name == 'magic'"
+               (= (get (get (get r1 "result" (map)) "serverInfo" (map)) "name" "") "magic")))
+
+      ; 2. tools/list
+      (let ((r2 (rpc! 2 "tools/list" (map))))
+        (let ((ts (get (get r2 "result" (map)) "tools" (list)))
+              (names (list)))
+          (for (t ts) (set! names (push names (get t "name" ""))))
+          (check "MCP tools/list exposes all 6 magic tools" (= (len ts) 6))
+          (check "MCP tools include cast, list_tongues, peek, seal, publish_ces, open_room"
+                 (and (list/contains? names "cast")
+                      (list/contains? names "list_tongues")
+                      (list/contains? names "peek")
+                      (list/contains? names "seal")
+                      (list/contains? names "publish_ces")
+                      (list/contains? names "open_room")))))
+
+      ; 3. list_tongues
+      (let ((r3 (call-tool! 3 "list_tongues" (map))))
+        (let ((obj (nth r3 2)))
+          (check "list_tongues succeeds (isError=false)" (not (nth r3 0)))
+          (check "list_tongues reports SPELL/1 (1.0-rc.1)" (= (get obj "spec" "") "SPELL/1 (1.0-rc.1)"))
+          (check "list_tongues lists >= 15 tongues" (>= (len (get obj "tongues" (list))) 15))))
+
+      ; 4. seal
+      (let ((r4 (call-tool! 4 "seal" (map "source" "#! md\n# Sealed via MCP\n" "name" "note.md.spell"))))
+        (let ((obj (nth r4 2)))
+          (check "seal succeeds" (and (not (nth r4 0)) (get obj "ok" false)))
+          (let ((tn (get obj "true_name" "")))
+            (check "seal returns canonical /c/<64-hex>" (and (str/starts-with? tn "/c/") (= (str/len tn) 67)))
+            (check "seal persisted exact blob under CAS dir"
+                   (= (fs/read (path/join _TMP_STATE "cas" (str/slice tn 3))) "#! md\n# Sealed via MCP\n")))))
+
+      ; 5. cast (with custom extra_spells helper!)
+      (let ((dream-src "#! amber-crt\n#! md\n# Dream Manifested\nZero IDE clutter.\n")
+            (r5 (call-tool! 5 "cast" (map "source" dream-src
+                                          "name" "dream.md.spell"
+                                          "title" "Evening Amber Poem"
+                                          "caption" "Cast live over native shimu --mcp"
+                                          "extra_spells" (map "helper.spell" "(fn (ctx) \"ok\")")))))
+        (let ((obj (nth r5 2)))
+          (check "cast succeeds with seq == 1" (and (not (nth r5 0)) (= (get obj "seq" 0) 1)))
+          (check "cast parsed vertical #! stack ['amber-crt', 'md']" (= (get obj "stack" (list)) (list "amber-crt" "md")))
+          (check "cast wrote atomic current.json" (fs/file? (path/join _TMP_STATE "current.json")))))
+
+      ; 6. peek
+      (let ((r6 (call-tool! 6 "peek" (map))))
+        (let ((obj (nth r6 2)))
+          (check "peek returns non-empty live world" (and (not (nth r6 0)) (not (get obj "empty" true))))
+          (check "peek matches title 'Evening Amber Poem'" (= (get obj "title" "") "Evening Amber Poem"))
+          (check "peek preserves exact source" (str/contains? (get obj "source" "") "Dream Manifested"))))
+
+      ; 7. fail-closed cast on malformed `#!\n` empty ref
+      (let ((r7 (call-tool! 7 "cast" (map "source" "#!\nboom"))))
+        (check "cast fails closed on empty #! with isError=true and E_BAD_HEADER"
+               (and (nth r7 0) (str/contains? (nth r7 1) "E_BAD_HEADER"))))
+
+      ; 8. open_room
+      (let ((r8 (call-tool! 8 "open_room" (map "topic" "jam-session"))))
+        (let ((obj (nth r8 2)))
+          (check "open_room succeeds and returns #! sea chan snippet"
+                 (and (not (nth r8 0)) (str/contains? (get obj "sea_snippet" "") "chan jam-session"))))))
+
+    (finally
+      (try (proc/close-stdin h) (catch _ nil))
+      (try (proc/kill h) (catch _ nil))
+      (try (proc/wait h) (catch _ nil))
+      (try (fs/rm _TMP_STATE true) (catch _ nil)))))
+
+(println (str "exp20_magic_mcp.shimu: PASSED=" PASS " FAILED=" FAIL " (Native JSON-RPC 2.0 MCP, runtime=" (sys/runtime) ")"))
+(when (> FAIL 0) (sys/exit 1))

@@ -64,12 +64,23 @@ case "$cmd" in
     node "$ROOT/web/build.mjs" "$@"
     echo "Open: file://$ROOT/web/index.html"
     ;;
+  magic-build)
+    node "$ROOT/magic/build.mjs" "$@"
+    echo "Open: file://$ROOT/magic/index.html"
+    ;;
+  magic)
+    node "$ROOT/magic/build.mjs"
+    exec node "$ROOT/magic/serve.mjs" "$@"
+    ;;
   pages)
     TMP_P=$(mktemp -d)
     trap 'rm -rf "$TMP_P"' EXIT
+    node "$ROOT/magic/build.mjs"
     node "$ROOT/web/build.mjs" --pages "$TMP_P"
-    (cd "$TMP_P" && git init -q -b gh-pages && git add -A && git commit -q -m "deploy: SPELL/1 Sea Browser" && git push -f git@github.com:fcecin/spell.git gh-pages:gh-pages)
-    echo "Deployed -> https://fcecin.github.io/spell/"
+    mkdir -p "$TMP_P/magic"
+    cp "$ROOT/magic/index.html" "$TMP_P/magic/index.html"
+    (cd "$TMP_P" && git init -q -b gh-pages && git add -A && git commit -q -m "deploy: SPELL/1 Sea Browser + Magic Glass" && git push -f git@github.com:fcecin/spell.git gh-pages:gh-pages)
+    echo "Deployed -> https://fcecin.github.io/spell/  &  https://fcecin.github.io/spell/magic/"
     ;;
   showcase)
     exec node "$ROOT/lab/live_showcase.mjs" "$@"
@@ -85,6 +96,7 @@ case "$cmd" in
     "$SHIMU" --check "$ROOT/ext/spell/iso_worker.shimu"
     "$SHIMU" --check "$ROOT/ext/spell/cloud_runner.shimu"
     "$SHIMU" --check "$ROOT/ext/spell/runner.shimu"
+    "$SHIMU" --check "$ROOT/magic/mcp.shimu"
     "$SHIMU" --check "$ROOT/ext/spell/ext.shimu"
     "$SHIMU" --check "$ROOT/ext.shimu"
     "$SHIMU" -x ext check spell
@@ -101,8 +113,10 @@ case "$cmd" in
     "$SHIMU" "$ROOT/lab/exp18_wasm_jit.shimu"
     echo "=== Running 6-Pin Local Cloud & Black Hole Suite (exp19) ==="
     "$SHIMU" "$ROOT/lab/exp19_local_cloud.shimu"
-    echo "=== Checking JS syntax across lab/ ==="
-    for f in "$ROOT"/lab/*.mjs "$ROOT"/lab/r0_ref/*.js "$ROOT"/lab/scratch_01_engine_v2.js; do
+    echo "=== Running Native MCP JSON-RPC 2.0 Suite for magic (exp20) ==="
+    "$SHIMU" "$ROOT/lab/exp20_magic_mcp.shimu"
+    echo "=== Checking JS syntax across lab/ & magic/ ==="
+    for f in "$ROOT"/lab/*.mjs "$ROOT"/lab/r0_ref/*.js "$ROOT"/lab/scratch_01_engine_v2.js "$ROOT"/magic/*.mjs; do
       node --check "$f"
     done
     echo "=== Running Node lab suite (exp14) ==="

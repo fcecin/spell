@@ -49,7 +49,14 @@ Applying the Five-Axis Split Gate (Audience & Ontology), Spike 2 wipes the UI bo
 Everything required already exists in `~/shimu` (`--mcp`, `websrv`, `ces`, `lichen`, `shimu.wasm`, `cc/compile`) and `~/spell` (`SPELL/1.0-rc1`, `cloud.shimu`, `sea.spell`):
 
 - **Keep untouched:** `spec/`, `ext/spell/`, `web/` (Spike 1 Engine Room), `lab/` (`195/195` tests).
-- **Build new Spike 2 vertical slice (`glass/` or chosen name):**
-  1. `glass/mcp.shimu` — Native `shimu --mcp` server + local WebSocket bridge pushing live spells & Local Cloud topologies straight to the browser Glass, plus `publish_ces` & `inspect` tools for the AI.
-  2. `glass/index.html` — The Steve Jobs iPhone Glass: pure full-bleed surface(s) + ONE Veil button opening a read-only illuminated constellation & brushwork viewer + ONE Share URL pill. Zero `<textarea>`, zero sidebar, zero omnibar, zero controls.
-  3. AI-first onboarding note in `README.md` so any cold MCP AI immediately knows how to launch the glass, read `spec/SPELL-1.md`, and conjure worlds live.
+- **Build new Spike 2 vertical slice (`magic/`):**
+  1. `magic/mcp.shimu` — Native `shimu --mcp` server exposing 6 AI tools (`cast`, `list_tongues`, `peek`, `seal`, `publish_ces`, `open_room`) writing atomic live state.
+  2. `magic/serve.mjs` — Zero-dependency local HTTP + SSE Glass host streaming instant `event: cast` updates (`< 10 ms`).
+  3. `magic/index.html` — The Steve Jobs iPhone Glass: pure full-bleed surface(s) + ONE Veil button opening a read-only illuminated constellation & brushwork viewer + ONE Share URL pill. Zero `<textarea>`, zero sidebar, zero omnibar, zero controls, zero redundant voice widget (humans keep using their existing AI voice workflow).
+  4. Sterile, philosophy-free [`AI.md`](../../AI.md) onboarding card so cold AIs never drown in `docs/philosophy/` before casting.
+
+---
+
+## 5. Honest Boundary: Why `magic` Refuses Custodial SaaS
+
+CES is built for ownerless `/c/<sha256>` commons and prepaid encrypted blobs — **not** custodial multi-tenant SaaS backends or private server-side relational databases. Rather than faking private databases on top of public CES (or bolting a custodial server layer onto `magic`), **`AI.md` states the refusal plainly**: `magic` builds zero-custody client-side 60 FPS marvels and P2P rooms; wishes requiring private multi-tenant SQL databases miss the point and belong on a dedicated private server box.

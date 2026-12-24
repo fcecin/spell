@@ -1,0 +1,293 @@
+#!/usr/bin/env shimu
+; ============================================================================
+; magic/mcp.shimu — Native Shimu JSON-RPC 2.0 MCP Server for `magic`
+;
+; Run by any MCP-capable AI (Antigravity, Claude Code, Codex, Cursor, OpenCode):
+;   shimu --mcp magic/mcp.shimu
+;
+; Exposes 6 surgical tools so the AI holds 100% of the engineering power while
+; the human stares into a zero-chrome piece of pure glass (`magic/index.html`):
+;   1. `cast`         — Seal & project any .spell (or #! sea cloud) live onto the Glass
+;   2. `list_tongues` — Discover all available tongues, compilers, and worlds
+;   3. `peek`         — Inspect the currently manifested spell, True Name & stack
+;   4. `seal`         — Content-address a spell or custom tongue into `/c/<sha256>`
+;   5. `publish_ces`  — Publish a sealed `/c/<sha256>` closure via Shimu CES
+;   6. `open_room`    — Provision a collaborative Lichen / `#! sea` room handle
+; ============================================================================
+
+(def _MAGIC_DIR
+  (let ((sp (try (sys/script-path) (catch _ "")))
+        (sd (try (sys/script-dir) (catch _ ""))))
+    (cond
+      ((and (str? sp) (> (str/len sp) 0)) (path/dirname (try (fs/realpath sp) (catch _ sp))))
+      ((and (str? sd) (> (str/len sd) 0)) sd)
+      (else (path/join (sys/cwd) "magic")))))
+
+(def _SPELL_ROOT (path/dirname _MAGIC_DIR))
+(def _SPELLS_DIR (path/join _SPELL_ROOT "ext/spell/spells"))
+(def _SHIMU_BIN
+  (or (env/get "SHIMU_BIN" nil)
+      (if (fs/file? (path/join _SPELL_ROOT ".deps/shimu/shimu")) (path/join _SPELL_ROOT ".deps/shimu/shimu") nil)
+      (if (fs/file? (path/join (path/dirname _SPELL_ROOT) "shimu/shimu")) (path/join (path/dirname _SPELL_ROOT) "shimu/shimu") nil)
+      (sys/which "shimu")
+      "shimu"))
+
+(def _STATE_DIR
+  (let ((ed (env/get "MAGIC_STATE_DIR" "")))
+    (if (> (str/len ed) 0)
+      ed
+      (path/join (or (env/get "HOME" "/tmp") "/tmp") ".shimu" "magic"))))
+
+(def _CAS_DIR    (path/join _STATE_DIR "cas"))
+(def _STATE_FILE (path/join _STATE_DIR "current.json"))
+(def _PUBLIC_URL (env/get "MAGIC_PUBLIC_URL" "https://fcecin.github.io/spell/magic/"))
+(def _LOCAL_PORT (env/get "MAGIC_PORT" "4319"))
+
+(load (path/join _SPELL_ROOT "ext/spell/boot.shimu"))
+
+(defn _ensure-dirs! ()
+  (fs/mkdir _STATE_DIR)
+  (fs/mkdir _CAS_DIR))
+
+(defn _seal-blob! (raw)
+  (_ensure-dirs!)
+  (let ((h (boot/true-name raw)))
+    (fs/write (path/join _CAS_DIR h) raw)
+    (str "/c/" h)))
+
+(defn _extract-shebang-stack (src)
+  (let ((lines (str/split (to-str src) "\n"))
+        (stack (list))
+        (i 0))
+    (while (and (< i (len lines)) (< i 8))
+      (let ((ln (str/trim (nth lines i))))
+        (if (str/starts-with? ln "#!")
+          (let ((rest (str/trim (str/slice ln 2))))
+            (let ((sp (str/index-of rest " ")))
+              (set! stack (push stack (if (< sp 0) rest (str/slice rest 0 sp))))))
+          (set! i 99)))
+      (set! i (+ i 1)))
+    stack))
+
+(defn _read-state ()
+  (if (fs/file? _STATE_FILE)
+    (try (json/parse (fs/read _STATE_FILE)) (catch _ (map)))
+    (map)))
+
+(defn _write-state! (st)
+  (_ensure-dirs!)
+  (fs/write-atomic _STATE_FILE (json/encode st))
+  st)
+
+; ---- Tool 1: `list_tongues` ----
+(defn tool-list-tongues (_args)
+  (let ((files (list/sort (fs/list _SPELLS_DIR)))
+        (tongues (list))
+        (worlds  (list)))
+    (for (f files)
+      (when (str/ends-with? f ".spell")
+        (let ((raw (fs/read (path/join _SPELLS_DIR f))))
+          (let ((hdr (try (boot/parse-header raw) (catch _ (map "kind" "floor" "ref" ""))))
+                (entry (map "file" f
+                            "tag" (str/slice f 0 (- (str/len f) 6))
+                            "bytes" (str/len raw)
+                            "true_name" (str "/c/" (boot/true-name raw))
+                            "delegates_to" (get hdr "ref" ""))))
+            (if (or (= (get hdr "kind") "floor")
+                    (= f "crt.spell") (= f "arcade.spell") (= f "forms.spell")
+                    (= f "scheme-spell0.spell") (= f "catalog.spell"))
+              (set! tongues (push tongues entry))
+              (set! worlds (push worlds entry)))))))
+    (map
+      "ok" true
+      "spec" "SPELL/1 (1.0-rc.1)"
+      "glass_url" (str "http://127.0.0.1:" _LOCAL_PORT "/")
+      "public_glass_url" _PUBLIC_URL
+      "fast_aot_tongues" (list "c-wasm" "lua-wasm" "bf-wasm" "tiny-c" "mini-lua" "scheme" "bf")
+      "composable_layers" (list "amber-crt" "profile" "wasm-jit" "interp" "alias" "sea")
+      "tongues" tongues
+      "sample_worlds" worlds)))
+
+; ---- Tool 2: `seal` ----
+(defn tool-seal (args)
+  (let ((src (get args "source" ""))
+        (nm  (get args "name" "sealed.spell")))
+    (when (not (str? src)) (error "seal: 'source' must be a string"))
+    ; Validate SPELL/1 Line-0 grammar fail-closed before sealing!
+    (let ((hdr (boot/parse-header src))
+          (ref (_seal-blob! src)))
+      (map "ok" true
+           "name" nm
+           "true_name" ref
+           "bytes" (str/len src)
+           "kind" (get hdr "kind")
+           "delegates_to" (get hdr "ref" "")))))
+
+; ---- Tool 3: `cast` ----
+(defn tool-cast (args)
+  (let ((src     (get args "source" ""))
+        (name    (get args "name" "dream.spell"))
+        (title   (get args "title" ""))
+        (caption (get args "caption" ""))
+        (extras  (get args "extra_spells" (map))))
+    (when (or (not (str? src)) (= (str/len src) 0))
+      (error "cast: 'source' must be a non-empty .spell string"))
+    ; Fail-closed SPELL/1 Line-0 validation before pushing to Glass!
+    (let ((hdr (boot/parse-header src))
+          (extra-sealed (map)))
+      (when (map? extras)
+        (for (ek (keys extras))
+          (let ((esrc (to-str (get extras ek))))
+            (boot/parse-header esrc)
+            (set! extra-sealed (assoc extra-sealed ek (map "source" esrc "true_name" (_seal-blob! esrc)))))))
+      (let ((tref (_seal-blob! src))
+            (cur  (_read-state)))
+        (let ((seq (+ (get cur "seq" 0) 1))
+              (disp-title (if (> (str/len (to-str title)) 0) (to-str title) name))
+              (stack (_extract-shebang-stack src)))
+          (let ((next-state (map
+                  "seq" seq
+                  "updated_ms" (sys/mono-ms)
+                  "name" name
+                  "title" disp-title
+                  "caption" (to-str caption)
+                  "source" src
+                  "true_name" tref
+                  "bytes" (str/len src)
+                  "stack" stack
+                  "extra_spells" extra-sealed
+                  "published_url" "")))
+            (_write-state! next-state)
+            (map "ok" true
+                 "seq" seq
+                 "name" name
+                 "title" disp-title
+                 "true_name" tref
+                 "bytes" (str/len src)
+                 "stack" stack
+                 "glass_url" (str "http://127.0.0.1:" _LOCAL_PORT "/")
+                 "hint" "Manifested live on the user's Magic Glass via SSE.")))))))
+
+; ---- Tool 4: `peek` ----
+(defn tool-peek (_args)
+  (let ((st (_read-state)))
+    (if (= (len (keys st)) 0)
+      (map "ok" true "empty" true "message" "The Glass is quiet — waiting for the first cast.")
+      (map "ok" true
+           "empty" false
+           "seq" (get st "seq" 0)
+           "name" (get st "name" "")
+           "title" (get st "title" "")
+           "caption" (get st "caption" "")
+           "true_name" (get st "true_name" "")
+           "bytes" (get st "bytes" 0)
+           "stack" (get st "stack" (list))
+           "published_url" (get st "published_url" "")
+           "source" (get st "source" "")))))
+
+; ---- Tool 5: `publish_ces` ----
+(defn tool-publish-ces (args)
+  (let ((st (_read-state))
+        (src (let ((s (get args "source" "")))
+               (if (> (str/len (to-str s)) 0) (to-str s) (get st "source" "")))))
+    (when (= (str/len src) 0)
+      (error "publish_ces: provide 'source' or cast a spell first"))
+    (let ((tref (_seal-blob! src))
+          (h (str/slice tref 3)))
+      (let ((tmp-file (path/join _CAS_DIR h))
+            (res (try (proc/run (list _SHIMU_BIN "-x" "ces" "publish" "--commons" tmp-file) (map "timeout" 15000))
+                   (catch e (map "code" 1 "stdout" "" "stderr" (to-str e))))))
+        (let ((code (get res "code" 1))
+              (pub-url (str _PUBLIC_URL "#c=" h)))
+          (if (= code 0)
+            (do
+              (when (and (> (len (keys st)) 0) (= (get st "true_name" "") tref))
+                (_write-state! (assoc st "published_url" pub-url)))
+              (map "ok" true
+                   "published" true
+                   "true_name" tref
+                   "share_url" pub-url
+                   "ces_output" (str/trim (get res "stdout" ""))
+                   "note" "Published to CES /c/ commons — ready to share immediately."))
+            (map "ok" true
+                 "published" false
+                 "true_name" tref
+                 "local_cas_path" tmp-file
+                 "share_url_hint" pub-url
+                 "ces_detail" (str/trim (str (get res "stderr" "") " " (get res "stdout" "")))
+                 "note" "Sealed locally in CAS. Run `shimu -x ces doctor` to enable automatic CES commons upload, or share the <1KB URL directly from the Glass.")))))))
+
+; ---- Tool 6: `open_room` ----
+(defn tool-open-room (args)
+  (let ((topic (let ((t (str/trim (to-str (get args "topic" "")))))
+                 (if (> (str/len t) 0) t (str "magic-" (str/slice (hash/sha256 (to-str (sys/mono-ms))) 0 8))))))
+    (let ((lichen-res (try (proc/run (list _SHIMU_BIN "-x" "lichen" "room" "create" topic) (map "timeout" 8000))
+                        (catch e (map "code" 1 "stdout" "" "stderr" (to-str e))))))
+      (if (= (get lichen-res "code" 1) 0)
+        (map "ok" true
+             "backend" "lichen"
+             "topic" topic
+             "token" (str/trim (get lichen-res "stdout" ""))
+             "sea_snippet" (str "chan " topic "\nwindow peer-a 640x400 \"Peer A\" -> multi-board.spell [room:" topic "]"))
+        (map "ok" true
+             "backend" "local-cloud-chan"
+             "topic" topic
+             "sea_snippet" (str "chan " topic "\nwindow peer-a 640x400 \"Peer A\" -> multi-board.spell [room:" topic ", cas]\nwindow peer-b 640x400 \"Peer B\" -> multi-board.spell [room:" topic ", amber]")
+             "note" "Local Cloud bounded pub/sub channel ready immediately; connect `shimu -x lichen` for WAN P2P rooms.")))))
+
+; ---- MCP Server Registry (consumed automatically by `shimu --mcp magic/mcp.shimu`) ----
+(map
+  "name" "magic"
+  "version" "0.1.0"
+  "tools"
+  (map
+    "cast"
+    (map
+      "description" "Validate, seal to /c/<sha256>, and manifest a .spell world (or #! sea multi-window cloud) live onto the user's zero-chrome Magic Glass."
+      "schema" (map "type" "object"
+                    "properties" (map
+                      "source"       (map "type" "string" "description" "Full plain-text .spell source starting with #! <tongue>")
+                      "name"         (map "type" "string" "description" "Short filename, e.g. synth.c.spell")
+                      "title"        (map "type" "string" "description" "Calm human title shown only when the Veil is lifted")
+                      "caption"      (map "type" "string" "description" "Optional 1-line note shown in the Veil museum plaque")
+                      "extra_spells" (map "type" "object" "description" "Optional map of custom helper tongue filename -> source text"))
+                    "required" (list "source"))
+      "handler" tool-cast)
+
+    "list_tongues"
+    (map
+      "description" "List all installed SPELL/1 tongues, 60 FPS WASM32 AOT compilers, composable #! layers, and sample worlds."
+      "schema" (map "type" "object" "properties" (map))
+      "handler" tool-list-tongues)
+
+    "peek"
+    (map
+      "description" "Inspect the currently manifested spell on the Magic Glass (True Name, #! layer stack, source, and published URL)."
+      "schema" (map "type" "object" "properties" (map))
+      "handler" tool-peek)
+
+    "seal"
+    (map
+      "description" "Seal any spell or custom tongue into the local content-addressed /c/<sha256> store without changing what is currently on the Glass."
+      "schema" (map "type" "object"
+                    "properties" (map
+                      "source" (map "type" "string" "description" "Plain-text .spell tape to seal")
+                      "name"   (map "type" "string" "description" "Optional label"))
+                    "required" (list "source"))
+      "handler" tool-seal)
+
+    "publish_ces"
+    (map
+      "description" "Publish the current (or provided) spell to CES /c/<sha256> commons via Shimu so the human gets a ready-to-share public URL."
+      "schema" (map "type" "object"
+                    "properties" (map
+                      "source" (map "type" "string" "description" "Optional spell source (defaults to currently manifested spell)")))
+      "handler" tool-publish-ces)
+
+    "open_room"
+    (map
+      "description" "Provision a collaborative room (Lichen P2P if configured, or Local Cloud bounded chan) and return a ready #! sea snippet."
+      "schema" (map "type" "object"
+                    "properties" (map
+                      "topic" (map "type" "string" "description" "Optional room name")))
+      "handler" tool-open-room)))

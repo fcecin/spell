@@ -106,14 +106,15 @@
           (do
             (when has-render
               (set! last-hud-v (wasm "call" (list wid "render" ticks))))
-            (let ((hval (if has-hud-val (wasm "call" (list wid "hud_val")) last-hud-v))
-                  (cmds (list
-                    (list "rect" 0 2 640 20 "rgba(8,12,22,0.72)" true)
-                    (list "text" 10 6 (str "C->WASM32 AOT | " name " | " fw "x" fh " | " (len wasm-bytes) " B .wasm (" cc-ms " ms cc) | val=" hval) "#7bf1a8" 12)
-                    (list "rect" 0 378 640 20 "rgba(8,12,22,0.72)" true)
-                    (list "text" 10 382 "Space: Auto-Dive | Click/Up/Down: Zoom | Arrows: Pan | P: Palette | R: Reset" "#d8e2ec" 12))))
-              (wasm "blit" (list wid fb-ptr fw fh))
-              (wasm "draw2d" (list cmds))))))
+            (wasm "blit" (list wid fb-ptr fw fh))
+            (when has-hud-val
+              (let ((hval (wasm "call" (list wid "hud_val")))
+                    (cmds (list
+                      (list "rect" 0 2 640 20 "rgba(8,12,22,0.72)" true)
+                      (list "text" 10 6 (str "C->WASM32 AOT | " name " | " fw "x" fh " | " (len wasm-bytes) " B .wasm (" cc-ms " ms cc) | val=" hval) "#7bf1a8" 12)
+                      (list "rect" 0 378 640 20 "rgba(8,12,22,0.72)" true)
+                      (list "text" 10 382 "Space: Auto-Dive | Click/Up/Down: Zoom | Arrows: Pan | P: Palette | R: Reset" "#d8e2ec" 12))))
+                (wasm "draw2d" (list cmds)))))))
 
       (defn tick! ()
         (set! ticks (+ ticks 1))
