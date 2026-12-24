@@ -111,6 +111,7 @@ case "$cmd" in
     "$SHIMU" --check "$ROOT/ext/spell/iso_worker.shimu"
     "$SHIMU" --check "$ROOT/ext/spell/cloud_runner.shimu"
     "$SHIMU" --check "$ROOT/ext/spell/runner.shimu"
+    "$SHIMU" --check "$ROOT/host/harness.shimu"
     "$SHIMU" --check "$ROOT/magic/mcp.shimu"
     "$SHIMU" --check "$ROOT/ext/spell/ext.shimu"
     "$SHIMU" --check "$ROOT/ext.shimu"

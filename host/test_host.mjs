@@ -90,6 +90,7 @@ const ctx = vm.createContext(sandbox);
 
 vm.runInContext(assets.engineJs, ctx);
 vm.runInContext(assets.wasmHostJs, ctx);
+vm.runInContext(fs.readFileSync(path.join(__dirname, 'sha256.js'), 'utf8'), ctx);
 vm.runInContext(fs.readFileSync(path.join(__dirname, 'worker_src.js'), 'utf8'), ctx);
 vm.runInContext(fs.readFileSync(path.join(__dirname, 'runtime_src.js'), 'utf8'), ctx);
 

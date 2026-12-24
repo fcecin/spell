@@ -83,17 +83,20 @@ export function loadSpellPayload(root, opts = {}) {
     machine: fs.readFileSync(path.join(extDir, 'machine.shimu'), 'utf8'),
     boot: fs.readFileSync(path.join(extDir, 'boot.shimu'), 'utf8'),
     cloud: fs.readFileSync(path.join(extDir, 'cloud.shimu'), 'utf8'),
+    harness: fs.readFileSync(path.join(root, 'host', 'harness.shimu'), 'utf8'),
     spells,
     hashes,
   };
 }
 
 export function buildHostScriptTags(root, assets) {
+  const sha256Src = fs.readFileSync(path.join(root, 'host', 'sha256.js'), 'utf8');
   const workerSrc = fs.readFileSync(path.join(root, 'host', 'worker_src.js'), 'utf8');
   const runtimeSrc = fs.readFileSync(path.join(root, 'host', 'runtime_src.js'), 'utf8');
   return [
     `<script id="shimu-engine-src">${escInlineJs(assets.engineJs)}</script>`,
     assets.hasWasm ? `<script id="shimu-wasm-host-src">${escInlineJs(assets.wasmHostJs)}</script>` : '',
+    `<script id="spell-sha256-src">${escInlineJs(sha256Src)}</script>`,
     `<script type="text/plain" id="spell-worker-src">${escInlineJs(workerSrc)}</script>`,
     `<script id="spell-runtime-src">${escInlineJs(runtimeSrc)}</script>`,
   ]

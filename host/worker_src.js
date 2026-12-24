@@ -1,62 +1,22 @@
-/* host/worker_src.js — Shared 7-Pin SPELL/1 Worker Engine
+/* ============================================================================
+ * host/worker_src.js — Shared 7-Pin SPELL/1 Worker Engine
  *
- * Runs Shimu (`shimu.wasm` Tier-1 or `01_engine.js` Tier-0) and compiled guest
- * WASM32 modules off the main thread so a main-thread watchdog can hard-kill
- * runaway loops (`while(1);`) via `worker.terminate()`.
- *
- * Also supports direct in-process instantiation (`globalThis.__SPELL_CREATE_CORE__`)
- * ONLY as a transparent fallback when strict `file://` SOP blocks Blob Workers.
- */
+ * Invariants:
+ *   - Role: runs Shimu (`shimu.wasm` Tier-1 or `01_engine.js` Tier-0) and
+ *     compiled guest WASM32 modules off the main thread so the watchdog can
+ *     terminate runaway loops via `worker.terminate()`.
+ *   - Confinement: fresh VM + cleared `ccCache` + per-cast CAS VFS on every
+ *     boot; loads `host/harness.shimu` and invokes one-shot `__host_init_harness`.
+ *   - Bounds: validates WASM binaries pre-instantiation (<= 1 MiB, <= 128 init
+ *     pages, injected <= 256 max pages, injected <= 10,000 table entries).
+ *   - Dependency: requires `host/sha256.js` (`root.__SPELL_SHA256__`) loaded first.
+ * ============================================================================ */
 (function (root) {
   'use strict';
 
-  const _SHA_K = new Uint32Array([
-    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
-    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
-    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
-    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
-    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
-    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
-    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
-    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
-  ]);
-
-  function sha256U8(bytes) {
-    const bitLen = bytes.length * 8;
-    const padLen = ((bytes.length + 9 + 63) & ~63);
-    const buf = new Uint8Array(padLen);
-    buf.set(bytes);
-    buf[bytes.length] = 0x80;
-    const dv = new DataView(buf.buffer);
-    dv.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000), false);
-    dv.setUint32(padLen - 4, bitLen >>> 0, false);
-    let h0=0x6a09e667,h1=0xbb67ae85,h2=0x3c6ef372,h3=0xa54ff53a,h4=0x510e527f,h5=0x9b05688c,h6=0x1f83d9ab,h7=0x5be0cd19;
-    const w = new Uint32Array(64);
-    for (let off = 0; off < padLen; off += 64) {
-      for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
-      for (let i = 16; i < 64; i++) {
-        const s0 = ((w[i-15]>>>7)|(w[i-15]<<25)) ^ ((w[i-15]>>>18)|(w[i-15]<<14)) ^ (w[i-15]>>>3);
-        const s1 = ((w[i-2]>>>17)|(w[i-2]<<15)) ^ ((w[i-2]>>>19)|(w[i-2]<<13)) ^ (w[i-2]>>>10);
-        w[i] = (w[i-16] + s0 + w[i-7] + s1) >>> 0;
-      }
-      let a=h0,b=h1,c=h2,d=h3,e=h4,f=h5,g=h6,h=h7;
-      for (let i = 0; i < 64; i++) {
-        const S1 = ((e>>>6)|(e<<26)) ^ ((e>>>11)|(e<<21)) ^ ((e>>>25)|(e<<7));
-        const ch = (e & f) ^ (~e & g);
-        const t1 = (h + S1 + ch + _SHA_K[i] + w[i]) >>> 0;
-        const S0 = ((a>>>2)|(a<<30)) ^ ((a>>>13)|(a<<19)) ^ ((a>>>22)|(a<<10));
-        const maj = (a & b) ^ (a & c) ^ (b & c);
-        const t2 = (S0 + maj) >>> 0;
-        h=g; g=f; f=e; e=(d+t1)>>>0; d=c; c=b; b=a; a=(t1+t2)>>>0;
-      }
-      h0=(h0+a)>>>0; h1=(h1+b)>>>0; h2=(h2+c)>>>0; h3=(h3+d)>>>0;
-      h4=(h4+e)>>>0; h5=(h5+f)>>>0; h6=(h6+g)>>>0; h7=(h7+h)>>>0;
-    }
-    return [h0,h1,h2,h3,h4,h5,h6,h7].map((x) => x.toString(16).padStart(8, '0')).join('');
-  }
+  const { sha256U8, sha256Str } = root.__SPELL_SHA256__;
   const enc = new TextEncoder();
   const dec = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true });
-  const sha256Str = (s) => sha256U8(enc.encode(String(s)));
 
   function b64ToU8(s) {
     let b = String(s).replace(/-/g, '+').replace(/_/g, '/');
@@ -626,275 +586,6 @@
       },
     };
 
-    // Sealed lexical harness:
-    // - Uses ONE cryptographically authenticated rolling-MAC dispatcher (`__host_dispatch`)
-    //   bound to a 256-bit lexical secret VALUE (zero secret symbol names -> immune to
-    //   `suggestSymbol` error hints; rolling `SHA-256(secret:seq:op)` -> immune to replay
-    //   or op substitution even if a guest wraps `__host_dispatch`!).
-    // - Captures `host/call`, `cc/compile`, `sys/mono-ms`, `fs/*`, `vmsdk/*`, `hash/sha256`,
-    //   and comparison/list builtins inside private lexical closures.
-    // - Seals ALL ambient side-effecting globals (`host/call`, `cc/compile`, `sys/*`, `fs/*`,
-    //   `gfx/*`, `audio/*`, `vmsdk/*`, `_VMSDK_MOD`) BEFORE any guest tape can execute!
-    function buildHarnessBoot(secretHex) {
-      return `
-      (def __host_dispatch nil)
-
-      (let ((_secret ${JSON.stringify(secretHex)})
-            (_seq 0)
-            (_sha hash/sha256)
-            (_eq =)
-            (_lte <=)
-            (_not not)
-            (_error error)
-            (_str str)
-            (_to-str to-str)
-            (_list list)
-            (_list? list?)
-            (_fn? fn?)
-            (_len len)
-            (_nth nth)
-            (_hc host/call)
-            (_cc (if (defined? cc/compile) cc/compile nil))
-            (_mono (if (defined? sys/mono-ms) sys/mono-ms (fn () 0)))
-            (_fs-exists? fs/exists?)
-            (_fs-read fs/read)
-            (_v-new vmsdk/new)
-            (_v-set-mode! vmsdk/set-mode!)
-            (_v-present! vmsdk/present!)
-            (_v-translate vmsdk/translate-event)
-            (_v-pin vmsdk/pin)
-            (_beeps (list))
-            (cur-m nil)
-            (cur-mode nil)
-            (xray-m nil)
-            (xray-on false))
-
-        (let ((hw (_v-new (map "backend" "browser" "audio" false
-                               "on_beep" (fn (f d) (set! _beeps (push _beeps (_list (to-int f) (to-int d)))))))))
-
-          (defn drain-beeps! ()
-            (let ((o _beeps)) (set! _beeps (_list)) o))
-
-          (let ((hw-ref    (map "get" (fn () hw) "set" (fn (nh) (set! hw nh) nh)))
-                (clock-pin (fn (c _a)
-                             (cond ((_eq c "mono-ms") (_mono))
-                                   (else (error (_str "clock pin: unknown command '" c "'"))))))
-                (cas-obj   (cloud/new-cas))
-                (chan-obj  (cloud/new-chan (map "host_call" _hc))))
-            (let ((crt-pin      (_v-pin hw-ref))
-                  (raw-chan-pin (get chan-obj "pin")))
-              (let ((chan-pin (fn (cmd av)
-                                (cond
-                                  ((and (_eq cmd "send") (_eq (_len av) 1)) (_hc "chan" "bcast_send" av))
-                                  ((and (_eq cmd "poll") (_eq (_len av) 0)) (_hc "chan" "bcast_poll" (_list)))
-                                  (else (raw-chan-pin cmd av)))))
-                    (net-obj  (cloud/new-net raw-chan-pin (map "async_host" true "host_call" _hc)))
-                    (surf-mgr (cloud/new-surface-manager (map "backend" "browser-host" "max_surfaces" 8 "host_call" _hc)))
-                    (base-res (fn (ref)
-                                (let ((clean (str/trim (_to-str ref))))
-                                  (let ((cas-h (boot/cas-hex clean)))
-                                    (cond
-                                      ((_not (nil? cas-h))
-                                       (if (_fs-exists? (_str "/spell/cas/" cas-h))
-                                         (_list (_str "/c/" (str/slice cas-h 0 12)) (_fs-read (_str "/spell/cas/" cas-h)))
-                                         (error (_str "E_NOT_FOUND: '" clean "' not in Sea CAS"))))
-                                      ((or (_eq (str/len clean) 0) (str/starts-with? clean "/") (str/contains? clean ".."))
-                                       (error (_str "E_NOT_FOUND: unconfined ref '" clean "'")))
-                                      ((_fs-exists? (_str "/spell/spells/" clean))
-                                       (_list clean (_fs-read (_str "/spell/spells/" clean))))
-                                      ((_fs-exists? (_str "/spell/spells/" clean ".spell"))
-                                       (_list (_str clean ".spell") (_fs-read (_str "/spell/spells/" clean ".spell"))))
-                                      (else (error (_str "E_NOT_FOUND: '" clean "' not resolved in Sea VFS")))))))))
-                (let ((cloud-resolve ((get cas-obj "resolver") base-res))
-                      (cas-pin (fn (cmd av)
-                                 (cond
-                                   ((and (_eq cmd "put") (> (_len av) 0))
-                                    (let ((ref ((get cas-obj "put!") (_nth av 0))))
-                                      (try (_hc "cas" "put" (_list (_nth av 0))) (catch _ nil))
-                                      ref))
-                                   (else ((get cas-obj "pin") cmd av)))))
-                      (compute-pin
-                        (if (_fn? _cc)
-                          (fn (cmd av)
-                            (cond
-                              ((_eq cmd "has-exec?") true)
-                              ((and (_eq cmd "compile-c") (> (_len av) 0))
-                               (let ((csrc (_to-str (_nth av 0))))
-                                 (let ((hit (_hc "compute" "cc_get" (_list csrc))))
-                                   (if (_list? hit)
-                                     hit
-                                     (let ((bs (_cc csrc (map "target" "wasm32" "preamble" false))))
-                                       (try (_hc "compute" "cc_put" (_list csrc bs)) (catch _ nil))
-                                       bs)))))
-                              ((or (_eq cmd "compile") (_eq cmd "call") (_eq cmd "read") (_eq cmd "write-i32") (_eq cmd "drop"))
-                               (_hc "compute" cmd av))
-                              (else (error (_str "E_NO_PIN: compute command '" cmd "' not permitted")))))
-                          nil)))
-                  (let ((proc-mgr  (cloud/new-proc-manager (map "resolve" cloud-resolve
-                                                                "cas" cas-obj
-                                                                "surf_mgr" surf-mgr
-                                                                "clock" clock-pin)))
-                        (root-surf ((get surf-mgr "open!") (map "w" 640 "h" 400 "title" "Root" "root" true) true)))
-                    (let ((proc-pin ((get proc-mgr "make-pin") false))
-                          (base-pins (map "surface" root-surf
-                                          "crt"     crt-pin
-                                          "chan"    chan-pin
-                                          "cas"     cas-pin
-                                          "net"     (get net-obj "pin")
-                                          "clock"   clock-pin)))
-                      (let ((pins (let ((p1 (assoc base-pins "proc" proc-pin)))
-                                    (if (_fn? compute-pin) (assoc p1 "compute" compute-pin) p1))))
-
-                        (defn capture-mode ()
-                          (if (_eq (get hw "mode") "text")
-                            (_list "text" (get hw "tcols") (get hw "trows"))
-                            (_list "video" (get hw "vw") (get hw "vh"))))
-
-                        (defn apply-mode! (md)
-                          (when (_not (nil? md))
-                            (set! hw (_v-set-mode! hw (_nth md 0) (_nth md 1) (_nth md 2)))))
-
-                        (defn active-machine () (if xray-on xray-m cur-m))
-
-                        (defn do-net! (reply-ch rid url status body err)
-                          (raw-chan-pin "send" (_list reply-ch (map "id" rid "url" url "status" status "body" body "err" err))))
-
-                        (defn do-boot! (src name)
-                          (when (and (map? cur-m) (_fn? (get cur-m "dispose!" nil)))
-                            (try ((get cur-m "dispose!")) (catch _ nil)))
-                          ((get proc-mgr "kill-all!"))
-                          (let ((m (boot/run src name pins "/spell/spells" (map "resolve" cloud-resolve))))
-                            (set! cur-m m)
-                            (set! cur-mode (capture-mode))
-                            (set! xray-on false)
-                            (let ((m-errs (try (let ((r (get m "reg" nil)))
-                                                 (if (_fn? r) (let ((es (r "errors"))) (if (_list? es) es (_list))) (_list)))
-                                            (catch _ (_list)))))
-                              (map "tick"    ((get m "has-hook?") "tick")
-                                   "fps"     (get m "fps" 30)
-                                   "clocks"  (get m "clocks" "event-driven")
-                                   "lineage" ((get m "lineage"))
-                                   "pins"    ((get m "pins"))
-                                   "readers" ((get m "readers"))
-                                   "ops"     ((get m "user_ops"))
-                                   "errors"  m-errs))))
-
-                        (defn do-xray! ()
-                          (if xray-on
-                            (do
-                              (set! xray-on false)
-                              (apply-mode! cur-mode)
-                              (_list false ((get cur-m "has-hook?") "tick")))
-                            (do
-                              (when (nil? xray-m)
-                                (set! xray-m (boot/load "xray" pins "/spell/spells" (map "resolve" base-res))))
-                              (set! hw (_v-set-mode! hw "text" 80 25))
-                              ((get xray-m "set-inspect!") cur-m)
-                              (set! xray-on true)
-                              (_list true false))))
-
-                        (defn do-key! (k act txt)
-                          (let ((m (active-machine)))
-                            (when (_not (nil? m))
-                              ((get m "hook!") "key" (_list k act txt)))))
-
-                        (defn do-mouse! (act btn wx wy)
-                          (let ((m (active-machine)))
-                            (when (_not (nil? m))
-                              (let ((tev (_v-translate hw (map "type" "mouse" "action" act "button" btn "x" wx "y" wy))))
-                                ((get m "hook!") "mouse" (_list act btn (get tev "vx" 0) (get tev "vy" 0)))))))
-
-                        (defn do-step! (do-tick)
-                          (set! hw (assoc hw "ticks" (+ (get hw "ticks" 0) 1)))
-                          (let ((m (active-machine)))
-                            (when (_not (nil? m))
-                              (when do-tick ((get m "hook!") "tick" (_list)))
-                              ((get m "hook!") "draw" (_list))
-                              (set! hw (_v-present! hw))))
-                          (drain-beeps!))
-
-                        (set! __host_dispatch
-                          (fn (mac seq op & av)
-                            ; Strictly monotonic seq (immune to global `+` rebind & pre-dispatch arg errors!)
-                            (when (or (_lte seq _seq)
-                                      (_not (_eq mac (_sha (_str _secret ":" seq ":" op)))))
-                              (_error "E_NO_PIN: host dispatch sealed"))
-                            (set! _seq seq)
-                            (cond
-                              ((_eq op "boot")  (do-boot! (_nth av 0) (_nth av 1)))
-                              ((_eq op "step")  (do-step! (_nth av 0)))
-                              ((_eq op "key")   (do-key! (_nth av 0) (_nth av 1) (_nth av 2)))
-                              ((_eq op "mouse") (do-mouse! (_nth av 0) (_nth av 1) (_nth av 2) (_nth av 3)))
-                              ((_eq op "xray")  (do-xray!))
-                              ((_eq op "net")   (do-net! (_nth av 0) (_nth av 1) (_nth av 2) (_nth av 3) (_nth av 4) (_nth av 5)))
-                              (else (_error "E_NO_PIN: unknown host op")))))))))))
-
-          ; Seal ALL ambient side-effecting globals before any guest tape can execute!
-          (let ((_seal (fn (lbl) (fn (& _) (_error (_str "E_NO_PIN: ambient " lbl " is sealed"))))))
-            (set! host/call (_seal "host/call"))
-            (when (defined? cc/compile)     (set! cc/compile (_seal "cc/compile")))
-            (when (defined? sys/mono-ms)    (set! sys/mono-ms (_seal "sys/mono-ms")))
-            (when (defined? sys/time-ms)    (set! sys/time-ms (_seal "sys/time-ms")))
-            (when (defined? sys/now-ms)     (set! sys/now-ms (_seal "sys/now-ms")))
-            (when (defined? sys/time)       (set! sys/time (_seal "sys/time")))
-            (when (defined? fs/read)        (set! fs/read (_seal "fs/read")))
-            (when (defined? fs/read-bytes)  (set! fs/read-bytes (_seal "fs/read-bytes")))
-            (when (defined? fs/exists?)     (set! fs/exists? (_seal "fs/exists?")))
-            (when (defined? fs/file?)       (set! fs/file? (_seal "fs/file?")))
-            (when (defined? fs/dir?)        (set! fs/dir? (_seal "fs/dir?")))
-            (when (defined? fs/list)        (set! fs/list (_seal "fs/list")))
-            (when (defined? fs/stat)        (set! fs/stat (_seal "fs/stat")))
-            (when (defined? fs/realpath)    (set! fs/realpath (_seal "fs/realpath")))
-            (when (defined? gfx/open)       (set! gfx/open (_seal "gfx/open")))
-            (when (defined? gfx/fb)         (set! gfx/fb (_seal "gfx/fb")))
-            (when (defined? gfx/fb-free)    (set! gfx/fb-free (_seal "gfx/fb-free")))
-            (when (defined? gfx/present)    (set! gfx/present (_seal "gfx/present")))
-            (when (defined? gfx/clear)      (set! gfx/clear (_seal "gfx/clear")))
-            (when (defined? gfx/pixel)      (set! gfx/pixel (_seal "gfx/pixel")))
-            (when (defined? gfx/rect)       (set! gfx/rect (_seal "gfx/rect")))
-            (when (defined? gfx/line)       (set! gfx/line (_seal "gfx/line")))
-            (when (defined? gfx/circle)     (set! gfx/circle (_seal "gfx/circle")))
-            (when (defined? gfx/text)       (set! gfx/text (_seal "gfx/text")))
-            (when (defined? gfx/blit)       (set! gfx/blit (_seal "gfx/blit")))
-            (when (defined? gfx/ellipse)    (set! gfx/ellipse (_seal "gfx/ellipse")))
-            (when (defined? gfx/poly)       (set! gfx/poly (_seal "gfx/poly")))
-            (when (defined? gfx/blit-rgb)   (set! gfx/blit-rgb (_seal "gfx/blit-rgb")))
-            (when (defined? gfx/blit-indexed) (set! gfx/blit-indexed (_seal "gfx/blit-indexed")))
-            (when (defined? gfx/get-pixel)  (set! gfx/get-pixel (_seal "gfx/get-pixel")))
-            (when (defined? gfx/poll-event) (set! gfx/poll-event (_seal "gfx/poll-event")))
-            (when (defined? gfx/to-bmp)     (set! gfx/to-bmp (_seal "gfx/to-bmp")))
-            (when (defined? gfx/set-title)  (set! gfx/set-title (_seal "gfx/set-title")))
-            (when (defined? gfx/close)      (set! gfx/close (_seal "gfx/close")))
-            (when (defined? audio/open)     (set! audio/open (_seal "audio/open")))
-            (when (defined? audio/write)    (set! audio/write (_seal "audio/write")))
-            (when (defined? audio/write-pcm) (set! audio/write-pcm (_seal "audio/write-pcm")))
-            (when (defined? audio/beep)     (set! audio/beep (_seal "audio/beep")))
-            (when (defined? audio/close)    (set! audio/close (_seal "audio/close")))
-            (when (defined? _VMSDK_MOD)     (set! _VMSDK_MOD nil))
-            (when (defined? vmsdk/new)      (set! vmsdk/new (_seal "vmsdk/new")))
-            (when (defined? vmsdk/set-mode!) (set! vmsdk/set-mode! (_seal "vmsdk/set-mode!")))
-            (when (defined? vmsdk/clear!)   (set! vmsdk/clear! (_seal "vmsdk/clear!")))
-            (when (defined? vmsdk/pixel!)   (set! vmsdk/pixel! (_seal "vmsdk/pixel!")))
-            (when (defined? vmsdk/rect!)    (set! vmsdk/rect! (_seal "vmsdk/rect!")))
-            (when (defined? vmsdk/line!)    (set! vmsdk/line! (_seal "vmsdk/line!")))
-            (when (defined? vmsdk/circle!)  (set! vmsdk/circle! (_seal "vmsdk/circle!")))
-            (when (defined? vmsdk/text!)    (set! vmsdk/text! (_seal "vmsdk/text!")))
-            (when (defined? vmsdk/sprite-new!)  (set! vmsdk/sprite-new! (_seal "vmsdk/sprite-new!")))
-            (when (defined? vmsdk/sprite-px!)   (set! vmsdk/sprite-px! (_seal "vmsdk/sprite-px!")))
-            (when (defined? vmsdk/sprite-draw!) (set! vmsdk/sprite-draw! (_seal "vmsdk/sprite-draw!")))
-            (when (defined? vmsdk/free-sprites!) (set! vmsdk/free-sprites! (_seal "vmsdk/free-sprites!")))
-            (when (defined? vmsdk/tclear!)  (set! vmsdk/tclear! (_seal "vmsdk/tclear!")))
-            (when (defined? vmsdk/tcell!)   (set! vmsdk/tcell! (_seal "vmsdk/tcell!")))
-            (when (defined? vmsdk/tputs!)   (set! vmsdk/tputs! (_seal "vmsdk/tputs!")))
-            (when (defined? vmsdk/beep!)    (set! vmsdk/beep! (_seal "vmsdk/beep!")))
-            (when (defined? vmsdk/present!) (set! vmsdk/present! (_seal "vmsdk/present!")))
-            (when (defined? vmsdk/translate-event) (set! vmsdk/translate-event (_seal "vmsdk/translate-event")))
-            (when (defined? vmsdk/poll-event) (set! vmsdk/poll-event (_seal "vmsdk/poll-event")))
-            (when (defined? vmsdk/close!)   (set! vmsdk/close! (_seal "vmsdk/close!")))
-            (when (defined? vmsdk/pin)      (set! vmsdk/pin (_seal "vmsdk/pin")))))))
-    `;
-    }
-
     function buildVfsMap(castExtras) {
       const vfs = new Map();
       vfs.set('/spell/machine.shimu', payload.machine);
@@ -975,7 +666,8 @@
       runJson(payload.boot);
       runJson(payload.cloud);
       runJson(payload.machine);
-      runJson(buildHarnessBoot(vmSecret));
+      runJson(payload.harness);
+      runJson(`(__host_init_harness ${JSON.stringify(vmSecret)})`);
     }
 
     function captureJsCanvasFrame() {
