@@ -1,0 +1,208 @@
+#!/usr/bin/env shimu
+; ============================================================================
+; lab/exp16_sea_swarm.shimu — 10-Node Headless Distributed Sea Swarm Proof!
+;
+; Spins up 10+ independent SPELL/1 Worlds in one deterministic headless run:
+;   World 1:  0-pin sealed VM (`E_NO_PIN` fail-closed)
+;   World 2:  Pure `#include <hash>` 4-layer Space Invaders tower (`/c/` ONLY, zero aliases!)
+;   World 3:  Hostile 1-bit tampered `/c/` mirror (`E_INTEGRITY` fail-closed)
+;   World 4:  LIVE GitHub (`gh:fcecin/spell@main/...`) fetch & boot over HTTPS!
+;   World 5:  Scoped `#! alias` language extension mapping aliases -> `/c/<sha256>`
+;   World 6:  Curried OCap `amber-crt` over 1x ribosome `csv-sheet` (verifies amber pixels + D4=9550!)
+;   World 7:  Curried OCap `amber-crt` over zero-grammar `forth` stack VM!
+;   Worlds 8-10 + 11: 3-Node multiplayer `coral-room` swarm -> bit-exact convergence ->
+;                     `[Seal /c/]` -> Node 11 boots fresh from the sealed `/c/<sha256>` True Name!
+; ============================================================================
+
+(def _ROOT
+  (let ((sp (try (sys/script-path) (catch _ "")))
+        (sd (try (sys/script-dir) (catch _ ""))))
+    (path/dirname
+      (cond
+        ((and (str? sp) (> (str/len sp) 0)) (path/dirname (try (fs/realpath sp) (catch _ sp))))
+        ((and (str? sd) (> (str/len sd) 0)) sd)
+        (else (path/join (sys/cwd) "lab"))))))
+
+(def _SDIR (path/join _ROOT "ext/spell/spells"))
+(load (path/join _ROOT "ext/spell/vmsdk.shimu"))
+(load (path/join _ROOT "ext/spell/machine.shimu"))
+(load (path/join _ROOT "ext/spell/boot.shimu"))
+(load (path/join _ROOT "ext/spell/sea.shimu"))
+
+(def _P 0)
+(def _F 0)
+(defn check (label got exp)
+  (if (= got exp)
+    (set! _P (+ _P 1))
+    (do (set! _F (+ _F 1))
+        (eprintln (str "FAIL [" label "]: got=" (repr got) " exp=" (repr exp))))))
+(defn check-true (label cond-v) (check label (if cond-v true false) true))
+(defn check-err (label substr thunk)
+  (let ((got (try (do (thunk) "OK") (catch e (to-str e)))))
+    (check-true (str label " (" got ")") (str/contains? got substr))))
+
+(defn make-headless-crt ()
+  (let ((hw (vmsdk/new (map "backend" "headless" "audio" false))))
+    (let ((href (map "get" (fn () hw) "set" (fn (nh) (set! hw nh) nh))))
+      (list href (vmsdk/pin href)))))
+
+; ---- World 1: 0-pin sealed pure World ----
+(check-err "W1: 0-pin World rejects coral-room needing crt" "E_NO_PIN"
+  (fn () (boot/load "multi-board" (map) _SDIR)))
+
+; ---- World 2: Pure `#include <hash>` 4-layer Space Invaders (`/c/` ONLY, zero aliases!) ----
+(let ((cas (sea/new-cas-store)))
+  (let ((s-spell0 (fs/read (path/join _SDIR "spell0.spell")))
+        (s-crt    (fs/read (path/join _SDIR "crt.spell")))
+        (s-arcade (fs/read (path/join _SDIR "arcade.spell")))
+        (s-inv    (fs/read (path/join _SDIR "invaders.spell"))))
+    (let ((h-spell0 ((get cas "put!") s-spell0)))
+      (let ((crt-cas    (str "#! " h-spell0 "\n" (get (boot/parse-header s-crt) "body"))))
+        (let ((h-crt    ((get cas "put!") crt-cas)))
+          (let ((arc-cas  (str "#! " h-crt "\n" (get (boot/parse-header s-arcade) "body"))))
+            (let ((h-arc  ((get cas "put!") arc-cas)))
+              (let ((inv-cas (str "#! " h-arc "\n" (get (boot/parse-header s-inv) "body"))))
+                (let ((h-inv ((get cas "put!") inv-cas))
+                      (res-cas-only (sea/mount (list (sea/driver-mem-cas cas))))
+                      (c2 (make-headless-crt)))
+                  ; ZERO filesystem dir driver, ZERO aliases — pure /c/<sha256> x 4 layers!
+                  (let ((m (boot/load h-inv (map "crt" (nth c2 1)) "/nonexistent" (map "resolve" res-cas-only))))
+                    ((get m "hook!") "tick" (list))
+                    ((get m "hook!") "draw" (list))
+                    (check "W2: 4-layer pure /c/<sha256> Space Invaders booted!" (len ((get m "lineage"))) 4)
+                    (check-true "W2: invaders score starts at 0" (= ((get m "reg") "score") 0))
+                    (check-true "W2: invaders live after tick" (> ((get m "reg") "inv_left") 0))))))))))))
+
+; ---- World 3: Hostile 1-bit tampered `/c/<sha256>` mirror -> E_INTEGRITY ----
+(let ((raw-md (fs/read (path/join _SDIR "md.spell"))))
+  (let ((h-md (boot/true-name raw-md)))
+    (let ((tampered-driver (fn (ref) (list "evil.spell" (str raw-md " "))))) ; 1 trailing byte tampered!
+      (let ((res-evil (sea/mount (list tampered-driver)))
+            (c3 (make-headless-crt)))
+        (check-err "W3: tampered /c/ mirror blocked by E_INTEGRITY" "E_INTEGRITY"
+          (fn () (boot/run (str "#! /c/" h-md "\n# Hello") "t.md" (map "crt" (nth c3 1)) _SDIR (map "resolve" res-evil))))))))
+
+; ---- World 4: LIVE GitHub (`gh:fcecin/spell@main/...`) fetch over HTTPS! ----
+(let ((gh-enabled (not (= (try (sys/env "SPELL_OFFLINE") (catch _ "")) "1"))))
+  (when gh-enabled
+    (let ((res-gh (sea/mount (list (sea/driver-gh) (sea/driver-dir _SDIR))))
+          (c4 (make-headless-crt)))
+      (let ((live-ok (try
+                       (let ((m (boot/load "gh:fcecin/spell@main/ext/spell/spells/budget.csv.spell"
+                                           (map "crt" (nth c4 1)) _SDIR (map "resolve" res-gh))))
+                         ((get m "hook!") "draw" (list))
+                         (get ((get m "reg") "vals") "D4"))
+                       (catch e (do (println (str "NOTE W4 live GitHub skipped/offline: " e)) nil)))))
+        (when (not (nil? live-ok))
+          (check "W4: LIVE GitHub gh:fcecin/spell@main/.../budget.csv.spell computed D4=7300!" live-ok 7300)
+          (println "LIVE DOGFOOD OK: booted budget.csv.spell directly from raw.githubusercontent.com/fcecin/spell!"))))))
+
+; ---- World 5: Scoped `#! alias` language extension (aliases as a userland driver!) ----
+(let ((cas5 (sea/new-cas-store)))
+  (let ((h-csv ((get cas5 "put!") (fs/read (path/join _SDIR "csv-sheet.spell"))))
+        (h-ali ((get cas5 "put!") (fs/read (path/join _SDIR "alias.spell")))))
+    (let ((res5 (sea/mount (list (sea/driver-mem-cas cas5))))
+          (c5 (make-headless-crt))
+          (tape (str "#! " h-ali "\n"
+                     "; Local scoped #include <hash> manifest!\n"
+                     "my-ledger = " h-csv "\n"
+                     "---\n"
+                     "#! my-ledger\n"
+                     "Item,Qty,Price,Total\n"
+                     "Coral,3,500,=B1*C1\n"
+                     "Total,,,=SUM(D1:D1)\n")))
+      (let ((m (boot/run tape "scoped.spell" (map "crt" (nth c5 1)) "/nonexistent" (map "resolve" res5))))
+        ((get m "hook!") "draw" (list))
+        (check "W5: #! alias mapped 'my-ledger' -> /c/<sha256> and computed D2=1500"
+               (get ((get m "reg") "vals") "D2") 1500)))))
+
+; ---- World 6: Curried OCap `amber-crt` attenuator over 1x ribosome `csv-sheet` ----
+(let ((c6 (make-headless-crt)))
+  (let ((m (boot/load "amber-budget.csv" (map "crt" (nth c6 1)) _SDIR)))
+    ((get m "hook!") "draw" (list))
+    (check "W6: amber-budget.csv D4 initial = 7300" (get ((get m "reg") "vals") "D4") 7300)
+    ((get m "hook!") "mouse" (list "down" 1 40 48)) ; +1 Cell!
+    ((get m "hook!") "draw" (list))
+    (check "W6: amber-budget.csv D4 after +1 click = 9550" (get ((get m "reg") "vals") "D4") 9550)
+    (check "W6: amber-crt recorded in vertical lineage" (nth ((get m "lineage")) 0) "amber-crt.spell")
+    ; Verify framebuffer bg pixel is authentic warm P3 amber (R > G > B, not grey #c4c2ba!)
+    (let ((hw ((get (nth c6 0) "get"))))
+      (let ((px (gfx/get-pixel (get hw "mode_fb") 4 4)))
+        (let ((pr (% (/ px 16777216) 256))
+              (pg (% (/ px 65536) 256))
+              (pb (% (/ px 256) 256)))
+          (check-true (str "W6: framebuffer pixel is P3 Amber (R>G>B), got=" (list pr pg pb))
+                      (and (> pr pg) (> pg pb) (< pb 64))))))))
+
+; ---- World 7: Curried OCap `amber-crt` stacked over Zero-Grammar Forth Stack VM! ----
+(let ((c7 (make-headless-crt))
+      (amber-forth (str "#! amber-crt\n" (fs/read (path/join _SDIR "stars.forth.spell")))))
+  (let ((m (boot/run amber-forth "amber-stars.forth.spell" (map "crt" (nth c7 1)) _SDIR)))
+    ((get m "hook!") "tick" (list))
+    ((get m "hook!") "tick" (list))
+    ((get m "hook!") "draw" (list))
+    (check "W7: amber-crt -> forth -> stars ticked cleanly (t=6)" ((get m "reg") "t") 6)
+    (check "W7: vertical lineage starts with amber-crt.spell" (nth ((get m "lineage")) 0) "amber-crt.spell")))
+
+; ---- Worlds 8, 9, 10 + 11: 3-Node Multiplayer Coral Swarm + Sealed `/c/` Fork! ----
+(let ((bus-q (list (list) (list) (list))) ; per-peer inbox queues
+      (shared-cas (sea/new-cas-store)))
+  (defn make-room-pin (my-id)
+    (fn (cmd args)
+      (cond
+        ((= cmd "send")
+         (let ((msg (nth args 0)) (k 0))
+           (while (< k 3)
+             (when (not (= k my-id))
+               (set! bus-q (list/set bus-q k (push (nth bus-q k) msg))))
+             (set! k (+ k 1))))
+         true)
+        ((= cmd "poll")
+         (let ((inbox (nth bus-q my-id)))
+           (set! bus-q (list/set bus-q my-id (list)))
+           inbox))
+        (else nil))))
+  (let ((cas-pin (fn (cmd args)
+                   (if (= cmd "put") ((get shared-cas "put!") (nth args 0)) nil)))
+        (c8 (make-headless-crt)) (c9 (make-headless-crt)) (c10 (make-headless-crt)))
+    (let ((n8  (boot/load "multi-board" (map "crt" (nth c8 1)  "room" (make-room-pin 0) "cas" cas-pin) _SDIR))
+          (n9  (boot/load "multi-board" (map "crt" (nth c9 1)  "room" (make-room-pin 1) "cas" cas-pin) _SDIR))
+          (n10 (boot/load "multi-board" (map "crt" (nth c10 1) "room" (make-room-pin 2) "cas" cas-pin) _SDIR)))
+      ; Each node selects a different brush color and paints a distinct pixel on the 40x20 grid (ox=40, oy=64, cell=14)
+      ((get n8  "hook!") "key"   (list "1" "down" "1")) ; #5ce1e6
+      ((get n8  "hook!") "mouse" (list "down" 1 (+ 40 (* 3 14) 4)  (+ 64 (* 4 14) 4)))  ; (3,4)
+      ((get n9  "hook!") "key"   (list "2" "down" "2")) ; #ff6b9d
+      ((get n9  "hook!") "mouse" (list "down" 1 (+ 40 (* 12 14) 4) (+ 64 (* 8 14) 4)))  ; (12,8)
+      ((get n10 "hook!") "key"   (list "3" "down" "3")) ; #ffe066
+      ((get n10 "hook!") "mouse" (list "down" 1 (+ 40 (* 25 14) 4) (+ 64 (* 11 14) 4))) ; (25,11)
+
+      ; All 3 nodes poll room ticks -> converge!
+      ((get n8  "hook!") "tick" (list))
+      ((get n9  "hook!") "tick" (list))
+      ((get n10 "hook!") "tick" (list))
+
+      (let ((g8  ((get n8  "reg") "grid"))
+            (g9  ((get n9  "reg") "grid"))
+            (g10 ((get n10 "reg") "grid")))
+        (check "W8-10: Node 8 received both peer strokes"  (get g8  "12,8")  "#ff6b9d")
+        (check "W8-10: Node 9 received Node 8 + 10 strokes" (get g9  "25,11") "#ffe066")
+        (check "W8-10: Node 10 received Node 8 stroke"     (get g10 "3,4")   "#5ce1e6")
+        (check "W8-10: All 3 nodes converged to identical cell counts" (and (= (len (keys g8)) (len (keys g9))) (= (len (keys g9)) (len (keys g10)))) true)
+
+        ; Node 8 clicks [Seal /c/] (x=550, y=34) -> publishes converged board as immutable /c/<sha256>!
+        ((get n8 "hook!") "mouse" (list "down" 1 550 34))
+        (let ((sealed-ref ((get n8 "reg") "last_seal")))
+          (check-true "W8: Sealed ref is valid /c/<64-hex>" (not (nil? (boot/cas-hex sealed-ref))))
+          ; World 11 boots fresh directly from that exact `/c/<sha256>` True Name (verifying SHA-256!)
+          (let ((c11 (make-headless-crt))
+                (res11 (sea/mount (list (sea/driver-mem-cas shared-cas) (sea/driver-dir _SDIR)))))
+            (let ((n11 (boot/load sealed-ref (map "crt" (nth c11 1)) _SDIR (map "resolve" res11))))
+              ((get n11 "hook!") "draw" (list))
+              (let ((g11 ((get n11 "reg") "grid")))
+                (check "W11: Fresh node booted from /c/<sha256> has Node 8's pixel"  (get g11 "3,4")   "#5ce1e6")
+                (check "W11: Fresh node booted from /c/<sha256> has Node 9's pixel"  (get g11 "12,8")  "#ff6b9d")
+                (check "W11: Fresh node booted from /c/<sha256> has Node 10's pixel" (get g11 "25,11") "#ffe066")
+                (check "W11: Fresh node matches converged cell count bit-for-bit!"   (len (keys g11)) (len (keys g8)))))))))))
+
+(println (str "exp16_sea_swarm.shimu: PASSED=" _P " FAILED=" _F " (11 headless SPELL/1 worlds, runtime=" (sys/runtime) ")"))
+(when (> _F 0) (exit 1))

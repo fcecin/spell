@@ -1,0 +1,43 @@
+#! coral-room
+; Collaborative Pixel Coral Board — open 2 browser tabs to paint live together!
+; Click [Seal /c/] to snapshot this entire board into an immutable /c/<sha256> tape.
+16 6 #5ce1e6
+17 6 #5ce1e6
+18 6 #5ce1e6
+19 6 #5ce1e6
+20 6 #5ce1e6
+21 6 #5ce1e6
+22 6 #5ce1e6
+23 6 #5ce1e6
+15 7 #5ce1e6
+16 7 #ffe066
+17 7 #5ce1e6
+18 7 #5ce1e6
+19 7 #5ce1e6
+20 7 #5ce1e6
+21 7 #5ce1e6
+22 7 #ffe066
+23 7 #5ce1e6
+24 7 #5ce1e6
+15 8 #ff6b9d
+16 8 #ff6b9d
+17 8 #ff6b9d
+18 8 #ff6b9d
+19 8 #ff6b9d
+20 8 #ff6b9d
+21 8 #ff6b9d
+22 8 #ff6b9d
+23 8 #ff6b9d
+24 8 #ff6b9d
+16 9 #7bf1a8
+19 9 #7bf1a8
+20 9 #7bf1a8
+23 9 #7bf1a8
+15 10 #7bf1a8
+24 10 #7bf1a8
+10 14 #a78bfa
+11 13 #a78bfa
+12 14 #a78bfa
+27 14 #fb923c
+28 13 #fb923c
+29 14 #fb923c

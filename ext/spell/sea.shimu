@@ -1,0 +1,152 @@
+; ============================================================================
+; ext/spell/sea.shimu — Composable Mounted Sea Resolver for SPELL/1
+;
+; Fuses drivers and resolution order cleanly via pluggable resolver functions:
+;   - `sea/driver-dir`     : local filesystem directory (`spells/`)
+;   - `sea/driver-mem-cas` : in-memory content-addressed store (`/c/<sha256>`)
+;   - `sea/driver-alias`   : alias table mapping human names -> `/c/` or `gh:`
+;   - `sea/driver-gh`      : live GitHub (`gh:owner/repo@ref/path` -> raw.githubusercontent.com)
+;   - `sea/driver-ces`     : live CES `/c/<sha256>` HTTP gateway (`https://ces.pubcom.org` etc.)
+;   - `sea/driver-web`     : arbitrary CORS/HTTPS web origins (`web:https://...` / `https://...`)
+;   - `sea/mount`          : composes drivers in ANY chosen priority order with per-boot caching
+; ============================================================================
+
+(defn sea/cas-put! (store-box raw)
+  (let ((h (boot/true-name raw)))
+    (let ((ref (str "/c/" h))
+          (cur ((get store-box "get"))))
+      ((get store-box "set") (assoc cur ref raw))
+      ref)))
+
+(defn sea/new-cas-store ()
+  (let ((m (map)))
+    (map "get" (fn () m)
+         "set" (fn (nm) (set! m nm) nm)
+         "put!" (fn (raw)
+                  (let ((h (boot/true-name raw)))
+                    (let ((ref (str "/c/" h)))
+                      (set! m (assoc m ref raw))
+                      ref)))
+         "has?" (fn (ref) (has? m ref))
+         "keys" (fn () (list/sort (keys m))))))
+
+(defn sea/driver-mem-cas (store-box)
+  (fn (ref)
+    (let ((m ((get store-box "get"))))
+      (if (has? m ref)
+        (list (if (str/starts-with? ref "/c/") (str (str/slice ref 0 15) "..") ref)
+              (get m ref))
+        nil))))
+
+(defn sea/driver-dir (dir)
+  (fn (ref)
+    (let ((clean (str/trim (to-str ref))))
+      (if (or (= (str/len clean) 0)
+              (str/contains? clean "..")
+              (str/starts-with? clean "/c/")
+              (str/starts-with? clean "gh:")
+              (str/starts-with? clean "web:")
+              (str/starts-with? clean "https://"))
+        nil
+        (let ((fp (cond
+                    ((fs/file? (path/join dir clean)) (path/join dir clean))
+                    ((fs/file? (path/join dir (str clean ".spell"))) (path/join dir (str clean ".spell")))
+                    (else nil))))
+          (if (nil? fp) nil (list (path/basename fp) (fs/read fp))))))))
+
+(defn sea/driver-alias (alias-map next-resolve)
+  (fn (ref)
+    (let ((clean (str/trim (to-str ref))))
+      (if (has? alias-map clean)
+        (let ((target (get alias-map clean)))
+          (let ((pr (next-resolve target)))
+            (if (nil? pr) nil (list clean (nth pr 1)))))
+        nil))))
+
+; Parse `gh:<owner>/<repo>@<ref>/<path>` or `gh:<owner>/<repo>/<path>` (ref defaults to `main`)
+(defn sea/gh-to-url (ref)
+  (if (not (str/starts-with? ref "gh:"))
+    nil
+    (let ((body (str/slice ref 3)))
+      (let ((parts (str/split body "/")))
+        (if (< (len parts) 3)
+          nil
+          (let ((owner (nth parts 0))
+                (repo-at (nth parts 1))
+                (rest-path (str/join (list/slice parts 2 (len parts)) "/")))
+            (let ((at-i (str/index-of repo-at "@")))
+              (let ((repo (if (< at-i 0) repo-at (str/slice repo-at 0 at-i)))
+                    (branch (if (< at-i 0) "main" (str/slice repo-at (+ at-i 1)))))
+                (str "https://raw.githubusercontent.com/" owner "/" repo "/" branch "/" rest-path)))))))))
+
+(defn _sea-default-http-get (url)
+  (http/get url))
+
+(defn sea/driver-gh (& opts-arg)
+  (let ((o (if (and (> (len opts-arg) 0) (map? (nth opts-arg 0))) (nth opts-arg 0) (map))))
+    (let ((getter (get o "http_get" _sea-default-http-get)))
+      (fn (ref)
+        (let ((url (sea/gh-to-url ref)))
+          (if (nil? url)
+            nil
+            (let ((body (try (getter url) (catch _ nil))))
+              (if (or (nil? body) (= (str/len (to-str body)) 0))
+                nil
+                (let ((ps (str/split ref "/")))
+                  (list (nth ps (- (len ps) 1)) (to-str body)))))))))))
+
+(defn sea/driver-ces (gateway-base & opts-arg)
+  (let ((o (if (and (> (len opts-arg) 0) (map? (nth opts-arg 0))) (nth opts-arg 0) (map)))
+        (base (if (str/ends-with? gateway-base "/")
+                (str/slice gateway-base 0 (- (str/len gateway-base) 1))
+                gateway-base)))
+    (let ((getter (get o "http_get" _sea-default-http-get)))
+      (fn (ref)
+        (let ((h (boot/cas-hex ref)))
+          (if (nil? h)
+            nil
+            (let ((url (str base "/c/" h)))
+              (let ((body (try (getter url) (catch _ nil))))
+                (if (nil? body)
+                  nil
+                  (list (str "/c/" (str/slice h 0 12)) (to-str body)))))))))))
+
+(defn sea/driver-web (& opts-arg)
+  (let ((o (if (and (> (len opts-arg) 0) (map? (nth opts-arg 0))) (nth opts-arg 0) (map))))
+    (let ((getter (get o "http_get" _sea-default-http-get))
+          (allow-prefixes (get o "allow_prefixes" (list "https://"))))
+      (fn (ref)
+        (let ((url (cond
+                     ((str/starts-with? ref "web:") (str/slice ref 4))
+                     ((str/starts-with? ref "https://") ref)
+                     (else nil))))
+          (if (nil? url)
+            nil
+            (let ((ok false))
+              (for (pfx allow-prefixes)
+                (when (str/starts-with? url pfx) (set! ok true)))
+              (if (not ok)
+                nil
+                (let ((body (try (getter url) (catch _ nil))))
+                  (if (nil? body)
+                    nil
+                    (let ((ps (str/split url "/")))
+                      (list (nth ps (- (len ps) 1)) (to-str body)))))))))))))
+
+; Compose an ordered stack of resolver drivers into one snapshot-consistent SPELL/1 resolver
+(defn sea/mount (drivers)
+  (let ((cache (map)))
+    (fn (ref)
+      (let ((key (str/trim (to-str ref))))
+        (if (has? cache key)
+          (get cache key)
+          (let ((found nil) (i 0) (n (len drivers)))
+            (while (and (< i n) (nil? found))
+              (let ((r ((nth drivers i) key)))
+                (when (and (list? r) (>= (len r) 2))
+                  (set! found r)))
+              (set! i (+ i 1)))
+            (when (nil? found)
+              (error (str "E_NOT_FOUND: no mounted Sea driver resolved '" key "'")))
+            (set! cache (assoc cache key found))
+            found))))))

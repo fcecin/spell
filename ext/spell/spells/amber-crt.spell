@@ -1,0 +1,64 @@
+; spells/amber-crt.spell — Curried OCap CRT Hardware Attenuator!
+; Put `#! amber-crt` on line 1 of ANY spell (`#! csv-sheet`, `#! md`, `#! forth`,
+; `#! arcade`, `#! forms`, `#! crt`) — intercepts `pin "crt"` and remaps EVERY
+; RGB color to authentic 1982 P3 Amber Phosphor monochrome with zero changes to
+; the spell underneath!
+
+(fn (ctx)
+  (let ((pins (get ctx "pins"))
+        (orig-crt (get pins "crt" nil))
+        (body (get ctx "body"))
+        (name (get ctx "name"))
+        (sub-boot (get ctx "boot")))
+    (when (nil? orig-crt)
+      (error "E_NO_PIN: amber-crt.spell requires pin 'crt'"))
+
+    (defn hex-nib (b)
+      (cond
+        ((and (>= b 48) (<= b 57)) (- b 48))
+        ((and (>= b 97) (<= b 102)) (+ 10 (- b 97)))
+        ((and (>= b 65) (<= b 70)) (+ 10 (- b 65)))
+        (else 0)))
+
+    (defn byte-hex (n)
+      (let ((digits "0123456789abcdef")
+            (v (max 0 (min 255 (to-int n)))))
+        (str (str/slice digits (/ v 16) (+ (/ v 16) 1))
+             (str/slice digits (% v 16) (+ (% v 16) 1)))))
+
+    (defn to-amber (col)
+      (if (and (str? col) (str/starts-with? col "#") (= (str/len col) 7))
+        (let ((bs (str/to-bytes col)))
+          (let ((r (+ (* (hex-nib (nth bs 1)) 16) (hex-nib (nth bs 2))))
+                (g (+ (* (hex-nib (nth bs 3)) 16) (hex-nib (nth bs 4))))
+                (b (+ (* (hex-nib (nth bs 5)) 16) (hex-nib (nth bs 6)))))
+            (let ((lum (/ (+ (* r 30) (* g 59) (* b 11)) 100)))
+              ; Map luminance 0..255 onto authentic P3 Amber Phosphor ramp (#0d0600 .. #ffb81c)
+              (let ((ar (min 255 (+ 12 (/ (* lum 243) 255))))
+                    (ag (min 215 (+ 5  (/ (* lum 182) 255))))
+                    (ab (min 72  (/ (* lum 32) 255))))
+                (str "#" (byte-hex ar) (byte-hex ag) (byte-hex ab))))))
+        col))
+
+    (defn map-color-args (cmd args)
+      (cond
+        ((= cmd "clear") (if (> (len args) 0) (list/set args 0 (to-amber (nth args 0))) args))
+        ((= cmd "pixel") (if (> (len args) 2) (list/set args 2 (to-amber (nth args 2))) args))
+        ((= cmd "rect")  (if (> (len args) 4) (list/set args 4 (to-amber (nth args 4))) args))
+        ((= cmd "line")  (if (> (len args) 4) (list/set args 4 (to-amber (nth args 4))) args))
+        ((= cmd "text")  (if (> (len args) 3) (list/set args 3 (to-amber (nth args 3))) args))
+        ((= cmd "put")   (let ((a1 (if (> (len args) 3) (list/set args 3 (to-amber (nth args 3))) args)))
+                           (if (> (len a1) 4) (list/set a1 4 (to-amber (nth a1 4))) a1)))
+        ((= cmd "sprite_def")
+         (if (> (len args) 3) (list/set args 3 (to-amber (nth args 3))) args))
+        (else args)))
+
+    (let ((amber-pin (fn (cmd args)
+                       (orig-crt cmd (map-color-args cmd args)))))
+      (let ((inst (sub-boot body name (assoc pins "crt" amber-pin))))
+        (if (map? inst)
+          (let ((orig-lin (get inst "lineage" (fn () (list name)))))
+            (assoc inst
+              "clocks" (str (get inst "clocks" "event-driven") " [P3 amber]")
+              "lineage" (fn () (concat (list "amber-crt.spell") (orig-lin)))))
+          inst)))))

@@ -69,6 +69,7 @@ case "$cmd" in
     "$SHIMU" --check "$ROOT/ext/spell/vmsdk.shimu"
     "$SHIMU" --check "$ROOT/ext/spell/machine.shimu"
     "$SHIMU" --check "$ROOT/ext/spell/boot.shimu"
+    "$SHIMU" --check "$ROOT/ext/spell/sea.shimu"
     "$SHIMU" --check "$ROOT/ext/spell/runner.shimu"
     "$SHIMU" --check "$ROOT/ext/spell/ext.shimu"
     "$SHIMU" --check "$ROOT/ext.shimu"
@@ -78,6 +79,8 @@ case "$cmd" in
     "$SHIMU" "$ROOT/spec/conformance_test.shimu"
     echo "=== Running Headless VM-SDK & Self-Rewriting Machine Suite ==="
     "$SHIMU" "$ROOT/ext/spell/test_machine.shimu"
+    echo "=== Running 11-World Distributed Sea Swarm Suite (exp16) ==="
+    SPELL_OFFLINE="${SPELL_OFFLINE:-0}" "$SHIMU" "$ROOT/lab/exp16_sea_swarm.shimu"
     echo "=== Checking JS syntax across lab/ ==="
     for f in "$ROOT"/lab/*.mjs "$ROOT"/lab/r0_ref/*.js "$ROOT"/lab/scratch_01_engine_v2.js; do
       node --check "$f"

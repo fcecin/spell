@@ -1,0 +1,42 @@
+; spells/alias.spell — Scoped `#include <hash>` Alias Driver Language Extension!
+; Proves that aliases are NOT built into SPELL/1 — they are just a 28-line curried spell!
+;
+; Usage:
+;   #! alias
+;   arcade = /c/<64-hex-sha256>
+;   crt    = gh:fcecin/spell@main/ext/spell/spells/crt.spell
+;   ---
+;   #! arcade
+;   ...
+
+(fn (ctx)
+  (let ((body (get ctx "body"))
+        (name (get ctx "name"))
+        (pins (get ctx "pins"))
+        (base-resolve (get ctx "resolve"))
+        (sub-boot (get ctx "boot"))
+        (lines (str/split body "\n"))
+        (aliases (map))
+        (sep-idx -1)
+        (i 0))
+    (while (and (< i (len lines)) (< sep-idx 0))
+      (let ((ln (str/trim (nth lines i))))
+        (cond
+          ((= ln "---") (set! sep-idx i))
+          ((or (= (str/len ln) 0) (str/starts-with? ln ";") (str/starts-with? ln "#")) nil)
+          (else
+           (let ((eq (str/index-of ln "=")))
+             (when (> eq 0)
+               (let ((k (str/trim (str/slice ln 0 eq)))
+                     (v (str/trim (str/slice ln (+ eq 1)))))
+                 (set! aliases (assoc aliases k v))))))))
+      (set! i (+ i 1)))
+    (when (< sep-idx 0)
+      (error "alias.spell: expected '---' separator between alias map and body"))
+    (let ((rest-body (str/join (list/slice lines (+ sep-idx 1) (len lines)) "\n"))
+          (wrapped-resolve (fn (ref)
+                             (let ((k (str/trim (to-str ref))))
+                               (if (has? aliases k)
+                                 (base-resolve (get aliases k))
+                                 (base-resolve k))))))
+      (sub-boot rest-body name pins (map "resolve" wrapped-resolve)))))
