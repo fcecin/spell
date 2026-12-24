@@ -20,6 +20,7 @@ Everything in this repository is tracked publicly in git as the idea evolves. St
 - [**`philosophy/10-CYBORG-TASTE-AND-MYTHOLOGY.md`**](philosophy/10-CYBORG-TASTE-AND-MYTHOLOGY.md) — Design traits as mythology, cyborg taste channeled through physical constraints, and the 4-paradigm pantheon.
 - [**`philosophy/11-THE-TRANSLUCENT-FLOOR.md`**](philosophy/11-THE-TRANSLUCENT-FLOOR.md) — **The Translucent Floor:** why Spell is a pure 6-line spec with an explicit hole at the bottom, replaceable cats inside the electron, "world-bound physics" vs. C++ UB, and finishing Unix `#!`.
 - [**`philosophy/12-REALITY-CHECK-LISP-AND-RACKET.md`**](philosophy/12-REALITY-CHECK-LISP-AND-RACKET.md) — **Reality Check:** steelmanning the grumpy PL critic (Lisp reader macros, Forth, Nim macros, Racket `#lang`) and stating plainly what is inherited lineage vs. what genuinely changed.
+- [**`philosophy/13-GRAMMAR-AS-ESCAPE-VELOCITY.md`**](philosophy/13-GRAMMAR-AS-ESCAPE-VELOCITY.md) — **Grammar as Escape Velocity:** why syntax invokes a persona, marrying total grammatical newness to one real runtime (Shimu + CES + Lichen), 0%-server-CPU static web physics, and mounted `#! gh:` / multi-git / `/c/` resolvers.
 - [**`LEXICON.md`**](LEXICON.md) — Living dictionary of ordinary English words appropriated to describe exploded `#!` layers and how they flow (*spell*, *sealed*, *spelled in*, *chalk circle*, *hearth*, *reef*, *glass*, *mud*, *veil*, *for a spell*, *bezel*, *screen*, *VM-SDK*, *mode*).
 
 ## 2. Converged Architecture & Design Trail (`architecture/`)
