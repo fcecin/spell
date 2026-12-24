@@ -56,6 +56,7 @@
   ; Every pin is `(fn (cmd args-list) -> val)`. With no pins, runs as a sealed pure VM.
   (let ((o (if (and (> (len opts-arg) 0) (map? (nth opts-arg 0))) (nth opts-arg 0) (map)))
         (pins (let ((pm (get o "pins" (map)))) (if (map? pm) pm (map))))
+        (custom-resolve (get o "resolve" nil))
         (regs (map))
         (reg-origin (map))
         (user-ops (map))
@@ -660,14 +661,17 @@
 
     (set! load-spell-by-name! (fn (ref)
       (let ((clean (str/trim (to-str ref))))
-        (let ((fp (cond
-                    ((fs/file? clean) clean)
-                    ((fs/file? (path/join spells-dir clean)) (path/join spells-dir clean))
-                    ((fs/file? (path/join spells-dir (str clean ".spell"))) (path/join spells-dir (str clean ".spell")))
-                    (else (error (str "spell: cannot find spell '" clean "' in " spells-dir))))))
-          (let ((src (fs/read fp))
-                (nm (path/basename fp)))
-            (parse-and-run-str! src nm))))))
+        (if (fn? custom-resolve)
+          (let ((pr (custom-resolve clean)))
+            (parse-and-run-str! (nth pr 1) (nth pr 0)))
+          (let ((fp (cond
+                      ((fs/file? clean) clean)
+                      ((fs/file? (path/join spells-dir clean)) (path/join spells-dir clean))
+                      ((fs/file? (path/join spells-dir (str clean ".spell"))) (path/join spells-dir (str clean ".spell")))
+                      (else (error (str "spell: cannot find spell '" clean "' in " spells-dir))))))
+            (let ((src (fs/read fp))
+                  (nm (path/basename fp)))
+              (parse-and-run-str! src nm)))))))
 
     (defn load-root-file! (ref)
       (let ((fp (cond
@@ -703,6 +707,12 @@
                      (set! steps 0)
                      (set! last-err "")
                      (parse-and-run-str! src nm))
+      "eval-layer!" (fn (body nm raw-full)
+                      (set! root-name (to-str nm))
+                      (set! root-tape (to-str raw-full))
+                      (set! steps 0)
+                      (set! last-err "")
+                      (parse-and-run-str! body nm))
       "hook!"      dispatch-hook!
       "has-hook?"  (fn (h) (has? hooks (to-str h)))
       "mount!"     mount-pin!

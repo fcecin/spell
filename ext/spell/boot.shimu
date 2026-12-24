@@ -1,60 +1,203 @@
 ; ============================================================================
-; ext/spell/boot.shimu — The 8-Line Ouroboros Bootloader
+; ext/spell/boot.shimu — SPELL/1 Level-1 Conforming Bootloader (Shimu-World/1)
 ;
-; "A machine is a language, and a language is a machine."
-;
-; Every `.spell` file is either:
-;   - Starting with `#! <ref>`: delegates its remaining bytes to `<ref>`.
-;   - Starting without `#!`: speaks directly to the Shimu ribosome (1x native
-;     C99 / wasm32 speed, zero double interpretation!), returning either a
-;     machine function `(fn (tail pins resolve) -> instance)` or a live app map.
+; Implements `spec/SPELL-1.md` (Version 1.0-draft.1):
+;   - Offset-0 binary-safe `#!` (`0x23 0x21`) detection (never strips UTF-8 BOM)
+;   - Fail-closed `E_BAD_HEADER` on empty ref, NUL/C0/DEL/C1/mid-line CR, bad UTF-8
+;   - Verbatim untouched `body` + opaque trimmed `param`
+;   - Level-1 `/c/<64-lowercase-hex>` SHA-256 verification (`E_INTEGRITY`)
+;   - Active-stack cycle detection by True Name SHA-256 (`E_CYCLE`)
+;   - Finite delegation depth bound `D_max = 32` (`E_DEPTH`)
+;   - Curried step-by-step `(E-FLOOR)` / `(E-DELEGATE)` + `E_NOT_MACHINE`
 ; ============================================================================
+
+(def BOOT_H_MAX 4096)
+(def BOOT_D_MAX 32)
+
+(defn boot/hex64-lower? (s)
+  (if (not (= (str/len s) 64))
+    false
+    (let ((bs (str/to-bytes s)) (i 0) (ok true))
+      (while (and (< i 64) ok)
+        (let ((b (nth bs i)))
+          (when (not (or (and (>= b 48) (<= b 57))
+                         (and (>= b 97) (<= b 102))))
+            (set! ok false)))
+        (set! i (+ i 1)))
+      ok)))
+
+(defn boot/cas-hex (ref)
+  (if (and (str/starts-with? ref "/c/") (= (str/len ref) 67))
+    (let ((h (str/slice ref 3 67)))
+      (if (boot/hex64-lower? h) h nil))
+    nil))
+
+(defn boot/true-name (raw)
+  (if (list? raw) (hash/sha256-bytes raw) (hash/sha256 (to-str raw))))
+
+(defn _boot-wsp? (b) (or (= b 32) (= b 9)))
+
+(defn _boot-validate-header-bytes (bs lo hi)
+  (let ((i lo))
+    (while (< i hi)
+      (let ((b (nth bs i)))
+        (cond
+          ; ASCII WSP (SP / HTAB)
+          ((or (= b 32) (= b 9))
+           (set! i (+ i 1)))
+          ; Printable ASCII 0x21..0x7E
+          ((and (>= b 33) (<= b 126))
+           (set! i (+ i 1)))
+          ; Reject C0 (incl. NUL, CR) and DEL
+          ((< b 128)
+           (error (str "E_BAD_HEADER: forbidden control octet " b " in line 0")))
+          ; 2-byte UTF-8 (0xC2..0xDF) — reject C1 controls U+0080..U+009F (0xC2 0x80..0x9F)
+          ((and (>= b 194) (<= b 223))
+           (when (>= (+ i 1) hi) (error "E_BAD_HEADER: truncated UTF-8 in line 0"))
+           (let ((b1 (nth bs (+ i 1))))
+             (when (or (< b1 128) (> b1 191)) (error "E_BAD_HEADER: invalid UTF-8 continuation"))
+             (when (and (= b 194) (<= b1 159)) (error "E_BAD_HEADER: forbidden C1 control in line 0")))
+           (set! i (+ i 2)))
+          ; 3-byte UTF-8 (0xE0..0xEF) — reject overlong & UTF-16 surrogates U+D800..U+DFFF
+          ((and (>= b 224) (<= b 239))
+           (when (>= (+ i 2) hi) (error "E_BAD_HEADER: truncated UTF-8 in line 0"))
+           (let ((b1 (nth bs (+ i 1))) (b2 (nth bs (+ i 2))))
+             (when (or (< b1 128) (> b1 191) (< b2 128) (> b2 191))
+               (error "E_BAD_HEADER: invalid UTF-8 continuation"))
+             (when (and (= b 224) (< b1 160)) (error "E_BAD_HEADER: overlong UTF-8"))
+             (when (and (= b 237) (>= b1 160)) (error "E_BAD_HEADER: UTF-16 surrogate in line 0")))
+           (set! i (+ i 3)))
+          ; 4-byte UTF-8 (0xF0..0xF4)
+          ((and (>= b 240) (<= b 244))
+           (when (>= (+ i 3) hi) (error "E_BAD_HEADER: truncated UTF-8 in line 0"))
+           (let ((b1 (nth bs (+ i 1))) (b2 (nth bs (+ i 2))) (b3 (nth bs (+ i 3))))
+             (when (or (< b1 128) (> b1 191) (< b2 128) (> b2 191) (< b3 128) (> b3 191))
+               (error "E_BAD_HEADER: invalid UTF-8 continuation"))
+             (when (and (= b 240) (< b1 144)) (error "E_BAD_HEADER: overlong UTF-8"))
+             (when (and (= b 244) (> b1 143)) (error "E_BAD_HEADER: codepoint > U+10FFFF")))
+           (set! i (+ i 4)))
+          (else
+           (error (str "E_BAD_HEADER: invalid UTF-8 lead byte " b))))))))
+
+(defn boot/parse-header (raw)
+  (let ((bs (if (list? raw) raw (str/to-bytes raw))))
+    (let ((n (len bs)))
+      (if (or (< n 2) (not (= (nth bs 0) 35)) (not (= (nth bs 1) 33)))
+        (map "kind" "floor" "body" raw "raw" raw "ref" "" "param" "")
+        (let ((lf -1) (i 2))
+          (while (and (< i n) (< lf 0))
+            (when (= (nth bs i) 10) (set! lf i))
+            (set! i (+ i 1)))
+          (let ((line-end (if (< lf 0) n lf)))
+            (when (> line-end BOOT_H_MAX)
+              (error (str "E_BAD_HEADER: line 0 exceeds " BOOT_H_MAX " octets")))
+            (let ((hdr-end (if (and (> line-end 2) (= (nth bs (- line-end 1)) 13))
+                             (- line-end 1)
+                             line-end)))
+              (_boot-validate-header-bytes bs 2 hdr-end)
+              ; Skip leading WSP
+              (let ((p 2))
+                (while (and (< p hdr-end) (_boot-wsp? (nth bs p))) (set! p (+ p 1)))
+                (when (>= p hdr-end)
+                  (error "E_BAD_HEADER: empty #! reference"))
+                ; Scan ref token until WSP or hdr-end
+                (let ((r0 p))
+                  (while (and (< p hdr-end) (not (_boot-wsp? (nth bs p)))) (set! p (+ p 1)))
+                  (let ((ref (str/from-bytes (list/slice bs r0 p))))
+                    ; Skip WSP before optional param, trim trailing WSP
+                    (while (and (< p hdr-end) (_boot-wsp? (nth bs p))) (set! p (+ p 1)))
+                    (let ((q hdr-end))
+                      (while (and (> q p) (_boot-wsp? (nth bs (- q 1)))) (set! q (- q 1)))
+                      (let ((param (if (< p q) (str/from-bytes (list/slice bs p q)) ""))
+                            (body  (if (< lf 0) "" (str/from-bytes (list/slice bs (+ lf 1) n)))))
+                        (map "kind" "delegated"
+                             "ref" ref
+                             "param" param
+                             "body" body
+                             "raw" raw)))))))))))))
 
 (defn boot/resolve-file (spells-dir ref)
   (let ((clean (str/trim (to-str ref))))
+    (when (or (= (str/len clean) 0) (str/contains? clean ".."))
+      (error (str "E_NOT_FOUND: invalid spell ref '" clean "'")))
     (let ((fp (cond
                 ((fs/file? clean) clean)
                 ((fs/file? (path/join spells-dir clean)) (path/join spells-dir clean))
                 ((fs/file? (path/join spells-dir (str clean ".spell"))) (path/join spells-dir (str clean ".spell")))
-                (else (error (str "boot: cannot find spell '" clean "' in " spells-dir))))))
+                (else (error (str "E_NOT_FOUND: cannot find spell '" clean "' in " spells-dir))))))
       (list (path/basename fp) (fs/read fp)))))
 
-(defn boot/collect-chain (src name resolve-fn seen)
-  (when (list/contains? seen name)
-    (error (str "boot: cyclic #! chain at '" name "'")))
-  (let ((seen2 (push seen name)))
-    (if (str/starts-with? src "#!")
-      (let ((nl (str/index-of src "\n")))
-        (let ((ref  (str/trim (str/slice src 2 (if (< nl 0) (str/len src) nl))))
-              (rest (if (< nl 0) "" (str/slice src (+ nl 1)))))
-          (if (= (str/len ref) 0)
-            (list (list name rest src))
-            (let ((pr (resolve-fn ref)))
-              (let ((parent-chain (boot/collect-chain (nth pr 1) (nth pr 0) resolve-fn seen2)))
-                (push parent-chain (list name rest src)))))))
-      (list (list name src src)))))
+(defn boot/verified-resolve (resolve-fn ref)
+  (let ((pr (resolve-fn ref)))
+    (when (or (not (list? pr)) (< (len pr) 2))
+      (error (str "E_NOT_FOUND: resolver returned invalid result for '" ref "'")))
+    (let ((cas-h (boot/cas-hex ref))
+          (raw (nth pr 1)))
+      (when (not (nil? cas-h))
+        (let ((actual (boot/true-name raw)))
+          (when (not (= actual cas-h))
+            (error (str "E_INTEGRITY: /c/" cas-h " digest mismatch (got " actual ")")))))
+      pr)))
+
+(defn boot/eval-step (raw name pins resolve-fn spells-dir seen-ids depth d-max)
+  (let ((hdr (boot/parse-header raw))
+        (tid (boot/true-name raw)))
+    (if (= (get hdr "kind") "floor")
+      ; (E-FLOOR): evaluate raw tape directly on the Shimu ribosome
+      (try
+        (eval (concat (list (quote let) (list)) (parse raw)))
+        (catch e
+          (error (str "E_FLOOR: " name ": " (to-str e)))))
+      ; (E-DELEGATE): recursive vertical delegation
+      (do
+        (when (>= depth d-max)
+          (error (str "E_DEPTH: delegation depth exceeded limit (" d-max ") at '" name "'")))
+        (let ((ref (get hdr "ref"))
+              (param (get hdr "param"))
+              (body (get hdr "body"))
+              (seen2 (push seen-ids tid)))
+          (let ((pr (boot/verified-resolve resolve-fn ref)))
+            (let ((p-name (nth pr 0))
+                  (p-raw  (nth pr 1))
+                  (p-id   (boot/true-name (nth pr 1))))
+              (when (list/contains? seen2 p-id)
+                (error (str "E_CYCLE: cyclic #! delegation involving '" p-name "' (" p-id ")")))
+              (let ((parent-val (boot/eval-step p-raw p-name pins resolve-fn spells-dir seen2 (+ depth 1) d-max)))
+                (let ((sub-boot (fn (child-raw child-name child-pins & sub-opts)
+                                  (let ((so (if (and (> (len sub-opts) 0) (map? (nth sub-opts 0))) (nth sub-opts 0) (map))))
+                                    (let ((sr (get so "resolve" resolve-fn))
+                                          (sd (get so "d_max" d-max)))
+                                      (boot/eval-step child-raw child-name child-pins sr spells-dir seen2 (+ depth 1) sd)))))
+                      (ctx (map "name" name
+                                "body" body
+                                "param" param
+                                "raw" raw
+                                "ref" ref
+                                "true_name" tid
+                                "parent_name" p-name
+                                "parent_true_name" p-id
+                                "tail" (list (list name body raw))
+                                "pins" pins
+                                "spells_dir" spells-dir
+                                "resolve" (fn (r) (boot/verified-resolve resolve-fn r))
+                                "boot" sub-boot)))
+                  (cond
+                    ((fn? parent-val) (parent-val ctx))
+                    ((and (map? parent-val) (fn? (get parent-val "apply" nil)))
+                     ((get parent-val "apply") ctx))
+                    (else
+                     (error (str "E_NOT_MACHINE: parent '" p-name "' is not a callable machine")))))))))))))
 
 (defn boot/run (src name pins spells-dir & opts-arg)
-  (let ((o (if (and (> (len opts-arg) 0) (map? (nth opts-arg 0))) (nth opts-arg 0) (map)))
-        (resolve-fn (get o "resolve" (fn (r) (boot/resolve-file spells-dir r))))
-        (chain (boot/collect-chain src name resolve-fn (list))))
-    (let ((root (nth chain 0))
-          (tail (list/slice chain 1 (len chain))))
-      (let ((root-name (nth root 0))
-            (root-src  (nth root 1)))
-        (let ((val (eval (concat (list (quote let) (list)) (parse root-src)))))
-          (cond
-            ((fn? val)
-             (val (map "root_name" root-name
-                       "tail" tail
-                       "chain" chain
-                       "pins" pins
-                       "spells_dir" spells-dir
-                       "resolve" resolve-fn)))
-            ((map? val) val)
-            (else (error (str "boot: root machine '" root-name "' returned neither fn nor app map")))))))))
+  (let ((o (if (and (> (len opts-arg) 0) (map? (nth opts-arg 0))) (nth opts-arg 0) (map))))
+    (let ((resolve-fn (get o "resolve" (fn (r) (boot/resolve-file spells-dir r))))
+          (d-max      (get o "d_max" BOOT_D_MAX)))
+      (let ((res (boot/eval-step src name pins resolve-fn spells-dir (list) 0 d-max)))
+        ; If a top-level floor tape returned a Machine fn directly, preserve it unless it's an app
+        res))))
 
 (defn boot/load (ref pins spells-dir & opts-arg)
-  (let ((pr (boot/resolve-file spells-dir ref)))
-    (boot/run (nth pr 1) (nth pr 0) pins spells-dir
-              (if (> (len opts-arg) 0) (nth opts-arg 0) (map)))))
+  (let ((o (if (and (> (len opts-arg) 0) (map? (nth opts-arg 0))) (nth opts-arg 0) (map))))
+    (let ((resolve-fn (get o "resolve" (fn (r) (boot/resolve-file spells-dir r)))))
+      (let ((pr (boot/verified-resolve resolve-fn ref)))
+        (boot/run (nth pr 1) (nth pr 0) pins spells-dir o)))))

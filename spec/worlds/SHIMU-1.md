@@ -61,12 +61,13 @@ A value $M$ returned by `FLOOR_Shimu` (or by a prior Machine) is an applicable *
 
 ---
 
-## 6. Current Reference Implementation Conformance Delta
+## 6. Conformance Status (`SPELL/1` Level 1 — Verified)
 
-As of `1.0-draft.1`, [`ext/spell/boot.shimu`](../../ext/spell/boot.shimu) is a **pre-conformance prototype** tracking `SPELL/1` Level 0. Known deltas to close in the next hardening pass:
+[`ext/spell/boot.shimu`](../../ext/spell/boot.shimu) passes **all 12/12 normative test vectors** (`TV-01`..`TV-12`, **30/30 assertions**) via [`spec/conformance_test.shimu`](../conformance_test.shimu):
 
-1. **Empty `#!` header (`TV-05`):** `boot.shimu` currently falls through on empty `#!` instead of rejecting with `E_BAD_HEADER`.
-2. **Line-0 control-byte validation & `param` split (`TV-06`, `TV-07`):** `boot.shimu` trims Line 0 as a single `ref` without rejecting embedded NUL/C0/mid-line CR or splitting optional `param`.
-3. **Depth bound & True-Name cycle tracking (`TV-09`, `TV-10`):** `boot.shimu` currently tracks cycles by filename string rather than `SHA-256(T)` and does not yet enforce $D_{\max}$ (`E_DEPTH`).
-4. **Curried vs. batched delegation (`§5.2`):** `boot.shimu` currently passes the remaining `tail` list to the root Floor machine (equivalent for single-family towers like `spell0`, `csv-sheet`, `md`, `forth`, but not yet step-by-step curried for arbitrary cross-machine interposition).
-5. **Level-1 `/c/<sha256>` verification (`TV-11`, `TV-12`):** Not yet wired in `boot.shimu` (CES `/c/` integration pending).
+- Offset-0 binary-safe `#!` parsing without BOM stripping (`TV-01`..`TV-04`).
+- Fail-closed `E_BAD_HEADER` on empty ref, NUL/C0/DEL/C1 controls, mid-line `CR`, and invalid UTF-8 (`TV-05`, `TV-06`).
+- Verbatim untouched `body` preservation + opaque trimmed `param` (`TV-07`, `TV-08`).
+- Direct and aliased cycle detection by True Name `SHA-256(T)` (`E_CYCLE`, `TV-09`) and finite depth cap `D_max = 32` (`E_DEPTH`, `TV-10`).
+- Level-1 `/c/<64-lowercase-hex>` cryptographic SHA-256 verification with fail-closed `E_INTEGRITY` (`TV-11`, `TV-12`).
+- Curried step-by-step `(E-FLOOR)` / `(E-DELEGATE)` supporting both `(fn? M)` and `map` Machines carrying `"apply"`, `E_NOT_MACHINE`, `0-pin` `E_NO_PIN`, and OCap pin attenuation.

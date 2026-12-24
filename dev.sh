@@ -68,11 +68,14 @@ case "$cmd" in
     echo "=== Checking Shimu extension syntax & discovery ==="
     "$SHIMU" --check "$ROOT/ext/spell/vmsdk.shimu"
     "$SHIMU" --check "$ROOT/ext/spell/machine.shimu"
+    "$SHIMU" --check "$ROOT/ext/spell/boot.shimu"
     "$SHIMU" --check "$ROOT/ext/spell/runner.shimu"
     "$SHIMU" --check "$ROOT/ext/spell/ext.shimu"
     "$SHIMU" --check "$ROOT/ext.shimu"
     "$SHIMU" -x ext check spell
     "$SHIMU" -x ext run spell info >/dev/null
+    echo "=== Running SPELL/1 Level-1 Normative Conformance Suite (TV-01..TV-12) ==="
+    "$SHIMU" "$ROOT/spec/conformance_test.shimu"
     echo "=== Running Headless VM-SDK & Self-Rewriting Machine Suite ==="
     "$SHIMU" "$ROOT/ext/spell/test_machine.shimu"
     echo "=== Checking JS syntax across lab/ ==="

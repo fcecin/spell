@@ -1,17 +1,19 @@
 ; spells/spell0.spell — Root Ribosome Machine for the `spell0` Brace/Macro Family
-; Boots `crt.spell`, `arcade.spell`, `forms.spell`, `invaders.spell`, `sheet.spell`,
-; `mode40.spell`, `xray.spell`, and `tiny_1kb.spell` cleanly through `boot.shimu`!
+; Supports true curried SPELL/1 step-by-step delegation (`crt` -> `arcade` -> `invaders`)
+; AND arbitrary Sea resolvers (`#include <hash>` via `/c/<sha256>`, `gh:`, `web:`, aliases)!
 
 (fn (ctx)
-  (let ((tail (get ctx "tail"))
-        (pins (get ctx "pins"))
+  (let ((pins (get ctx "pins"))
         (sdir (get ctx "spells_dir"))
-        (m (spell-machine/new sdir (map "pins" pins))))
-    (when (> (len tail) 0)
-      (let ((top (nth tail (- (len tail) 1))))
-        ; Evaluate the top spell (full original src with #! intact) so machine.shimu
-        ; walks its #! lineage cleanly and records exact readers/opcodes/regs!
-        ((get m "eval!") (nth top 2) (nth top 0))))
-    (assoc m
-      "clocks" (if ((get m "has-hook?") "tick") "2-clock (30 FPS)" "2-clock (event-driven)")
-      "lineage" (fn () (concat (list "spell0.spell") ((get m "lineage")))))))
+        (res-fn (get ctx "resolve" nil)))
+    (let ((m (spell-machine/new sdir (map "pins" pins "resolve" res-fn))))
+      (def wrap-machine nil)
+      (set! wrap-machine (fn (inst)
+        (assoc inst
+          "clocks"  (if ((get inst "has-hook?") "tick") "2-clock (30 FPS)" "2-clock (event-driven)")
+          "lineage" (fn () (concat (list "spell0.spell") ((get inst "lineage"))))
+          "apply"   (fn (next-ctx)
+                      ((get inst "eval-layer!") (get next-ctx "body") (get next-ctx "name") (get next-ctx "raw"))
+                      (wrap-machine inst)))))
+      ((get m "eval-layer!") (get ctx "body") (get ctx "name") (get ctx "raw"))
+      (wrap-machine m))))
