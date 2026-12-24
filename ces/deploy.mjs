@@ -208,15 +208,70 @@ if (!opts.live) {
   process.exit(0);
 }
 
+function sealViaCeshCli(ep, localPath, sha) {
+  const home = process.env.HOME || '';
+  const stateDir = path.join(home, '.shimu', 'ces');
+  const wallet = path.join(stateDir, 'wallet');
+  const cachePath = path.join(stateDir, 'cache.json');
+  const ledgerPath = path.join(stateDir, 'ledger.json');
+  const ceshCands = [
+    process.env.CESH_BIN,
+    path.join(ROOT, '..', 'pc', 'ces', 'build', 'debug', 'cesh'),
+    path.join(ROOT, '..', 'pc', 'ces', 'build', 'release', 'cesh'),
+    path.join(home, '.shimu', 'ext', '_data', 'cesh', 'build', 'cesh'),
+    'cesh',
+  ].filter(Boolean);
+  const ceshBin = ceshCands.find((c) => {
+    if (c !== 'cesh' && !fs.existsSync(c)) return false;
+    const h = spawnSync(c, ['file', '--help'], { encoding: 'utf8' });
+    return (h.stdout || '').includes('seal') || (h.stderr || '').includes('seal');
+  }) || 'cesh';
+  const cache = fs.existsSync(cachePath) ? JSON.parse(fs.readFileSync(cachePath, 'utf8')) : {};
+  const targetEp = ep || Object.keys(cache)[0];
+  const info = cache[targetEp] || {};
+  const baseArgs = ['--server', targetEp];
+  if (info.rpc_port) baseArgs.push('--rpc-port', String(info.rpc_port));
+  if (info.server_key) baseArgs.push('--server-key', String(info.server_key));
+  baseArgs.push('-r', wallet);
+
+  // If `ces commons put` already uploaded a stage file before `cesh rpc file_seal` failed, seal it directly (0 double spend!)
+  let stagePath = '';
+  if (fs.existsSync(ledgerPath)) {
+    try {
+      const ledger = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
+      const hit = (ledger.cas_stages || []).find((s) => s.sha256 === sha && s.endpoint === targetEp);
+      if (hit && hit.stage_path) stagePath = hit.stage_path;
+    } catch {}
+  }
+  if (!stagePath) {
+    stagePath = `stage/spell-${sha.slice(0, 12)}-${Date.now().toString(16)}`;
+    const put = spawnSync(ceshBin, [...baseArgs, 'file', 'put', localPath, stagePath, '--deposit', '4000000'], { encoding: 'utf8' });
+    if (put.status !== 0) throw new Error(`cesh file put failed:\n${put.stderr || put.stdout}`);
+  }
+  const seal = spawnSync(ceshBin, [...baseArgs, 'file', 'seal', stagePath], { encoding: 'utf8' });
+  if (seal.status !== 0) throw new Error(`cesh file seal failed:\n${seal.stderr || seal.stdout}`);
+  return (seal.stdout || '').trim();
+}
+
 console.log(`\nPublishing 2 immutable /c/<sha256> runtime blobs via ${opts.useLichen ? 'shimu -x lichen share' : 'shimu -x ces commons put'}...`);
 for (const [k, h] of Object.entries(manifest.assets)) {
   const fp = path.join(ASSETS_DIR, h);
   const cmd = opts.useLichen
     ? ['-x', 'lichen', 'share', fp, '--ttl', opts.ttl, '--json']
     : ['-x', 'ces', 'commons', 'put', fp, ...epArgs];
-  const r = runShimu(shimuBin, cmd);
-  const out = (r.stdout || '').trim();
-  console.log(`  [${k}] /c/${h.slice(0, 12)}… (${(manifest.sizes[k] / 1024).toFixed(1)} KiB) -> ${out.split('\n')[0] || 'ok'}`);
+  const r = runShimu(shimuBin, cmd, { allowFail: !opts.useLichen });
+  if (r.status !== 0) {
+    const combined = `${r.stderr || ''}\n${r.stdout || ''}`;
+    if (!opts.useLichen && combined.includes('does not support file_seal')) {
+      const out = sealViaCeshCli(opts.ep, fp, h);
+      console.log(`  [${k}] /c/${h.slice(0, 12)}… (${(manifest.sizes[k] / 1024).toFixed(1)} KiB) -> sealed via cesh CLI fallback (${out.split('\n').find((l) => l.includes('SHA-256')) || 'ok'})`);
+    } else {
+      throw new Error(`Command failed (${r.status}): ${shimuBin} ${cmd.join(' ')}\n${combined}`);
+    }
+  } else {
+    const out = (r.stdout || '').trim();
+    console.log(`  [${k}] /c/${h.slice(0, 12)}… (${(manifest.sizes[k] / 1024).toFixed(1)} KiB) -> ${out.split('\n')[0] || 'ok'}`);
+  }
 }
 
 console.log(`\nDeploying CES Compute Service '${opts.service}'...`);
@@ -238,15 +293,22 @@ if (probe.status === 0) {
   console.log(`Created & started micro-tier CES service '${opts.service}' (deposit=${opts.deposit}).`);
 }
 
+const resolvedPre = runShimu(shimuBin, ['-x', 'ces', 'service', 'resolve', opts.service, ...epArgs]);
+let callTarget = opts.service;
+try {
+  const rp = JSON.parse((resolvedPre.stdout || '').trim());
+  if (rp && rp.path) callTarget = rp.path;
+} catch {}
+
 runShimu(shimuBin, [
-  '-x', 'ces', 'call', opts.service,
+  '-x', 'ces', 'call', callTarget,
   'pin-assets ' + JSON.stringify(manifest.assets),
   ...epArgs,
 ]);
 
 if (opts.alias) {
-  runShimu(shimuBin, ['-x', 'ces', 'service', 'alias', opts.alias, opts.service, ...epArgs]);
-  console.log(`Wired alias '${opts.alias}' -> '${opts.service}'.`);
+  runShimu(shimuBin, ['-x', 'ces', 'service', 'alias', opts.alias, callTarget, ...epArgs]);
+  console.log(`Wired alias '${opts.alias}' -> '${callTarget}'.`);
 }
 
 const resolved = runShimu(shimuBin, ['-x', 'ces', 'service', 'resolve', opts.service, ...epArgs]);
