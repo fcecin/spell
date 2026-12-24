@@ -1,6 +1,6 @@
 # `spell` — Documentation & Laboratory Index
 
-Everything in this repository is tracked publicly in git as the idea evolves. Start with **Philosophy & Lexicon** for the soul of the project, **Master Architecture** for the converged engineering design, or **Runnable Lab** to run the prototypes live.
+Everything in this repository is tracked publicly in git as the idea evolves. Start with the [**Normative Specification (`spec/SPELL-1.md`)**](../spec/SPELL-1.md), **Philosophy & Lexicon** for the soul of the project, **Master Architecture** for the converged engineering design, or **Runnable Lab** to run the prototypes live.
 
 ## 1. Landmarks, Philosophy & Living Vocabulary
 

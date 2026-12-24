@@ -22,6 +22,8 @@ shimu -x ext run spell test        # Headless deterministic VM-SDK test suite
 
 ## Everything else
 
+- **Specification:** [**`SPELL/1` — Language & Machine Specification**](spec/SPELL-1.md) ([`spec/`](spec/README.md))
+- **Landmark #3:** [**The 8-Line Ouroboros, 4-Paradigm Pantheon & Navigable Layer-IDE**](docs/landmarks/03-OUROBOROS-LAYER-IDE.md)
 - **Landmark #2:** [**The Self-Rewriting UTF-8 Machine (Zero-Browser Native VM-SDK)**](docs/landmarks/02-SELF-REWRITING-MACHINE.md)
 - **Landmark #1:** [**First Fire — Four-Exhibit Live Browser Showcase**](docs/landmarks/01-FIRST-FIRE-SHOWCASE.md)
 - All philosophy, vocabulary, architecture specs, cold audits, and live laboratory experiments live in [**`docs/`**](docs/INDEX.md) and [**`lab/`**](lab/).
