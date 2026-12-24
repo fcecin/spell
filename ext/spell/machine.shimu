@@ -702,6 +702,7 @@
                      (set! last-err "")
                      (parse-and-run-str! src nm))
       "hook!"      dispatch-hook!
+      "has-hook?"  (fn (h) (has? hooks (to-str h)))
       "mount!"     mount-pin!
       "unmount!"   unmount-pin!
       "pins"       (fn () (list/sort (keys pins)))

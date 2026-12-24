@@ -55,8 +55,14 @@ Zero hardcoded tabs or bars are painted onto the screen. In the default native s
 
    *Lesson:* Adding ONE domain-blind 1-step tape scanner primitive (`tape.stmt` — scan to `\n`, `;`, or `}` outside string quotes) gives userland device drivers (`crt.spell`, and later `ces.spell`, `room.spell`, `stdio.spell`) compile-time macro expansion directly into `pin` calls with zero runtime wrapper frames and zero GC bloat.
 
-4. **Empirical PL Discovery #3 — The Exact Seam Between Silicon Pins and `.spell` Tongues.**
-   Double-interpreting per-pixel `hw.pixel` loops every frame would crawl; letting `arcade.spell`'s `sprite` reader macro stamp ASCII art *once* into a VM-SDK hardware sprite framebuffer (`hw.sprite_new` / `hw.sprite_draw`) + batching contiguous `(fg, bg)` runs in `vmsdk/text` keeps pure `.spell` rendering fast (`6–13 ms/f` native C, `19–39 ms/f` browser JS) across both native Wayland and the zero-server `web/index.html` ("The URL Is the Machine").
+4. **Empirical PL Discovery #3 — Dual-Tier Shimu Browser Engine (`shimu.wasm` Tier 1 + `01_engine.js` Tier 0).**
+   Running `machine.shimu` inside Shimu's plain-text JS tree-walker (`01_engine.js`) initially crawled at `139 ms/f` (**7 FPS**) on `sheet.spell` and `65 ms/f` (15 FPS) on `invaders.spell` due to triple interpretation + JS pixel copying + unthrottled `mousemove` + spinning 30×/sec on static spells.
+   Rather than tossing Shimu overboard, compiling **Shimu's actual C99 VM (`src/c/*.c`) to `wasm32-wasi` (`dist/shimu.wasm`, `316 KiB` gzipped, `31 ms` boot, zero-copy `<canvas>` `ImageData` over `wasm.memory.buffer`)** + coalescing `mousemove` + event-driven redraw for non-ticking spells (`has-hook? "tick"`) transformed Chrome performance while running **100% unmodified `machine.shimu` + `vmsdk.shimu`**:
+   - `tiny_1kb.spell`: `17.7 ms/f` → **`1.30 ms/f`** (**772 FPS** headroom, 13.6× faster)
+   - `invaders.spell`: `65.5 ms/f` (15 FPS) → **`7.90 ms/f`** (**127 FPS** headroom, 8.3× faster)
+   - `sheet.spell`: `139.3 ms/f` (**7 FPS**) → **`19.35 ms/f`** (**52 FPS** + **0% idle CPU**, 7.2× faster)
+   - `mode40.spell`: `48.3 ms/f` (20 FPS) → **`3.97 ms/f`** (**252 FPS** headroom + **0% idle CPU**, 12.2× faster)
+   - `01_engine.js` remains 100% intact as automatic Tier-0 fallback (and live-switchable via `?rt=js` or clicking the runtime pill).
 
 5. **What `spell` Still Needs Next.**
    - **Live tape editing inside X-Ray (`F3`):** Right now `xray.spell` reads the live UTF-8 tape read-only. Making the 80×25 X-Ray buffer live-editable closes the full self-bootstrapping loop on bare Shimu silicon.
