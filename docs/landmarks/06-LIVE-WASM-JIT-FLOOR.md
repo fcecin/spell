@@ -1,8 +1,8 @@
-# Landmark 06 — Live `Spell → Shimu → C99 → WASM32` JIT Floor (10,000× Speedup @ 60 FPS)
+# Landmark 06 — Live `Spell → Shimu → C99 → WASM32` AOT Floor (~8,746× Pixel Throughput @ 60 Hz)
 
-*Recorded: 2026-12-24 · Status: Live at [`https://fcecin.github.io/spell/`](https://fcecin.github.io/spell/) · `132/132` native tests + real Chrome CDP WASM32 JIT benchmarks verified*
+*Recorded: 2026-12-24 · Status: Live at [`https://fcecin.github.io/spell/`](https://fcecin.github.io/spell/) · Updated for exact throughput math & 7-pin `compute` + `surface` split*
 
-> **Why this landmark matters:** Landmark #5 proved 11 distinct languages on one 8-line bootloader, and profiling exposed the exact cost of double/quadruple AST tree-walking (`376.5 ms/f` on Tiny-C Mandelbrot, `85.5 ms/f` on Mini-Lua Life, `281 ms` on Brainfuck Sierpinski). Landmark #6 wires **`pin "wasm"`** directly to V8 TurboFan / SpiderMonkey Ion / JSC FTL via `shimu.wasm`'s built-in `(cc/compile ... (map "target" "wasm32" "preamble" false))`, turning `#!` tongues into **live client-side WASM32 compilers** with zero-copy linear-memory framebuffer DMA and a content-addressed RAM build cache.
+> **Why this landmark matters:** Landmark #5 proved 11 distinct languages on one 8-line bootloader, and profiling exposed the exact cost of double/quadruple AST tree-walking (`376.5 ms/f` on Tiny-C Mandelbrot, `85.5 ms/f` on Mini-Lua Life, `281 ms` on Brainfuck Sierpinski). Landmark #6 wires **`pin "compute"`** directly to V8 TurboFan / SpiderMonkey Ion / JSC FTL via `shimu.wasm`'s built-in `(cc/compile ... (map "target" "wasm32" "preamble" false))`, turning `#!` tongues into **live client-side WASM32 AOT compilers** with bounds-checked `surface "blit"` and a content-addressed RAM build cache.
 
 ---
 
@@ -17,14 +17,16 @@
 
 ---
 
-## Measured Speedups (Real Headless Chrome WASM32, 0 Console Errors)
+## Measured Compute Headroom (Real Headless Chrome WASM32, 0 Console Errors)
 
-| World | Interpreted Baseline | Live WASM32 JIT (`pin "wasm"`) | Compiled `.wasm` | Measured Speedup |
+*(Note: browser display presentation is paced by a fixed-timestep `60 Hz` accumulator; the FPS figures below denote uncapped per-frame compute headroom `1000 / ms_per_frame`.)*
+
+| World | Interpreted Baseline | Live WASM32 AOT (`pin "compute"`) | Compiled `.wasm` | Exact Throughput Speedup |
 |---|---|---|---|---|
-| **Mandelbrot** ([`mandelbrot_hd.c.spell`](../../ext/spell/spells/mandelbrot_hd.c.spell) on [`c-wasm.spell`](../../ext/spell/spells/c-wasm.spell)) | `48×28` @ **376.5 ms/f** (`2.6 FPS`) | **Full `640×400` (`190×` more pixels, 64-bit `long` zoom, 40 iters)** @ **`8.20 ms/f` (`122 FPS`)** | `5,288 B` (`0.6 ms` V8 JIT, RAM cached) | **`~10,259×`** (same workload: `0.0367 ms/f`) |
-| **Conway's Life in Lua** ([`life_hd.lua.spell`](../../ext/spell/spells/life_hd.lua.spell) on [`lua-wasm.spell`](../../ext/spell/spells/lua-wasm.spell)) | `32×18` (`576` cells) @ **85.5 ms/f** (`11 FPS`) | **`160×100` (`16,000` cells = `28×` bigger + phosphor trails)** @ **`0.61 ms/f` (`1,639 FPS`)** | `8,228 B` (`0.1 ms` V8 JIT) | **`~3,900×`** cell throughput |
-| **Brainfuck Sierpinski** ([`sierpinski_jit.bf.spell`](../../ext/spell/spells/sierpinski_jit.bf.spell) on [`bf-wasm.spell`](../../ext/spell/spells/bf-wasm.spell)) | `127` ops / `257,761` steps in **281 ms** | Optimizing RLE + `[-]` BF→C99→WASM32 + `E_FUEL` guard: **`0.26 ms`** (`1,552 B` exact match!) | `5,121 B` (`0.2 ms` V8 JIT) | **`~1,076×`** |
-| **Adversarial `+[]` BF loop** | `E_FUEL` halt in Shimu | Deterministic **`E_FUEL HALT`** at `2,000,001` loop ticks inside compiled `.wasm` | Valid `.wasm` | Zero tab freeze / OOM |
+| **Mandelbrot** ([`mandelbrot_hd.c.spell`](../../ext/spell/spells/mandelbrot_hd.c.spell) on [`c-wasm.spell`](../../ext/spell/spells/c-wasm.spell)) | `48×28` (`1,344` px) @ **376.5 ms/f** (`2.6 FPS`) | **Full `640×400` (`256,000` px = `190.5×` more pixels, 64-bit `long` zoom, 40 iters)** @ **`8.20 ms/f` (`122 FPS` headroom)** | `5,288 B` (`0.6 ms` V8 compile, RAM cached) | **`~8,746×`** pixel throughput (`(376.5/8.20) × (256000/1344)`) |
+| **Conway's Life in Lua** ([`life_hd.lua.spell`](../../ext/spell/spells/life_hd.lua.spell) on [`lua-wasm.spell`](../../ext/spell/spells/lua-wasm.spell)) | `32×18` (`576` cells) @ **85.5 ms/f** (`11 FPS`) | **`160×100` (`16,000` cells = `27.8×` bigger + phosphor trails)** @ **`0.61 ms/f` (`1,639 FPS` headroom)** | `8,228 B` (`0.1 ms` V8 compile) | **`~3,894×`** cell throughput |
+| **Brainfuck Sierpinski** ([`sierpinski_jit.bf.spell`](../../ext/spell/spells/sierpinski_jit.bf.spell) on [`bf-wasm.spell`](../../ext/spell/spells/bf-wasm.spell)) | `127` ops / `257,761` steps in **281 ms** | Optimizing RLE + `[-]` BF→C99→WASM32 + `E_FUEL` guard: **`0.26 ms`** (`1,552 B` exact match!) | `5,121 B` (`0.2 ms` V8 compile) | **`~1,081×`** |
+| **Adversarial `+[]` BF loop** | `E_FUEL` halt in Shimu | Deterministic **`E_FUEL HALT`** at `2,000,001` loop ticks inside compiled `.wasm` (plus main-thread Worker watchdog for arbitrary C loops) | Valid `.wasm` | Zero tab freeze / OOM |
 
 ---
 

@@ -4,34 +4,40 @@
 |---|---|
 | **Profile Identifier** | `Shimu-World/1` |
 | **Implements** | [`SPELL/1`](../SPELL-1.md) (`1.0-rc.1`) |
-| **Status** | Reference Binding Profile |
+| **Status** | Reference Binding Profile (7-Pin Local Cloud) |
 | **Reference Bootloader** | [`ext/spell/boot.shimu`](../../ext/spell/boot.shimu) |
 
 ---
 
 ## 1. Purpose
 
-This document binds the abstract Translucent Floor of [`SPELL/1`](../SPELL-1.md) onto the **Shimu** substrate (C99 native `shimu`, `wasm32` reactor `shimu.wasm`, and Tier-0 `01_engine.js`), fulfilling Section 6.3 of `SPELL/1`.
+This document binds the abstract Translucent Floor of [`SPELL/1`](../SPELL-1.md) onto the **Shimu** substrate (C99 native `shimu`, `wasm32` reactor `shimu.wasm` inside an isolated Web Worker, and Tier-0 `01_engine.js`), fulfilling Section 6.3 of `SPELL/1`.
 
 ---
 
-## 2. Floor Substrate (`FLOOR_Shimu`) & Honest Containment Status
+## 2. Floor Substrate (`FLOOR_Shimu`) & Honest Containment Tiers
 
 When a Tape $T$ is a `floor-tape` (does not begin with `0x23 0x21`):
 
 - $T$ MUST be valid UTF-8 Shimu source text (no embedded `0x00` NUL bytes; raw binary floor tapes fail closed with `E_FLOOR`).
 - `FLOOR_Shimu` parses $T$ with `(parse T)` and evaluates the resulting forms in a fresh lexical scope `(eval (concat (list 'let ()) forms))` on top of the active Shimu runtime.
+- `boot.shimu` captures cryptographic `hash/sha256` / `hash/sha256-bytes` inside lexical closures at load time so guest redefinition of global `boot/true-name` cannot bypass `/c/<sha256>` `E_INTEGRITY` verification.
 - Syntax or unclassified runtime errors inside `FLOOR_Shimu` or `apply_Shimu` map to `E_FLOOR`, while canonical `SPELL/1` errors (`E_NO_PIN`, `E_FUEL`, `E_CYCLE`, `E_DEPTH`, `E_INTEGRITY`, `E_NOT_FOUND`, `E_BAD_HEADER`, `E_NOT_MACHINE`) propagate intact without masking.
-- **Honest Containment Boundary Disclosure:**
-  - All shipped DNA spells in `ext/spell/spells/` consume host authority exclusively through explicit OCap pins (`crt`, `wasm`, `cc`, `clock`, `cas`, `room`).
-  - However, because current `boot.shimu` evaluates `FLOOR_Shimu` in-process via `(eval ...)` on the host Shimu interpreter rather than spawning a fresh per-process isolated VM, an **adversarial** floor tape currently shares the host Shimu global namespace and lacks an interpreter-wide `E_FUEL` step timer. Full adversarial isolation requires per-process isolated VM spawning (`proc "spawn"`, see [`docs/philosophy/19-THE-EVENT-HORIZON.md`](../../docs/philosophy/19-THE-EVENT-HORIZON.md)).
+
+### Honest Execution Containment Tiers
+
+| Tier | Runtime | Isolation & Metering Guarantee |
+|---|---|---|
+| **Tier A — Cooperative In-Process** | Native `boot/run` / cooperative `proc "spawn"` | Shared Shimu interpreter global namespace. Trusted/cooperative spells consume host authority via explicit OCap pins; failing child hooks are fault-isolated via `try/catch`, but adversarial floor tapes MUST use Tier B or C. |
+| **Tier B — OS-Isolated Child** | Native `proc "spawn"` with `"isolate" true` | Spawns a separate OS process `shimu --allow "" --ipc-fds 3,4 ext/spell/iso_worker.shimu` with **0 ambient capabilities** and **0 pins** (`E_FLOOR` on any `(fs/read ...)` attempt; process killed & reaped on error or timeout). |
+| **Tier C — Browser Worker Sandbox** | `host/worker_src.js` + `host/runtime_src.js` (`web/index.html`, `magic/index.html`) | Runs `shimu.wasm` (`64 MiB` linear memory cap, zero-authority WASI stubs) in an off-main-thread Blob **Web Worker** with a **fresh VM per cast**, pre-instantiation child WASM memory-section validator (`<= 128` initial / `<= 256` max pages), JS host-enforced `net` allowlist, strict CSP, and a hard main-thread **`worker.terminate()` watchdog** (`3.5 s` boot / `450 ms` frame → `E_FUEL` + clean Worker respawn). *(If strict `file://` SOP blocks Blob Workers, falls back transparently to in-process execution with `isolatedWorker: false`.)* |
 
 ---
 
 ## 3. Octet Representation (`SPELL/1 §6.3.2`)
 
-- **UTF-8 Text Tapes:** Represented natively as Shimu `str` values; `boot/parse-header` inspects only Line 0 byte-by-byte and slices `body` verbatim via `(str/slice raw (+ lf 1))` without `\r\n` normalization or UTF-8 loss.
-- **Binary Tapes / Binary Bodies (containing `0x00` or non-UTF-8 bytes):** Represented as Shimu `list` of integer octets `0..255` (read via `fs/read-bytes` on native filesystems so C `strlen` never truncates at NUL). When a delegated tape has a binary `body`, `boot/parse-header` preserves `"body"` as the exact octet `list` (never crashing `str/from-bytes`) alongside `"binary" true`.
+- **UTF-8 Text Tapes:** Represented natively as Shimu `str` values; `boot/parse-header` checks byte-length against $H_{\max}=4096$ *before* converting to byte lists and slices `body` verbatim via `(str/slice raw (+ lf 1))` without `\r\n` normalization or UTF-8 loss.
+- **Binary Tapes / Binary Bodies (containing `0x00` or non-UTF-8 bytes):** Represented as Shimu `list` of integer octets `0..255` (read via `fs/read-bytes` natively and `arrayBuffer()` + `sha256U8` in browsers). Delegated tapes with binary bodies preserve exact `"body"` octets alongside `"binary" true`.
 
 ---
 
@@ -39,7 +45,7 @@ When a Tape $T$ is a `floor-tape` (does not begin with `0x23 0x21`):
 
 A value $M$ returned by `FLOOR_Shimu` (or by a prior Machine) is an applicable **Machine** if either:
 1. `(fn? M)` is true (`(M ctx)`), OR
-2. `(map? M)` is true and `(fn? (get M "apply" nil))` is true (`((get M "apply") ctx)` — used by stateful multi-layer Machine towers such as `spell0.spell`).
+2. `(map? M)` is true and `(fn? (get M "apply" nil))` is true (`((get M "apply") ctx)`).
 
 Delegating to any other value fails closed with `E_NOT_MACHINE`.
 
@@ -56,48 +62,40 @@ Delegating to any other value fails closed with `E_NOT_MACHINE`.
 | `"true_name"` | `str` | 64-hex lowercase `SHA-256(raw)` |
 | `"parent_name"` | `str` | Resolved name of parent tape $T_p$ |
 | `"parent_true_name"` | `str` | 64-hex lowercase `SHA-256(T_p)` |
-| `"pins"` | `map<str, fn>` | Active OCap pin environment $P$ (strictly capability functions) |
+| `"provenance"` | `list` | Host-recorded resolution chain hops |
+| `"pins"` | `map<str, fn>` | Active OCap pin environment $P$ |
 | `"resolve"` | `fn(ref) -> (name raw)` | Snapshot-consistent, Level-1 SHA-256-verified resolver $R$ |
 | `"boot"` | `fn(raw name pins [opts])` | Recursive `(E-SUB-BOOT)` inheriting ancestry $S$, depth $d+1$, and monotonic `d_max` |
 
-### Terminal App Map Convention
-
-Interactive terminal Worlds return a `map` implementing `"has-hook?"`, `"hook!"`, `"root_name"`, `"tape"`, `"lineage"`, `"pins"`, `"readers"`, `"user_ops"`, `"reg"`, and `"reg_list"` (plus optional `"fps"`, `"clocks"`, `"set-inspect!"`).
-
 ---
 
-## 5. Pin Protocol and Root Pin Set ($P_0$)
+## 5. Converged 7-Pin Vocabulary ($P_0$)
 
-- **Representation:** $P$ is a Shimu `map` from port-name strings strictly to Shimu capability functions `(fn (cmd args-list) -> result)`. Boolean config flags are **forbidden** inside $P$.
-- **Missing Pin:** Invoking an absent port fails closed with `E_NO_PIN`.
-- **0-Pin Sealed Profile (`P_0 = (map)`):** Supported unconditionally; any pin request fails closed with `E_NO_PIN`.
+Every host authority enters strictly through **7 orthogonal pins** (plus the pure-userland `cloud/surface->crt` adapter for legacy `crt`-based tongues):
 
-### Mounted Root Pins (`Shimu-World/1`)
-
-| Port | Mounted In | Commands | Purpose |
+| # | Pin | Commands | Purpose |
 |---|---|---|---|
-| `"crt"` | Native + Browser | `mode`, `clear`, `pixel`, `rect`, `line`, `circle`, `text`, `sprite_new`, `sprite_px`, `sprite_draw`, `tclear`, `tcell`, `tputs`, `tcursor`, `beep`, `title`, `ticks`, `info_mode`, `vw`, `vh` | 640×400 polymorphic raw-glass display + audio synth |
-| `"cc"` | Browser (WASM32) + AOT tests | `compile-wasm (c-src)` → `\x00asm` byte list | Explicit OCap C99-to-WASM32 AOT compiler (`#! interp` revokes via `dissoc`) |
-| `"wasm"` | Browser | `compile`, `call`, `blit` (optional 6-num luminance ramp), `draw2d`, `read` (`bytes`/`utf8`/`cstr`), `write-i32`, `drop`, `blitted?` | Content-addressed RAM `.wasm` cache & execution floor |
-| `"clock"` | Native + Browser | `mono-ms` → int ms | Explicit monotonic clock (omitted for deterministic sealed boots) |
-| `"cas"` | Native + Browser | `put (raw)` → `"/c/<hex64>"`, `get (ref)` → `raw\|nil` | Content-addressed snapshot storage |
-| `"room"` | Browser (optional) | `send (msg)`, `poll ()` → list | Cross-tab peer-to-peer broadcast channel |
+| 1 | `"surface"` | `info`, `title`, `draw`, `blit`, `filter`, `present`, `poll`, `sub`, `close` | Unified 640×400 display + input + post-filter + WASM blit + multi-window spawning |
+| 2 | `"compute"` | `compile-c`, `has-exec?`, `compile`, `call`, `read`, `write-i32`, `drop` | Pure C99→WASM32 AOT compile & bounded WASM execution (zero graphics) |
+| 3 | `"chan"` | `new`, `send`, `recv`, `sub`, `poll`, `size`, `close` | Bounded FIFO pipes, pub/sub buses, and topic-scoped cross-tab channels |
+| 4 | `"cas"` | `put`, `get`, `has?`, `list` | Bounded SHA-256 verified Content-Addressed Store (`2 MiB` blob / `16 MiB` total) |
+| 5 | `"net"` | `req` (`GET` / `POST` → `chan`) | Origin-allowlisted, RFC1918/IPv6/userinfo SSRF-blocking async HTTP |
+| 6 | `"clock"` | `mono-ms` | Explicit monotonic clock capability (omitted for deterministic 0-clock boots) |
+| 7 | `"proc"` | `spawn`, `step`, `event`, `stat`, `kill` | Multi-process Spell spawner (fault-isolated cooperative + OS `--allow ""` isolation) |
+
+- **0-Pin Sealed Profile (`P_0 = (map)`):** Supported unconditionally; any pin request fails closed with `E_NO_PIN`.
+- **Legacy Userland Adapter:** `cloud/surface->crt` implements `crt` (`mode`, `clear`, `pixel`, `rect`, `line`, `circle`, `text`, `sprite_*`, `tclear`/`tcell`/`tputs`, `blit`, `title`) purely on top of `surface`.
 
 ---
 
 ## 6. Resolver Policy ($R_0$) and Resource Bounds ($\mathcal{L}_{\text{Shimu}}$)
 
-- **Confinement (`boot/resolve-file`, `sea/driver-dir`, `web/resolve`):** Strictly rejects empty refs, leading `/` or `\`, `..`, NUL, and symlinks resolving outside the configured root directory (`E_NOT_FOUND`).
-- **Reserved `/c/` Namespace:** Any ref starting with `/c/` must match `/c/<64-lowercase-hex>` (`E_BAD_HEADER` otherwise) and pass SHA-256 verification (`E_INTEGRITY` on mismatch, including through `sea/driver-alias`).
-- **Per-Boot Snapshot Consistency:** `boot/run` wraps $R$ in a fresh per-boot memo table so repeated symbolic lookups during one boot return identical octets.
-- **Concrete Bounds ($\mathcal{L}_{\text{Shimu}}$):**
-  - Header line limit: $H_{\max} = 4096$ octets (`E_BAD_HEADER`).
-  - Delegation depth limit: $D_{\max} = 32$ (`E_DEPTH`, monotonically bounded across `sub-boot`).
-  - Browser Tier-1 (`shimu.wasm`): `64 MiB` linear memory ceiling, bounded 64-entry RAM `.wasm` LRU cache, zero-authority WASI stubs.
-  - Interpreted VMs (`spell0`, `forth`, `basic`, `tiny-c`, `mini-lua`, `bf`): per-invocation step caps failing closed with `E_FUEL`.
+- **Confinement:** Rejects empty refs, leading `/` or `\`, `..`, NUL, and symlinks escaping root (`fs/realpath` resolved path returned directly, closing TOCTOU). Remote Sea drivers (`gh:`, `web:`, `ces:`) are **off by default** natively unless `--sea-remote` is explicitly passed.
+- **Reserved `/c/` Namespace:** Must match `/c/<64-lowercase-hex>` (`E_BAD_HEADER`) and pass SHA-256 verification (`E_INTEGRITY`, including per-driver inside `sea/mount` and through `sea/driver-alias`).
+- **Concrete Bounds:** $H_{\max} = 4096$ B, $D_{\max} = 32$, `machine.shimu` byte-metered parsing + `1 MiB` string cap + `use` `E_CYCLE`, `cas` `2 MiB` blob / `16 MiB` total, `chan` `128` channels / `64` subscribers / `256 KiB` msg, browser child WASM `<= 1 MiB` binary / `<= 128` init pages / `<= 16 MiB` live memory, browser `#play=` inflate `<= 512 KiB`, browser HTTP `<= 1 MiB` / `10 s` timeout.
 
 ---
 
 ## 7. Conformance Status (`SPELL/1` Level 1 — Verified)
 
-[`ext/spell/boot.shimu`](../../ext/spell/boot.shimu) passes **all 14/14 normative test vectors** (`TV-01`..`TV-14`) via [`spec/conformance_test.shimu`](../conformance_test.shimu), including delegated binary bodies with `0x00` NUL bytes, reserved `/c/` rejection, path-traversal confinement, `sub-boot` re-entry `E_CYCLE`, monotonic `d_max` enforcement, `sea/driver-alias` `E_INTEGRITY`, and `#! interp` → `#! wasm-jit` OCap non-amplification.
+[`ext/spell/boot.shimu`](../../ext/spell/boot.shimu) passes **all 17 normative & security test vector groups** (`TV-01`..`TV-17`, **`59/59`** assertions) via [`spec/conformance_test.shimu`](../conformance_test.shimu), including delegated binary bodies with `0x00` NUL, `boot/true-name` redefinition resistance (`TV-15`), `sub-boot` `E_DEPTH` + `boot/seal-closure` (`TV-16`), and `machine.shimu` unclosed syntax / byte-metered `E_FUEL` / circular `use` `E_CYCLE` (`TV-17`).

@@ -247,7 +247,7 @@ To claim conformance as a `SPELL/1` World, an implementation MUST accompany itse
 `SPELL/1` enforces an object-capability (**OCap**) containment model across **every** layer, including `FLOOR_W`:
 
 1. **No Ambient Authority (Floor and Delegated Alike):** A conforming World MUST NOT grant external side-effecting capabilities (filesystem, network, display, audio, system clock, compilers with host access, or OS processes) to any tape evaluated under `boot_W` — **including `floor-tape` evaluators** — except through explicit pins present in $P$ (and resolver lookups permitted by $R$).
-2. **Capability Non-Amplification Invariant:** No Machine booted with $(P, R, \mathcal{L})$ may exercise or grant host authority not already reachable through $(P, R, \mathcal{L})$ (or through pure in-memory computation bounded by $\mathcal{L}$). Revoking a pin (e.g., removing `"cc"` or `"wasm"` via `dissoc`) MUST permanently deny that capability to the entire subtree below it.
+2. **Capability Non-Amplification Invariant:** No Machine booted with $(P, R, \mathcal{L})$ may exercise or grant host authority not already reachable through $(P, R, \mathcal{L})$ (or through pure in-memory computation bounded by $\mathcal{L}$). Revoking a pin (e.g., removing `"compute"` via `dissoc`) MUST permanently deny that capability to the entire subtree below it.
 3. **0-Authority Sealing:** Every conforming World MUST support invoking $\text{boot}_W(T, \emptyset, R)$. Under $P = \emptyset$, any attempt to invoke a missing pin MUST fail closed with `E_NO_PIN`. Note that $R$ itself carries read authority over its mounted store; **true zero-I/O sealing** requires $(P = \emptyset, R = \emptyset_R)$ (or a confined in-memory CAS resolver).
 4. **Zero-Clock Tapes:** A Machine is NOT required to execute code from `body`. A Machine MAY treat `body` strictly as passive, inert data (e.g., static Markdown prose, CSV tables, configuration records) — executing **zero** instructions derived from `body` while still participating fully in `#!` delegation, True Name sealing, and World inspection.
 
@@ -308,5 +308,5 @@ The following concerns are deliberately excluded from `SPELL/1` so they remain r
 
 1. **No Mandatory Body Syntax:** `SPELL/1` does not prescribe Lisp, Forth, braces, S-expressions, Markdown, CSV, or binary bytecode inside `body`.
 2. **No Mandatory Host Runtime:** `SPELL/1` does not prescribe Shimu, JavaScript, WebAssembly, LuaJIT, Rust, or POSIX.
-3. **No Mandatory Pin Vocabulary:** Port names such as `"crt"`, `"surface"`, `"wasm"`, `"cc"`, `"clock"`, `"cas"`, `"net"`, `"proc"`, or `"chan"` belong to World profiles and userland driver spells, not to `SPELL/1`.
+3. **No Mandatory Pin Vocabulary:** Port names such as `"surface"`, `"compute"`, `"chan"`, `"cas"`, `"net"`, `"clock"`, or `"proc"` belong to World profiles and userland driver spells, not to `SPELL/1`.
 4. **No Global Naming Authority:** Symbolic refs (`arcade`, `md`) are World-local; global cross-world permanence belongs to content-addressed True Names (`/c/<sha256>`).

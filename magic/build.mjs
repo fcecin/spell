@@ -90,7 +90,7 @@ const html = `<!doctype html>
     margin: 0;
     width: 100%;
     height: 100%;
-    background: radial-gradient(circle at 50% 42%, #0a0f17 0%, #040608 74%);
+    background: #050504;
     color: var(--text);
     font-family: var(--sans);
     overflow: hidden;
@@ -104,25 +104,24 @@ const html = `<!doctype html>
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 20px;
+    padding: 0;
   }
 
   .glass-shell {
     position: relative;
-    width: min(960px, calc(100vw - 40px), calc((100vh - 44px) * 1.6));
-    aspect-ratio: 640 / 400;
-    border-radius: 18px;
-    background: #040607;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    box-shadow: 0 32px 90px rgba(0, 0, 0, 0.78), 0 0 0 1px rgba(255, 255, 255, 0.03) inset;
+    width: min(100vw, calc(100vh * 1.6));
+    height: min(100vh, calc(100vw / 1.6));
+    background: #050504;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
     overflow: hidden;
-    transition: border-color 0.35s ease, box-shadow 0.45s ease, filter 0.3s ease;
+    transition: filter 0.3s ease;
   }
   .glass-shell.bloom {
-    border-color: rgba(103, 232, 249, 0.65);
-    box-shadow: 0 32px 90px rgba(0, 0, 0, 0.78), 0 0 42px rgba(103, 232, 249, 0.28);
+    filter: brightness(1.12);
   }
-  .glass-shell.veil-dim { filter: brightness(0.45) saturate(0.85); }
+  .glass-shell.veil-dim { filter: brightness(0.42) saturate(0.85); }
   .glass-shell.hidden-for-cloud { display: none; }
 
   #crt-canvas {
@@ -185,37 +184,33 @@ const html = `<!doctype html>
 
   .dock {
     position: fixed;
-    right: 18px;
-    bottom: 16px;
+    right: 0;
+    bottom: 0;
     z-index: 20;
     display: flex;
     align-items: center;
-    gap: 6px;
-    padding: 5px 7px;
-    border-radius: 999px;
-    background: rgba(12, 16, 25, 0.68);
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    backdrop-filter: blur(14px);
-    opacity: 0.34;
-    transition: opacity 0.22s ease, border-color 0.22s ease;
+    gap: 2px;
+    padding: 14px 16px 12px 24px;
+    opacity: 0;
+    transition: opacity 0.2s ease;
   }
-  .dock:hover, .dock.lit { opacity: 1; border-color: rgba(255, 255, 255, 0.2); }
+  .dock:hover, .dock:focus-within, .dock.lit { opacity: 1; }
   .dock-btn {
-    border: 0;
-    background: transparent;
-    color: rgba(238, 243, 251, 0.88);
-    font: 500 12px/1 var(--sans);
-    padding: 6px 10px;
-    border-radius: 999px;
+    border: 1px solid rgba(223, 210, 181, 0.14);
+    background: rgba(8, 8, 7, 0.86);
+    color: rgba(223, 210, 181, 0.85);
+    font: 500 11px/1 var(--mono);
+    padding: 5px 9px;
+    border-radius: 3px;
     cursor: pointer;
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    transition: background 0.15s, color 0.15s;
+    gap: 4px;
+    transition: background 0.15s, color 0.15s, border-color 0.15s;
   }
-  .dock-btn:hover { background: rgba(255, 255, 255, 0.1); color: #fff; }
-  .dock-btn.on { background: rgba(103, 232, 249, 0.18); color: var(--cyan); }
-  .dock-toast { font: 11px var(--mono); color: var(--ok); padding: 0 6px; display: none; }
+  .dock-btn:hover { background: rgba(28, 24, 18, 0.94); border-color: rgba(223, 210, 181, 0.35); color: #fff; }
+  .dock-btn.on { background: rgba(216, 164, 92, 0.2); border-color: rgba(216, 164, 92, 0.5); color: #f6e7c8; }
+  .dock-toast { font: 11px var(--mono); color: #e0b878; padding: 0 8px; display: none; }
   .dock-toast.show { display: inline; }
 
   .veil-backdrop {
@@ -355,9 +350,9 @@ const html = `<!doctype html>
 
 <div class="dock" id="dock">
   <span class="dock-toast" id="dock-toast"></span>
-  <button class="dock-btn" id="btn-veil" title="Inspect source (read-only)">✦ Veil</button>
-  <button class="dock-btn" id="btn-share" title="Copy shareable URL">↗</button>
-  <button class="dock-btn" id="btn-sound" title="Toggle sound">♪</button>
+  <button class="dock-btn" id="btn-veil" title="Inspect source (Alt+V)">source</button>
+  <button class="dock-btn" id="btn-share" title="Copy shareable URL">link</button>
+  <button class="dock-btn" id="btn-sound" title="Toggle audio">audio</button>
 </div>
 
 <div class="veil-backdrop" id="veil-backdrop">
@@ -548,7 +543,7 @@ ${hostTags}
 
   async function manifestSpell(opts) {
     showErr('');
-    paused = false;
+    paused = true;
     lastWasmMeta = null;
     castOverlay = Object.create(null);
     const seq = Number(opts.seq) || 0;
@@ -577,6 +572,7 @@ ${hostTags}
       const bloomMs = Math.round((performance.now() - t0) * 10) / 10;
       curWorld = { seq, name, title, caption, source: src, trueName: h, publishedUrl: opts.published_url || '', meta };
       hasTickLoop = Boolean(meta.tick);
+      paused = false;
       lastFpsText = (meta.clocks || 'live') + ' · ' + bloomMs.toFixed(1) + ' ms';
       if (opts.pulse !== false) {
         glassShell.classList.add('bloom');
@@ -722,8 +718,8 @@ ${hostTags}
   });
   btnSound.addEventListener('click', () => {
     const on = host.audio.setEnabled(!host.audio.isEnabled());
-    btnSound.textContent = on ? '♪' : '✕';
-    flashToast(on ? 'Sound on' : 'Muted');
+    btnSound.textContent = on ? 'audio' : 'muted';
+    flashToast(on ? 'Audio on' : 'Muted');
   });
 
   function bootHomeSpell() {
@@ -742,6 +738,7 @@ ${hostTags}
   // ---- Input Routing ----
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && veilOpen) { e.preventDefault(); setVeil(false); }
+    else if (e.altKey && (e.key === 'v' || e.key === 'V')) { e.preventDefault(); setVeil(!veilOpen); }
   });
   function sendKey(act, e) {
     if (veilOpen || !curWorld) return;

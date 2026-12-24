@@ -1326,7 +1326,7 @@ ${hostTags}
 
   async function bootCartridge(fname) {
     showErr('');
-    paused = false;
+    paused = true;
     updateWasmPill(null);
     const t0 = performance.now();
     try {
@@ -1340,6 +1340,7 @@ ${hostTags}
       runningCart = fname;
       hasTickLoop = Boolean(info.tick);
       liveMeta = info;
+      paused = false;
       syncXrayBtn(false);
       const dt = performance.now() - t0;
       if (!hasTickLoop) fpsPill.textContent = (liveMeta.clocks || 'Event-driven') + ' (' + dt.toFixed(1) + ' ms)';
