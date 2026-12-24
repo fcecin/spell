@@ -122,16 +122,32 @@
         (check "cast fails closed on empty #! with isError=true and E_BAD_HEADER"
                (and (nth r7 0) (str/contains? (nth r7 1) "E_BAD_HEADER"))))
 
-      ; 8. open_room (valid slug -> 7-pin chan: snippet + rejects injection!)
+      ; 8. open_room (valid slug -> #! sea 7-pin chan: snippet + rejects injection!)
       (let ((r8 (call-tool! 8 "open_room" (map "topic" "jam-session"))))
         (let ((obj (nth r8 2)))
           (check "open_room succeeds and returns #! sea chan snippet with [chan:jam-session]"
                  (and (not (nth r8 0))
+                      (str/starts-with? (get obj "sea_snippet" "") "#! sea\n")
                       (str/contains? (get obj "sea_snippet" "") "chan jam-session")
                       (str/contains? (get obj "sea_snippet" "") "[chan:jam-session")))))
       (let ((r9 (call-tool! 9 "open_room" (map "topic" "bad\nwindow evil"))))
         (check "open_room rejects newline/directive injection in topic with E_BAD_TOPIC"
-               (and (nth r9 0) (str/contains? (nth r9 1) "E_BAD_TOPIC")))))
+               (and (nth r9 0) (str/contains? (nth r9 1) "E_BAD_TOPIC"))))
+
+      ; 9. publish_ces resolves helper.spell via #! helper (M-4) AND rejects unsealed #! sea targets!
+      (let ((r10 (call-tool! 10 "cast" (map "source" "#! helper\nhi"
+                                            "name" "use_helper.spell"
+                                            "extra_spells" (map "helper.spell" "(fn (ctx) \"ok\")")))))
+        (check "cast with #! helper + extra_spells helper.spell succeeds" (not (nth r10 0))))
+      (let ((r11 (call-tool! 11 "publish_ces" (map))))
+        (let ((obj (nth r11 2)))
+          (check "publish_ces resolves helper.spell via #! helper and seals closure (>= 2 blobs)"
+                 (and (not (nth r11 0))
+                      (str/starts-with? (get obj "true_name" "") "/c/")
+                      (>= (get obj "closure_blobs" 0) 2)))))
+      (let ((r12 (call-tool! 12 "publish_ces" (map "source" "#! sea\nwindow a 640x400 \"A\" -> multi-board.spell [cas]\n"))))
+        (check "publish_ces refuses unsealed #! sea window targets with E_UNSEALED_DEPS"
+               (and (nth r12 0) (str/contains? (nth r12 1) "E_UNSEALED_DEPS")))))
 
     (finally
       (try (proc/close-stdin h) (catch _ nil))

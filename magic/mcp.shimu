@@ -215,7 +215,7 @@
                 (let ((seq (get http-resp "seq" 0))
                       (tref (get http-resp "true_name" ""))
                       (clients (get http-resp "glass_clients" 0)))
-                  (let ((ack (if (> clients 0) (_poll-ack seq 1200) nil)))
+                  (let ((ack (if (> clients 0) (_poll-ack seq 4500) nil)))
                     (map "ok" true
                          "seq" seq
                          "name" name
@@ -287,18 +287,32 @@
                (if (> (str/len (to-str s)) 0) (to-str s) (get st "source" "")))))
     (when (= (str/len src) 0)
       (error "publish_ces: provide 'source' or cast a spell first"))
-    ; Include local CAS & extra_spells from current state so closure sealing never fails on cast helpers!
+    ; Include local CAS & extra_spells (both exact and +".spell" suffix!) from current state
     (let ((extras-map (get st "extra_spells" (map)))
           (base-dir (sea/driver-dir _SPELLS_DIR)))
       (let ((res-fn (fn (r)
-                      (let ((clean (str/trim (to-str r))))
+                      (let ((clean (str/trim (to-str r)))
+                            (with-ext (str (str/trim (to-str r)) ".spell")))
                         (cond
                           ((has? extras-map clean)
                            (let ((ev (get extras-map clean)))
                              (list clean (if (map? ev) (get ev "source" "") (to-str ev)))))
+                          ((has? extras-map with-ext)
+                           (let ((ev (get extras-map with-ext)))
+                             (list with-ext (if (map? ev) (get ev "source" "") (to-str ev)))))
                           ((and (str/starts-with? clean "/c/") (fs/file? (path/join _CAS_DIR (str/slice clean 3))))
                            (list clean (fs/read (path/join _CAS_DIR (str/slice clean 3)))))
                           (else (base-dir clean)))))))
+        ; Refuse incomplete `#! sea` closure publishing when `window ... ->` has unsealed symbolic refs
+        (let ((hdr0 (boot/parse-header src)))
+          (when (or (= (get hdr0 "ref" "") "sea") (= (get hdr0 "ref" "") "sea.spell"))
+            (for (raw-ln (str/split (get hdr0 "body" "") "\n"))
+              (let ((ln (str/trim raw-ln)))
+                (when (and (str/starts-with? ln "window ") (str/contains? ln "->"))
+                  (let ((rhs (str/trim (nth (str/split ln "->") 1))))
+                    (let ((tok (nth (str/split rhs " ") 0)))
+                      (when (nil? (boot/cas-hex tok))
+                        (error (str "E_UNSEALED_DEPS: #! sea window target '" tok "' is not content-addressed (/c/<sha256>); seal child targets first"))))))))))
         ; Fail cleanly if closure sealing fails (never silently publish unsealed source!)
         (let ((sealed (boot/seal-closure src res-fn)))
           (let ((tref (get sealed "root"))
@@ -361,15 +375,16 @@
                           (catch e (map "code" 1 "out" "" "err" (to-str e))))))
         (if (= (get lichen-res "code" 1) 0)
           (map "ok" true
-               "backend" "lichen"
+               "backend" "local-cloud-chan+lichen-token"
                "topic" topic
                "token" (str/trim (get lichen-res "out" ""))
-               "sea_snippet" (str "chan " topic "\nwindow peer-a 640x400 \"Peer A\" -> multi-board.spell [chan:" topic "]"))
+               "sea_snippet" (str "#! sea\nchan " topic "\nwindow peer-a 640x400 \"Peer A\" -> multi-board.spell [chan:" topic ", cas]\nwindow peer-b 640x400 \"Peer B\" -> multi-board.spell [chan:" topic ", amber]")
+               "note" "Local Cloud bounded channel snippet ready (and Lichen CLI provisioned an external room token; browser #! sea runs same-tab/cross-tab channels natively).")
           (map "ok" true
                "backend" "local-cloud-chan"
                "topic" topic
-               "sea_snippet" (str "chan " topic "\nwindow peer-a 640x400 \"Peer A\" -> multi-board.spell [chan:" topic ", cas]\nwindow peer-b 640x400 \"Peer B\" -> multi-board.spell [chan:" topic ", amber]")
-               "note" "Local Cloud bounded pub/sub channel ready; install `shimu -x lichen` for WAN P2P rooms."))))))
+               "sea_snippet" (str "#! sea\nchan " topic "\nwindow peer-a 640x400 \"Peer A\" -> multi-board.spell [chan:" topic ", cas]\nwindow peer-b 640x400 \"Peer B\" -> multi-board.spell [chan:" topic ", amber]")
+               "note" "Local Cloud bounded pub/sub channel ready (in-memory multi-window + same-browser BroadcastChannel)."))))))
 
 ; ---- MCP Server Registry ----
 (map

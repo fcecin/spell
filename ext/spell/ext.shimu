@@ -100,7 +100,7 @@
   "name"     "spell"
   "kind"     "tool"
   "version"  "0.0.1-chaos"
-  "summary"  "Living, metered #! documents & tongues for Shimu + CES + Lichen (experimental)"
+  "summary"  "Living, metered #! documents & tongues for Shimu + CES (experimental)"
   "license"  "Unlicense"
   "upstream" (map "url" "https://github.com/fcecin/spell" "ref" "main")
   "needs"    (list "fs-read" "net")

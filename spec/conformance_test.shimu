@@ -244,7 +244,7 @@
             (check "Curried OCap attenuator wrapped pin transparently"
                    log-out (list "say:[ATTEN]hello-sea"))))))))
 
-; ---- TV-15: Redefining global `boot/true-name` MUST NOT defeat /c/<sha256> E_INTEGRITY ----
+; ---- TV-15: Global `boot/true-name` AND lexical `(set! _sha256 ...)` MUST NOT defeat E_INTEGRITY ----
 (let ((orig-tn boot/true-name)
       (good-src "(fn (ctx) \"ok\")"))
   (let ((h (boot/true-name good-src))
@@ -252,9 +252,15 @@
     (try
       (do
         (set! boot/true-name (fn (_) h))
-        (check-err "TV-15 tampered /c/ still triggers E_INTEGRITY after global boot/true-name override"
+        (check-err "TV-15a tampered /c/ still triggers E_INTEGRITY after global boot/true-name override"
                    "E_INTEGRITY"
-          (fn () (boot/run (str "#! /c/" h "\nhi") "poison.spell" (map) _SPELLS_DIR (map "resolve" evil-res)))))
+          (fn () (boot/run (str "#! /c/" h "\nhi") "poison.spell" (map) _SPELLS_DIR (map "resolve" evil-res))))
+        (check-err "TV-15b floor tape cannot see or mutate lexical _sha256 closure"
+                   "E_FLOOR"
+          (fn () (boot/run (str "(set! _sha256 (fn (_) \"" h "\"))") "lex_attack.spell" (map) _SPELLS_DIR)))
+        (check-err "TV-15c tampered /c/ still triggers E_INTEGRITY after lexical attack attempt"
+                   "E_INTEGRITY"
+          (fn () (boot/run (str "#! /c/" h "\nhi") "poison2.spell" (map) _SPELLS_DIR (map "resolve" evil-res)))))
       (finally
         (set! boot/true-name orig-tn)))))
 

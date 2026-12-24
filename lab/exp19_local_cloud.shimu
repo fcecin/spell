@@ -143,16 +143,21 @@
         (do
           ; 4a. Test `cloud/surface->crt` sprite rendering & 320x200 -> 640x400 scaling (H4)
           (let ((s-crt-test ((get surf-mgr "open!") (map "w" 640 "h" 400 "title" "CRT Adapter Test") false)))
-            (let ((crt-ad (cloud/surface->crt s-crt-test)))
+            (let ((s-crt-id (get (s-crt-test "info" (list)) "id"))
+                  (crt-ad (cloud/surface->crt s-crt-test)))
               (crt-ad "mode" (list "video" 320 200))
               (crt-ad "clear" (list "#000000"))
-              (let ((h0 (s-crt-test "bmp-hash" (list))))
+              (let ((h0 ((get surf-mgr "bmp-hash") s-crt-id)))
                 (crt-ad "sprite_new" (list "alien" 2 2))
                 (crt-ad "sprite_px" (list "alien" 0 0 "#5ce1e6"))
                 (crt-ad "sprite_px" (list "alien" 1 1 "#ff6b9d"))
                 (crt-ad "sprite_draw" (list "alien" 10 10 4))
-                (let ((h1 (s-crt-test "bmp-hash" (list))))
+                (let ((h1 ((get surf-mgr "bmp-hash") s-crt-id)))
                   (check "surface->crt renders sprites cleanly onto 640x400 surface (H4)" (not (= h0 h1)))))
+              (check-err "native surface blit fails closed with E_NO_PIN" "E_NO_PIN"
+                (fn () (s-crt-test "blit" (list "w1" 0 64 64))))
+              (check-err "guest surface pin rejects internal bmp-hash cmd" "unknown command"
+                (fn () (s-crt-test "bmp-hash" (list))))
               (check-err "surface->crt rejects unknown cmd cleanly" "unknown command"
                 (fn () (crt-ad "bogus_cmd" (list)))))
             (s-crt-test "close" (list)))
@@ -259,7 +264,8 @@
                       (check "Peer A recorded local_edits == 1 after click" (= (reg-val st-a "local_edits") 1))
                       (check "Peer B received peer stroke over bounded chan (peer_msgs == 1)" (= (reg-val st-b "peer_msgs") 1))
                       (check "Peer A RGB and Peer B P3 Amber rendered distinct BMP hashes"
-                             (not (= (surf-a "bmp-hash" (list)) (surf-b "bmp-hash" (list)))))
+                             (not (= ((get surf-mgr "bmp-hash") (get (surf-a "info" (list)) "id"))
+                                     ((get surf-mgr "bmp-hash") (get (surf-b "info" (list)) "id")))))
                       (check "Unprivileged Cloud Monitor [proc:ro] observed >= 3 live processes"
                              (>= (reg-val st-m "watched_procs") 3))))
 

@@ -55,7 +55,7 @@
     return [h0,h1,h2,h3,h4,h5,h6,h7].map((x) => x.toString(16).padStart(8, '0')).join('');
   }
   const enc = new TextEncoder();
-  const dec = new TextDecoder('utf-8', { fatal: false });
+  const dec = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true });
   const sha256Str = (s) => sha256U8(enc.encode(String(s)));
 
   function b64ToU8(s) {
@@ -81,6 +81,20 @@
   const MAX_WASM_MAX_PAGES = 256;       // 16 MiB maximum linear memory cap
   const MAX_WASM_LIVE_BYTES = MAX_WASM_MAX_PAGES * 65536;
 
+  function encodeU32Leb(val) {
+    const out = [];
+    let v = val >>> 0;
+    do {
+      let b = v & 0x7f;
+      v >>>= 7;
+      if (v !== 0) b |= 0x80;
+      out.push(b);
+    } while (v !== 0);
+    return out;
+  }
+
+  // Validates WASM binary and injects a declared max <= MAX_WASM_MAX_PAGES whenever
+  // Section 5 omits max (fl=0), so V8 enforces the 16 MiB cap natively during `memory.grow`!
   function validateWasmBinary(u8) {
     if (!(u8 instanceof Uint8Array) || u8.length < 8) {
       throw new Error('E_BAD_WASM: binary too short');
@@ -111,7 +125,9 @@
       pos += n;
       return s;
     }
+    let patched = null;
     while (pos < u8.length) {
+      const secStart = pos;
       const secId = u8[pos++];
       const secSize = readU32();
       const secEnd = pos + secSize;
@@ -133,10 +149,10 @@
           else throw new Error('E_BAD_WASM: unknown import kind ' + kind);
         }
       } else if (secId === 5) {
-        // Memory section: strictly enforce page limits!
+        // Memory section: strictly enforce page limits and inject declared max when omitted!
         const cnt = readU32();
         if (cnt > 1) throw new Error('E_WASM_MEM: multiple memories forbidden');
-        for (let i = 0; i < cnt; i++) {
+        if (cnt === 1) {
           const fl = u8[pos++];
           const initP = readU32();
           const maxP = (fl & 1) ? readU32() : null;
@@ -146,10 +162,20 @@
           if (maxP !== null && maxP > MAX_WASM_MAX_PAGES) {
             throw new Error('E_FUEL: wasm maximum memory (' + maxP + ' pages) exceeds cap (' + MAX_WASM_MAX_PAGES + ')');
           }
+          if (maxP === null) {
+            const newPayload = [1, 1, ...encodeU32Leb(initP), ...encodeU32Leb(MAX_WASM_MAX_PAGES)];
+            const newSec = [5, ...encodeU32Leb(newPayload.length), ...newPayload];
+            const out = new Uint8Array(secStart + newSec.length + (u8.length - secEnd));
+            out.set(u8.subarray(0, secStart), 0);
+            out.set(newSec, secStart);
+            out.set(u8.subarray(secEnd), secStart + newSec.length);
+            patched = out;
+          }
         }
       }
       pos = secEnd;
     }
+    return patched || u8;
   }
 
   function decodeWasmBytes(src) {
@@ -184,7 +210,26 @@
     let workerDocShim = null;
     let jsCanvasWrap = null;
     let vmEpoch = 0;
+    let vmSyms = null;
     let wasmInstances = new Map();
+
+    function randHex16() {
+      const b = new Uint8Array(16);
+      if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+        crypto.getRandomValues(b);
+      } else {
+        for (let i = 0; i < 16; i++) b[i] = (Math.random() * 256) | 0;
+      }
+      let s = '';
+      for (let i = 0; i < 16; i++) s += b[i].toString(16).padStart(2, '0');
+      return s;
+    }
+
+    function isCoreSpellName(k) {
+      const norm = k.endsWith('.spell') ? k : (k + '.spell');
+      return Object.prototype.hasOwnProperty.call(baseSpells, k) ||
+             Object.prototype.hasOwnProperty.call(baseSpells, norm);
+    }
     let wasmNextId = 1;
     let lastWasmMeta = null;
     let surfaceRamps = new Map();
@@ -399,8 +444,7 @@
           return true;
         }
         if (cmd === 'compile' && args.length > 0) {
-          const u8 = decodeWasmBytes(args[0]);
-          validateWasmBinary(u8);
+          const u8 = validateWasmBinary(decodeWasmBytes(args[0]));
           const sha = sha256U8(u8);
           let entry = wasmModCache.get(sha);
           let cached = true;
@@ -498,19 +542,21 @@
       },
     };
 
-    // Sealed lexical harness: captures `host/call` and `cc/compile` inside a private
-    // closure and immediately seals the global bindings to throw `E_NO_PIN` before any
-    // guest floor tape can execute (fixes H1 & M1!).
-    const SHIMU_HARNESS_BOOT = `
-      (def host/boot-spell! nil)
-      (def host/step! nil)
-      (def host/key! nil)
-      (def host/mouse! nil)
-      (def host/toggle-xray! nil)
-      (def host/deliver-net! nil)
+    // Sealed lexical harness: binds entrypoints to per-VM random 128-bit symbol names
+    // (zero guessable `host/*` globals), captures `host/call`, `cc/compile`, and `sys/mono-ms`
+    // in private closures, and seals the ambient globals before any guest tape can execute!
+    function buildHarnessBoot(syms) {
+      return `
+      (def ${syms.boot} nil)
+      (def ${syms.step} nil)
+      (def ${syms.key} nil)
+      (def ${syms.mouse} nil)
+      (def ${syms.xray} nil)
+      (def ${syms.net} nil)
 
       (let ((_hc host/call)
             (_cc (if (defined? cc/compile) cc/compile nil))
+            (_mono (if (defined? sys/mono-ms) sys/mono-ms (fn () 0)))
             (_beeps (list))
             (hw (vmsdk/new (map "backend" "browser" "audio" false)))
             (cur-m nil)
@@ -527,7 +573,7 @@
 
         (let ((hw-ref    (map "get" (fn () hw) "set" (fn (nh) (set! hw nh) nh)))
               (clock-pin (fn (c _a)
-                           (cond ((= c "mono-ms") (sys/mono-ms))
+                           (cond ((= c "mono-ms") (_mono))
                                  (else (error (str "clock pin: unknown command '" c "'"))))))
               (cas-obj   (cloud/new-cas))
               (chan-obj  (cloud/new-chan)))
@@ -607,11 +653,11 @@
 
                       (defn active-machine () (if xray-on xray-m cur-m))
 
-                      (set! host/deliver-net!
+                      (set! ${syms.net}
                         (fn (reply-ch rid url status body err)
                           (raw-chan-pin "send" (list reply-ch (map "id" rid "url" url "status" status "body" body "err" err)))))
 
-                      (set! host/boot-spell!
+                      (set! ${syms.boot}
                         (fn (src name)
                           (when (and (map? cur-m) (fn? (get cur-m "dispose!" nil)))
                             (try ((get cur-m "dispose!")) (catch _ nil)))
@@ -628,7 +674,7 @@
                                  "readers" ((get m "readers"))
                                  "ops"     ((get m "user_ops"))))))
 
-                      (set! host/toggle-xray!
+                      (set! ${syms.xray}
                         (fn ()
                           (if xray-on
                             (do
@@ -643,20 +689,20 @@
                               (set! xray-on true)
                               (list true false)))))
 
-                      (set! host/key!
+                      (set! ${syms.key}
                         (fn (k act txt)
                           (let ((m (active-machine)))
                             (when (not (nil? m))
                               ((get m "hook!") "key" (list k act txt))))))
 
-                      (set! host/mouse!
+                      (set! ${syms.mouse}
                         (fn (act btn wx wy)
                           (let ((m (active-machine)))
                             (when (not (nil? m))
                               (let ((tev (vmsdk/translate-event hw (map "type" "mouse" "action" act "button" btn "x" wx "y" wy))))
                                 ((get m "hook!") "mouse" (list act btn (get tev "vx" 0) (get tev "vy" 0))))))))
 
-                      (set! host/step!
+                      (set! ${syms.step}
                         (fn (do-tick)
                           (set! hw (assoc hw "ticks" (+ (get hw "ticks" 0) 1)))
                           (let ((m (active-machine)))
@@ -669,8 +715,13 @@
         ; Seal ambient global escape hatches before any guest floor tape can execute!
         (set! host/call (fn (_p _c _a) (error "E_NO_PIN: direct host/call is sealed")))
         (when (defined? cc/compile)
-          (set! cc/compile (fn (& _) (error "E_NO_PIN: direct cc/compile is sealed; use pin 'compute'")))))
+          (set! cc/compile (fn (& _) (error "E_NO_PIN: direct cc/compile is sealed; use pin 'compute'"))))
+        (when (defined? sys/mono-ms)
+          (set! sys/mono-ms (fn (& _) (error "E_NO_PIN: direct sys/mono-ms is sealed; use pin 'clock'"))))
+        (when (defined? sys/time-ms)
+          (set! sys/time-ms (fn (& _) (error "E_NO_PIN: direct sys/time-ms is sealed; use pin 'clock'")))))
     `;
+    }
 
     function buildVfsMap(castExtras) {
       const vfs = new Map();
@@ -678,15 +729,10 @@
       for (const [k, v] of Object.entries(baseSpells)) {
         vfs.set('/spell/spells/' + k, v);
       }
-      for (const [k, v] of Object.entries(vfsOverlays)) {
-        if (allowLayerOverride || !Object.prototype.hasOwnProperty.call(baseSpells, k)) {
-          vfs.set('/spell/spells/' + k, v);
-        }
-      }
       if (castExtras && typeof castExtras === 'object') {
         for (const [k, v] of Object.entries(castExtras)) {
           if (typeof v !== 'string') continue;
-          if (!allowLayerOverride && Object.prototype.hasOwnProperty.call(baseSpells, k)) continue;
+          if (!allowLayerOverride && isCoreSpellName(k)) continue;
           vfs.set('/spell/spells/' + k, v);
         }
       }
@@ -698,6 +744,15 @@
 
     async function resetVm(castExtras) {
       vmEpoch += 1;
+      const tok = randHex16();
+      vmSyms = {
+        boot:  `__sp_${tok}_boot`,
+        step:  `__sp_${tok}_step`,
+        key:   `__sp_${tok}_key`,
+        mouse: `__sp_${tok}_mouse`,
+        xray:  `__sp_${tok}_xray`,
+        net:   `__sp_${tok}_net`,
+      };
       wasmInstances = new Map();
       surfaceRamps = new Map();
       surfaceEvents = new Map();
@@ -749,7 +804,7 @@
       runJson(payload.vmsdk);
       runJson(payload.boot);
       runJson(payload.cloud);
-      runJson(SHIMU_HARNESS_BOOT);
+      runJson(buildHarnessBoot(vmSyms));
     }
 
     function captureJsCanvasFrame() {
@@ -809,31 +864,11 @@
         };
       }
 
-      if (msg.cmd === 'vfs_sync') {
-        if (msg.spells && typeof msg.spells === 'object') {
-          for (const [k, v] of Object.entries(msg.spells)) {
-            if (typeof v !== 'string') continue;
-            if (!allowLayerOverride && Object.prototype.hasOwnProperty.call(baseSpells, k)) continue;
-            vfsOverlays[k] = v;
-            if (vfsSetFn) vfsSetFn('/spell/spells/' + k, v);
-          }
-        }
-        if (msg.cas && typeof msg.cas === 'object') {
-          for (const [h, txt] of Object.entries(msg.cas)) {
-            if (typeof txt === 'string') {
-              casStore.set(h, txt);
-              if (vfsSetFn) vfsSetFn('/spell/cas/' + h, txt);
-            }
-          }
-        }
-        return { ok: true, ...drainOutput() };
-      }
-
       if (msg.cmd === 'boot') {
         const src = String(msg.source || '');
         const name = String(msg.name || 'dream.spell');
         const castExtras = Object.assign({}, msg.extraSpells || {});
-        if (allowLayerOverride || !Object.prototype.hasOwnProperty.call(baseSpells, name)) {
+        if (allowLayerOverride || !isCoreSpellName(name)) {
           castExtras[name] = src;
         }
         if (msg.cas && typeof msg.cas === 'object') {
@@ -847,8 +882,8 @@
         }
         // Always boot inside a brand-new isolated VM instance (zero cross-cast poisoning!)
         await resetVm(castExtras);
-        const meta = runJson(`(host/boot-spell! ${JSON.stringify(src)} ${JSON.stringify(name)})`);
-        const beeps = runJson('(host/step! false)') || [];
+        const meta = runJson(`(${vmSyms.boot} ${JSON.stringify(src)} ${JSON.stringify(name)})`);
+        const beeps = runJson(`(${vmSyms.step} false)`) || [];
         for (const b of beeps) outBeeps.push(b);
         captureJsCanvasFrame();
         return { meta, ...drainOutput() };
@@ -867,25 +902,25 @@
             surfaceEvents.get(se.sid).push(se.ev);
           }
         }
-        const beeps = runJson('(host/step! ' + (doTick ? 'true' : 'false') + ')') || [];
+        const beeps = runJson(`(${vmSyms.step} ${doTick ? 'true' : 'false'})`) || [];
         for (const b of beeps) outBeeps.push(b);
         captureJsCanvasFrame();
         return { ok: true, ...drainOutput() };
       }
 
       if (msg.cmd === 'key') {
-        runJson(`(host/key! ${JSON.stringify(String(msg.key || ''))} ${JSON.stringify(String(msg.action || 'down'))} ${JSON.stringify(String(msg.text || ''))})`);
+        runJson(`(${vmSyms.key} ${JSON.stringify(String(msg.key || ''))} ${JSON.stringify(String(msg.action || 'down'))} ${JSON.stringify(String(msg.text || ''))})`);
         return { ok: true, ...drainOutput() };
       }
 
       if (msg.cmd === 'mouse') {
-        runJson(`(host/mouse! ${JSON.stringify(String(msg.action || 'down'))} ${Number(msg.button) | 0} ${Number(msg.x) | 0} ${Number(msg.y) | 0})`);
+        runJson(`(${vmSyms.mouse} ${JSON.stringify(String(msg.action || 'down'))} ${Number(msg.button) | 0} ${Number(msg.x) | 0} ${Number(msg.y) | 0})`);
         return { ok: true, ...drainOutput() };
       }
 
       if (msg.cmd === 'toggle_xray') {
-        const res = runJson('(host/toggle-xray!)');
-        const beeps = runJson('(host/step! false)') || [];
+        const res = runJson(`(${vmSyms.xray})`);
+        const beeps = runJson(`(${vmSyms.step} false)`) || [];
         for (const b of beeps) outBeeps.push(b);
         captureJsCanvasFrame();
         return { on: Boolean(res[0]), tick: Boolean(res[1]), ...drainOutput() };
@@ -896,7 +931,7 @@
         if (typeof msg.epoch === 'number' && msg.epoch !== vmEpoch) {
           return { ok: true, dropped: true, ...drainOutput() };
         }
-        runJson(`(host/deliver-net! ${JSON.stringify(String(msg.replyCh))} ${JSON.stringify(String(msg.rid))} ${JSON.stringify(String(msg.url))} ${Number(msg.status) | 0} ${JSON.stringify(String(msg.body || ''))} ${msg.err === null || msg.err === undefined ? 'nil' : JSON.stringify(String(msg.err))})`);
+        runJson(`(${vmSyms.net} ${JSON.stringify(String(msg.replyCh))} ${JSON.stringify(String(msg.rid))} ${JSON.stringify(String(msg.url))} ${Number(msg.status) | 0} ${JSON.stringify(String(msg.body || ''))} ${msg.err === null || msg.err === undefined ? 'nil' : JSON.stringify(String(msg.err))})`);
         return { ok: true, ...drainOutput() };
       }
 

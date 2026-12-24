@@ -387,7 +387,7 @@ const html = `<!doctype html>
   "tools": ["cast", "list_tongues", "peek", "seal", "publish_ces", "open_room"],
   "fast_aot_tongues": ["c-wasm", "lua-wasm", "bf-wasm"],
   "self_optimizing_tongues": ["tiny-c", "mini-lua", "scheme", "bf"],
-  "honest_scope": "Zero-custody client-side 60 FPS worlds, public /c/<sha256> CES commons, and P2P Lichen rooms. Not a custodial SaaS database."
+  "honest_scope": "Zero-custody client-side 60 FPS worlds, public /c/<sha256> CES commons, and same-browser cross-tab / Local Cloud channels. Not a custodial SaaS database."
 }</script>
 
 ${hostTags}
@@ -475,7 +475,13 @@ ${hostTags}
     'https://fcecin.github.io/spell/',
     'https://ces.pubcom.org/',
   ];
-  const dec = new TextDecoder('utf-8', { fatal: false });
+  const dec = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true });
+
+  function isCoreSpellName(k) {
+    const norm = k.endsWith('.spell') ? k : (k + '.spell');
+    return Object.prototype.hasOwnProperty.call(coreSpells, k) ||
+           Object.prototype.hasOwnProperty.call(coreSpells, norm);
+  }
 
   async function fetchRef(ref) {
     const clean = String(ref || '').trim();
@@ -541,7 +547,10 @@ ${hostTags}
     } catch (_) {}
   }
 
+  let castGen = 0;
+
   async function manifestSpell(opts) {
+    const myGen = ++castGen;
     showErr('');
     paused = true;
     lastWasmMeta = null;
@@ -556,22 +565,29 @@ ${hostTags}
       const extras = opts.extra_spells || {};
       for (const [ek, ev] of Object.entries(extras)) {
         const esrc = typeof ev === 'string' ? ev : String(ev && ev.source || '');
-        if (esrc && !Object.prototype.hasOwnProperty.call(coreSpells, ek)) {
+        if (esrc && !isCoreSpellName(ek)) {
           castOverlay[ek] = esrc;
           casMap.set(H.sha256Str(esrc), esrc);
         }
       }
-      if (!Object.prototype.hasOwnProperty.call(coreSpells, name)) castOverlay[name] = src;
+      if (!isCoreSpellName(name)) castOverlay[name] = src;
       const h = H.sha256Str(src);
       casMap.set(h, src);
       await warmChain(src);
+      if (myGen !== castGen) return false;
 
       const casObj = Object.fromEntries(casMap.entries());
       const res = await host.boot(src, name, castOverlay, casObj);
+      if (myGen !== castGen) return false;
       const meta = res.meta || {};
+      hasTickLoop = Boolean(meta.tick);
+      // Verify first tick succeeds BEFORE acknowledging ok:true to MCP (catches tick hangs!)
+      if (hasTickLoop) {
+        await host.step(true);
+        if (myGen !== castGen) return false;
+      }
       const bloomMs = Math.round((performance.now() - t0) * 10) / 10;
       curWorld = { seq, name, title, caption, source: src, trueName: h, publishedUrl: opts.published_url || '', meta };
-      hasTickLoop = Boolean(meta.tick);
       paused = false;
       lastFpsText = (meta.clocks || 'live') + ' · ' + bloomMs.toFixed(1) + ' ms';
       if (opts.pulse !== false) {
@@ -594,6 +610,7 @@ ${hostTags}
       });
       return true;
     } catch (e) {
+      if (myGen !== castGen) return false;
       const emsg = String(e && e.message || e);
       showErr(emsg);
       await postAck({
@@ -806,8 +823,10 @@ ${hostTags}
     await bootHomeSpell();
   }
 
-  if (isLocalHost && !safeMode && typeof EventSource !== 'undefined') {
-    const es = new EventSource('/events');
+  // Keep /events connected even in ?safe mode (?safe=1 skips ONLY initial replay
+  // of stale current.json so subsequent fresh casts still manifest live!)
+  if (isLocalHost && typeof EventSource !== 'undefined') {
+    const es = new EventSource(safeMode ? '/events?safe=1' : '/events');
     es.onopen = () => { sseConnected = true; };
     es.addEventListener('cast', async (ev) => {
       try {

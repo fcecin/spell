@@ -20,10 +20,13 @@
 (def BOOT_D_MAX 32)
 
 (def _BOOT_MOD
-  (let ((_sha256       hash/sha256)
-        (_sha256-bytes hash/sha256-bytes)
-        (_has-realpath (try (fn? fs/realpath) (catch _ false)))
-        (_has-read-bs  (try (fn? fs/read-bytes) (catch _ false))))
+  ; Define floor eval OUTSIDE the cryptographic hash closure so floor tapes
+  ; cannot see or `(set! _sha256 ...)` the bootloader's lexical bindings!
+  (let ((_eval-floor (fn (_raw-src) (eval (concat (list (quote let) (list)) (parse _raw-src))))))
+    (let ((_sha256       hash/sha256)
+          (_sha256-bytes hash/sha256-bytes)
+          (_has-realpath (try (fn? fs/realpath) (catch _ false)))
+          (_has-read-bs  (try (fn? fs/read-bytes) (catch _ false))))
 
     (defn _canonical-err? (msg)
       (let ((s (to-str msg)))
@@ -265,7 +268,7 @@
               (when (list? raw)
                 (error (str "E_FLOOR: " name ": binary floor tape is not valid UTF-8 Shimu source")))
               (try
-                (eval (concat (list (quote let) (list)) (parse raw)))
+                (_eval-floor raw)
                 (catch e
                   (let ((msg (to-str e)))
                     (if (_canonical-err? msg)
@@ -407,7 +410,7 @@
                           (eval-step raw name pins resolve-fn seen-ids depth d-max nil nil))
       "run"             run
       "load"            load-ref
-      "seal-closure"    seal-closure)))
+      "seal-closure"    seal-closure))))
 
 (def boot/hex64-lower?      (get _BOOT_MOD "hex64-lower?"))
 (def boot/cas-hex           (get _BOOT_MOD "cas-hex"))

@@ -63,7 +63,7 @@
           (finally
             (try (fs/rm tmp) (catch _ nil))))))))
 
-; 1. `#! c-wasm` -> `mandelbrot_hd.c.spell` (Full 640x400 C99 -> \x00asm + REAL V8 execution!)
+; 1. `#! c-wasm` -> `mandelbrot_hd.c.spell` (320x200 C99 -> \x00asm + REAL V8 execution!)
 (let ((m (boot/load "mandelbrot_hd.c.spell" PINS SPELLS))
       (bs ((get m "reg") "wasm_bytes")))
   (check "c-wasm compiles mandelbrot_hd.c.spell to valid \\x00asm" (valid-wasm? bs))
@@ -71,8 +71,8 @@
   (check "c-wasm exposes 60 FPS clock hint" (= (get m "fps" 0) 60))
   ((get m "hook!") "draw" (list))
   (let ((r (node-exec-wasm bs
-             "const fs=require('fs');const b=fs.readFileSync(process.argv[1]);const inst=new WebAssembly.Instance(new WebAssembly.Module(b),{wasi_snapshot_preview1:{proc_exit:()=>{},fd_write:()=>0,fd_read:()=>0,fd_close:()=>0,fd_seek:()=>0}});const e=inst.exports;if(e.init)e.init();e.render(0);const p=e.get_fb();const fb=new Uint32Array(e.memory.buffer,p,640*400);let diff=0;for(let i=0;i<fb.length;i++)if(fb[i]!==fb[0])diff++;console.log(diff>1000?'OK':'BAD:'+diff);")))
-    (check (str "mandelbrot_hd.c.spell executes in real WebAssembly and paints pixels (" r ")")
+             "const fs=require('fs');const b=fs.readFileSync(process.argv[1]);const inst=new WebAssembly.Instance(new WebAssembly.Module(b),{wasi_snapshot_preview1:{proc_exit:()=>{},fd_write:()=>0,fd_read:()=>0,fd_close:()=>0,fd_seek:()=>0}});const e=inst.exports;if(e.init)e.init();e.render(0);const fw=e.frame_w(),fh=e.frame_h();const p=e.get_fb();const fb=new Uint32Array(e.memory.buffer,p,fw*fh);let diff=0;for(let i=0;i<fb.length;i++)if(fb[i]!==fb[0])diff++;console.log(fw===320&&fh===200&&diff>1000?'OK':'BAD:'+fw+'x'+fh+':'+diff);")))
+    (check (str "mandelbrot_hd.c.spell executes 320x200 in real WebAssembly and paints pixels (" r ")")
            (or (= r "OK") (= r "SKIP")))))
 
 ; 2. `#! bf-wasm` -> `sierpinski_jit.bf.spell` (3-stage BF -> C99 -> \x00asm + REAL V8 execution!)

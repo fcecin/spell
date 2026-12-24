@@ -1,7 +1,7 @@
 #! c-wasm
-// mandelbrot_hd.c.spell — Full 640x400 Real-Time Mandelbrot Compiled Live to \x00asm!
-// Pipeline: Spell -> Shimu (cc/compile wasm32) -> 1.9 KiB .wasm -> V8 TurboFan JIT
-// Compare with interpreted `mandelbrot.c.spell` (48x28 @ 376 ms/f) -> ~10,000x speedup!
+// mandelbrot_hd.c.spell — 320x200 (64,000 px) Real-Time Mandelbrot Compiled Live to \x00asm!
+// Pipeline: Spell -> Shimu (cc/compile wasm32) -> ~5.3 KiB .wasm -> V8 TurboFan JIT (with cardioid/bulb reject)
+// Upscaled crisp 2x onto the 640x400 surface (~5.25 ms/f compute headroom on Node V8)
 // Controls: Space=Auto-Dive | Click=Zoom here | Up/Down=Zoom | Arrows=Pan | P=Palette | R=Reset
 
 long pan_x = -776000;

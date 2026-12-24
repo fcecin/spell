@@ -141,6 +141,8 @@
                        (br (read-block toks (nth er 1))))
                    (let ((blk (nth br 0)) (k 1))
                      (while (<= k cnt)
+                       (set! steps (+ steps 1))
+                       (when (> steps 25000) (error "E_FUEL: logo step limit exceeded"))
                        (exec-toks! blk (assoc env "REPCOUNT" k))
                        (set! k (+ k 1))))
                    (set! p (nth br 1)))))

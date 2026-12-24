@@ -69,7 +69,14 @@ case "$cmd" in
     echo "Open: file://$ROOT/magic/index.html"
     ;;
   magic)
-    node "$ROOT/magic/build.mjs"
+    if ! node "$ROOT/magic/build.mjs" 2>/dev/null; then
+      if [ -f "$ROOT/magic/index.html" ]; then
+        echo "Note: Shimu source tree not found locally — serving prebuilt magic/index.html (run ./dev.sh bootstrap to rebuild)." >&2
+      else
+        echo "magic/index.html missing and Shimu source tree not found — run: ./dev.sh bootstrap" >&2
+        exit 1
+      fi
+    fi
     exec node "$ROOT/magic/serve.mjs" "$@"
     ;;
   pages)

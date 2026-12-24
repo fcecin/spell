@@ -562,7 +562,7 @@ ${hostTags}
   const H = window.SpellHost;
   const PAYLOAD = ${escScript(payload)};
   const WASM_DEFLATE_B64 = ${JSON.stringify(assets.wasmDeflateB64)};
-  const dec = new TextDecoder('utf-8', { fatal: false });
+  const dec = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true });
 
   const canvas = document.getElementById('crt-canvas');
   const crtFrameEl = document.getElementById('crt-frame');
@@ -1330,7 +1330,10 @@ ${hostTags}
     indexCas(src, fname);
   }
 
+  let bootGen = 0;
+
   async function bootCartridge(fname) {
+    const myGen = ++bootGen;
     showErr('');
     paused = true;
     updateWasmPill(null);
@@ -1339,9 +1342,11 @@ ${hostTags}
       const src = spellFiles[fname];
       if (src === undefined) throw new Error('E_NOT_FOUND: missing VFS file ' + fname);
       const extras = await preResolveSea(src);
+      if (myGen !== bootGen) return false;
       const allVfs = Object.assign({}, spellFiles, extras);
       const casObj = Object.fromEntries(casMap.entries());
       const res = await host.boot(src, fname, allVfs, casObj);
+      if (myGen !== bootGen) return false;
       const info = res.meta || {};
       runningCart = fname;
       hasTickLoop = Boolean(info.tick);
@@ -1359,6 +1364,7 @@ ${hostTags}
       castStatus.textContent = 'Booted ' + fname + ' (' + src.length + ' B)';
       return true;
     } catch (e) {
+      if (myGen !== bootGen) return false;
       showErr(String(e && e.message || e));
       castStatus.textContent = '';
       renderVfsTree();

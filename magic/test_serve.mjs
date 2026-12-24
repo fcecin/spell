@@ -170,6 +170,37 @@ try {
   check('SSE /events does NOT replay crashed seq=1 (sends event: last_failed instead)',
     sseFail.includes('event: last_failed') && !sseFail.includes('event: cast'));
 
+  // 6b. `/events?safe=1` skips initial replay of existing state while still delivering NEW casts!
+  const safeSseReceived = await new Promise((resolve, reject) => {
+    let buf = '';
+    const req = http.request({ host: '127.0.0.1', port, path: '/events?safe=1', method: 'GET' }, (res) => {
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        buf += chunk;
+        if (buf.includes('event: cast')) {
+          req.destroy();
+          resolve(buf);
+        }
+      });
+    });
+    req.on('error', (e) => { if (buf.includes('event: cast')) resolve(buf); else reject(e); });
+    req.end();
+    setTimeout(async () => {
+      // Confirm no replay arrived before the fresh cast!
+      const hadReplay = buf.includes('event: last_failed') || buf.includes('event: cast');
+      if (hadReplay) { req.destroy(); resolve('REPLAY_LEAK:' + buf); return; }
+      await rawReq({
+        port, method: 'POST', reqPath: '/cast',
+        headers: { Host: validHost, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source: '#! md\n# Fresh After Safe\n', name: 'fresh.md.spell', title: 'Fresh' }),
+      });
+    }, 80);
+    setTimeout(() => { req.destroy(); resolve(buf); }, 2500);
+  });
+  check('SSE /events?safe=1 skips stale replay AND still receives new casts live',
+    !safeSseReceived.startsWith('REPLAY_LEAK:') && safeSseReceived.includes('event: cast') && safeSseReceived.includes('Fresh After Safe'),
+    safeSseReceived);
+
   // 7. POST /reset clears current state and ack
   const rReset = await rawReq({
     port, method: 'POST', reqPath: '/reset',

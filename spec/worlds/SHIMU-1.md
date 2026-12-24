@@ -96,6 +96,14 @@ Every host authority enters strictly through **7 orthogonal pins** (plus the pur
 
 ---
 
-## 7. Conformance Status (`SPELL/1` Level 1 — Verified)
+## 7. Conformance Status & Honest Conformance Deltas
 
-[`ext/spell/boot.shimu`](../../ext/spell/boot.shimu) passes **all 17 normative & security test vector groups** (`TV-01`..`TV-17`, **`59/59`** assertions) via [`spec/conformance_test.shimu`](../conformance_test.shimu), including delegated binary bodies with `0x00` NUL, `boot/true-name` redefinition resistance (`TV-15`), `sub-boot` `E_DEPTH` + `boot/seal-closure` (`TV-16`), and `machine.shimu` unclosed syntax / byte-metered `E_FUEL` / circular `use` `E_CYCLE` (`TV-17`).
+[`ext/spell/boot.shimu`](../../ext/spell/boot.shimu) passes **all 17 normative & security test vector groups** (`TV-01`..`TV-17`, **`61/61`** assertions) via [`spec/conformance_test.shimu`](../conformance_test.shimu), including delegated binary bodies with `0x00` NUL, global `boot/true-name` AND lexical `_sha256` tampering resistance (`TV-15`), `sub-boot` `E_DEPTH` + `boot/seal-closure` (`TV-16`), and `machine.shimu` unclosed syntax / byte-metered `E_FUEL` / circular `use` `E_CYCLE` (`TV-17`).
+
+### Honest Conformance Deltas against `SPELL/1 §7` (Ambient Authority & Isolation)
+
+| Execution Mode | Parser, Resolver & `/c/` Integrity (`§3–§6`, Level 1) | `§7` Ambient-Authority Containment | Known Limitation |
+|---|---|---|---|
+| **Tier A (Native in-process `boot/run`, `dev.sh machine/cloud`)** | **Conforming** (`61/61` vectors pass) | **NOT Met** — shared Shimu global namespace (`fs/*`, `sys/*`, etc.) | Trusted/cooperative local spells only; do not run hostile floor tapes in Tier A. |
+| **Tier B (Native OS-isolated `proc "spawn"` with `isolate: true`)** | **Conforming** | **Met** — separate OS process launched with `shimu --allow ""` (0 ambient authority, 0 pins) | Headless pure computation only (cannot attach a native `surface` or pins). |
+| **Tier C (Browser Web Worker `host/worker_src.js` + `host/runtime_src.js`)** | **Conforming** | **Met at single-cast boundary** — fresh `shimu.wasm` VM per cast, zero `host/*` globals (per-VM random harness symbols), sealed `host/call`, `cc/compile`, `sys/mono-ms`, `sys/time-ms`, JS-enforced `net` allowlist, hard `worker.terminate()` wall-clock watchdog | Sibling `#! sea` windows inside a *single* cast share one interpreter namespace and one whole-cast Worker watchdog (true per-window isolation requires one Worker per window). Strict `file://` SOP fallback runs in-process (`isolatedWorker: false`). |

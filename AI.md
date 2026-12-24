@@ -10,18 +10,21 @@ The human does **not** edit code. They speak or type ideas to you (using their e
 
 ---
 
-## 2. Two Commands to Boot
+## 2. Boot Commands
 
 ```sh
-# 1. Start the human's zero-chrome Glass (opens http://127.0.0.1:4319/)
+# 0. On a clean clone without Shimu on PATH, bootstrap once:
+./dev.sh bootstrap
+
+# 1. Start the human's zero-chrome Glass server (serves http://127.0.0.1:4319/ — open in browser)
 ./dev.sh magic
 
 # 2. Connect your MCP client to the native Shimu JSON-RPC 2.0 server:
-shimu --mcp magic/mcp.shimu
+./dev.sh shimu --mcp magic/mcp.shimu   # (or `shimu --mcp magic/mcp.shimu` if shimu is on PATH)
 
 # (Or without MCP config, discover / cast / reset directly over loopback HTTP:)
 curl -s http://127.0.0.1:4319/agent.json
-# Safe recovery if a bad cast ever stalls: open http://127.0.0.1:4319/?safe or POST /reset
+# Safe recovery if a bad cast ever stalls: open http://127.0.0.1:4319/?safe (skips replay, stays live for new casts) or POST /reset
 ```
 
 `magic/index.html` also embeds an invisible `<script type="application/json" id="magic-agent-manifest">` discovery block so any agent reading the URL immediately finds the MCP command, local port, and available tongues without cluttering the Glass.
@@ -36,8 +39,8 @@ curl -s http://127.0.0.1:4319/agent.json
 | `cast` | `{ source, name?, title?, caption?, extra_spells? }` — validates Line 0 (`SPELL/1`), seals to `/c/<sha256>`, casts over loopback HTTP/SSE, and waits for browser `/ack` to return real `{ manifested, glass_online, boot_err, bloom_ms, lineage, pins, wasm_bytes }`. |
 | `peek` | Read the currently manifested spell, True Name, `#!` stack, last Glass `/ack` telemetry, and source. |
 | `seal` | `{ source, name? }` — content-address a helper tongue into `/c/<sha256>` without switching the Glass. |
-| `publish_ces` | `{ source? }` — seal the transitive `/c/<sha256>` closure and publish to CES commons via `shimu -x ces`. |
-| `open_room` | `{ topic? }` — provision a live collaborative room (`^[a-z0-9-]{1,32}$`; `shimu -x lichen` if configured, else Local Cloud bounded `chan`) and return a ready `#! sea` snippet. |
+| `publish_ces` | `{ source? }` — seal the transitive `/c/<sha256>` `#!` header closure (fails closed with `E_UNSEALED_DEPS` on unsealed `#! sea` window targets) and publish dependencies-first to CES commons via `shimu -x ces`. |
+| `open_room` | `{ topic? }` — generate a ready `#! sea` multi-window Local Cloud channel snippet (`^[a-z0-9-]{1,32}$`; in-memory + same-browser BroadcastChannel; also returns an optional external Lichen token if `shimu -x lichen` is configured). |
 
 ---
 
@@ -68,7 +71,7 @@ For exact `SPELL/1` syntax & error rules, read [`spec/SPELL-1.md`](spec/SPELL-1.
 
 ## 5. Hard Honest Boundary (Refuse Custodial SaaS)
 
-`magic` + `CES` + `Lichen` are built for **public, shareable, client-side, and peer-to-peer artifacts** (games, synths, visualizers, tools, interactive papers, collaborative rooms, and client-side E2E-encrypted parcels) running at **0% server CPU**.
+`magic` + `CES` are built for **public, shareable, client-side, and local/cross-tab artifacts** (games, synths, visualizers, tools, interactive papers, multi-window channels, and client-side E2E-encrypted parcels) running at **0% server CPU**.
 
 **They are NOT built for custodial multi-tenant SaaS backends, private server-side SQL databases, user-account PII tables, or secret server business logic.**
 

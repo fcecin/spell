@@ -2,7 +2,7 @@
 ; ext/spell/cloud.shimu — Portable 7-Pin Local Cloud Kernel
 ;
 ; Implements the 7 domain-free orthogonal OCap pins shared by native desktop
-; and zero-server browsers (`host/runtime.mjs`):
+; and zero-server browsers (`host/worker_src.js` + `host/runtime_src.js`):
 ;   1. `surface` — Unified display + input + post-filter + WASM blit + multi-window `sub`
 ;   2. `compute` — Pure fuel-bounded C99->WASM32 AOT & WASM execution (ZERO graphics)
 ;   3. `chan`    — Bounded capability channels (FIFO pipes + pub/sub topic endpoints)
@@ -544,10 +544,11 @@
                    (set! surfs (assoc surfs sid (assoc s "ramp_cache" rcache)))))
                true))
             ((and (= cmd "blit") (>= (len av) 4))
-             (let ((ramp (if (and (>= (len av) 5) (list? (nth av 4))) (nth av 4) (get s "ramp" nil))))
-               (when browser-host
-                 (hc "surface" "blit" (list sid (nth av 0) (nth av 1) (nth av 2) (nth av 3) ramp))))
-             true)
+             (if browser-host
+               (let ((ramp (if (and (>= (len av) 5) (list? (nth av 4))) (nth av 4) (get s "ramp" nil))))
+                 (hc "surface" "blit" (list sid (nth av 0) (nth av 1) (nth av 2) (nth av 3) ramp))
+                 true)
+               (error "E_NO_PIN: native surface does not support WASM blit")))
             ((= cmd "present")
              (if browser-host
                (hc "surface" "present" (list sid))
@@ -562,10 +563,6 @@
                    (set! evs (push evs ev))
                    (set! ev (gfx/poll-event (get s "win") 0)))
                  evs)))
-            ((= cmd "bmp-hash")
-             (if browser-host
-               ""
-               (hash/sha256-bytes (gfx/to-bmp (get s "fb")))))
             ((= cmd "sub")
              (when (not allow-sub)
                (error "E_NO_PIN: surface 'sub' capability attenuated"))
@@ -612,8 +609,15 @@
                                      "presents" (get s "presents" 0))))))
         out))
 
+    (defn bmp-hash (sid)
+      (let ((s (get surfs sid nil)))
+        (if (or browser-host (nil? s))
+          ""
+          (hash/sha256-bytes (gfx/to-bmp (get s "fb"))))))
+
     (map "open!" open-surface!
          "set-host-badge!" set-host-badge!
+         "bmp-hash" bmp-hash
          "close-all!" close-all!
          "list" list-surfaces)))
 
@@ -622,6 +626,12 @@
 ; ============================================================================
 (defn cloud/new-proc-manager (opts)
   (let ((o (if (map? opts) opts (map)))
+        (_boot-run   boot/run)
+        (_boot-vres  boot/verified-resolve)
+        (_boot-tname boot/true-name)
+        (_str-join   str/join)
+        (_list-sort  list/sort)
+        (_keys       keys)
         (base-resolve (get o "resolve"))
         (cas-obj      (get o "cas" nil))
         (surf-mgr     (get o "surf_mgr" nil))
@@ -726,11 +736,11 @@
              (let ((raw-and-name
                      (if (has? spec "raw")
                        (list (get spec "name" (str pid ".spell")) (get spec "raw"))
-                       (let ((pr (boot/verified-resolve base-resolve (get spec "ref"))))
+                       (let ((pr (_boot-vres base-resolve (get spec "ref"))))
                          (list (get spec "name" (nth pr 0)) (nth pr 1))))))
                (let ((nm (nth raw-and-name 0))
                      (raw (nth raw-and-name 1))
-                     (tid (boot/true-name raw)))
+                     (tid (_boot-tname raw)))
                  (if iso
                    ; True ZERO-CAPABILITY OS-process isolation via `shimu --allow "" --ipc-fds 3,4`!
                    (do
@@ -775,18 +785,18 @@
                    (let ((eff-pins (if (and (fn? surf) (not (has? cpins "crt")))
                                      (assoc (assoc cpins "surface" surf) "crt" (cloud/surface->crt surf))
                                      (if (fn? surf) (assoc cpins "surface" surf) cpins)))
-                         (real-pin-names (list/sort (keys (if (fn? surf) (assoc cpins "surface" true) cpins))))
+                         (real-pin-names (_list-sort (_keys (if (fn? surf) (assoc cpins "surface" true) cpins))))
                          (chan-eps (let ((ep (get cpins "chan" nil)))
                                      (if (fn? ep) (list ep) (list)))))
-                     ; Host stamps the UNTAMPERABLE Event Horizon pin badge from actual granted keys!
+                     ; Host stamps the Event Horizon pin badge from actual granted keys (closure-captured helpers)
                      (when (and (fn? surf) (map? surf-mgr) (fn? (get surf-mgr "set-host-badge!" nil)))
                        (let ((sinfo (try (surf "info" (list)) (catch _ nil))))
                          (when (map? sinfo)
                            ((get surf-mgr "set-host-badge!")
                             (get sinfo "id")
-                            (str "[" (str/join real-pin-names ", ") "]")))))
+                            (str "[" (_str-join real-pin-names ", ") "]")))))
                      (let ((t0 (now-ms))
-                           (inst (boot/run raw nm eff-pins "" (map "resolve" base-resolve)))
+                           (inst (_boot-run raw nm eff-pins "" (map "resolve" base-resolve)))
                            (bms (max 0 (- (now-ms) t0))))
                        (set! procs (assoc procs pid
                          (map "pid" pid "name" nm "true_name" tid "alive" true "isolated" false

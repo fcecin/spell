@@ -12,7 +12,7 @@
   'use strict';
 
   const enc = new TextEncoder();
-  const dec = new TextDecoder('utf-8', { fatal: false });
+  const dec = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true });
 
   // ---- Safe 5-Char HTML Escaping (Kills Both Attribute & Text XSS!) ----
   function escHtml(s) {
@@ -336,6 +336,7 @@
     const onDirty = opts.onDirty || (() => {});
 
     const cloudSurfaces = new Map();
+    let rootRamp = null;
     let pendingSurfEvents = [];
     let pendingBcastMsgs = [];
     let offCanvas = null, offCtx = null;
@@ -343,6 +344,7 @@
     let isolatedWorker = false;
     let worker = null;
     let workerUrl = null;
+    let workerGen = 0;
     let fallbackCore = null;
     let respawnPromise = null;
     let nextReqId = 1;
@@ -378,6 +380,7 @@
     function clearCloudSurfaces() {
       for (const s of cloudSurfaces.values()) s.el.remove();
       cloudSurfaces.clear();
+      rootRamp = null;
       pendingSurfEvents = [];
       syncCloudLayout();
     }
@@ -486,8 +489,12 @@
             const s = cloudSurfaces.get(op.sid);
             if (s) s.badgeEl.textContent = op.badge;
           } else if (op.kind === 'surface_filter') {
-            const s = cloudSurfaces.get(op.sid);
-            if (s) s.ramp = op.ramp;
+            if (op.sid === 's0') {
+              rootRamp = op.ramp;
+            } else {
+              const s = cloudSurfaces.get(op.sid);
+              if (s) s.ramp = op.ramp;
+            }
           } else if (op.kind === 'surface_close') {
             const s = cloudSurfaces.get(op.sid);
             if (s) { s.el.remove(); cloudSurfaces.delete(op.sid); syncCloudLayout(); }
@@ -500,7 +507,7 @@
         for (const f of res.frames) paintFrame(f);
       }
       for (const op of drawOps) {
-        if (op.sid === 's0') draw2dCommands(rootCtx, canvas.width, canvas.height, op.cmds, null);
+        if (op.sid === 's0') draw2dCommands(rootCtx, canvas.width, canvas.height, op.cmds, rootRamp);
         else {
           const s = cloudSurfaces.get(op.sid);
           if (s) draw2dCommands(s.ctx, s.w, s.h, op.cmds, s.ramp);
@@ -512,9 +519,24 @@
       if (onWasmMeta && res.wasmMeta) onWasmMeta(res.wasmMeta);
     }
 
+    function filterSafeHeaders(rawHdrs) {
+      if (!rawHdrs || typeof rawHdrs !== 'object') return undefined;
+      const forbidden = new Set(['host', 'origin', 'cookie', 'referer', 'connection', 'content-length']);
+      const out = {};
+      let n = 0;
+      for (const [k, v] of Object.entries(rawHdrs)) {
+        const lk = String(k).trim().toLowerCase();
+        if (!lk || forbidden.has(lk) || lk.startsWith('sec-') || lk.startsWith('proxy-')) continue;
+        out[k] = String(v);
+        n++;
+        if (n >= 16) break;
+      }
+      return n > 0 ? out : undefined;
+    }
+
     // Handle async `net_req` & `chan_bcast` messages from Worker with JS-host enforcement!
-    async function handleAsyncEvent(ev) {
-      if (!ev) return;
+    async function handleAsyncEvent(ev, gen) {
+      if (!ev || gen !== workerGen) return;
       if (ev.type === 'chan_bcast') {
         if (bcast) try { bcast.postMessage(String(ev.msg)); } catch (_) {}
         return;
@@ -526,6 +548,8 @@
         } else {
           try {
             const init = { method: String(ev.method || 'GET').toUpperCase() };
+            const hdrs = filterSafeHeaders(ev.hdrs);
+            if (hdrs) init.headers = hdrs;
             if (init.method !== 'GET' && init.method !== 'HEAD' && ev.body) init.body = String(ev.body);
             const r = await fetchCappedBytes(ev.url, init, 1048576, 10000);
             status = r.status;
@@ -534,6 +558,8 @@
             err = String(e && e.message || e);
           }
         }
+        // Drop reply if Worker was terminated/respawned while fetch was in flight (fixes M-1!)
+        if (gen !== workerGen) return;
         try {
           await callWorker({ cmd: 'deliver_net', epoch: ev.epoch, replyCh: ev.replyCh, rid: ev.rid, url: ev.url, status, body, err }, 2000);
           onDirty();
@@ -594,20 +620,45 @@
       }
     }
 
+    async function initFallbackCore(myGen) {
+      terminateWorker();
+      isolatedWorker = false;
+      if (!root.__SPELL_CREATE_CORE__) {
+        const wkEl = document.getElementById('spell-worker-src');
+        if (wkEl) {
+          const s = document.createElement('script');
+          s.textContent = wkEl.textContent;
+          document.head.appendChild(s);
+        }
+      }
+      fallbackCore = root.__SPELL_CREATE_CORE__((ev) => handleAsyncEvent(ev, myGen));
+      const initRes = await callWorker({
+        cmd: 'init',
+        payload,
+        wasmDeflateB64,
+        forceJs,
+        allowLayerOverride,
+      }, 15000);
+      runtime = initRes.runtime || 'js';
+      return initRes;
+    }
+
     async function spawnWorker() {
       terminateWorker();
       clearCloudSurfaces();
       fallbackCore = null;
       isolatedWorker = false;
+      const myGen = ++workerGen;
       try {
         if (typeof Worker !== 'undefined' && typeof Blob !== 'undefined') {
           workerUrl = buildWorkerBlobUrl();
           worker = new Worker(workerUrl);
           worker.onmessage = (e) => {
+            if (myGen !== workerGen) return;
             const d = e.data;
             if (!d) return;
             if (d.type === 'net_req' || d.type === 'chan_bcast') {
-              handleAsyncEvent(d);
+              handleAsyncEvent(d, myGen);
               return;
             }
             if (!activeRpc || activeRpc.id !== d.id) return;
@@ -619,37 +670,24 @@
             dispatchNextRpc();
           };
           worker.onerror = (e) => {
+            if (myGen !== workerGen) return;
             rejectAllPending('Worker crash: ' + (e && e.message || 'unknown'));
           };
           isolatedWorker = true;
+          const initRes = await callWorker({
+            cmd: 'init',
+            payload,
+            wasmDeflateB64,
+            forceJs,
+            allowLayerOverride,
+          }, 15000);
+          runtime = initRes.runtime || 'js';
+          return initRes;
         }
       } catch (_) {
-        terminateWorker();
-        isolatedWorker = false;
+        // Fall back cleanly if Worker creation OR async initial load fails (e.g. strict file:// SOP)
       }
-
-      if (!isolatedWorker) {
-        // Strict `file://` fallback: load worker core in-process without eval()
-        if (!root.__SPELL_CREATE_CORE__) {
-          const wkEl = document.getElementById('spell-worker-src');
-          if (wkEl) {
-            const s = document.createElement('script');
-            s.textContent = wkEl.textContent;
-            document.head.appendChild(s);
-          }
-        }
-        fallbackCore = root.__SPELL_CREATE_CORE__(handleAsyncEvent);
-      }
-
-      const initRes = await callWorker({
-        cmd: 'init',
-        payload,
-        wasmDeflateB64,
-        forceJs,
-        allowLayerOverride,
-      }, 15000);
-      runtime = initRes.runtime || 'js';
-      return initRes;
+      return initFallbackCore(myGen);
     }
 
     function callWorker(msg, timeoutMs) {
@@ -679,16 +717,10 @@
     return {
       get runtime() { return runtime; },
       get isolatedWorker() { return isolatedWorker; },
+      get workerGen() { return workerGen; },
       bootMs: initInfo.bootMs || 0,
       cloudSurfaces,
       audio,
-      async resetWorker() {
-        rejectAllPending('Worker reset');
-        return spawnWorker();
-      },
-      syncVfs(spellsObj, casObj) {
-        return callWorker({ cmd: 'vfs_sync', spells: spellsObj, cas: casObj }, 3000);
-      },
       async boot(source, name, extraSpells, casObj) {
         // If a previous boot is stuck in-flight, hard-reset the Worker cleanly first (fixes M2!)
         if (bootingInFlight && isolatedWorker) {

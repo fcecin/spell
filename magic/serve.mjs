@@ -65,11 +65,38 @@ try {
   }
 } catch {}
 
+function evictCasIfNeeded(incomingBytes) {
+  if (casDiskBytes + incomingBytes <= MAX_CAS_DIR_BYTES) return;
+  try {
+    const entries = fs.readdirSync(CAS_DIR)
+      .filter((f) => /^[0-9a-f]{64}$/.test(f))
+      .map((f) => {
+        const fp = path.join(CAS_DIR, f);
+        try {
+          const st = fs.statSync(fp);
+          return { fp, size: st.size, mtimeMs: st.mtimeMs };
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean)
+      .sort((a, b) => a.mtimeMs - b.mtimeMs);
+    for (const ent of entries) {
+      if (casDiskBytes + incomingBytes <= MAX_CAS_DIR_BYTES) break;
+      try {
+        fs.unlinkSync(ent.fp);
+        casDiskBytes = Math.max(0, casDiskBytes - ent.size);
+      } catch {}
+    }
+  } catch {}
+}
+
 function writeCasBlob(src) {
   const buf = Buffer.from(String(src), 'utf8');
   const h = crypto.createHash('sha256').update(buf).digest('hex');
   const fp = path.join(CAS_DIR, h);
   if (!fs.existsSync(fp)) {
+    evictCasIfNeeded(buf.length);
     if (casDiskBytes + buf.length > MAX_CAS_DIR_BYTES) {
       const err = new Error('E_FUEL: local CAS disk quota (64 MiB) exceeded');
       err.httpStatus = 507;
@@ -260,7 +287,7 @@ const server = http.createServer((req, res) => {
       ai_manual: 'AI.md',
       tools: ['cast', 'list_tongues', 'peek', 'seal', 'publish_ces', 'open_room'],
       glass_clients: clients.size,
-      honest_scope: 'Client-side 60 FPS worlds, public /c/<sha256> CES commons, and P2P Lichen rooms. Not a custodial SaaS database.',
+      honest_scope: 'Client-side 60 FPS worlds, public /c/<sha256> CES commons, and same-browser cross-tab / Local Cloud channels. Not a custodial SaaS database.',
     }, null, 2) + '\n');
     return;
   }
@@ -400,7 +427,8 @@ const server = http.createServer((req, res) => {
     res.write(': magic glass connected\n\n');
     const cur = readJsonFile(STATE_FILE);
     const ack = readJsonFile(ACK_FILE);
-    if (cur && cur.source) {
+    const skipReplay = u.searchParams.get('safe') === '1';
+    if (!skipReplay && cur && cur.source) {
       // Anti-replay: never blindly replay a cast whose last ack failed or hung!
       if (ack && ack.seq === cur.seq && ack.ok === false) {
         sseSend(res, 'last_failed', { seq: cur.seq, name: cur.name, err: ack.err || 'previous cast failed' });

@@ -383,7 +383,7 @@
 
     (map
       "clocks"    (str "#! sea Local Cloud (" (len windows) " windows)")
-      "fps"       30
+      "fps"       60
       "has-hook?" (fn (h) (or (= h "tick") (= h "draw")))
       "hook!"     (fn (h args) (cond ((= h "tick") (tick!)) ((= h "draw") (draw!)) (else nil)))
       "dispose!"  dispose!
