@@ -57,8 +57,15 @@ case "$cmd" in
     exec "$SHIMU" "$ROOT/ext/spell/runner.shimu" "$@"
     ;;
   web)
-    node "$ROOT/web/build.mjs"
+    node "$ROOT/web/build.mjs" "$@"
     echo "Open: file://$ROOT/web/index.html"
+    ;;
+  pages)
+    TMP_P=$(mktemp -d)
+    trap 'rm -rf "$TMP_P"' EXIT
+    node "$ROOT/web/build.mjs" --pages "$TMP_P"
+    (cd "$TMP_P" && git init -q -b gh-pages && git add -A && git commit -q -m "deploy: SPELL/1 Sea Browser" && git push -f git@github.com:fcecin/spell.git gh-pages:gh-pages)
+    echo "Deployed -> https://fcecin.github.io/spell/"
     ;;
   showcase)
     exec node "$ROOT/lab/live_showcase.mjs" "$@"
