@@ -471,8 +471,10 @@
           (set! seq (+ seq 1))
           (if browser-host
             (do
-              (host/call "surface" "open" (list sid w h title pins-badge))
+              (when (not (get so "root" false))
+                (host/call "surface" "open" (list sid w h title pins-badge)))
               (set! surfs (assoc surfs sid (map "id" sid "w" w "h" h "title" title "kind" kind
+                                                "root" (get so "root" false)
                                                 "ramp" nil "presents" 0 "closed" false))))
             (let ((win (gfx/open w h (map "title" title "backend" backend "titlebar_h" 0 "close_right_w" 0)))
                   (fb  (gfx/fb w h "#0b0f19")))

@@ -36,6 +36,7 @@
         (win-specs (list))
         (windows   (list))      ; list of (map "id" id "title" t "pid" pid "surf" s "caps" c "ref" r)
         (errors    (list))
+        (drew-in-tick false)
         (ticks     0))
 
     (when (and (nil? surface) (nil? crt))
@@ -253,6 +254,7 @@
                                (set! errors (push errors (str "window " wid ": " (to-str e))))
                                nil))))
                   (when (not (nil? pid))
+                    (try (child-surf "title" (list title)) (catch _ nil))
                     (set! windows (push windows (map "id" wid "title" title "pid" pid
                                                      "surf" child-surf "caps" badge-str "ref" tref)))))))))))
 
@@ -270,12 +272,14 @@
             (let ((evs (try (surf "poll" (list)) (catch _ (list)))))
               (for (ev evs)
                 (proc "event" (list pid ev))))
-            (proc "step" (list pid true))))))
+            (proc "step" (list pid true)))))
+      (set! drew-in-tick true))
 
     (defn draw! ()
-      (when (fn? proc)
+      (when (and (fn? proc) (not drew-in-tick))
         (for (w windows)
           (proc "step" (list (get w "pid") false))))
+      (set! drew-in-tick false)
       ; Also render Sea Control Plane summary onto root `crt` when visible!
       (when (fn? crt)
         (crt "mode" (list "video" 640 400))

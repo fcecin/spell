@@ -76,6 +76,7 @@ const wasmDeflateB64 = hasWasm
 const vmsdkShimu = fs.readFileSync(path.join(EXT_DIR, 'vmsdk.shimu'), 'utf8');
 const machineShimu = fs.readFileSync(path.join(EXT_DIR, 'machine.shimu'), 'utf8');
 const bootShimu = fs.readFileSync(path.join(EXT_DIR, 'boot.shimu'), 'utf8');
+const cloudShimu = fs.readFileSync(path.join(EXT_DIR, 'cloud.shimu'), 'utf8');
 
 const spells = {};
 for (const f of fs.readdirSync(SPELLS_DIR).sort()) {
@@ -96,6 +97,7 @@ const payload = {
   vmsdk: vmsdkShimu,
   machine: machineShimu,
   boot: bootShimu,
+  cloud: cloudShimu,
   spells,
   hashes: spellHashes,
 };
@@ -545,6 +547,58 @@ const html = `<!doctype html>
     text-align: center;
     max-width: 640px;
   }
+  /* ---- Multi-Surface Local Cloud Stage (Event Horizon Trusted Chrome!) ---- */
+  .cloud-stage {
+    display: none;
+    width: 660px;
+    max-width: calc(100vw - 24px);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .cloud-stage.active { display: grid; }
+  .crt-frame.hidden-for-cloud { display: none; }
+  .cloud-tile {
+    background: #0a0e17;
+    border: 1px solid #304160;
+    border-radius: 10px;
+    overflow: hidden;
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.5);
+    display: flex;
+    flex-direction: column;
+  }
+  .cloud-tile.span2 { grid-column: 1 / -1; }
+  .cloud-tile-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    background: #131b2b;
+    border-bottom: 1px solid #263450;
+    font: 600 10.5px var(--mono);
+    color: #e6eefc;
+    user-select: none;
+  }
+  .cloud-tile-bar .tile-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cloud-tile-bar .tile-pins {
+    margin-left: auto;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: #11261f;
+    border: 1px solid #2c5a41;
+    color: var(--ok);
+    font-size: 9.5px;
+    white-space: nowrap;
+  }
+  .cloud-tile canvas {
+    display: block;
+    width: 100%;
+    height: auto;
+    aspect-ratio: 640 / 400;
+    image-rendering: pixelated;
+    cursor: crosshair;
+    outline: none;
+  }
+  .cloud-tile canvas:focus { box-shadow: inset 0 0 0 2px var(--cyan); }
   @media (max-width: 1180px) {
     main { grid-template-columns: 1fr; justify-items: center; }
     .ide-shell { width: 100%; max-width: 820px; order: 2; }
@@ -641,11 +695,12 @@ const html = `<!doctype html>
   </section>
 
   <section class="crt-col">
-    <div class="crt-frame">
+    <div class="crt-frame" id="crt-frame">
       <canvas id="crt-canvas" width="640" height="400" tabindex="0"></canvas>
     </div>
+    <div class="cloud-stage" id="cloud-stage"></div>
     <div class="crt-hint">
-      Pure 640×400 raw glass — SPELL/1 Level-1 compliant. Ctrl+Click any <code>#!</code>, macro, or opcode to jump layers. Open 2 tabs on <code>multi-board.spell</code> for live peer-to-peer room sync!
+      Pure 640×400 raw glass + 6-Pin Local Cloud multi-surface stage. Click <code>cloud-demo.spell</code> for a 3-window <code>#! sea</code> cloud with untamperable host pin badges!
     </div>
   </section>
 </main>
@@ -704,6 +759,8 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
   function isLayerFile(fname) { return !isWorldFile(fname); }
 
   const canvas = document.getElementById('crt-canvas');
+  const crtFrameEl = document.getElementById('crt-frame');
+  const cloudStageEl = document.getElementById('cloud-stage');
   const ctx = canvas.getContext('2d');
   const tapeEl = document.getElementById('tape');
   const mirrorEl = document.getElementById('code-mirror');
@@ -929,7 +986,201 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     return h;
   }
 
+  // ---- Multi-Surface Local Cloud Stage + Async Net Bridge (6-Pin ABI) ----
+  const cloudSurfaces = new Map(); // sid -> { el, canvas, ctx, titleEl, w, h, ramp, events }
+  function applyCssRamp(col, ramp) {
+    if (!ramp || ramp.length !== 6 || typeof col !== 'string') return col;
+    const [r0, r1, g0, g1, b0, b1] = ramp.map(Number);
+    const mapRgb = (r, g, b) => {
+      const lum = (r * 30 + g * 59 + b * 11) / 25500;
+      return [
+        Math.max(0, Math.min(255, (r0 + lum * r1) | 0)),
+        Math.max(0, Math.min(255, (g0 + lum * g1) | 0)),
+        Math.max(0, Math.min(255, (b0 + lum * b1) | 0)),
+      ];
+    };
+    if (col[0] === '#' && col.length === 7) {
+      const [ar, ag, ab] = mapRgb(parseInt(col.slice(1, 3), 16), parseInt(col.slice(3, 5), 16), parseInt(col.slice(5, 7), 16));
+      return 'rgb(' + ar + ',' + ag + ',' + ab + ')';
+    }
+    if (col[0] === '#' && col.length === 4) {
+      const [ar, ag, ab] = mapRgb(parseInt(col[1], 16) * 17, parseInt(col[2], 16) * 17, parseInt(col[3], 16) * 17);
+      return 'rgb(' + ar + ',' + ag + ',' + ab + ')';
+    }
+    return col;
+  }
+  function syncCloudStageLayout() {
+    const tiles = Array.from(cloudSurfaces.values());
+    const active = tiles.length > 0;
+    cloudStageEl.classList.toggle('active', active);
+    crtFrameEl.classList.toggle('hidden-for-cloud', active);
+    for (let i = 0; i < tiles.length; i++) {
+      // If odd count >= 3, span the final monitor tile cleanly across both columns!
+      tiles[i].el.classList.toggle('span2', tiles.length >= 3 && tiles.length % 2 === 1 && i === tiles.length - 1);
+    }
+  }
+  function drawSurfaceCmds(s, cmds) {
+    const c = s.ctx;
+    const ramp = s.ramp;
+    c.save();
+    c.textBaseline = 'top';
+    for (const it of cmds) {
+      if (!Array.isArray(it) || it.length < 2) continue;
+      const op = it[0];
+      if (op === 'clear') {
+        c.fillStyle = applyCssRamp(String(it[1] || '#000000'), ramp);
+        c.fillRect(0, 0, s.w, s.h);
+      } else if (op === 'rect' && it.length >= 6) {
+        const x = Number(it[1]) || 0, y = Number(it[2]) || 0, w = Number(it[3]) || 0, h = Number(it[4]) || 0;
+        const col = applyCssRamp(String(it[5] || '#ffffff'), ramp);
+        const fill = it.length >= 7 ? Boolean(it[6]) : true;
+        if (fill) { c.fillStyle = col; c.fillRect(x, y, w, h); }
+        else { c.strokeStyle = col; c.lineWidth = 1; c.strokeRect(x + 0.5, y + 0.5, Math.max(0, w - 1), Math.max(0, h - 1)); }
+      } else if (op === 'line' && it.length >= 6) {
+        c.strokeStyle = applyCssRamp(String(it[5] || '#ffffff'), ramp);
+        c.lineWidth = 1;
+        c.beginPath(); c.moveTo(Number(it[1]) + 0.5, Number(it[2]) + 0.5); c.lineTo(Number(it[3]) + 0.5, Number(it[4]) + 0.5); c.stroke();
+      } else if (op === 'circle' && it.length >= 5) {
+        const col = applyCssRamp(String(it[4] || '#ffffff'), ramp);
+        const fill = it.length >= 6 ? Boolean(it[5]) : true;
+        c.beginPath(); c.arc(Number(it[1]) || 0, Number(it[2]) || 0, Math.max(0, Number(it[3]) || 0), 0, Math.PI * 2);
+        if (fill) { c.fillStyle = col; c.fill(); } else { c.strokeStyle = col; c.stroke(); }
+      } else if (op === 'pixel' && it.length >= 4) {
+        c.fillStyle = applyCssRamp(String(it[3] || '#ffffff'), ramp);
+        c.fillRect(Number(it[1]) | 0, Number(it[2]) | 0, 1, 1);
+      } else if (op === 'text' && it.length >= 5) {
+        const x = Number(it[1]) || 0, y = Number(it[2]) || 0;
+        const txt = String(it[3] || '');
+        const col = applyCssRamp(String(it[4] || '#ffffff'), ramp);
+        const sc = Math.max(1, Number(it[5]) || 1);
+        const fnt = String(it[6] || '8x8');
+        const px = (fnt === '5x7' ? 10 : (fnt === '8x16' ? 14 : 11)) * sc;
+        c.font = 'bold ' + px + 'px ui-monospace, SFMono-Regular, Menlo, monospace';
+        c.fillStyle = col;
+        c.fillText(txt, x, y);
+      }
+    }
+    c.restore();
+  }
+
   const hostPorts = {
+    surface(cmd, arg) {
+      const args = Array.isArray(arg) ? arg : [];
+      if (cmd === 'open' && args.length >= 4) {
+        const sid = String(args[0]);
+        const w = Number(args[1]) || 640;
+        const h = Number(args[2]) || 400;
+        const title = String(args[3] || sid);
+        const badge = String(args[4] || '[surface]');
+        const tile = document.createElement('div');
+        tile.className = 'cloud-tile';
+        tile.dataset.sid = sid;
+        const bar = document.createElement('div');
+        bar.className = 'cloud-tile-bar';
+        const tSpan = document.createElement('span');
+        tSpan.className = 'tile-title';
+        tSpan.textContent = title;
+        const pSpan = document.createElement('span');
+        pSpan.className = 'tile-pins';
+        pSpan.title = 'Untamperable Host Event Horizon Pin Badge';
+        pSpan.textContent = badge;
+        bar.appendChild(tSpan);
+        bar.appendChild(pSpan);
+        const cv = document.createElement('canvas');
+        cv.width = w;
+        cv.height = h;
+        cv.tabIndex = 0;
+        tile.appendChild(bar);
+        tile.appendChild(cv);
+        cloudStageEl.appendChild(tile);
+        const rec = { el: tile, canvas: cv, ctx: cv.getContext('2d'), titleEl: tSpan, w, h, ramp: null, events: [] };
+        cv.addEventListener('mousedown', (e) => {
+          cv.focus();
+          const r = cv.getBoundingClientRect();
+          const x = Math.floor((e.clientX - r.left) * cv.width / r.width);
+          const y = Math.floor((e.clientY - r.top) * cv.height / r.height);
+          const btn = e.button === 0 ? 1 : e.button === 1 ? 2 : 3;
+          rec.events.push({ type: 'mouse', action: 'down', button: btn, x, y });
+          dirty = true;
+        });
+        cv.addEventListener('keydown', (e) => {
+          const k = normKey(e);
+          if (['space','left','right','up','down','tab','backspace'].includes(k)) e.preventDefault();
+          const txt = (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) ? e.key : '';
+          rec.events.push({ type: 'key', key: k, action: 'down', text: txt });
+          dirty = true;
+        });
+        cloudSurfaces.set(sid, rec);
+        syncCloudStageLayout();
+        return true;
+      }
+      if (cmd === 'title' && args.length >= 2) {
+        const s = cloudSurfaces.get(String(args[0]));
+        if (s) s.titleEl.textContent = String(args[1]);
+        return true;
+      }
+      if (cmd === 'filter' && args.length >= 2) {
+        const s = cloudSurfaces.get(String(args[0]));
+        if (s) s.ramp = Array.isArray(args[1]) ? args[1] : null;
+        return true;
+      }
+      if (cmd === 'draw' && args.length >= 2) {
+        const s = cloudSurfaces.get(String(args[0]));
+        if (s && Array.isArray(args[1])) drawSurfaceCmds(s, args[1]);
+        return true;
+      }
+      if (cmd === 'blit' && args.length >= 5) {
+        const s = cloudSurfaces.get(String(args[0]));
+        const rec = wasmInstances.get(String(args[1]));
+        if (s && rec && rec.inst.exports.memory) {
+          const ptr = Number(args[2]) | 0, w = Number(args[3]) | 0, h = Number(args[4]) | 0;
+          const byteLen = w * h * 4;
+          const pixels = new Uint8ClampedArray(rec.inst.exports.memory.buffer, ptr, byteLen);
+          s.ctx.putImageData(new ImageData(pixels, w, h), 0, 0);
+        }
+        return true;
+      }
+      if (cmd === 'present') return true;
+      if (cmd === 'poll' && args.length >= 1) {
+        const s = cloudSurfaces.get(String(args[0]));
+        return s ? s.events.splice(0, s.events.length) : [];
+      }
+      if (cmd === 'close' && args.length >= 1) {
+        const sid = String(args[0]);
+        const s = cloudSurfaces.get(sid);
+        if (s) {
+          s.el.remove();
+          cloudSurfaces.delete(sid);
+          syncCloudStageLayout();
+        }
+        return true;
+      }
+      return null;
+    },
+    net(cmd, arg) {
+      const args = Array.isArray(arg) ? arg : [];
+      if (cmd === 'req' && args.length >= 6) {
+        const [rid, method, url, hdrs, body, replyCh] = args;
+        (async () => {
+          let status = 0, text = '', err = null;
+          try {
+            const init = { method: String(method || 'GET') };
+            if (init.method !== 'GET' && init.method !== 'HEAD' && body) init.body = String(body);
+            const resp = await fetch(String(url), init);
+            status = resp.status;
+            text = await resp.text();
+          } catch (e) {
+            err = String(e && e.message || e);
+          }
+          try {
+            runJson(\`(web/deliver-net! \${JSON.stringify(String(replyCh))} \${JSON.stringify(String(rid))} \${JSON.stringify(String(url))} \${status} \${JSON.stringify(text)} \${err === null ? 'nil' : JSON.stringify(err)})\`);
+            dirty = true;
+          } catch (_) {}
+        })();
+        return true;
+      }
+      return null;
+    },
     room(cmd, arg) {
       const args = Array.isArray(arg) ? arg : [];
       if (cmd === 'send' && args.length > 0) {
@@ -1187,9 +1438,10 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     location.href = location.pathname + next + location.hash;
   });
 
-  // Boot ONLY vmsdk.shimu + SPELL/1 Level-1 boot.shimu (machine.shimu lazy-loads inside spell0.spell!)
+  // Boot vmsdk.shimu + SPELL/1 Level-1 boot.shimu + 6-Pin Local Cloud kernel (machine.shimu lazy-loads in spell0.spell!)
   runJson(PAYLOAD.vmsdk);
   runJson(PAYLOAD.boot);
+  runJson(PAYLOAD.cloud);
 
   runJson(\`
     (def _WEB_BEEPS (list))
@@ -1208,14 +1460,6 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     (def CLOCK_PIN (fn (cmd _args)
                      (cond ((= cmd "mono-ms") (sys/mono-ms))
                            (else (error (str "clock pin: unknown command '" cmd "'"))))))
-    (def PINS
-      (let ((base (map "crt" CRT_PIN "room" ROOM_PIN "cas" CAS_PIN "wasm" WASM_PIN "clock" CLOCK_PIN)))
-        (if (defined? cc/compile)
-          (assoc base "cc" (fn (cmd args)
-                             (cond ((and (= cmd "compile-wasm") (> (len args) 0))
-                                    (cc/compile (to-str (nth args 0)) (map "target" "wasm32" "preamble" false)))
-                                   (else (error (str "cc pin: unknown command '" cmd "'"))))))
-          base)))
     (def CUR_M nil)
     (def CUR_MODE nil)
     (def XRAY_M nil)
@@ -1237,6 +1481,39 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
              (list (str clean ".spell") (fs/read (str "/spell/spells/" clean ".spell"))))
             (else (error (str "E_NOT_FOUND: '" clean "' not resolved in Sea VFS")))))))
 
+    ; 6-Pin Local Cloud Kernel mounted in browser (surface, proc, chan, net, cas, clock)
+    (def CLOUD_CAS_OBJ  (cloud/new-cas))
+    (def CLOUD_CHAN_OBJ (cloud/new-chan))
+    (def CLOUD_CHAN_PIN (get CLOUD_CHAN_OBJ "pin"))
+    (def CLOUD_NET_OBJ  (cloud/new-net CLOUD_CHAN_PIN (map "async_host" true)))
+    (def CLOUD_SURF_MGR (cloud/new-surface-manager (map "backend" "browser-host" "max_surfaces" 8)))
+    (def CLOUD_RESOLVE  ((get CLOUD_CAS_OBJ "resolver") web/resolve))
+    (def CLOUD_PROC_MGR (cloud/new-proc-manager (map "resolve" CLOUD_RESOLVE "cas" CLOUD_CAS_OBJ "clock" CLOCK_PIN)))
+    (def CLOUD_ROOT_SURF ((get CLOUD_SURF_MGR "open!") (map "w" 640 "h" 400 "title" "Root" "root" true) true))
+    (def CLOUD_PROC_PIN  ((get CLOUD_PROC_MGR "make-pin") (map "net" true "proc" true "cas" true "surface" true "chan" true) false))
+    (def CLOUD_CAS_PIN
+      (fn (cmd av)
+        (cond
+          ((and (= cmd "put") (> (len av) 0))
+           (let ((ref ((get CLOUD_CAS_OBJ "put!") (nth av 0))))
+             (try (host/call "cas" "put" (list (nth av 0))) (catch _ nil))
+             ref))
+          (else ((get CLOUD_CAS_OBJ "pin") cmd av)))))
+
+    (defn web/deliver-net! (reply-ch rid url status body err)
+      (CLOUD_CHAN_PIN "send" (list reply-ch (map "id" rid "url" url "status" status "body" body "err" err))))
+
+    (def PINS
+      (let ((base (map "crt" CRT_PIN "room" ROOM_PIN "cas" CLOUD_CAS_PIN "wasm" WASM_PIN "clock" CLOCK_PIN
+                       "surface" CLOUD_ROOT_SURF "proc" CLOUD_PROC_PIN "chan" CLOUD_CHAN_PIN
+                       "net" (get CLOUD_NET_OBJ "pin"))))
+        (if (defined? cc/compile)
+          (assoc base "cc" (fn (cmd args)
+                             (cond ((and (= cmd "compile-wasm") (> (len args) 0))
+                                    (cc/compile (to-str (nth args 0)) (map "target" "wasm32" "preamble" false)))
+                                   (else (error (str "cc pin: unknown command '" cmd "'"))))))
+          base)))
+
     (defn capture-mode ()
       (if (= (get HW "mode") "text")
         (list "text" (get HW "tcols") (get HW "trows"))
@@ -1249,7 +1526,8 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     (defn web/boot-spell! (src name)
       (when (and (map? CUR_M) (fn? (get CUR_M "dispose!" nil)))
         (try ((get CUR_M "dispose!")) (catch _ nil)))
-      (let ((m (boot/run src name PINS "/spell/spells" (map "resolve" web/resolve))))
+      ((get CLOUD_PROC_MGR "kill-all!"))
+      (let ((m (boot/run src name PINS "/spell/spells" (map "resolve" CLOUD_RESOLVE))))
         (set! CUR_M m)
         (set! CUR_MODE (capture-mode))
         (set! XRAY_ON false)
@@ -2403,6 +2681,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     spellFiles,
     casMap,
     wasmModCache,
+    cloudSurfaces,
     getLastWasmMeta: () => lastWasmMeta,
     vmSha256,
     injectRoomMsg: (msg) => { roomInbox.push(String(msg)); dirty = true; },

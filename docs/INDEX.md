@@ -4,6 +4,7 @@ Everything in this repository is tracked publicly in git as the idea evolves. St
 
 ## 1. Landmarks, Philosophy & Living Vocabulary
 
+- [**`landmarks/07-LOCAL-CLOUD-BLACK-HOLE.md`**](landmarks/07-LOCAL-CLOUD-BLACK-HOLE.md) — **Landmark #7 (The 6-Pin Local Cloud & `#! sea` Black Hole).** `SPELL/1.0-rc1` hardening (`50/50`), 6 orthogonal Local Cloud pins (`surface`, `wasm`, `proc`, `chan`, `cas`, `net`), true zero-capability OS isolation (`shimu --allow "" --ipc-fds 3,4`), and 16-line `#! sea` `cloud-demo.spell` spawning 3 live multi-window surfaces (`Peer A RGB` ↔ `Peer B P3 Amber` + unprivileged `Cloud Monitor [proc:ro]`, `195/195` tests).
 - [**`landmarks/06-LIVE-WASM-JIT-FLOOR.md`**](landmarks/06-LIVE-WASM-JIT-FLOOR.md) — **Landmark #6 (Live WASM32 JIT Floor & Injectable Tooling Cascades).** `pin "wasm"` + content-addressed RAM build cache + 1-click injectable `#! wasm-jit` & `#! profile` tooling layers: unmodified `fractal.scm` `294 ms → 0.78 ms` (`377×`), `mandelbrot.c` `474 ms → 0.94 ms` (`401×`), `life.lua` `85 ms → 0.90 ms`, `sierpinski.bf` `281 ms → 0.19 ms` (`1,479×`), plus 4-layer `#! profile → #! amber-crt → #! wasm-jit → #! tiny-c` cascade (`140/140` tests).
 - [**`landmarks/05-THE-LANGUAGE-ZOO.md`**](landmarks/05-THE-LANGUAGE-ZOO.md) — **Landmark #5 (The 11-Language Zoo & Interactive `✦ Sea Graph`).** Seven new real languages on the same 8-line bootloader — **Bootstrapped Scheme inside `spell0`** (R5RS TCO + closures), Mini-Lua (Conway's Life), Tiny-C (Mandelbrot), Logo Turtle, 4-Channel Chiptune Tracker, Visual Brainfuck, and 1981 BASIC — plus the interactive 34-node SVG Sea Constellation and 3 root fixes in `machine.shimu` (`118/118` tests).
 - [**`landmarks/04-THE-SEA-OF-SPELLS.md`**](landmarks/04-THE-SEA-OF-SPELLS.md) — **Landmark #4 (Into the Sea of Expressibility).** Full `SPELL/1` Level-1 conformance (`30/30`), composable `sea.shimu` (`gh:`, `/c/`, `web:`, `alias`), curried P3 Amber OCap attenuator (`amber-crt.spell`), live multiplayer `coral-room.spell`, 11-world headless Sea swarm (`exp16`), and live static site at `https://fcecin.github.io/spell/`.
@@ -54,10 +55,11 @@ The overnight design & experimentation trail (v5.1/v5.2, validated across Chrome
 | 13 | [13-CESWEB-SERVER-AND-AI-RESIDENTS.md](architecture/13-CESWEB-SERVER-AND-AI-RESIDENTS.md) | O(N) ReDoS-proof LuaJIT HTML allowlist (`exp20`), AI Residents, and CLI inspection verbs (`exp14`). |
 | 14 | [14-MULTI-HOP-LANGUAGE-HIERARCHY.md](architecture/14-MULTI-HOP-LANGUAGE-HIERARCHY.md) | 4-hop Reflective Lunch DSL + 3-hop Brainfuck + `+[]` dual-fuel halt (`exp15`). |
 | 15 | [15-LIVE-ROOMS-AND-OFFLINE-CONVERGENCE.md](architecture/15-LIVE-ROOMS-AND-OFFLINE-CONVERGENCE.md) | Lazy WS rooms (`exp16`), ~100 KiB 3-plane `file://` offline round-trip (`exp17`), progressive WebGL + 2D walker (`exp18`). |
+| **16** | [**16-LOCAL-CLOUD-6PIN-ABI.md**](architecture/16-LOCAL-CLOUD-6PIN-ABI.md) | **The 6-Pin Local Cloud ABI & Event Horizon (`Shimu-World/2`).** Exact specs for `surface`, `wasm`, `proc`, `chan`, `cas`, `net`, the `#! sea` declarative grammar, and the 5 irreducible Host Custody invariants. |
 
 ## 3. Cold Isolated Audits (`audits/`)
 
-25 quarantined specialist reviews across 9 rounds ([`docs/audits/`](audits/)).
+27 quarantined specialist reviews across 10 rounds ([`docs/audits/`](audits/)), including Round 10 ([`audit10_spell1_spec_and_kernel.md`](audits/audit10_spell1_spec_and_kernel.md) and [`audit10_ribosome_and_black_hole.md`](audits/audit10_ribosome_and_black_hole.md)).
 
 ## 4. Runnable Prototypes (`../lab/`)
 
