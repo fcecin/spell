@@ -286,8 +286,29 @@ local _, _, bd_list = http_req("POST", "/r/arcade/mcp",
   svc.json_encode({ jsonrpc = "2.0", id = 2, method = "tools/list", params = {} }),
   { ["Content-Type"] = "application/json" })
 local j_list = svc.json_decode(bd_list)
-check("MCP tools/list exposes 8 tools (cast..list_tongues + atlas_search/inspect/packs)",
-  j_list.result and #j_list.result.tools == 8 and j_list.result.tools[1].name == "cast" and j_list.result.tools[6].name == "atlas_search", bd_list)
+check("MCP tools/list exposes 10 tools (read_guide, cast, look, peek..atlas_packs)",
+  j_list.result and #j_list.result.tools == 10 and j_list.result.tools[1].name == "read_guide" and j_list.result.tools[3].name == "look", bd_list)
+
+local st_opt = http_req("OPTIONS", "/r/arcade/mcp")
+local st_del = http_req("DELETE", "/r/arcade/mcp")
+check("OPTIONS and DELETE on /r/arcade/mcp return 204 No Content cleanly", st_opt == 204 and st_del == 204)
+
+local _, _, bd_rl = http_req("POST", "/r/arcade/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 21, method = "resources/list", params = {} }),
+  { ["Content-Type"] = "application/json" })
+local j_rl = svc.json_decode(bd_rl)
+local _, _, bd_rr = http_req("POST", "/r/arcade/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 22, method = "resources/read", params = { uri = "spell://guide/overview" } }),
+  { ["Content-Type"] = "application/json" })
+local j_rr = svc.json_decode(bd_rr)
+local _, _, bd_pl = http_req("POST", "/r/arcade/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 23, method = "prompts/list", params = {} }),
+  { ["Content-Type"] = "application/json" })
+local j_pl = svc.json_decode(bd_pl)
+check("MCP resources/list, resources/read & prompts/list work cleanly (zero -32601 on chat clients)",
+  j_rl.result and #j_rl.result.resources == 6 and
+  j_rr.result and j_rr.result.contents[1].uri == "spell://guide/overview" and
+  j_pl.result and #j_pl.result.prompts == 1, bd_rr)
 
 local mcp_src = "#! coral-room\n5 5 #5ce1e6\n"
 local _, _, bd_mcast = http_req("POST", "/r/arcade/mcp",
@@ -311,6 +332,22 @@ local _, _, bd_peek = http_req("POST", "/r/arcade/mcp",
 local peek_inner = svc.json_decode(svc.json_decode(bd_peek).result.content[1].text)
 check("MCP tools/call peek returns real WS browser ack telemetry + source",
   peek_inner.ok == true and peek_inner.last_ack and peek_inner.last_ack.ok == true and peek_inner.last_ack.runtime == "wasm32" and peek_inner.source == mcp_src, bd_peek)
+
+-- Simulate browser WS sending a live JPEG vision snapshot -> MCP `look` returns multimodal text + image!
+local fake_jpeg_b64 = "LzlqLzRBQVFTS1pKUmdBQkFRQUFBUUFCQUFELzJnPT0="
+local snap_wire = svc.json_encode({
+  type = "snap", seq = mcast_inner.seq, mime = "image/jpeg", w = 320, h = 200, data = fake_jpeg_b64,
+})
+active_listener.on_data(wsA, svc.u32be(#snap_wire) .. snap_wire)
+local _, _, bd_look = http_req("POST", "/r/arcade/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 44, method = "tools/call", params = { name = "look", arguments = {} } }),
+  { ["Content-Type"] = "application/json" })
+local j_look = svc.json_decode(bd_look)
+local look_meta = svc.json_decode(j_look.result.content[1].text)
+check("MCP look returns multimodal [text, image] block from live WS browser snap (0 KV rent)",
+  look_meta.ok == true and look_meta.has_image == true and look_meta.w == 320 and
+  j_look.result.content[2] and j_look.result.content[2].type == "image" and
+  j_look.result.content[2].mimeType == "image/jpeg" and j_look.result.content[2].data == fake_jpeg_b64, bd_look)
 
 -- 9.6 Live `GET /atlas` + MCP `atlas_search`, `atlas_inspect`, `atlas_packs`
 local st_atl, _, bd_atl = http_req("GET", "/atlas")

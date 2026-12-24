@@ -27,7 +27,9 @@ local MAX_HEAD_BYTES      = 16384
 local MAX_BODY_BYTES      = 131072      -- 128 KiB max HTTP body
 local MAX_SPELL_BYTES     = 65536       -- 64 KiB max single spell source
 local MAX_EXTRA_SPELLS    = 8
-local MAX_WS_FRAME        = 16384       -- 16 KiB max WS message
+local MAX_WS_FRAME        = 32768       -- 32 KiB max WS message (supports 320x200 JPEG vision snap)
+local MAX_SNAP_B64        = 26000       -- ~19.5 KiB max decoded JPEG/WebP live browser snapshot
+local MAX_LIVE_SNAPS      = 8           -- Bounded RAM-only vision cache (<= 208 KiB total, 0 KV rent)
 local MAX_ROOMS           = 32          -- max concurrent live WS rooms
 local MAX_PERSISTED_ROOMS = 64          -- max persisted `r:<room>` keys in ces.kv
 local MAX_PEERS_PER_ROOM  = 32
@@ -54,6 +56,11 @@ local DEFAULT_ASSETS = {
 --SPELL_DEFAULT_PACK_INDEX_BEGIN--
 local DEFAULT_PACK_INDEX_JSON = [===[[]]===]
 --SPELL_DEFAULT_PACK_INDEX_END--
+
+-- Canonical MCP literacy guide stamped by `ces/deploy.mjs` from `host/guide.mjs`
+--SPELL_DEFAULT_GUIDE_BEGIN--
+local DEFAULT_GUIDE_JSON = [===[{"overview":"# SPELL/1 Live Glass\nCall cast({source,name}) with #! c-wasm, #! lua-wasm, #! coral-room, or #! tracker; call peek and look to verify and see the live CRT."}]===]
+--SPELL_DEFAULT_GUIDE_END--
 
 -- ---- Byte & String Utilities (Zero ReDoS, LuaJIT 5.1 Safe) ----
 local function tohex(s)
@@ -405,6 +412,8 @@ local state = {
   assets_rev    = DEFAULT_ASSETS_REV,
   sea           = {},          -- newest-first array of Sea entry tables (<= MAX_SEA_RING)
   rooms         = {},          -- room_name -> { seq, current = cast_meta, last_ack? }
+  snaps         = {},          -- RAM-only live browser vision snapshots: room -> { seq, mime, w, h, data, ts_ms }
+  snap_order    = {},          -- newest-first LRU room names (<= MAX_LIVE_SNAPS)
   room_order    = {},          -- newest-first LRU array of persisted room names (<= MAX_PERSISTED_ROOMS)
   public_paused = false,
   cast_tokens   = CAST_BURST,
@@ -1139,7 +1148,61 @@ end
 -- ---- Streamable HTTP MCP (2025-03-26) Over `cesweb` -> Live Browser WS Room ----
 local MCP_PROTOCOL_VERSION = "2025-03-26"
 
+local GUIDE_CACHE = nil
+local function get_guide_map()
+  if GUIDE_CACHE ~= nil then return GUIDE_CACHE end
+  local parsed = json_decode(DEFAULT_GUIDE_JSON)
+  GUIDE_CACHE = (type(parsed) == "table") and parsed or {}
+  return GUIDE_CACHE
+end
+
+local GUIDE_ORDER = { "overview", "c-wasm", "lua-wasm", "coral-room", "tracker", "classic" }
+local MCP_RESOURCES = {
+  { uri = "spell://guide/overview", name = "SPELL/1 Overview & Vision Loop", description = "How to read_guide, cast, peek telemetry, and visually see the live CRT with look.", mimeType = "text/markdown" },
+  { uri = "spell://guide/c-wasm", name = "c-wasm 60 FPS C99->WASM32 Guide", description = "Exact integer-only C99 ABI, keycodes, mouse coords, unsupported traps, and verified example.", mimeType = "text/markdown" },
+  { uri = "spell://guide/lua-wasm", name = "lua-wasm 60 FPS Integer Lua Guide", description = "Integer Lua->WASM32 syntax, array(), rgba(), and verified example.", mimeType = "text/markdown" },
+  { uri = "spell://guide/coral-room", name = "coral-room Multiplayer Pixel Canvas", description = "Live multi-tab collaborative 40x20 pixel board format.", mimeType = "text/markdown" },
+  { uri = "spell://guide/tracker", name = "tracker 4-Channel Chiptune Sequencer", description = "Plain-text 16-step WebAudio synthesizer grid format.", mimeType = "text/markdown" },
+  { uri = "spell://guide/classic", name = "Classic Tongues & #! Layers", description = "amber-crt, profile, basic, logo, md, csv-sheet, and multi-window #! sea.", mimeType = "text/markdown" },
+}
+local MCP_PROMPTS = {
+  {
+    name = "create-world",
+    description = "Start a closed-loop visual SPELL/1 creation session (reads guide, casts to live browser, inspects telemetry, and looks at the rendered CRT).",
+    arguments = {
+      { name = "idea", description = "What interactive 60 FPS visual, game, synth, or multiplayer board to build", required = true },
+    },
+  },
+}
+
+local function store_room_snap(room, snap)
+  state.snaps[room] = snap
+  for i = #state.snap_order, 1, -1 do
+    if state.snap_order[i] == room then table.remove(state.snap_order, i) end
+  end
+  table.insert(state.snap_order, 1, room)
+  while #state.snap_order > MAX_LIVE_SNAPS do
+    local old = table.remove(state.snap_order)
+    if old then state.snaps[old] = nil end
+  end
+end
+
+local function is_valid_b64(s)
+  if type(s) ~= "string" or #s < 16 or #s > MAX_SNAP_B64 then return false end
+  return s:match("^[A-Za-z0-9+/=]+$") ~= nil
+end
+
 local MCP_TOOLS = {
+  {
+    name = "read_guide",
+    description = "Read the exact SPELL/1 dialect ABI, compiler subset rules, keycodes, and verified runnable examples BEFORE your first cast. Topics: overview, c-wasm, lua-wasm, coral-room, tracker, classic, or all.",
+    inputSchema = {
+      type = "object",
+      properties = {
+        topic = { type = "string", description = "Topic: overview (default), c-wasm, lua-wasm, coral-room, tracker, classic, or all" },
+      },
+    },
+  },
   {
     name = "cast",
     description = "Validate a SPELL/1 file (#! <tongue>), store it in the room, and broadcast it live over WebSocket to every open browser tab watching this room.",
@@ -1157,12 +1220,24 @@ local MCP_TOOLS = {
     },
   },
   {
-    name = "peek",
-    description = "Read the active room file, connected browser peer count, real browser WASM32 Worker boot/error ack status, and source.",
+    name = "look",
+    description = "COMPUTER VISION: View the live rendered screenshot (320x200 JPEG image + WASM32 telemetry) captured directly from the user's connected browser CRT tab! Use after cast to visually inspect and refine your work.",
     inputSchema = {
       type = "object",
       properties = {
         room = { type = "string", description = "Optional room slug ^[a-z0-9-]{1,32}$ (defaults to this MCP URL's room)" },
+        refresh = { type = "boolean", description = "If true, asks the live browser tab to capture a fresh frame for the next look call" },
+      },
+    },
+  },
+  {
+    name = "peek",
+    description = "Read the active room file, connected browser peer count, real browser WASM32 Worker boot/error ack status, and source. Set include_image=true to also attach the live CRT screenshot.",
+    inputSchema = {
+      type = "object",
+      properties = {
+        room = { type = "string", description = "Optional room slug ^[a-z0-9-]{1,32}$ (defaults to this MCP URL's room)" },
+        include_image = { type = "boolean", description = "If true and a live browser snapshot exists, attach it as an MCP image block" },
       },
     },
   },
@@ -1252,12 +1327,16 @@ local function mcp_json_resp(status, tbl)
   })
 end
 
-local function mcp_tool_result(id, payload, is_err)
+local function mcp_tool_result(id, payload, is_err, image_snap)
+  local content = { { type = "text", text = (type(payload) == "string") and payload or json_encode(payload) } }
+  if type(image_snap) == "table" and type(image_snap.data) == "string" and #image_snap.data > 0 then
+    content[2] = { type = "image", data = image_snap.data, mimeType = image_snap.mime or "image/jpeg" }
+  end
   return mcp_json_resp(200, {
     jsonrpc = "2.0",
     id = id,
     result = {
-      content = { { type = "text", text = json_encode(payload) } },
+      content = content,
       isError = is_err == true,
     },
   })
@@ -1298,19 +1377,121 @@ local function handle_mcp_request(req, default_room, origin_base, cas_origin)
       id = id,
       result = {
         protocolVersion = MCP_PROTOCOL_VERSION,
-        capabilities = { tools = { listChanged = false } },
-        serverInfo = { name = "spell", version = "0.2.0" },
-        instructions = "Zero-VPS SPELL/1 Magic Glass room '" .. default_room .. "'. Call list_tongues for recipes, cast to live-update all open browser windows at " .. origin_base .. "/r/" .. default_room .. ", and peek to read real browser WASM32 Worker boot/error/FPS telemetry.",
+        capabilities = {
+          tools = { listChanged = false },
+          resources = { listChanged = false },
+          prompts = { listChanged = false },
+        },
+        serverInfo = { name = "spell", version = "0.3.0" },
+        instructions = "Zero-VPS SPELL/1 live 640x400 WASM32 CRT room '" .. default_room .. "' (" .. origin_base .. "/r/" .. default_room .. "). ALWAYS call read_guide (e.g. topic='c-wasm' or 'overview') before your first cast so you follow exact integer-only C99/Lua/coral-room/tracker ABIs. After cast, call peek to check real browser compile/runtime telemetry, and call look to SEE the live rendered screenshot of the user's browser CRT as an image so you can visually critique and iterate!",
       },
     })
   elseif m == "ping" then
     return mcp_json_resp(200, { jsonrpc = "2.0", id = id, result = {} })
   elseif m == "tools/list" then
     return mcp_json_resp(200, { jsonrpc = "2.0", id = id, result = { tools = MCP_TOOLS } })
+  elseif m == "resources/list" then
+    return mcp_json_resp(200, { jsonrpc = "2.0", id = id, result = { resources = MCP_RESOURCES } })
+  elseif m == "resources/read" then
+    local uri = trim(tostring(params.uri or ""))
+    local key = uri:match("^spell://guide/([a-z0-9%-]+)$")
+    local gmap = get_guide_map()
+    if not key or type(gmap[key]) ~= "string" then
+      return mcp_error(id, -32002, "Resource not found: " .. uri)
+    end
+    return mcp_json_resp(200, {
+      jsonrpc = "2.0",
+      id = id,
+      result = {
+        contents = { { uri = uri, mimeType = "text/markdown", text = gmap[key] } },
+      },
+    })
+  elseif m == "prompts/list" then
+    return mcp_json_resp(200, { jsonrpc = "2.0", id = id, result = { prompts = MCP_PROMPTS } })
+  elseif m == "prompts/get" then
+    local pname = tostring(params.name or "")
+    if pname ~= "create-world" then
+      return mcp_error(id, -32602, "Unknown prompt: " .. pname)
+    end
+    local pargs = type(params.arguments) == "table" and params.arguments or {}
+    local idea = tostring(pargs.idea or "an interactive 60 FPS phosphor demo"):sub(1, 512)
+    return mcp_json_resp(200, {
+      jsonrpc = "2.0",
+      id = id,
+      result = {
+        description = "Create and visually verify a live SPELL/1 world on the browser CRT.",
+        messages = {
+          {
+            role = "user",
+            content = {
+              type = "text",
+              text = "Build this live on the connected SPELL/1 640x400 WASM32 CRT: " .. idea .. ". First call read_guide for the right tongue (usually c-wasm for 60 FPS visuals/games), then cast it, check peek for real WASM32 telemetry, call look to inspect the actual rendered screenshot with your own eyes, and refine once if anything looks off.",
+            },
+          },
+        },
+      },
+    })
   elseif m == "tools/call" then
     local tname = tostring(params.name or "")
     local args = type(params.arguments) == "table" and params.arguments or {}
-    if tname == "cast" then
+    if tname == "read_guide" then
+      local topic = trim(tostring(args.topic or "overview")):sub(1, 32):lower()
+      local gmap = get_guide_map()
+      if topic == "all" then
+        local parts = {}
+        for i = 1, #GUIDE_ORDER do
+          local k = GUIDE_ORDER[i]
+          if type(gmap[k]) == "string" then parts[#parts + 1] = gmap[k] end
+        end
+        return mcp_tool_result(id, table.concat(parts, "\n\n---\n\n"), false)
+      elseif type(gmap[topic]) == "string" then
+        return mcp_tool_result(id, gmap[topic], false)
+      else
+        return mcp_tool_result(id, { ok = false, err = "Unknown topic '" .. topic .. "'. Valid: overview, c-wasm, lua-wasm, coral-room, tracker, classic, all" }, true)
+      end
+    elseif tname == "look" then
+      local rm_name = (type(args.room) == "string" and #args.room > 0) and args.room or default_room
+      if not is_valid_room(rm_name) then
+        return mcp_tool_result(id, { ok = false, err = "E_BAD_ROOM: invalid room name" }, true)
+      end
+      local peers = ws_rooms[rm_name] and count_table(ws_rooms[rm_name]) or 0
+      local refresh_sent = false
+      if args.refresh == true and peers > 0 then
+        room_broadcast(rm_name, { type = "snap_req", ts_ms = now_ms() }, nil)
+        refresh_sent = true
+      end
+      local rm = load_room_meta(rm_name)
+      local snap = state.snaps[rm_name]
+      if not snap then
+        return mcp_tool_result(id, {
+          ok = true,
+          has_image = false,
+          room = rm_name,
+          peers = peers,
+          refresh_requested = refresh_sent,
+          note = peers > 0
+            and "Browser peer connected; snapshot not received yet. Wait ~300ms after cast (or call look with refresh=true) and call look again."
+            or ("No live browser tab currently connected to " .. origin_base .. "/r/" .. rm_name),
+          last_ack = rm and rm.last_ack or nil,
+        }, false)
+      end
+      local meta = {
+        ok = true,
+        has_image = true,
+        room = rm_name,
+        peers = peers,
+        seq = snap.seq,
+        w = snap.w,
+        h = snap.h,
+        mime = snap.mime,
+        age_ms = math.max(0, now_ms() - (snap.ts_ms or 0)),
+        refresh_requested = refresh_sent,
+        room_url = origin_base .. "/r/" .. rm_name,
+        current_name = rm and rm.current and rm.current.name or "magic-home.spell",
+        last_ack = rm and rm.last_ack or nil,
+      }
+      return mcp_tool_result(id, meta, false, snap)
+    elseif tname == "cast" then
       local rm_name = (type(args.room) == "string" and #args.room > 0) and args.room or default_room
       local res, _, cerr = perform_cast(rm_name, args, false)
       if not res then return mcp_tool_result(id, { ok = false, err = cerr }, true) end
@@ -1323,22 +1504,25 @@ local function handle_mcp_request(req, default_room, origin_base, cas_origin)
       end
       local rm = load_room_meta(rm_name)
       local peers = ws_rooms[rm_name] and count_table(ws_rooms[rm_name]) or 0
+      local snap = (args.include_image == true) and state.snaps[rm_name] or nil
       if not rm or not rm.current then
         return mcp_tool_result(id, {
           ok = true, empty = true, room = rm_name, peers = peers,
+          has_image = state.snaps[rm_name] ~= nil,
           room_url = origin_base .. "/r/" .. rm_name,
-        }, false)
+        }, false, snap)
       end
       local out = {}
       for k, v in pairs(rm.current) do out[k] = v end
       out.ok = true
       out.empty = false
       out.peers = peers
+      out.has_image = state.snaps[rm_name] ~= nil
       out.room_url = origin_base .. "/r/" .. rm_name
       if rm.last_ack then out.last_ack = rm.last_ack end
       local raw = kv and kv:get("b:" .. rm.current.sha256) or nil
       if type(raw) == "string" then out.source = raw end
-      return mcp_tool_result(id, out, false)
+      return mcp_tool_result(id, out, false, snap)
     elseif tname == "sea" then
       local lim = math.min(MAX_SEA_RING, math.max(1, math.floor(tonumber(args.limit) or 20)))
       local entries = {}
@@ -1452,7 +1636,10 @@ local function handle_http_request(req)
 
   if path == "/mcp" then
     if method == "POST" then return handle_mcp_request(req, "commons", origin_base, cas_origin) end
-    return make_resp(405, "text/plain; charset=utf-8", "Method Not Allowed: POST JSON-RPC 2.0 to /mcp", { ["Allow"] = "POST" })
+    if method == "OPTIONS" or method == "DELETE" then
+      return make_resp(204, "text/plain; charset=utf-8", "", { ["Allow"] = "POST, OPTIONS, DELETE", ["Mcp-Protocol-Version"] = MCP_PROTOCOL_VERSION })
+    end
+    return make_resp(405, "text/plain; charset=utf-8", "Method Not Allowed: POST JSON-RPC 2.0 to /mcp", { ["Allow"] = "POST, OPTIONS, DELETE" })
   end
 
   if path:sub(1, 3) == "/r/" then
@@ -1465,7 +1652,10 @@ local function handle_http_request(req)
     end
     if tail == "/mcp" then
       if method == "POST" then return handle_mcp_request(req, room, origin_base, cas_origin) end
-      return make_resp(405, "text/plain; charset=utf-8", "Method Not Allowed: POST JSON-RPC 2.0 to /r/" .. room .. "/mcp", { ["Allow"] = "POST" })
+      if method == "OPTIONS" or method == "DELETE" then
+        return make_resp(204, "text/plain; charset=utf-8", "", { ["Allow"] = "POST, OPTIONS, DELETE", ["Mcp-Protocol-Version"] = MCP_PROTOCOL_VERSION })
+      end
+      return make_resp(405, "text/plain; charset=utf-8", "Method Not Allowed: POST JSON-RPC 2.0 to /r/" .. room .. "/mcp", { ["Allow"] = "POST, OPTIONS, DELETE" })
     end
     if (method == "GET" or method == "HEAD") then
       if tail == "" or tail == "/" then
@@ -1649,6 +1839,18 @@ local function handle_ws_open(ws)
           ts_ms = now_ms(),
         }
       end
+    elseif msg.type == "snap" then
+      local mime = tostring(msg.mime or "")
+      if (mime == "image/jpeg" or mime == "image/png" or mime == "image/webp") and is_valid_b64(msg.data) then
+        local w = math.max(16, math.min(640, math.floor(tonumber(msg.w) or 320)))
+        local h = math.max(16, math.min(400, math.floor(tonumber(msg.h) or 200)))
+        local seq = math.max(0, math.floor(tonumber(msg.seq) or 0))
+        local rm = load_room_meta(room)
+        local cur_seq = (rm and rm.seq) or 0
+        if seq == cur_seq or cur_seq == 0 then
+          store_room_snap(room, { seq = seq, mime = mime, w = w, h = h, data = msg.data, ts_ms = now_ms() })
+        end
+      end
     end
   end
 
@@ -1666,7 +1868,7 @@ end
 
 -- ---- Minimal `ces.conn` HTTP/1.1 + `progws` Multiplexer ----
 local REASON = {
-  [200] = "OK", [202] = "Accepted", [304] = "Not Modified", [400] = "Bad Request",
+  [200] = "OK", [202] = "Accepted", [204] = "No Content", [304] = "Not Modified", [400] = "Bad Request",
   [403] = "Forbidden", [404] = "Not Found", [405] = "Method Not Allowed",
   [413] = "Payload Too Large", [415] = "Unsupported Media Type",
   [429] = "Too Many Requests", [500] = "Internal Server Error", [503] = "Service Unavailable",

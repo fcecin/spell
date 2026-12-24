@@ -7383,6 +7383,55 @@ window.__SPELL_WASM_B64__ = "5L0NmGVXVSC6/87PvefeqlPVnaSqKz/7HqJWhvw0o1TzIpjeNdP
   }
 
   let castGen = 0;
+  let snapCanvas = null;
+  let snapCtx = null;
+
+  function captureSnapData() {
+    if (!canvas || typeof document === 'undefined') return null;
+    try {
+      if (!snapCanvas) {
+        snapCanvas = document.createElement('canvas');
+        snapCanvas.width = 320;
+        snapCanvas.height = 200;
+        snapCtx = snapCanvas.getContext('2d');
+      }
+      if (!snapCtx) return null;
+      snapCtx.imageSmoothingEnabled = true;
+      snapCtx.drawImage(canvas, 0, 0, 320, 200);
+      let url = snapCanvas.toDataURL('image/jpeg', 0.78);
+      let idx = url.indexOf(',');
+      let b64 = idx >= 0 ? url.slice(idx + 1) : '';
+      if (b64.length > 24000) {
+        url = snapCanvas.toDataURL('image/jpeg', 0.52);
+        idx = url.indexOf(',');
+        b64 = idx >= 0 ? url.slice(idx + 1) : '';
+      }
+      if (!b64 || b64.length > 25500) return null;
+      return { mime: 'image/jpeg', w: 320, h: 200, data: b64 };
+    } catch (_) { return null; }
+  }
+
+  function sendLiveSnap(seq) {
+    if (!roomWsUrl || !host || typeof host.sendRoomJson !== 'function') return false;
+    const snap = captureSnapData();
+    if (!snap) return false;
+    host.sendRoomJson({
+      type: 'snap',
+      seq: Number(seq) || 0,
+      mime: snap.mime,
+      w: snap.w,
+      h: snap.h,
+      data: snap.data,
+    });
+    return true;
+  }
+
+  function scheduleSnap(myGen, seq, delayMs = 240) {
+    setTimeout(() => {
+      if (myGen !== castGen || paused || !curWorld) return;
+      sendLiveSnap(seq);
+    }, delayMs);
+  }
 
   async function runSpell(opts) {
     const myGen = ++castGen;
@@ -7463,6 +7512,7 @@ window.__SPELL_WASM_B64__ = "5L0NmGVXVSC6/87PvefeqlPVnaSqKz/7HqJWhvw0o1TzIpjeNdP
         runtime: host.runtime,
         isolated_worker: host.isolatedWorker,
       });
+      scheduleSnap(myGen, seq, hasTickLoop ? 260 : 80);
       return true;
     } catch (e) {
       if (myGen !== castGen) return false;
@@ -7558,8 +7608,11 @@ window.__SPELL_WASM_B64__ = "5L0NmGVXVSC6/87PvefeqlPVnaSqKz/7HqJWhvw0o1TzIpjeNdP
     try {
       if (d.type === 'welcome') {
         if (!safeMode && !bootedFromHash && d.current) await applyIncomingRun(d.current);
+        else if (curWorld) scheduleSnap(castGen, curWorld.seq || 0, 300);
       } else if (d.type === 'cast') {
         await applyIncomingRun(d);
+      } else if (d.type === 'snap_req') {
+        if (curWorld && !paused) sendLiveSnap(curWorld.seq || 0);
       } else if (d.type === 'last_failed') {
         reportErr('Skipped crashed run #' + d.seq + ' (' + d.name + '): ' + d.err);
       } else if (d.type === 'reset') {
@@ -7649,6 +7702,7 @@ window.__SPELL_WASM_B64__ = "5L0NmGVXVSC6/87PvefeqlPVnaSqKz/7HqJWhvw0o1TzIpjeNdP
     fetchRef,
     addMirror,
     getAtlas: () => loadedAtlas,
+    captureSnap: captureSnapData,
     async casStats() {
       const st = await idbStats();
       return { ram_count: casMap.size, idb_enabled: idbEnabled, idb_count: st.count, idb_bytes: st.bytes, mirrors: [...casMirrors] };

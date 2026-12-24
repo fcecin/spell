@@ -28,6 +28,7 @@ import {
   buildPack,
   exportCompactIndex,
 } from '../host/atlas.mjs';
+import { SPELL_GUIDE_SECTIONS } from '../host/guide.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.dirname(__dirname);
@@ -214,6 +215,23 @@ function buildBundle(opts) {
   );
   if (stampedLua === beforeIdx) {
     throw new Error('Failed to stamp DEFAULT_PACK_INDEX marker in ces/spell_service.lua');
+  }
+  const guideJson = JSON.stringify(SPELL_GUIDE_SECTIONS);
+  if (guideJson.includes(']===]')) {
+    throw new Error('guide JSON contains Lua long-bracket terminator');
+  }
+  const luaGuide = [
+    '--SPELL_DEFAULT_GUIDE_BEGIN--',
+    `local DEFAULT_GUIDE_JSON = [===[${guideJson}]===]`,
+    '--SPELL_DEFAULT_GUIDE_END--',
+  ].join('\n');
+  const beforeGuide = stampedLua;
+  stampedLua = stampedLua.replace(
+    /--SPELL_DEFAULT_GUIDE_BEGIN--[\s\S]*?--SPELL_DEFAULT_GUIDE_END--/,
+    () => luaGuide,
+  );
+  if (stampedLua === beforeGuide) {
+    throw new Error('Failed to stamp DEFAULT_GUIDE marker in ces/spell_service.lua');
   }
 
   const outLuaPath = path.join(DIST_DIR, 'spell_service.lua');

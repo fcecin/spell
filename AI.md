@@ -59,11 +59,13 @@ Every room HTML page embeds an invisible `<script type="application/json" id="ma
 
 ---
 
-## 2. MCP Tools & Content-Indexed Atlas
+## 2. MCP Tools, Vision & Content-Indexed Atlas
 
-Remote Streamable HTTP (`/r/<room>/mcp`) exposes 8 tools:
+Remote Streamable HTTP (`/r/<room>/mcp`) implements full MCP `2025-03-26` (`tools/*`, `resources/*` for `spell://guide/*`, and `prompts/*`) and exposes 10 tools:
+- `read_guide` — `{ topic? }`: read exact verified tongue ABIs, integer-only compiler rules, keycodes, and runnable examples (`overview`, `c-wasm`, `lua-wasm`, `coral-room`, `tracker`, `classic`, `all`).
 - `cast` — `{ source, name?, title?, caption?, room?, extra_spells? }`: validate Line 0 (`#!`), store in the room, and broadcast live over WebSocket to all connected Chrome tabs.
-- `peek` — `{ room? }`: read active room file, live peer count, real browser WASM32 Worker `last_ack` (`ok`, `err`, `runtime`, `isolated_worker`, `bloom_ms`, `lineage`, `pins`), and source.
+- `look` — `{ room?, refresh? }`: **multimodal computer vision** — returns the live rendered `320×200` JPEG screenshot captured directly from the connected browser CRT tab as an MCP `image` block alongside WASM32 telemetry.
+- `peek` — `{ room?, include_image? }`: read active room file, live peer count, real browser WASM32 Worker `last_ack` (`ok`, `err`, `runtime`, `isolated_worker`, `bloom_ms`, `lineage`, `pins`), and source.
 - `sea` — `{ limit? }`: list recent files in the service's bounded 64-entry index.
 - `fetch_blob` — `{ sha256 }`: read raw `.spell` text stored under a 64-hex SHA-256.
 - `list_tongues` — `{}`: list built-in compilers, multiplayer tongues, `/atlas` endpoint, and mounted `/c/<pack>` URL.

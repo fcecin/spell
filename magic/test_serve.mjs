@@ -359,6 +359,36 @@ try {
   check('MCP atlas_packs returns spell-pack/1 refs and atlas_url',
     apTxt.ok === true && apTxt.packs.length >= 1 && apTxt.atlas_url.endsWith('/atlas'), rAP.body);
 
+  // 11. MCP literacy (read_guide, resources/list, resources/read, prompts/list) & vision (WS snap -> look image block)
+  const rRG = await rawReq({
+    port, method: 'POST', reqPath: '/r/arcade/mcp',
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'read_guide', arguments: { topic: 'c-wasm' } } }),
+  });
+  const rgTxt = JSON.parse(rRG.body).result.content[0].text;
+  check('MCP read_guide(c-wasm) returns exact integer-only compiler rules',
+    rgTxt.includes('NO `float`') && rgTxt.includes('on_key') && rgTxt.includes('int fb[256000]'));
+
+  const rRes = await rawReq({
+    port, method: 'POST', reqPath: '/r/arcade/mcp',
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'resources/list', params: {} }),
+  });
+  check('MCP resources/list returns all 6 spell://guide/* manuals',
+    JSON.parse(rRes.body).result.resources.length === 6);
+
+  const fakeSnapB64 = 'LzlqLzRBQVFTS1pKUmdBQkFRQUFBUUFCQUFELzJnPT0=';
+  peerA.ws.send(JSON.stringify({ type: 'snap', seq: rcJson.seq, mime: 'image/jpeg', w: 320, h: 200, data: fakeSnapB64 }));
+  await new Promise((r) => setTimeout(r, 40));
+  const rLook = await rawReq({
+    port, method: 'POST', reqPath: '/r/arcade/mcp',
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'look', arguments: {} } }),
+  });
+  const lookRes = JSON.parse(rLook.body).result;
+  check('MCP look returns multimodal [text, image/jpeg] from live WS browser snap',
+    lookRes.content.length === 2 && lookRes.content[1].type === 'image' && lookRes.content[1].data === fakeSnapB64, rLook.body);
+
   peerA.ws.close();
   peerB.ws.close();
 

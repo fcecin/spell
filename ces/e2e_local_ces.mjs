@@ -328,6 +328,27 @@ try {
     Boolean(peekOk && peekOk.last_ack.runtime === 'wasm32' && peekOk.last_ack.isolated_worker === true && peekOk.peers >= 2 && peekOk.source === mpSpell),
     JSON.stringify(peekOk && { peers: peekOk.peers, last_ack: peekOk.last_ack }));
 
+  // Prove REAL COMPUTER VISION: Chrome automatically captures 320x200 JPEG of the live CRT over WS -> MCP `look` returns multimodal image!
+  const lookOk = await waitFor(async () => {
+    const r = await mcpRpc({ jsonrpc: '2.0', id: 41, method: 'tools/call', params: { name: 'look', arguments: {} } });
+    const c = r.json?.result?.content || [];
+    if (c.length === 2 && c[1].type === 'image' && c[1].mimeType === 'image/jpeg' && c[1].data.length > 500) {
+      return { meta: JSON.parse(c[0].text), img: c[1] };
+    }
+    return null;
+  }, 10000, 150);
+  const jpegBytes = Buffer.from(lookOk.img.data, 'base64');
+  check('Remote MCP tools/call look returned REAL 320x200 JPEG screenshot directly from live Chrome CRT over cesweb WS!',
+    Boolean(lookOk && lookOk.meta.has_image && lookOk.meta.w === 320 && jpegBytes[0] === 0xff && jpegBytes[1] === 0xd8),
+    `jpegBytes=${jpegBytes.length} meta=${JSON.stringify(lookOk && lookOk.meta)}`);
+
+  const mGuide = await mcpRpc({
+    jsonrpc: '2.0', id: 42, method: 'tools/call',
+    params: { name: 'read_guide', arguments: { topic: 'c-wasm' } },
+  });
+  check('Remote MCP read_guide(c-wasm) delivers stamped compiler rules & runnable example through cesweb',
+    mGuide.status === 200 && mGuide.json?.result?.content?.[0]?.text?.includes('NO `float`'));
+
   // 7. Click cell (5, 5) inside Tab A -> WASM32 Worker sends `chan` "px 5 5 #5ce1e6" ->
   //    cesweb progws -> cesluaworkerd -> cesweb progws -> Tab B WASM32 Worker paints #5ce1e6 at (117, 141)!
   const readCellRgb = (tab) => tab.evalJs(`(() => {

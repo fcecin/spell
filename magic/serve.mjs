@@ -25,6 +25,10 @@ import {
   searchAtlas,
   sha256Text,
 } from '../host/atlas.mjs';
+import {
+  SPELL_GUIDE_RESOURCES,
+  getGuideText,
+} from '../host/guide.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.dirname(__dirname);
@@ -55,7 +59,9 @@ const MAX_BODY_BYTES = 1024 * 1024;           // 1 MiB HTTP POST body limit
 const MAX_CAS_DIR_BYTES = 64 * 1024 * 1024;   // 64 MiB total CAS disk cap
 const MAX_SSE_BACKLOG = 512 * 1024;           // Drop wedged SSE clients > 512 KiB backlog
 const MAX_WS_CLIENTS = 64;
-const MAX_WS_FRAME = 16384;
+const MAX_WS_FRAME = 32768;
+const MAX_SNAP_B64 = 26000;
+const MAX_LIVE_SNAPS = 8;
 const MAX_SEA_RING = 64;
 const BOOT_H_MAX = 4096;
 const ROOM_RE = /^[a-z0-9-]{1,32}$/;
@@ -64,9 +70,19 @@ const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const wsRooms = new Map();     // room -> Set<wsRec>
 const roomCasts = new Map();   // room -> last cast object
 const roomAcks = new Map();    // room -> last browser ack object
+const roomSnaps = new Map();   // room -> { seq, mime, w, h, data, ts_ms } (bounded LRU <= 8)
 const seaRing = [];            // newest-first bounded ring of casts (<= MAX_SEA_RING)
 const MCP_PROTOCOL_VERSION = '2025-03-26';
 let totalWsClients = 0;
+
+function storeRoomSnap(room, snap) {
+  roomSnaps.delete(room);
+  roomSnaps.set(room, snap);
+  while (roomSnaps.size > MAX_LIVE_SNAPS) {
+    const oldest = roomSnaps.keys().next().value;
+    roomSnaps.delete(oldest);
+  }
+}
 
 function sanitizeAck(body) {
   return {
@@ -85,7 +101,20 @@ function sanitizeAck(body) {
   };
 }
 
+const MCP_PROMPTS = [
+  {
+    name: 'create-world',
+    description: 'Create and visually verify a live SPELL/1 world on the connected browser CRT.',
+    arguments: [{ name: 'idea', description: 'What interactive visual, game, synth, or board to build', required: true }],
+  },
+];
+
 const MCP_TOOLS = [
+  {
+    name: 'read_guide',
+    description: 'Read exact SPELL/1 tongue ABIs, integer-only C99/Lua compiler limits, keycodes, and verified runnable examples. Topics: overview, c-wasm, lua-wasm, coral-room, tracker, classic, or all.',
+    inputSchema: { type: 'object', properties: { topic: { type: 'string' } } },
+  },
   {
     name: 'cast',
     description: 'Validate a SPELL/1 document (#! <tongue>), store it in local CAS / Sea ring, and broadcast it live over WebSocket to every open browser window watching this room.',
@@ -94,8 +123,8 @@ const MCP_TOOLS = [
       properties: {
         source: { type: 'string', description: 'Full plain-text .spell source starting with #! <tongue>' },
         name: { type: 'string', description: 'Short filename, e.g. wave.c.spell' },
-        title: { type: 'string', description: 'Title shown inside the read-only Veil' },
-        caption: { type: 'string', description: 'Optional 1-line note shown in the Veil' },
+        title: { type: 'string', description: 'Short label for this file' },
+        caption: { type: 'string', description: 'Optional 1-line note' },
         room: { type: 'string', description: 'Optional room slug ^[a-z0-9-]{1,32}$' },
         extra_spells: { type: 'object', description: 'Optional helper tongue filename -> source map' },
       },
@@ -103,9 +132,14 @@ const MCP_TOOLS = [
     },
   },
   {
+    name: 'look',
+    description: 'COMPUTER VISION: View the live rendered 320x200 JPEG screenshot + WASM32 telemetry captured directly from the connected browser CRT tab.',
+    inputSchema: { type: 'object', properties: { room: { type: 'string' }, refresh: { type: 'boolean' } } },
+  },
+  {
     name: 'peek',
     description: 'Inspect the room current spell, live browser peer count, real browser WASM32 Worker ack telemetry, and full source.',
-    inputSchema: { type: 'object', properties: { room: { type: 'string' } } },
+    inputSchema: { type: 'object', properties: { room: { type: 'string' }, include_image: { type: 'boolean' } } },
   },
   {
     name: 'sea',
@@ -173,29 +207,99 @@ function handleMcpHttp(req, res, defaultRoom, port) {
       res.end();
       return;
     }
-    const toolRes = (payload, isError = false) => sendMcpJson(res, 200, {
-      jsonrpc: '2.0',
-      id,
-      result: { content: [{ type: 'text', text: JSON.stringify(payload) }], isError },
-    });
+    const toolRes = (payload, isError = false, imageSnap = null) => {
+      const content = [{ type: 'text', text: typeof payload === 'string' ? payload : JSON.stringify(payload) }];
+      if (imageSnap && imageSnap.data) {
+        content.push({ type: 'image', data: imageSnap.data, mimeType: imageSnap.mime || 'image/jpeg' });
+      }
+      sendMcpJson(res, 200, { jsonrpc: '2.0', id, result: { content, isError } });
+    };
     if (m === 'initialize') {
       sendMcpJson(res, 200, {
         jsonrpc: '2.0',
         id,
         result: {
           protocolVersion: MCP_PROTOCOL_VERSION,
-          capabilities: { tools: { listChanged: false } },
-          serverInfo: { name: 'spell', version: '0.2.0' },
-          instructions: `SPELL/1 Magic Glass room '${defaultRoom}' at ${baseUrl}/r/${defaultRoom}`,
+          capabilities: {
+            tools: { listChanged: false },
+            resources: { listChanged: false },
+            prompts: { listChanged: false },
+          },
+          serverInfo: { name: 'spell', version: '0.3.0' },
+          instructions: `SPELL/1 live 640x400 WASM32 CRT room '${defaultRoom}' at ${baseUrl}/r/${defaultRoom}. Call read_guide before your first cast, verify with peek, and call look to SEE the live browser CRT screenshot.`,
         },
       });
       return;
     }
     if (m === 'ping') { sendMcpJson(res, 200, { jsonrpc: '2.0', id, result: {} }); return; }
     if (m === 'tools/list') { sendMcpJson(res, 200, { jsonrpc: '2.0', id, result: { tools: MCP_TOOLS } }); return; }
+    if (m === 'resources/list') {
+      sendMcpJson(res, 200, {
+        jsonrpc: '2.0',
+        id,
+        result: { resources: SPELL_GUIDE_RESOURCES.map(({ key: _k, ...r }) => r) },
+      });
+      return;
+    }
+    if (m === 'resources/read') {
+      const uri = String(params.uri || '').trim();
+      const rec = SPELL_GUIDE_RESOURCES.find((r) => r.uri === uri);
+      const txt = rec ? getGuideText(rec.key) : null;
+      if (!txt) {
+        sendMcpJson(res, 200, { jsonrpc: '2.0', id, error: { code: -32002, message: 'Resource not found: ' + uri } });
+        return;
+      }
+      sendMcpJson(res, 200, { jsonrpc: '2.0', id, result: { contents: [{ uri, mimeType: 'text/markdown', text: txt }] } });
+      return;
+    }
+    if (m === 'prompts/list') { sendMcpJson(res, 200, { jsonrpc: '2.0', id, result: { prompts: MCP_PROMPTS } }); return; }
+    if (m === 'prompts/get') {
+      const pname = String(params.name || '');
+      if (pname !== 'create-world') {
+        sendMcpJson(res, 200, { jsonrpc: '2.0', id, error: { code: -32602, message: 'Unknown prompt: ' + pname } });
+        return;
+      }
+      const idea = String((params.arguments && params.arguments.idea) || 'an interactive 60 FPS phosphor demo').slice(0, 512);
+      sendMcpJson(res, 200, {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          description: 'Create and visually verify a live SPELL/1 world.',
+          messages: [{ role: 'user', content: { type: 'text', text: `Build this live on SPELL/1: ${idea}. Call read_guide first, cast it, check peek, then call look to inspect the actual rendered screenshot.` } }],
+        },
+      });
+      return;
+    }
     if (m === 'tools/call') {
       const tname = String(params.name || '');
       const args = (params.arguments && typeof params.arguments === 'object') ? params.arguments : {};
+      if (tname === 'read_guide') {
+        const txt = getGuideText(args.topic || 'overview');
+        if (!txt) { toolRes({ ok: false, err: `Unknown topic '${args.topic}'. Valid: overview, c-wasm, lua-wasm, coral-room, tracker, classic, all` }, true); return; }
+        toolRes(txt, false);
+        return;
+      }
+      if (tname === 'look') {
+        const rm = (typeof args.room === 'string' && args.room.length > 0) ? args.room : defaultRoom;
+        if (!ROOM_RE.test(rm)) { toolRes({ ok: false, err: 'E_BAD_ROOM: invalid room name' }, true); return; }
+        const peers = totalRoomPeers(rm) + (rm === 'commons' ? clients.size : 0);
+        let refreshSent = false;
+        if (args.refresh === true && totalRoomPeers(rm) > 0) {
+          broadcastRoomWs(rm, { type: 'snap_req', ts_ms: Date.now() });
+          refreshSent = true;
+        }
+        const ack = roomAcks.get(rm) || (rm === 'commons' ? readJsonFile(ACK_FILE) : null);
+        const snap = roomSnaps.get(rm);
+        if (!snap) {
+          toolRes({ ok: true, has_image: false, room: rm, peers, refresh_requested: refreshSent, last_ack: ack || undefined }, false);
+          return;
+        }
+        toolRes({
+          ok: true, has_image: true, room: rm, peers, seq: snap.seq, w: snap.w, h: snap.h, mime: snap.mime,
+          age_ms: Math.max(0, Date.now() - snap.ts_ms), refresh_requested: refreshSent, room_url: `${baseUrl}/r/${rm}`, last_ack: ack || undefined,
+        }, false, snap);
+        return;
+      }
       if (tname === 'cast') {
         const rm = (typeof args.room === 'string' && args.room.length > 0) ? args.room : defaultRoom;
         if (!ROOM_RE.test(rm)) { toolRes({ ok: false, err: 'E_BAD_ROOM: invalid room name' }, true); return; }
@@ -213,11 +317,12 @@ function handleMcpHttp(req, res, defaultRoom, port) {
         if (!ROOM_RE.test(rm)) { toolRes({ ok: false, err: 'E_BAD_ROOM: invalid room name' }, true); return; }
         const st = rm === 'commons' ? readJsonFile(STATE_FILE) : roomCasts.get(rm);
         const ack = roomAcks.get(rm) || (rm === 'commons' ? readJsonFile(ACK_FILE) : null);
+        const snap = args.include_image === true ? roomSnaps.get(rm) : null;
         const peers = totalRoomPeers(rm) + (rm === 'commons' ? clients.size : 0);
         if (!st || !st.source) {
-          toolRes({ ok: true, empty: true, room: rm, peers, room_url: `${baseUrl}/r/${rm}` }, false);
+          toolRes({ ok: true, empty: true, room: rm, peers, has_image: roomSnaps.has(rm), room_url: `${baseUrl}/r/${rm}` }, false, snap);
         } else {
-          toolRes(Object.assign({}, st, { ok: true, empty: false, room: rm, peers, last_ack: ack || undefined, room_url: `${baseUrl}/r/${rm}` }), false);
+          toolRes(Object.assign({}, st, { ok: true, empty: false, room: rm, peers, has_image: roomSnaps.has(rm), last_ack: ack || undefined, room_url: `${baseUrl}/r/${rm}` }), false, snap);
         }
         return;
       }
@@ -710,8 +815,13 @@ const server = http.createServer((req, res) => {
   }
 
   if (u.pathname === '/mcp' || roomMcpMatch) {
+    if (req.method === 'OPTIONS' || req.method === 'DELETE') {
+      res.writeHead(204, { 'Allow': 'POST, OPTIONS, DELETE', 'Mcp-Protocol-Version': MCP_PROTOCOL_VERSION });
+      res.end();
+      return;
+    }
     if (req.method !== 'POST') {
-      res.writeHead(405, { 'Content-Type': 'text/plain', 'Allow': 'POST' });
+      res.writeHead(405, { 'Content-Type': 'text/plain', 'Allow': 'POST, OPTIONS, DELETE' });
       res.end('Method Not Allowed: POST JSON-RPC 2.0 to MCP endpoint');
       return;
     }
@@ -970,6 +1080,24 @@ server.on('upgrade', (req, socket) => {
           if (cur && ack.seq > 0 && ack.seq === Number(cur.seq)) {
             roomAcks.set(room, ack);
             if (room === 'commons') atomicWriteJson(ACK_FILE, ack);
+          }
+        } else if (msg && msg.type === 'snap') {
+          const mime = String(msg.mime || '');
+          const data = String(msg.data || '');
+          if ((mime === 'image/jpeg' || mime === 'image/png' || mime === 'image/webp') &&
+              data.length >= 16 && data.length <= MAX_SNAP_B64 && /^[A-Za-z0-9+/=]+$/.test(data)) {
+            const cur = room === 'commons' ? readJsonFile(STATE_FILE) : roomCasts.get(room);
+            const curSeq = (cur && Number(cur.seq)) || 0;
+            const seq = Math.max(0, Math.floor(Number(msg.seq) || 0));
+            if (seq === curSeq || curSeq === 0) {
+              storeRoomSnap(room, {
+                seq, mime,
+                w: Math.max(16, Math.min(640, Math.floor(Number(msg.w) || 320))),
+                h: Math.max(16, Math.min(400, Math.floor(Number(msg.h) || 200))),
+                data,
+                ts_ms: Date.now(),
+              });
+            }
           }
         }
       }
