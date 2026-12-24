@@ -1,0 +1,34 @@
+; catalog.spell — Plain-Text Sea Atlas (Pure DNA — Zero Hardcoding in Ribosome!)
+; The Ribosome reads this file to render shelves and injectable `#!` tool buttons.
+; Edit this tape live (or point the Ribosome at another catalog) to reshape the Sea!
+
+@shelf AOT Worlds (60 FPS)
+mandelbrot_hd.c.spell
+life_hd.lua.spell
+jit-fractal.scm.spell
+amber-jit-mandelbrot.c.spell
+
+@shelf Language Zoo (Auto-AOT)
+mandelbrot.c.spell
+fractal.scm.spell
+life.lua.spell
+sierpinski.bf.spell
+spiro.logo.spell
+heist.tracker.spell
+bounce.bas.spell
+
+@shelf Worlds & Sea
+tiny_1kb.spell
+budget.csv.spell
+amber-budget.csv.spell
+multi-board.spell
+manifesto.md.spell
+stars.forth.spell
+invaders.spell
+sheet.spell
+mode40.spell
+
+@tool profile.spell   | 0 | Live microsecond profiler + 40-bar sparkline
+@tool amber-crt.spell | 1 | 1982 IBM P3 Amber Phosphor OCap attenuator
+@tool interp.spell    | 2 | Bypass AOT WASM32 and run slow AST interpreter
+@tool wasm-jit.spell  | 2 | Explicit AOT WASM32 layer combinator

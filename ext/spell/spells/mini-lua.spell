@@ -18,8 +18,11 @@
         (steps 0)
         (max-steps 500000))
     (when (nil? crt) (error "E_NO_PIN: mini-lua.spell requires pin 'crt'"))
-    (if (and (defined? cc/compile) (not (nil? (get pins "wasm" nil))) (not (get pins "no-aot" false)) (not (nil? sub-boot)))
-      (sub-boot (str "#! wasm-jit\n#! mini-lua\n" body) name pins)
+    (if (and (defined? cc/compile)
+             (not (get pins "no-aot" false))
+             (or (not (nil? (get pins "wasm" nil))) (get pins "force-aot" false))
+             (not (nil? sub-boot)))
+      (sub-boot (str "#! mini-lua-aot\n" body) name pins)
       (do
     (crt "mode" (list "video" 640 400))
     (crt "title" (list (str "spell — " name " (Mini-Lua on SPELL/1)")))

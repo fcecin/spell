@@ -1,0 +1,227 @@
+; ============================================================================
+; scheme-aot.spell — First-Futamura-Projection Scheme -> C99 -> WASM32 Compiler
+;
+; Compiles pure Scheme S-expressions (`define`, `lambda` closure factories
+; via top-level beta-reduction, `let`, `if`, `begin`, `set!`, `str`, `crt-*`)
+; straight into C99 -> \x00asm via shared `crt-rt.spell`!
+; ============================================================================
+
+(fn (ctx)
+  (let ((pins (get ctx "pins"))
+        (body (get ctx "body"))
+        (name (get ctx "name"))
+        (raw  (get ctx "raw"))
+        (sub-boot (get ctx "boot"))
+        (res-fn (get ctx "resolve")))
+
+    (defn cid (s)
+      (let ((r (str/replace (to-str s) "-" "_")))
+        (set! r (str/replace r "?" "_p"))
+        (str/replace r "!" "_bang")))
+
+    (defn tok (src)
+      (let ((toks (list)) (n (str/len src)) (i 0))
+        (while (< i n)
+          (let ((ch (str/slice src i (+ i 1))))
+            (cond
+              ((or (= ch " ") (= ch "\t") (= ch "\n") (= ch "\r")) (set! i (+ i 1)))
+              ((= ch ";") (while (and (< i n) (!= (str/slice src i (+ i 1)) "\n")) (set! i (+ i 1))))
+              ((or (= ch "(") (= ch ")")) (set! toks (push toks ch)) (set! i (+ i 1)))
+              ((= ch "\"")
+               (let ((j (+ i 1)) (buf "\""))
+                 (while (and (< j n) (!= (str/slice src j (+ j 1)) "\""))
+                   (let ((c2 (str/slice src j (+ j 1))))
+                     (if (= c2 "\\")
+                       (do (set! buf (str buf (str/slice src j (+ j 2)))) (set! j (+ j 2)))
+                       (do (set! buf (str buf c2)) (set! j (+ j 1))))))
+                 (set! toks (push toks (str buf "\"")))
+                 (set! i (+ j 1))))
+              (else
+               (let ((j i))
+                 (while (and (< j n)
+                             (let ((c2 (str/slice src j (+ j 1))))
+                               (and (!= c2 " ") (!= c2 "\t") (!= c2 "\n") (!= c2 "\r")
+                                    (!= c2 "(") (!= c2 ")") (!= c2 ";"))))
+                   (set! j (+ j 1)))
+                 (set! toks (push toks (str/slice src i j)))
+                 (set! i j))))))
+        toks))
+
+    (defn parse-at (toks pos)
+      (let ((t (nth toks pos)))
+        (if (= t "(")
+          (let ((xs (list)) (p (+ pos 1)))
+            (while (and (< p (len toks)) (!= (nth toks p) ")"))
+              (let ((pr (parse-at toks p)))
+                (set! xs (push xs (nth pr 0)))
+                (set! p (nth pr 1))))
+            (list xs (+ p 1)))
+          (list t (+ pos 1)))))
+
+    (defn parse-all (src)
+      (let ((toks (tok src)) (p 0) (forms (list)))
+        (while (< p (len toks))
+          (let ((pr (parse-at toks p)))
+            (set! forms (push forms (nth pr 0)))
+            (set! p (nth pr 1))))
+        forms))
+
+    (defn subst (node env)
+      (if (list? node)
+        (let ((out (list))) (for (el node) (set! out (push out (subst el env)))) out)
+        (if (has? env node) (get env node) node)))
+
+    (defn str-expr? (node str-fns)
+      (cond
+        ((and (str? node) (str/starts-with? node "\"")) true)
+        ((and (list? node) (> (len node) 0))
+         (let ((hd (nth node 0)))
+           (cond
+             ((= hd "str") true)
+             ((= hd "if") (or (str-expr? (nth node 2) str-fns)
+                              (and (> (len node) 3) (str-expr? (nth node 3) str-fns))))
+             ((has? str-fns hd) true)
+             (else false))))
+        (else false)))
+
+    (defn emit-expr (node str-fns str-vars)
+      (if (not (list? node))
+        (cond ((str/starts-with? node "\"") node) ((= node "#t") "1") ((= node "#f") "0") (else (cid node)))
+        (let ((hd (nth node 0)) (nn (len node)))
+          (cond
+            ((= hd "if")
+             (str "(" (emit-expr (nth node 1) str-fns str-vars) " ? "
+                  (emit-expr (nth node 2) str-fns str-vars) " : "
+                  (if (> nn 3) (emit-expr (nth node 3) str-fns str-vars) "0") ")"))
+            ((= hd "=")
+             (let ((a (nth node 1)) (b (nth node 2)))
+               (if (or (str-expr? a str-fns) (has? str-vars a) (str-expr? b str-fns) (has? str-vars b))
+                 (str "_streq(" (emit-expr a str-fns str-vars) ", " (emit-expr b str-fns str-vars) ")")
+                 (str "(" (emit-expr a str-fns str-vars) " == " (emit-expr b str-fns str-vars) ")"))))
+            ((or (= hd "+") (= hd "-") (= hd "*") (= hd "/") (= hd "%") (= hd "<") (= hd "<=") (= hd ">") (= hd ">="))
+             (if (and (= hd "-") (= nn 2))
+               (str "(0 - " (emit-expr (nth node 1) str-fns str-vars) ")")
+               (let ((parts (list)))
+                 (for (k (range 1 nn)) (set! parts (push parts (emit-expr (nth node k) str-fns str-vars))))
+                 (str "(" (str/join parts (str " " hd " ")) ")"))))
+            ((= hd "max") (str "_max(" (emit-expr (nth node 1) str-fns str-vars) ", " (emit-expr (nth node 2) str-fns str-vars) ")"))
+            ((= hd "min") (str "_min(" (emit-expr (nth node 1) str-fns str-vars) ", " (emit-expr (nth node 2) str-fns str-vars) ")"))
+            ((= hd "abs") (str "_abs(" (emit-expr (nth node 1) str-fns str-vars) ")"))
+            ((= hd "str")
+             (let ((acc (emit-expr (nth node 1) str-fns str-vars)))
+               (for (k (range 2 nn))
+                 (let ((arg (nth node k)) (ae (emit-expr arg str-fns str-vars)))
+                   (set! acc (if (or (str-expr? arg str-fns) (has? str-vars arg))
+                               (str "_cat_ss(" acc ", " ae ")")
+                               (str "str_cat(" acc ", " ae ")")))))
+               acc))
+            ((= hd "crt-clear") (str "(crt_clear(" (emit-expr (nth node 1) str-fns str-vars) "), 0)"))
+            ((= hd "crt-rect")
+             (str "(crt_rect_f(" (emit-expr (nth node 1) str-fns str-vars) ", "
+                  (emit-expr (nth node 2) str-fns str-vars) ", "
+                  (emit-expr (nth node 3) str-fns str-vars) ", "
+                  (emit-expr (nth node 4) str-fns str-vars) ", "
+                  (emit-expr (nth node 5) str-fns str-vars) ", "
+                  (if (> nn 6) (emit-expr (nth node 6) str-fns str-vars) "1") "), 0)"))
+            ((= hd "crt-line")
+             (str "(crt_line(" (emit-expr (nth node 1) str-fns str-vars) ", "
+                  (emit-expr (nth node 2) str-fns str-vars) ", "
+                  (emit-expr (nth node 3) str-fns str-vars) ", "
+                  (emit-expr (nth node 4) str-fns str-vars) ", "
+                  (emit-expr (nth node 5) str-fns str-vars) "), 0)"))
+            ((= hd "crt-text")
+             (str "(crt_text(" (emit-expr (nth node 1) str-fns str-vars) ", "
+                  (emit-expr (nth node 2) str-fns str-vars) ", "
+                  (emit-expr (nth node 3) str-fns str-vars) ", "
+                  (emit-expr (nth node 4) str-fns str-vars) "), 0)"))
+            ((= hd "crt-beep")
+             (str "(crt_beep(" (emit-expr (nth node 1) str-fns str-vars) ", " (emit-expr (nth node 2) str-fns str-vars) "), 0)"))
+            (else
+             (let ((args (list)))
+               (for (k (range 1 nn)) (set! args (push args (emit-expr (nth node k) str-fns str-vars))))
+               (str (cid hd) "(" (str/join args ", ") ")")))))))
+
+    (defn emit-stmt (node is-ret str-fns str-vars)
+      (if (and (list? node) (> (len node) 0))
+        (let ((hd (nth node 0)) (nn (len node)))
+          (cond
+            ((= hd "begin")
+             (let ((lines (list)))
+               (for (k (range 1 nn)) (set! lines (push lines (emit-stmt (nth node k) (and is-ret (= k (- nn 1))) str-fns str-vars))))
+               (str "{\n" (str/join lines "\n") "\n}")))
+            ((= hd "let")
+             (let ((lines (list)))
+               (for (b (nth node 1))
+                 (set! lines (push lines (str "  int " (cid (nth b 0)) " = " (emit-expr (nth b 1) str-fns str-vars) ";"))))
+               (for (k (range 2 nn))
+                 (set! lines (push lines (emit-stmt (nth node k) (and is-ret (= k (- nn 1))) str-fns str-vars))))
+               (str "{\n" (str/join lines "\n") "\n}")))
+            ((= hd "set!")
+             (let ((s (str "  " (cid (nth node 1)) " = " (emit-expr (nth node 2) str-fns str-vars) ";")))
+               (if is-ret (str s "\n  return " (cid (nth node 1)) ";") s)))
+            ((= hd "if")
+             (str "  if (" (emit-expr (nth node 1) str-fns str-vars) ") {\n"
+                  (emit-stmt (nth node 2) is-ret str-fns str-vars) "\n  } else {\n"
+                  (if (> nn 3) (emit-stmt (nth node 3) is-ret str-fns str-vars) (if is-ret "  return 0;" "")) "\n  }"))
+            (else
+             (let ((e (emit-expr node str-fns str-vars))) (if is-ret (str "  return " e ";") (str "  " e ";"))))))
+        (let ((e (emit-expr node str-fns str-vars))) (if is-ret (str "  return " e ";") (str "  " e ";")))))
+
+    (let ((forms (parse-all body)) (factories (map)) (str-fns (map)) (globs (list)) (defs (list)))
+      (for (f forms)
+        (when (and (list? f) (>= (len f) 3) (= (nth f 0) "define"))
+          (let ((head (nth f 1)))
+            (if (list? head)
+              (let ((fnm (nth head 0)) (b0 (nth f 2)))
+                (when (and (= (len f) 3) (list? b0) (>= (len b0) 3) (= (nth b0 0) "lambda"))
+                  (set! factories (assoc factories fnm (list (list/slice head 1 (len head)) (nth b0 1) (list/slice b0 2 (len b0))))))
+                (when (str-expr? (nth f (- (len f) 1)) str-fns) (set! str-fns (assoc str-fns fnm true))))
+              (let ((rhs (nth f 2)))
+                (when (and (list? rhs) (> (len rhs) 0) (has? factories (nth rhs 0)))
+                  (let ((fac (get factories (nth rhs 0))))
+                    (when (str-expr? (nth (nth fac 2) (- (len (nth fac 2)) 1)) str-fns)
+                      (set! str-fns (assoc str-fns head true))))))))))
+      (for (f forms)
+        (when (and (list? f) (>= (len f) 3) (= (nth f 0) "define"))
+          (let ((head (nth f 1)))
+            (if (not (list? head))
+              (let ((rhs (nth f 2)))
+                (if (and (list? rhs) (> (len rhs) 0) (has? factories (nth rhs 0)))
+                  (let ((fac (get factories (nth rhs 0)))
+                        (fparams (nth fac 0)) (lparams (nth fac 1)) (lbody (nth fac 2)) (sub-env (map)))
+                    (for (k (range 0 (len fparams))) (set! sub-env (assoc sub-env (nth fparams k) (nth rhs (+ k 1)))))
+                    (let ((rt (if (has? str-fns head) "char *" "int"))
+                          (cp (let ((ps (list))) (for (p lparams) (set! ps (push ps (str "int " (cid p)))))
+                                (if (= (len ps) 0) "void" (str/join ps ", "))))
+                          (bl (list)))
+                      (for (k (range 0 (len lbody)))
+                        (set! bl (push bl (emit-stmt (subst (nth lbody k) sub-env) (= k (- (len lbody) 1)) str-fns (map)))))
+                      (set! defs (push defs (str rt " " (cid head) "(" cp ") {\n" (str/join bl "\n") "\n}")))))
+                  (set! globs (push globs (str "int " (cid head) " = " (emit-expr rhs str-fns (map)) ";")))))
+              (let ((fnm (nth head 0)))
+                (when (not (has? factories fnm))
+                  (let ((params (list/slice head 1 (len head)))
+                        (str-vars (if (= fnm "on-key") (map (nth params 0) true) (map)))
+                        (rt (if (has? str-fns fnm) "char *" "int"))
+                        (cp (if (= (len params) 0) "void"
+                              (let ((ps (list)))
+                                (for (p params) (set! ps (push ps (str (if (has? str-vars p) "char *" "int") " " (cid p)))))
+                                (str/join ps ", "))))
+                        (bl (list)) (fb (list/slice f 2 (len f))))
+                    (for (k (range 0 (len fb))) (set! bl (push bl (emit-stmt (nth fb k) (= k (- (len fb) 1)) str-fns str-vars))))
+                    (set! defs (push defs (str rt " " (cid fnm) "(" cp ") {\n" (str/join bl "\n") "\n}"))))))))))
+      (let ((c-body (str (str/join globs "\n") "\n" (str/join defs "\n\n") "\n"
+                         "int on_key_code(int kc) {\n"
+                         "  if (kc == 1) return on_key(\"up\");\n"
+                         "  if (kc == 2) return on_key(\"down\");\n"
+                         "  if (kc == 3) return on_key(\"left\");\n"
+                         "  if (kc == 4) return on_key(\"right\");\n"
+                         "  if (kc == 5) return on_key(\"space\");\n"
+                         "  if (kc == 6) return on_key(\"r\");\n"
+                         "  return 0;\n}\n"))
+            (rt-pair (res-fn "crt-rt"))
+            (rt ((sub-boot (nth rt-pair 1) (nth rt-pair 0) pins) (map))))
+        ((get rt "run") (map
+          "c_body" c-body "lang" "scheme" "lang_file" "scheme.spell"
+          "name" name "raw" raw "pins" pins
+          "key_fn" (fn (k) (cond ((= k "up") 1) ((= k "down") 2) ((= k "left") 3) ((= k "right") 4) ((= k "space") 5) ((= k "r") 6) (else 0)))))))))

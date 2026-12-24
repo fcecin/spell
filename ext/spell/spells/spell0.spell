@@ -3,6 +3,8 @@
 ; AND arbitrary Sea resolvers (`#include <hash>` via `/c/<sha256>`, `gh:`, `web:`, aliases)!
 
 (fn (ctx)
+  (when (and (not (defined? spell-machine/new)) (fs/exists? "/spell/machine.shimu"))
+    (load "/spell/machine.shimu"))
   (let ((pins (get ctx "pins"))
         (sdir (get ctx "spells_dir"))
         (res-fn (get ctx "resolve" nil)))

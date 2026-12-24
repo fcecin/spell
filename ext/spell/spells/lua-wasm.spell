@@ -229,14 +229,13 @@
             (crt "text" (list 16 16 (str "LUA->C->WASM32 COMPILED: " (len wasm-bytes) " B in " cc-ms " ms (headless)") "#7bf1a8" 1 "8x8")))
           (do
             (let ((alive (if has-render (wasm "call" (list wid "render" ticks)) 0))
-                  (hud (list
-                    (list 10 6
-                      (str "LUA->WASM32 | " fw "x" fh " (" (/ (* fw fh) 1000) "k cells) | Gen " gen-val " | Alive " alive " | " (len wasm-bytes) " B .wasm")
-                      "#7bf1a8" "rgba(8,12,22,0.74)")
-                    (list 10 382
-                      "Drag: Paint Life | Space: Play/Pause | S: Step | G: Gun | R: Soup | C: Clear"
-                      "#d8e2ec" "rgba(8,12,22,0.74)"))))
-              (wasm "blit" (list wid fb-ptr fw fh hud))))))
+                  (cmds (list
+                    (list "rect" 0 2 640 20 "rgba(8,12,22,0.74)" true)
+                    (list "text" 10 6 (str "LUA->WASM32 | " fw "x" fh " (" (/ (* fw fh) 1000) "k cells) | Gen " gen-val " | Alive " alive " | " (len wasm-bytes) " B .wasm") "#7bf1a8" 12)
+                    (list "rect" 0 378 640 20 "rgba(8,12,22,0.74)" true)
+                    (list "text" 10 382 "Drag: Paint Life | Space: Play/Pause | S: Step | G: Gun | R: Soup | C: Clear" "#d8e2ec" 12))))
+              (wasm "blit" (list wid fb-ptr fw fh))
+              (wasm "draw2d" (list cmds))))))
 
       (defn on-key! (args)
         (when (and (not (nil? wid)) has-key (= (nth args 1) "down"))

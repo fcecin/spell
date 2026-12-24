@@ -137,8 +137,8 @@
                 (let ((olen (wasm "call" (list wid "get_out_len")))
                       (optr (wasm "call" (list wid "get_out_ptr")))
                       (tptr (wasm "call" (list wid "get_tape_ptr"))))
-                  (set! out-str (wasm "read-bytes" (list wid optr olen true)))
-                  (set! tape-32 (wasm "read-bytes" (list wid tptr 32 false)))
+                  (set! out-str (wasm "read" (list wid optr olen "utf8")))
+                  (set! tape-32 (wasm "read" (list wid tptr 32 "bytes")))
                   (set! status (if (< rc 0) "E_FUEL HALT" "HALT OK"))))))
 
           (when (not (nil? wasm))

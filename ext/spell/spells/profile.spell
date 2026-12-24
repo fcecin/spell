@@ -74,7 +74,20 @@
                         (str "WASM:" wasm-bytes "B (" wasm-calls " calls) | CRT:" crt-ops " ops")
                         (str "INTERP | CRT:" crt-ops " ops | frames:" frame-n))))
               (if (and used-wasm-blit (not (nil? orig-wasm)))
-                (orig-wasm "overlay" (list l1 l2 hist))
+                ; Draw our own profiler panel & 40-bar sparkline using generic domain-free `draw2d`!
+                (let ((cmds (list
+                        (list "rect" 344 28 288 56 "rgba(8,12,22,0.86)" true)
+                        (list "rect" 344 28 288 56 "#7bf1a8" false)
+                        (list "text" 350 33 l1 "#7bf1a8" 11)
+                        (list "text" 350 46 l2 "#ffe066" 11)))
+                      (nh (len hist)) (i 0) (mx (max 20 max-ms)))
+                  (while (< i nh)
+                    (let ((v (nth hist i))
+                          (bh (max 2 (min 20 (/ (* v 20) mx))))
+                          (col (cond ((<= v 8) "#7bf1a8") ((<= v 16) "#ffe066") (else "#ff6b9d"))))
+                      (set! cmds (push cmds (list "rect" (+ 352 (* i 6)) (- 80 bh) 4 bh col true))))
+                    (set! i (+ i 1)))
+                  (orig-wasm "draw2d" (list cmds)))
                 (do
                   (orig-crt "rect" (list 348 28 284 54 "#0b101d" true))
                   (orig-crt "rect" (list 348 28 284 54 "#7bf1a8" false))

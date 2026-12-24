@@ -691,10 +691,7 @@ const html = `<!doctype html>
         <button id="btn-cast" class="primary">Cast / Reboot (Ctrl+Enter)</button>
         <button id="btn-graph-toggle" class="conjure" title="Visualize the live spiderweb of #! languages & True Names you are standing on">✦ Sea Graph</button>
         <button id="btn-xray-cur">80×25 X-Ray</button>
-        <button class="tiny inj-btn" data-inj="wasm-jit" title="Inject or remove #! wasm-jit on Line 1 of the current spell">+ #! wasm-jit</button>
-        <button class="tiny inj-btn" data-inj="interp" title="Inject #! interp to bypass AOT WASM32 and run slow AST interpreter">+ #! interp</button>
-        <button class="tiny inj-btn" data-inj="profile" title="Inject or remove #! profile live profiler layer on Line 1">+ #! profile</button>
-        <button class="tiny inj-btn" data-inj="amber-crt" title="Inject or remove #! amber-crt P3 phosphor layer on Line 1">+ #! amber-crt</button>
+        <span id="inj-bar" style="display:inline-flex;gap:5px;flex-wrap:wrap"></span>
         <button id="btn-nav-back" class="tiny" title="Navigate Back">←</button>
         <button id="btn-nav-fwd" class="tiny" title="Navigate Forward">→</button>
         <span id="cast-status" style="color:var(--ok);font:11.5px var(--mono)"></span>
@@ -723,38 +720,50 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
   const PAYLOAD = ${escScript(payload)};
   const WASM_DEFLATE_B64 = ${JSON.stringify(wasmDeflateB64)};
 
-  const MACHINE_FILES = new Set([
-    'wasm-jit.spell', 'profile.spell', 'interp.spell',
-    'c-wasm.spell', 'lua-wasm.spell', 'bf-wasm.spell',
-    'spell0.spell', 'crt.spell', 'arcade.spell', 'forms.spell',
-    'scheme.spell', 'mini-lua.spell', 'tiny-c.spell', 'logo.spell',
-    'bf.spell', 'basic.spell', 'tracker.spell',
-    'csv-sheet.spell', 'md.spell', 'forth.spell',
-    'amber-crt.spell', 'coral-room.spell', 'alias.spell', 'xray.spell'
-  ]);
-  const WASM_ZOO_ORDER = [
-    'mandelbrot_hd.c.spell', 'life_hd.lua.spell', 'sierpinski_jit.bf.spell',
-    'jit-fractal.scm.spell', 'amber-jit-mandelbrot.c.spell'
-  ];
-  const ZOO_ORDER = [
-    'fractal.scm.spell', 'life.lua.spell', 'mandelbrot.c.spell',
-    'spiro.logo.spell', 'heist.tracker.spell', 'sierpinski.bf.spell',
-    'bounce.bas.spell'
-  ];
-  const CARTRIDGE_ORDER = [
-    'tiny_1kb.spell', 'budget.csv.spell', 'amber-budget.csv.spell',
-    'multi-board.spell', 'manifesto.md.spell', 'stars.forth.spell',
-    'invaders.spell', 'sheet.spell', 'mode40.spell'
-  ];
-  const MACHINE_ORDER = [
-    'wasm-jit.spell', 'profile.spell', 'interp.spell',
-    'c-wasm.spell', 'lua-wasm.spell', 'bf-wasm.spell',
-    'scheme.spell', 'mini-lua.spell', 'tiny-c.spell', 'logo.spell',
-    'tracker.spell', 'bf.spell', 'basic.spell', 'forth.spell',
-    'arcade.spell', 'forms.spell', 'crt.spell', 'spell0.spell',
-    'csv-sheet.spell', 'coral-room.spell', 'amber-crt.spell',
-    'md.spell', 'alias.spell', 'xray.spell'
-  ];
+  // ---- Pure DNA-Driven Sea Catalog (Parsed from catalog.spell — Zero Hardcoding!) ----
+  let catalogState = { shelves: [], worldSet: new Set(), tools: [], toolSet: new Set(), toolPrio: {} };
+  function parseCatalog() {
+    const src = spellFiles['catalog.spell'] || '';
+    const shelves = [];
+    const worldSet = new Set();
+    const tools = [];
+    const toolSet = new Set();
+    const toolPrio = {};
+    let curShelf = null;
+    for (const rawLn of src.split('\\n')) {
+      const ln = rawLn.trim();
+      if (!ln || ln.startsWith(';')) continue;
+      if (ln.startsWith('@shelf ')) {
+        curShelf = { title: ln.slice(7).trim(), items: [] };
+        shelves.push(curShelf);
+      } else if (ln.startsWith('@tool ')) {
+        const parts = ln.slice(6).split('|').map((s) => s.trim());
+        const file = parts[0];
+        const prio = Number(parts[1] || 2);
+        const desc = parts[2] || file;
+        const tag = file.replace(/\\.spell$/, '');
+        tools.push({ file, tag, prio, desc });
+        toolSet.add(file);
+        toolPrio[tag] = prio;
+      } else {
+        const fname = ln.split('|')[0].trim();
+        if (fname && spellFiles[fname] !== undefined) {
+          if (!curShelf) { curShelf = { title: 'Worlds', items: [] }; shelves.push(curShelf); }
+          curShelf.items.push(fname);
+          worldSet.add(fname);
+        }
+      }
+    }
+    catalogState = { shelves, worldSet, tools, toolSet, toolPrio };
+    return catalogState;
+  }
+
+  function isWorldFile(fname) {
+    if (!fname || fname === 'catalog.spell' || catalogState.toolSet.has(fname)) return false;
+    if (catalogState.worldSet.has(fname)) return true;
+    return fname.startsWith('snap-') || /^c-[0-9a-f]{10}\\.spell$/.test(fname) || fname === 'url.spell';
+  }
+  function isLayerFile(fname) { return !isWorldFile(fname); }
 
   const canvas = document.getElementById('crt-canvas');
   const ctx = canvas.getContext('2d');
@@ -848,6 +857,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
   const casMap = new Map();       // sha256 -> raw text
   const hashToName = new Map();   // sha256 -> friendly VFS name
   const vfs = new Map();
+  vfs.set('/spell/machine.shimu', PAYLOAD.machine);
   for (const [fname, content] of Object.entries(spellFiles)) {
     vfs.set('/spell/spells/' + fname, content);
     const h = PAYLOAD.hashes && PAYLOAD.hashes[fname];
@@ -935,7 +945,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
   let lastWasmMeta = null;
   let wasmOffCanvas = null;
   let wasmOffCtx = null;
-  let wasmAmberBuf = null;
+  let wasmRampBuf = null;
 
   function decodeWasmBytes(src) {
     if (typeof src === 'string') {
@@ -955,17 +965,20 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
       return;
     }
     wasmPill.style.display = 'inline-block';
-    const cacheTag = meta.cached ? 'RAM cache' : (meta.compile_ms.toFixed(1) + ' ms JIT');
-    wasmPill.textContent = '⚡ WASM: ' + meta.bytes.toLocaleString() + ' B (' + cacheTag + ')';
-    wasmPill.title = 'Compiled \\x00asm binary in client RAM — sha256: ' + meta.sha256 + ' (click to copy)';
+    const nCached = wasmModCache.size;
+    const tag = meta.cached ? ('RAM hit #' + meta.hits) : (meta.compile_ms.toFixed(1) + ' ms AOT');
+    wasmPill.textContent = '⚡ AOT: ' + meta.bytes.toLocaleString() + ' B (' + tag + ' · ' + nCached + ' cached)';
+    wasmPill.title = 'Content-Addressed AOT Cache (' + nCached + ' .wasm binaries in RAM) — sha256: ' + meta.sha256;
   }
 
   wasmPill.addEventListener('click', () => {
     if (!lastWasmMeta) return;
     navigator.clipboard?.writeText(lastWasmMeta.sha256).catch(() => {});
+    let totalB = 0;
+    for (const e of wasmModCache.values()) totalB += e.bytes.length;
     const orig = wasmPill.textContent;
-    wasmPill.textContent = 'Copied wasm sha256: ' + lastWasmMeta.sha256.slice(0, 12) + '..';
-    setTimeout(() => { wasmPill.textContent = orig; }, 1400);
+    wasmPill.textContent = 'AOT RAM: ' + wasmModCache.size + ' bins (' + (totalB / 1024).toFixed(1) + ' KiB) · sha copied';
+    setTimeout(() => { wasmPill.textContent = orig; }, 1600);
   });
 
   function indexCas(txt, preferredName) {
@@ -1026,8 +1039,10 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
           const t0 = performance.now();
           const mod = new WebAssembly.Module(u8);
           compileMs = performance.now() - t0;
-          entry = { mod, bytes: u8, compileMs };
+          entry = { mod, bytes: u8, compileMs, hits: 0 };
           wasmModCache.set(sha, entry);
+        } else {
+          entry.hits = (entry.hits || 0) + 1;
         }
         const inst = new WebAssembly.Instance(entry.mod, {
           wasi_snapshot_preview1: {
@@ -1048,6 +1063,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
           sha256: sha,
           compile_ms: Math.round(compileMs * 100) / 100,
           cached,
+          hits: entry.hits,
           exports: Object.keys(inst.exports),
         };
         updateWasmPill(meta);
@@ -1068,24 +1084,25 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
         const ptr = Number(args[1]) | 0;
         const w = Number(args[2]) | 0;
         const h = Number(args[3]) | 0;
-        const hud = Array.isArray(args[4]) ? args[4] : [];
-        const filter = args[5] ? String(args[5]) : '';
+        const ramp = (Array.isArray(args[4]) && args[4].length === 6) ? args[4] : null;
         const byteLen = w * h * 4;
         const memBuf = rec.inst.exports.memory.buffer;
         if (ptr < 0 || ptr + byteLen > memBuf.byteLength) {
           throw new Error('E_WASM_OOB: blit range exceeds linear memory');
         }
         let pixels = new Uint8ClampedArray(memBuf, ptr, byteLen);
-        if (filter === 'amber') {
-          if (!wasmAmberBuf || wasmAmberBuf.length !== byteLen) wasmAmberBuf = new Uint8ClampedArray(byteLen);
+        if (ramp) {
+          // Generic 6-parameter luminance ramp [r0, r1, g0, g1, b0, b1] (domain-free!)
+          const [r0, r1, g0, g1, b0, b1] = ramp.map(Number);
+          if (!wasmRampBuf || wasmRampBuf.length !== byteLen) wasmRampBuf = new Uint8ClampedArray(byteLen);
           for (let i = 0; i < byteLen; i += 4) {
-            const lum = (pixels[i] * 30 + pixels[i + 1] * 59 + pixels[i + 2] * 11) / 100;
-            wasmAmberBuf[i] = Math.min(255, 12 + ((lum * 243) / 255) | 0);
-            wasmAmberBuf[i + 1] = Math.min(215, 5 + ((lum * 182) / 255) | 0);
-            wasmAmberBuf[i + 2] = Math.min(72, ((lum * 32) / 255) | 0);
-            wasmAmberBuf[i + 3] = 255;
+            const lum = (pixels[i] * 30 + pixels[i + 1] * 59 + pixels[i + 2] * 11) / 25500;
+            wasmRampBuf[i] = Math.min(255, (r0 + lum * r1) | 0);
+            wasmRampBuf[i + 1] = Math.min(255, (g0 + lum * g1) | 0);
+            wasmRampBuf[i + 2] = Math.min(255, (b0 + lum * b1) | 0);
+            wasmRampBuf[i + 3] = 255;
           }
-          pixels = wasmAmberBuf;
+          pixels = wasmRampBuf;
         }
         if (w === 640 && h === 400) {
           ctx.putImageData(new ImageData(pixels, 640, 400), 0, 0);
@@ -1100,77 +1117,56 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
           ctx.imageSmoothingEnabled = false;
           ctx.drawImage(wasmOffCanvas, 0, 0, 640, 400);
         }
-        if (hud.length > 0) {
-          ctx.save();
-          ctx.font = 'bold 12px ui-monospace, SFMono-Regular, Menlo, monospace';
-          ctx.textBaseline = 'top';
-          for (const item of hud) {
-            if (!Array.isArray(item) || item.length < 3) continue;
-            const hx = Number(item[0]) || 0;
-            const hy = Number(item[1]) || 0;
-            const htxt = String(item[2]);
-            const hcol = String(item[3] || '#ffffff');
-            const hbg = item[4] ? String(item[4]) : null;
-            if (hbg) {
-              ctx.fillStyle = hbg;
-              ctx.fillRect(0, hy - 4, 640, 20);
-            }
-            ctx.fillStyle = hcol;
-            ctx.fillText(htxt, hx, hy);
-          }
-          ctx.restore();
-        }
         wasmBlittedThisFrame = true;
         lastBlitWasWasm = true;
         return true;
       }
-      if (cmd === 'read-cstr' && args.length >= 2) {
-        const rec = wasmInstances.get(String(args[0]));
-        if (!rec || !rec.inst.exports.memory) return '';
-        const ptr = Number(args[1]) | 0;
-        const mem = new Uint8Array(rec.inst.exports.memory.buffer);
-        if (ptr < 0 || ptr >= mem.length) return '';
-        let end = ptr;
-        const maxEnd = Math.min(mem.length, ptr + 256);
-        while (end < maxEnd && mem[end] !== 0) end++;
-        return new TextDecoder('utf-8', { fatal: false }).decode(mem.subarray(ptr, end));
-      }
-      if (cmd === 'overlay' && args.length >= 2) {
-        const l1 = String(args[0] || '');
-        const l2 = String(args[1] || '');
-        const hist = Array.isArray(args[2]) ? args[2] : [];
-        ctx.save();
-        ctx.fillStyle = 'rgba(8, 12, 22, 0.86)';
-        ctx.fillRect(344, 28, 288, 56);
-        ctx.strokeStyle = '#7bf1a8';
-        ctx.lineWidth = 1;
-        ctx.strokeRect(344.5, 28.5, 287, 55);
-        ctx.font = 'bold 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
-        ctx.textBaseline = 'top';
-        ctx.fillStyle = '#7bf1a8';
-        ctx.fillText(l1, 350, 33);
-        ctx.fillStyle = '#ffe066';
-        ctx.fillText(l2, 350, 46);
-        const mx = Math.max(20, ...hist.map((v) => Number(v) || 0));
-        for (let i = 0; i < hist.length && i < 44; i++) {
-          const v = Number(hist[i]) || 0;
-          const bh = Math.max(2, Math.min(20, Math.round((v * 20) / mx)));
-          ctx.fillStyle = v <= 8 ? '#7bf1a8' : (v <= 16 ? '#ffe066' : '#ff6b9d');
-          ctx.fillRect(352 + i * 6, 80 - bh, 4, bh);
+      if (cmd === 'draw2d' && args.length >= 1) {
+        // Generic domain-free 2D vector overlay (rect, text) — zero HUD/profiler assumptions in Ribosome!
+        const cmds = Array.isArray(args[0]) ? args[0] : [];
+        if (cmds.length > 0) {
+          ctx.save();
+          ctx.textBaseline = 'top';
+          for (const it of cmds) {
+            if (!Array.isArray(it) || it.length < 2) continue;
+            const op = it[0];
+            if (op === 'rect' && it.length >= 6) {
+              const x = Number(it[1]) || 0, y = Number(it[2]) || 0, w = Number(it[3]) || 0, h = Number(it[4]) || 0;
+              const col = String(it[5] || '#ffffff');
+              const fill = it.length >= 7 ? Boolean(it[6]) : true;
+              if (fill) { ctx.fillStyle = col; ctx.fillRect(x, y, w, h); }
+              else { ctx.strokeStyle = col; ctx.lineWidth = 1; ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1); }
+            } else if (op === 'text' && it.length >= 4) {
+              const x = Number(it[1]) || 0, y = Number(it[2]) || 0;
+              const txt = String(it[3] || '');
+              const col = String(it[4] || '#ffffff');
+              const px = Number(it[5]) || 12;
+              ctx.font = 'bold ' + px + 'px ui-monospace, SFMono-Regular, Menlo, monospace';
+              ctx.fillStyle = col;
+              ctx.fillText(txt, x, y);
+            }
+          }
+          ctx.restore();
         }
-        ctx.restore();
         return true;
       }
-      if (cmd === 'read-bytes' && args.length >= 3) {
+      if (cmd === 'read' && args.length >= 3) {
         const rec = wasmInstances.get(String(args[0]));
         if (!rec || !rec.inst.exports.memory) return '';
         const ptr = Number(args[1]) | 0;
-        const len = Math.max(0, Number(args[2]) | 0);
-        const asStr = Boolean(args[3]);
-        const memBuf = rec.inst.exports.memory.buffer;
-        const safeLen = Math.min(len, Math.max(0, memBuf.byteLength - ptr));
-        const slice = new Uint8Array(memBuf, ptr, safeLen);
-        if (asStr) return new TextDecoder('utf-8', { fatal: false }).decode(slice);
+        const maxLen = Math.max(0, Number(args[2]) | 0);
+        const mode = String(args[3] || 'bytes');
+        const mem = new Uint8Array(rec.inst.exports.memory.buffer);
+        if (ptr < 0 || ptr >= mem.length) return mode === 'bytes' ? [] : '';
+        if (mode === 'cstr') {
+          let end = ptr;
+          const lim = Math.min(mem.length, ptr + (maxLen || 256));
+          while (end < lim && mem[end] !== 0) end++;
+          return new TextDecoder('utf-8', { fatal: false }).decode(mem.subarray(ptr, end));
+        }
+        const safeLen = Math.min(maxLen, mem.length - ptr);
+        const slice = mem.subarray(ptr, ptr + safeLen);
+        if (mode === 'utf8') return new TextDecoder('utf-8', { fatal: false }).decode(slice);
         return Array.from(slice);
       }
       if (cmd === 'write-i32' && args.length >= 3) {
@@ -1241,9 +1237,8 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     location.href = location.pathname + next + location.hash;
   });
 
-  // Boot unmodified vmsdk.shimu + machine.shimu + SPELL/1 Level-1 boot.shimu!
+  // Boot ONLY vmsdk.shimu + SPELL/1 Level-1 boot.shimu (machine.shimu lazy-loads inside spell0.spell!)
   runJson(PAYLOAD.vmsdk);
-  runJson(PAYLOAD.machine);
   runJson(PAYLOAD.boot);
 
   runJson(\`
@@ -1288,12 +1283,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
         (set! HW (vmsdk/set-mode! HW (nth md 0) (nth md 1) (nth md 2)))))
 
     (defn web/boot-spell! (src name)
-      ; Auto-AOT #! scheme when cc/compile + wasm pin are available and #! interp is not active
-      (let ((boot-src (if (and (defined? cc/compile)
-                               (str/starts-with? (str/trim src) "#! scheme"))
-                        (str "#! wasm-jit\\n" src)
-                        src))
-            (m (boot/run boot-src name PINS "/spell/spells" (map "resolve" web/resolve))))
+      (let ((m (boot/run src name PINS "/spell/spells" (map "resolve" web/resolve))))
         (set! CUR_M m)
         (set! CUR_MODE (capture-mode))
         (set! XRAY_ON false)
@@ -1637,37 +1627,54 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     setTimeout(() => { trueNamePill.textContent = orig; }, 1400);
   });
 
-  // ---- VFS Explorer (4 Shelves) + Sea Constellation Graph + Tower Breadcrumb ----
-  function renderVfsTree() {
-    const allNames = Object.keys(spellFiles);
-    const wasmSet = new Set(WASM_ZOO_ORDER);
-    const zooSet = new Set(ZOO_ORDER);
-    const wasmZoo = WASM_ZOO_ORDER.filter((f) => spellFiles[f] !== undefined);
-    const zoo = ZOO_ORDER.filter((f) => spellFiles[f] !== undefined);
-    const carts = [
-      ...CARTRIDGE_ORDER.filter((f) => spellFiles[f] !== undefined),
-      ...allNames.filter((f) => !MACHINE_FILES.has(f) && !wasmSet.has(f) && !zooSet.has(f) && !CARTRIDGE_ORDER.includes(f)).sort()
-    ];
-    const machs = [
-      ...MACHINE_ORDER.filter((f) => spellFiles[f] !== undefined),
-      ...allNames.filter((f) => MACHINE_FILES.has(f) && !MACHINE_ORDER.includes(f)).sort()
-    ];
+  // ---- Pure DNA-Driven Sea Explorer (catalog.spell) + Sea Constellation Graph ----
+  function renderToolButtons() {
+    const bar = document.getElementById('inj-bar');
+    if (!bar) return;
+    bar.innerHTML = catalogState.tools.map((t) =>
+      '<button class="tiny inj-btn" data-inj="' + escapeHtml(t.tag) + '" title="' + escapeHtml(t.desc) + '">+ #! ' + escapeHtml(t.tag) + '</button>'
+    ).join('');
+    for (const btn of bar.querySelectorAll('.inj-btn')) {
+      btn.addEventListener('click', () => toggleCascadeTool(btn.dataset.inj));
+    }
+    syncInjBtns();
+  }
 
+  function renderVfsTree() {
+    parseCatalog();
+    const allNames = Object.keys(spellFiles);
+    const listed = new Set();
     function itemHtml(f) {
       const sh = extractShebangRef(spellFiles[f]);
       const cls = ['vfs-item', f === viewingFile ? 'viewing' : '', f === runningCart ? 'running' : ''].filter(Boolean).join(' ');
-      const tag = sh ? ('#!' + (sh.length > 10 ? sh.slice(0, 9) + '…' : sh)) : 'floor';
+      const tag = f === 'catalog.spell' ? 'atlas' : (sh ? ('#!' + (sh.length > 10 ? sh.slice(0, 9) + '…' : sh)) : 'floor');
       return '<div class="' + cls + '" data-file="' + escapeHtml(f) + '"><span class="dot"></span><span class="fname">' + escapeHtml(f) + '</span><span class="tag">' + escapeHtml(tag) + '</span></div>';
     }
-    vfsTreeEl.innerHTML =
-      '<div class="vfs-group" style="color:var(--ok)">⚡ WASM JIT (60 FPS)</div>' + wasmZoo.map(itemHtml).join('') +
-      '<div class="vfs-group">Language Zoo (Marvels)</div>' + zoo.map(itemHtml).join('') +
-      '<div class="vfs-group">Worlds &amp; Sea</div>' + carts.map(itemHtml).join('') +
-      '<div class="vfs-group">Languages &amp; Drivers</div>' + machs.map(itemHtml).join('');
+    let html = '';
+    for (let si = 0; si < catalogState.shelves.length; si++) {
+      const sh = catalogState.shelves[si];
+      const sty = si === 0 ? ' style="color:var(--ok)"' : '';
+      html += '<div class="vfs-group"' + sty + '>' + escapeHtml(sh.title) + '</div>';
+      for (const f of sh.items) { listed.add(f); html += itemHtml(f); }
+    }
+    const extraWorlds = allNames.filter((f) => !listed.has(f) && isWorldFile(f)).sort();
+    if (extraWorlds.length > 0) {
+      html += '<div class="vfs-group">Live Sea / Sealed</div>' + extraWorlds.map((f) => { listed.add(f); return itemHtml(f); }).join('');
+    }
+    const layers = allNames.filter((f) => !listed.has(f)).sort((a, b) => {
+      if (a === 'catalog.spell') return -1;
+      if (b === 'catalog.spell') return 1;
+      const ta = catalogState.toolSet.has(a) ? 0 : 1;
+      const tb = catalogState.toolSet.has(b) ? 0 : 1;
+      return ta !== tb ? ta - tb : a.localeCompare(b);
+    });
+    html += '<div class="vfs-group">Languages &amp; DNA</div>' + layers.map(itemHtml).join('');
+    vfsTreeEl.innerHTML = html;
 
     for (const el of vfsTreeEl.querySelectorAll('.vfs-item')) {
-      el.addEventListener('click', () => openFile(el.dataset.file, true, !MACHINE_FILES.has(el.dataset.file)));
+      el.addEventListener('click', () => openFile(el.dataset.file, true, isWorldFile(el.dataset.file)));
     }
+    renderToolButtons();
     if (graphOpen) renderSeaGraph();
   }
 
@@ -1769,7 +1776,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
       const hot = isFloor || activeSpine.has(id);
       const isRun = id === runningCart;
       const isView = id === viewingFile && !isRun;
-      const isMach = MACHINE_FILES.has(id);
+      const isMach = isLayerFile(id);
       const fill = isFloor ? '#12291f' : (isRun ? '#2f2010' : (hot ? '#182b3f' : (isMach ? '#131926' : '#111520')));
       const stroke = isFloor ? '#7bf1a8' : (isRun ? '#e05a2b' : (isView ? '#a78bfa' : (hot ? '#5ce1e6' : '#2c374f')));
       const label = isFloor ? ('[' + activeRuntime + ' floor]') : id.replace(/\\.spell$/, '');
@@ -1789,7 +1796,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
       g.addEventListener('click', () => {
         const id = g.getAttribute('data-gnode');
         if (!id || id === '__FLOOR__') return;
-        const isMach = MACHINE_FILES.has(id);
+        const isMach = isLayerFile(id);
         openFile(id, true, !isMach);
         if (isMach && graphOpen) {
           graphOpen = false;
@@ -1962,40 +1969,35 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     }
   }
 
-  for (const btn of document.querySelectorAll('.inj-btn')) {
-    btn.addEventListener('click', async () => {
-      const tag = btn.dataset.inj;
-      if (!viewingFile || MACHINE_FILES.has(viewingFile)) return;
-      const lines = (tapeEl.value || '').split('\\n');
-      let headEnd = 0;
-      let foundIdx = -1;
-      while (headEnd < lines.length && lines[headEnd].trim().startsWith('#!')) {
-        if (lines[headEnd].trim().slice(2).trim().replace(/\\.spell$/, '') === tag) {
-          foundIdx = headEnd;
-        }
-        headEnd++;
+  async function toggleCascadeTool(tag) {
+    if (!viewingFile || isLayerFile(viewingFile)) return;
+    const lines = (tapeEl.value || '').split('\\n');
+    let headEnd = 0;
+    let foundIdx = -1;
+    while (headEnd < lines.length && lines[headEnd].trim().startsWith('#!')) {
+      if (lines[headEnd].trim().slice(2).trim().replace(/\\.spell$/, '') === tag) {
+        foundIdx = headEnd;
       }
-      if (foundIdx >= 0) {
-        lines.splice(foundIdx, 1);
-      } else {
-        // Place profile above amber-crt above wasm-jit above target tongue!
-        const order = { 'profile': 0, 'amber-crt': 1, 'wasm-jit': 2 };
-        const wantPrio = order[tag] ?? 2;
-        let insAt = 0;
-        while (insAt < headEnd) {
-          const curTag = lines[insAt].trim().slice(2).trim().replace(/\\.spell$/, '');
-          const curPrio = order[curTag] ?? 99;
-          if (curPrio > wantPrio) break;
-          insAt++;
-        }
-        lines.splice(insAt, 0, '#! ' + tag);
+      headEnd++;
+    }
+    if (foundIdx >= 0) {
+      lines.splice(foundIdx, 1);
+    } else {
+      const wantPrio = catalogState.toolPrio[tag] ?? 2;
+      let insAt = 0;
+      while (insAt < headEnd) {
+        const curTag = lines[insAt].trim().slice(2).trim().replace(/\\.spell$/, '');
+        const curPrio = catalogState.toolPrio[curTag] ?? 99;
+        if (curPrio > wantPrio) break;
+        insAt++;
       }
-      const nextSrc = lines.join('\\n');
-      tapeEl.value = nextSrc;
-      saveToVfs(viewingFile, nextSrc);
-      await bootCartridge(viewingFile);
-      syncInjBtns();
-    });
+      lines.splice(insAt, 0, '#! ' + tag);
+    }
+    const nextSrc = lines.join('\\n');
+    tapeEl.value = nextSrc;
+    saveToVfs(viewingFile, nextSrc);
+    await bootCartridge(viewingFile);
+    syncInjBtns();
   }
 
   function syncXrayBtn(on) {
@@ -2094,8 +2096,10 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
       renderVfsTree();
       renderTowerAndShebang();
       renderMirrorAndGutter();
-      if (MACHINE_FILES.has(fname)) {
-        castStatus.textContent = 'Editing layer ' + fname + ' (Ctrl+Enter saves & reboots ' + runningCart + ')';
+      if (isLayerFile(fname)) {
+        castStatus.textContent = fname === 'catalog.spell'
+          ? 'Editing Sea Atlas catalog.spell (Ctrl+Enter reloads shelves & tools live!)'
+          : 'Editing layer ' + fname + ' (Ctrl+Enter saves & reboots ' + runningCart + ')';
       }
     }
   }
@@ -2213,10 +2217,15 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
   // ---- IDE Controls ----
   document.getElementById('btn-cast').addEventListener('click', async () => {
     saveToVfs(viewingFile, tapeEl.value);
-    const target = MACHINE_FILES.has(viewingFile) ? runningCart : viewingFile;
+    if (viewingFile === 'catalog.spell') {
+      renderVfsTree();
+      castStatus.textContent = 'Reloaded Sea Atlas (catalog.spell) live!';
+      return;
+    }
+    const target = isLayerFile(viewingFile) ? runningCart : viewingFile;
     if (await bootCartridge(target)) {
       await updateUrlBadge(spellFiles[runningCart], true);
-      if (MACHINE_FILES.has(viewingFile)) {
+      if (isLayerFile(viewingFile)) {
         castStatus.textContent = 'Saved ' + viewingFile + ' & rebooted ' + runningCart + ' live!';
       }
       canvas.focus();
@@ -2492,7 +2501,7 @@ if (pagesDir) {
   const crtCas = `#! /c/${hSpell0}\n` + spells['crt.spell'].slice(spells['crt.spell'].indexOf('\n') + 1);
   const hCrtCas = sha256Hex(crtCas);
   fs.writeFileSync(path.join(pagesDir, 'c', hCrtCas), crtCas, 'utf8');
-  const scmCas = `#! /c/${hCrtCas}\n` + spells['scheme.spell'].slice(spells['scheme.spell'].indexOf('\n') + 1);
+  const scmCas = `#! /c/${hCrtCas}\n` + spells['scheme-spell0.spell'].slice(spells['scheme-spell0.spell'].indexOf('\n') + 1);
   const hScmCas = sha256Hex(scmCas);
   fs.writeFileSync(path.join(pagesDir, 'c', hScmCas), scmCas, 'utf8');
   const fractalCas = `#! /c/${hScmCas}\n` + spells['fractal.scm.spell'].slice(spells['fractal.scm.spell'].indexOf('\n') + 1);

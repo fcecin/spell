@@ -11,14 +11,23 @@
         (name (get ctx "name"))
         (raw  (get ctx "raw"))
         (sub-boot (get ctx "boot" nil))
+        (res-fn (get ctx "resolve" nil))
         (globals (map))
         (global-inits (list))
         (funcs (map))
         (steps 0)
         (max-steps 2500000))
     (when (nil? crt) (error "E_NO_PIN: tiny-c.spell requires pin 'crt'"))
-    (if (and (defined? cc/compile) (not (nil? (get pins "wasm" nil))) (not (get pins "no-aot" false)) (not (nil? sub-boot)))
-      (sub-boot (str "#! wasm-jit\n#! tiny-c\n" body) name pins)
+    (if (and (defined? cc/compile)
+             (not (get pins "no-aot" false))
+             (or (not (nil? (get pins "wasm" nil))) (get pins "force-aot" false))
+             (not (nil? sub-boot)) (not (nil? res-fn)))
+      (let ((rt-pair (res-fn "crt-rt"))
+            (rt ((sub-boot (nth rt-pair 1) (nth rt-pair 0) pins) (map))))
+        ((get rt "run") (map
+          "c_body" body "lang" "tiny-c" "lang_file" "tiny-c.spell"
+          "name" name "raw" raw "pins" pins
+          "key_fn" (fn (k) (cond ((= k "up") 1) ((= k "down") 2) ((= k "left") 3) ((= k "right") 4) ((= k "r") 5) (else 0))))))
       (do
     (crt "mode" (list "video" 640 400))
     (crt "title" (list (str "spell — " name " (Tiny-C on SPELL/1)")))

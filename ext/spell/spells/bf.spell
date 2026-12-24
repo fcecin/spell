@@ -16,7 +16,10 @@
         (out-str "")
         (max-run 320000))
     (when (nil? crt) (error "E_NO_PIN: bf.spell requires pin 'crt'"))
-    (if (and (defined? cc/compile) (not (nil? (get pins "wasm" nil))) (not (get pins "no-aot" false)) (not (nil? sub-boot)))
+    (if (and (defined? cc/compile)
+             (not (get pins "no-aot" false))
+             (or (not (nil? (get pins "wasm" nil))) (get pins "force-aot" false))
+             (not (nil? sub-boot)))
       (sub-boot (str "#! bf-wasm\n" body) name pins)
       (do
     (crt "mode" (list "video" 640 400))
