@@ -20,7 +20,10 @@ Why has nobody called it a **Virtual Machine Application SDK** before? Because h
 
 **Provided natively by Shimu** (zero browser, zero Electron, zero external SDL install — using Shimu's built-in `gfx/*` + `audio/*` native backends across Wayland, X11, Cocoa, Win32, and headless):
 
-- **Bounded hardware surface (v1):** **One window.** You can resize it, paint pixels into its framebuffer, play synthesized audio, and read raw keyboard/mouse/resize/close events. *(Any genuine missing primitive we hit — e.g., programmatic resize or richer key events — becomes a concrete Shimu `0.2.1` upgrade!)*
+- **Bounded hardware surface (v1):** **One physical window owned by the human / OS compositor.**
+  - *Wayland reality & the CRT insight:* Fighting a Wayland compositor over programmatic window moves (literally forbidden in `xdg-shell`) or forced resizes (ignored by tiling WMs) is a trap. Real DOS/VGA hardware solved this in 1987: **your CRT monitor never physically shrank or grew on your desk when you switched from `80×25` Text Mode to `320×200` Mode 13h!**
+  - The human/WM owns the physical window size (delivering `resize` events via `gfx/poll-event`); the VM-SDK owns the **virtual screen mode inside the glass** (`640×400` canonical CRT surface: `80×25` IBM VGA `8x16` text = exact `640×400`, `320×200` Mode 13h blitted `scale: 2` = exact `640×400`, `640×400` Forms Mode — scaling/letterboxing cleanly into whatever window size the user drags).
+  - *GitHub CI testing (zero Xvfb, zero Wayland, zero flake):* Shimu's `gfx/open` already supports `backend: "headless"` + `gfx/push-event` (synthetic `key`, `mouse`, `resize`, `close`) + `gfx/to-bmp` / `hash/sha256-bytes`, letting CI drive every mode switch, game tick, and spreadsheet keystroke deterministically on Linux, macOS, and Windows.
 - **Polymorphic Hardware Modes (like DOS VGA `INT 10h`):**
   The single window is not trapped in one UI paradigm. Just like an old PC switching between 80-column text mode and Mode 13h graphics, the VM-SDK can flip modes cleanly inside the same window:
   1. **Text Mode (`80×25` / `40×25` UTF-8 grid)** — character cells, foreground/background colors, cursor, instant terminal/TUI/tape-inspector physics.
