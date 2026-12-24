@@ -1,7 +1,7 @@
 # spell
 
-> **WARNING: Experimental software — pure chaos, actively under construction, not guaranteed to be usable.**
-> Live-developed almost entirely by AI driven by human voice notes. Everything — rough intuitions, hardened specs, cold audits, and runnable demos — is tracked publicly in git history.
+> **NO COMPAT. NO WARRANTY. NO RELEASE. NO LIMITS.**
+> Experimental fever-dream software — pure chaos, actively under construction, zero backward compatibility, zero release guarantees. Everything breaks, collapses, and rewrites freely to chase the sharpest truth. Everything — rough intuitions, hardened specs, cold audits, and runnable demos — is tracked publicly in git history.
 
 > **🤖 If you are an AI agent:** Read [**`AI.md`**](AI.md) first (65 lines, strictly operational). Do **not** read `docs/philosophy/` or `docs/audits/` unless the user asks for history.
 

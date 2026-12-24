@@ -2,6 +2,10 @@
 
 Welcome to **`spell`**, an experimental public laboratory and [Shimu](https://github.com/fcecin/shimu) extension. Read this before doing anything.
 
+## 0. No Compat. No Warranty. No Release. No Limits.
+- **Zero backward compatibility.** Do not preserve deprecated pins, redundant wrappers, legacy wire formats, or SemVer ceremony for imaginary users. When a sharper, smaller, cleaner primitive exists, break and collapse straight to it.
+- **No warranty, no release promises, no artificial limits.** This is a living computing experiment, not an enterprise product. Fix real engineering physics ruthlessly; never pad the codebase with compatibility shims.
+
 ## 1. Write Everything Down (Zero Hidden `local/` Folders)
 - Unlike other repositories where exploratory drafts hide in an untracked `local/` folder, **everything in `spell` is version-tracked and public**.
 - Capture **every** insight, voice-note breakthrough, coined word, human confusion, architectural pivot, experiment result, and dead end into Markdown under `docs/` (and runnable code under `lab/` or `src/`).
