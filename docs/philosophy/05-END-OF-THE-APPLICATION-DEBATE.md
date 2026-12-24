@@ -37,3 +37,17 @@ Handing an AI a bash shell or `npm install` to build an app on your computer is 
 - You don't have to audit 400 dependencies before trying an AI-conjured app.
 - You watch it boot inside the glass, test it live with friends, lift the veil to read its 80 lines of UTF-8 if you care, or hit **Eject** in 10 milliseconds.
 - **Give alien power to an alien brain — and keep our own hands on the infrastructure and the chalk circle.**
+
+---
+
+## 4. Immediate Red-Flag Catch: Why `hw.*`, `net.*`, and `ai.*` Are Sus
+
+*Caught immediately on review:* Baking `hw.*`, `net.*`, and `ai.*` as hardcoded namespaces into the `spell` machine is the exact "kitchen-sink god-SDK" trap (reinventing PHP / B2B middleware):
+
+1. **`ai.*` does not belong inside the VM at all.** The AI sits *outside* the machine (speaking to the workbench / writing UTF-8 cartridges into the slot), never as a privileged CPU instruction inside a spell.
+2. **`hw.*` and `net.*` should not be hardcoded into `spell`'s core.** A real minimal machine (like Plan 9's namespace, WASI imports, or a cartridge's hardware pin header) has **one single boundary**: host-mounted capability ports/pins.
+   - Plug in CRT + input pins → `arcade.spell` / `forms.spell` wrap them in userland.
+   - Plug in CES `/c/` + Lichen room pins → `mmo.spell` wraps them in userland.
+   - Plug in only `stdin`/`stdout` → the exact same `spell` machine runs as a Unix filter.
+   - The `spell` kernel itself stays **100% blind** to pixels, audio, networks, and AI.
+
