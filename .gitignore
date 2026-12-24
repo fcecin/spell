@@ -9,4 +9,5 @@
 node_modules/
 __pycache__/
 .deps/
+ces/dist/
 lab/friday_lunch_offline_v3.html

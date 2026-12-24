@@ -100,6 +100,9 @@ case "$cmd" in
     (cd "$TMP_P" && git init -q -b gh-pages && git add -A && git commit -q -m "deploy: SPELL/1 Sea Browser + Magic Glass" && git push -f git@github.com:fcecin/spell.git gh-pages:gh-pages)
     echo "Deployed -> https://fcecin.github.io/spell/  &  https://fcecin.github.io/spell/magic/"
     ;;
+  deploy-ces)
+    exec node "$ROOT/ces/deploy.mjs" "$@"
+    ;;
   showcase)
     exec node "$ROOT/lab/live_showcase.mjs" "$@"
     ;;
@@ -135,8 +138,8 @@ case "$cmd" in
     "$SHIMU" "$ROOT/lab/exp19_local_cloud.shimu"
     echo "=== Running Native MCP JSON-RPC 2.0 Suite for magic (exp20) ==="
     SPELL_NO_EXTERNAL_PUBLISH=1 "$SHIMU" "$ROOT/lab/exp20_magic_mcp.shimu"
-    echo "=== Checking JS syntax across host/, web/, magic/ & lab/ ==="
-    for f in "$ROOT"/host/*.mjs "$ROOT"/host/*.js "$ROOT"/web/*.mjs "$ROOT"/web/*.js "$ROOT"/magic/*.mjs "$ROOT"/magic/*.js "$ROOT"/lab/*.mjs "$ROOT"/lab/r0_ref/*.js "$ROOT"/lab/scratch_01_engine_v2.js; do
+    echo "=== Checking JS syntax across host/, web/, magic/, ces/ & lab/ ==="
+    for f in "$ROOT"/host/*.mjs "$ROOT"/host/*.js "$ROOT"/web/*.mjs "$ROOT"/web/*.js "$ROOT"/magic/*.mjs "$ROOT"/magic/*.js "$ROOT"/ces/*.mjs "$ROOT"/lab/*.mjs "$ROOT"/lab/r0_ref/*.js "$ROOT"/lab/scratch_01_engine_v2.js; do
       [ -f "$f" ] && node --check "$f"
     done
     if [ -f "$ROOT/host/test_host.mjs" ]; then
@@ -149,9 +152,15 @@ case "$cmd" in
     fi
     echo "=== Running Node lab suite (exp14) ==="
     node "$ROOT/lab/exp14_ai_resident_and_cli_inspect.mjs" >/dev/null
-    if command -v luajit >/dev/null 2>&1; then
+    LUAJIT="${LUAJIT_BIN:-$(command -v luajit 2>/dev/null || true)}"
+    if [ -z "$LUAJIT" ] && [ -x "$ROOT/../pc/cesdk/vendor/luajit/src/luajit" ]; then
+      LUAJIT="$ROOT/../pc/cesdk/vendor/luajit/src/luajit"
+    fi
+    if [ -n "$LUAJIT" ] && [ -x "$LUAJIT" ]; then
+      echo "=== Running CES zero-VPS LuaJIT service suite (ces/test_spell_service.lua) ==="
+      "$LUAJIT" "$ROOT/ces/test_spell_service.lua"
       echo "=== Running LuaJIT lab suite (exp20) ==="
-      luajit "$ROOT/lab/exp20_server_lua_sandbox_test.lua"
+      "$LUAJIT" "$ROOT/lab/exp20_server_lua_sandbox_test.lua"
     fi
     echo "ALL SPELL DEV CHECKS PASSED!"
     ;;
@@ -160,7 +169,8 @@ case "$cmd" in
 spell self-contained dev & demo harness (./dev.sh)
 
 Usage:
-  ./dev.sh magic            Start zero-chrome Magic Glass (http://127.0.0.1:4319/) + MCP ready
+  ./dev.sh magic            Start zero-chrome Magic Glass (http://127.0.0.1:4319/) + live WS rooms & MCP
+  ./dev.sh deploy-ces       Package /c/ runtime blobs & deploy zero-VPS CES service (default: --build-only)
   ./dev.sh magic-build      Rebuild standalone magic/index.html
   ./dev.sh cloud            Launch native multi-window 7-Pin Local Cloud (#! sea)
   ./dev.sh machine          Launch live native VM-SDK window (Invaders / Sheet / X-Ray / Mode40)

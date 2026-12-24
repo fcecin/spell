@@ -729,8 +729,8 @@ local function render_glass_shell(prefix, room)
     const st = document.createElement('style'); st.textContent = appCss; document.head.appendChild(st);
     const addTxt = (id, txt) => { const s = document.createElement('script'); s.type='text/plain'; s.id=id; s.textContent=txt; document.body.appendChild(s); };
     const runJs = (txt) => { const s = document.createElement('script'); s.textContent = txt; document.body.appendChild(s); };
-    addTxt('spell-engine-src', engine);
-    addTxt('spell-wasm-host-src', wasmHost);
+    addTxt('shimu-engine-src', engine);
+    if (wasmHost) addTxt('shimu-wasm-host-src', wasmHost);
     addTxt('spell-sha256-src', shaJs);
     addTxt('spell-worker-src', workerJs);
     runJs(shaJs);

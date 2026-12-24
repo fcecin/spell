@@ -1,0 +1,224 @@
+#!/usr/bin/env node
+// ============================================================================
+// ces/deploy.mjs — Zero-VPS Asset Packager & CES/Lichen Deployer for `spell`
+//
+// Builds immutable `/c/<sha256>` runtime blobs + manifest + stamped
+// `ces/dist/spell_service.lua` strictly inside `spell` (zero edits to CES,
+// cesweb, cesdk, or Shimu).
+//
+// Usage:
+//   node ces/deploy.mjs                         # Build-only (0 network, 0 spend)
+//   node ces/deploy.mjs --live [--service spell] [--ep ces.pubcom.org:53830]
+//                              [--alias spell] [--deposit 200M] [--use-lichen]
+// ============================================================================
+
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  loadSpellPayload,
+  locateShimuAssets,
+  sha256Hex,
+} from '../host/build_lib.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.dirname(__dirname);
+const DIST_DIR = path.join(__dirname, 'dist');
+const ASSETS_DIR = path.join(DIST_DIR, 'assets');
+
+const MAGIC_ALLOWLIST = new Set([
+  'alias.spell', 'amber-crt.spell', 'arcade.spell', 'basic.spell',
+  'bf.spell', 'bf-wasm.spell', 'cloud-monitor.spell', 'coral-room.spell',
+  'crt-rt.spell', 'crt.spell', 'csv-sheet.spell', 'c-wasm.spell',
+  'forms.spell', 'forth.spell', 'interp.spell', 'logo.spell',
+  'lua-wasm.spell', 'magic-home.spell', 'magic-room.spell', 'md.spell',
+  'mini-lua-aot.spell', 'mini-lua.spell', 'multi-board.spell', 'profile.spell',
+  'scheme-aot.spell', 'scheme.spell', 'scheme-spell0.spell', 'sea.spell',
+  'spell0.spell', 'tiny-c.spell', 'tracker.spell', 'wasm-jit.spell', 'xray.spell',
+]);
+
+function parseArgs(argv) {
+  const opts = {
+    live: false,
+    useLichen: false,
+    allowScratch: false,
+    service: 'spell',
+    ep: '',
+    alias: '',
+    deposit: '200M',
+    idleSleep: '600',
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--live') opts.live = true;
+    else if (a === '--build-only') opts.live = false;
+    else if (a === '--use-lichen') opts.useLichen = true;
+    else if (a === '--allow-scratch') opts.allowScratch = true;
+    else if (a === '--service' && i + 1 < argv.length) opts.service = argv[++i];
+    else if (a === '--ep' && i + 1 < argv.length) opts.ep = argv[++i];
+    else if (a === '--alias' && i + 1 < argv.length) opts.alias = argv[++i];
+    else if (a === '--deposit' && i + 1 < argv.length) opts.deposit = argv[++i];
+    else if (a === '--idle-sleep' && i + 1 < argv.length) opts.idleSleep = argv[++i];
+    else if (a === '-h' || a === '--help') {
+      console.log(`Usage: ./dev.sh deploy-ces [--build-only | --live] [options]
+  --build-only          Package /c/<sha256> assets & stamped spell_service.lua (default, 0 spend)
+  --live                Publish assets + create/upgrade CES service via shimu -x ces / lichen
+  --use-lichen          Publish runtime /c/ assets via 'shimu -x lichen share' (default: ces publish --commons)
+  --service <name>      CES service target name (default: spell)
+  --ep <host:port>      Optional CES endpoint override (default: wallet home server)
+  --alias <name>        Optional node-local service alias (e.g. --alias spell)
+  --deposit <amt>       Initial service wallet deposit on create (default: 200M = 2 cr)
+  --idle-sleep <secs>   Idle sleep timeout in seconds (default: 600)`);
+      process.exit(0);
+    } else {
+      throw new Error('Unknown option: ' + a);
+    }
+  }
+  return opts;
+}
+
+function findShimu() {
+  const cands = [
+    process.env.SHIMU_BIN,
+    path.join(ROOT, '.deps', 'shimu', 'shimu'),
+    path.join(ROOT, '..', 'shimu', 'shimu'),
+  ].filter(Boolean);
+  for (const c of cands) {
+    if (fs.existsSync(c)) return c;
+  }
+  return 'shimu';
+}
+
+function runShimu(shimuBin, args, { allowFail = false } = {}) {
+  const r = spawnSync(shimuBin, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  if (r.status !== 0 && !allowFail) {
+    throw new Error(`Command failed (${r.status}): ${shimuBin} ${args.join(' ')}\n${r.stderr || r.stdout}`);
+  }
+  return r;
+}
+
+function buildBundle(opts) {
+  const shimuAssets = locateShimuAssets(ROOT, { allowScratch: opts.allowScratch });
+  const payload = loadSpellPayload(ROOT, { filter: (f) => MAGIC_ALLOWLIST.has(f) });
+
+  const rawAssets = {
+    engine: shimuAssets.engineJs,
+    wasm_host: shimuAssets.wasmHostJs,
+    wasm_b64: shimuAssets.wasmDeflateB64,
+    sha256: fs.readFileSync(path.join(ROOT, 'host', 'sha256.js'), 'utf8'),
+    worker: fs.readFileSync(path.join(ROOT, 'host', 'worker_src.js'), 'utf8'),
+    runtime: fs.readFileSync(path.join(ROOT, 'host', 'runtime_src.js'), 'utf8'),
+    payload: JSON.stringify(payload),
+    app_css: fs.readFileSync(path.join(ROOT, 'magic', 'app.css'), 'utf8'),
+    app_js: fs.readFileSync(path.join(ROOT, 'magic', 'app.js'), 'utf8'),
+  };
+
+  fs.mkdirSync(ASSETS_DIR, { recursive: true });
+  const hashes = {};
+  const sizes = {};
+  let totalBytes = 0;
+
+  for (const [k, content] of Object.entries(rawAssets)) {
+    const h = sha256Hex(content);
+    const bytes = Buffer.byteLength(content, 'utf8');
+    hashes[k] = h;
+    sizes[k] = bytes;
+    totalBytes += bytes;
+    fs.writeFileSync(path.join(ASSETS_DIR, h), content, 'utf8');
+  }
+
+  // Stamp exact /c/<sha256> hashes directly into ces/dist/spell_service.lua
+  const srcLua = fs.readFileSync(path.join(__dirname, 'spell_service.lua'), 'utf8');
+  const luaTable = [
+    '--SPELL_DEFAULT_ASSETS_BEGIN--',
+    'local DEFAULT_ASSETS = {',
+    ...Object.entries(hashes).map(([k, h]) => `  ${k.padEnd(9)} = ${JSON.stringify(h)},`),
+    '}',
+    '--SPELL_DEFAULT_ASSETS_END--',
+  ].join('\n');
+  const stampedLua = srcLua.replace(
+    /--SPELL_DEFAULT_ASSETS_BEGIN--[\s\S]*?--SPELL_DEFAULT_ASSETS_END--/,
+    luaTable,
+  );
+  if (stampedLua === srcLua) {
+    throw new Error('Failed to stamp DEFAULT_ASSETS marker in ces/spell_service.lua');
+  }
+
+  const outLuaPath = path.join(DIST_DIR, 'spell_service.lua');
+  const outManifestPath = path.join(DIST_DIR, 'manifest.json');
+  fs.writeFileSync(outLuaPath, stampedLua, 'utf8');
+  const manifest = {
+    spec: 'SPELL/1',
+    built_at: new Date().toISOString(),
+    total_asset_bytes: totalBytes,
+    service_lua_bytes: Buffer.byteLength(stampedLua, 'utf8'),
+    assets: hashes,
+    sizes,
+  };
+  fs.writeFileSync(outManifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+  return { manifest, outLuaPath, outManifestPath };
+}
+
+const opts = parseArgs(process.argv.slice(2));
+const { manifest, outLuaPath, outManifestPath } = buildBundle(opts);
+
+console.log(`Built CES zero-VPS bundle in ${DIST_DIR}:`);
+console.log(`  Service Lua : ${outLuaPath} (${(manifest.service_lua_bytes / 1024).toFixed(1)} KiB — micro-tier 8 MiB safe)`);
+console.log(`  /c/ Assets  : 9 immutable blobs (${(manifest.total_asset_bytes / 1024).toFixed(1)} KiB total)`);
+console.log(`  Manifest    : ${outManifestPath}`);
+
+if (!opts.live) {
+  console.log('\nDry build complete (0 network, 0 CES spend).');
+  console.log('To deploy live onto CES (zero VPS):');
+  console.log(`  ./dev.sh deploy-ces --live --service ${opts.service}${opts.ep ? ' --ep ' + opts.ep : ''}${opts.alias ? ' --alias ' + opts.alias : ''}`);
+  process.exit(0);
+}
+
+const shimuBin = findShimu();
+const epArgs = opts.ep ? ['--ep', opts.ep] : [];
+
+console.log(`\nPublishing 9 immutable /c/<sha256> runtime blobs via ${opts.useLichen ? 'shimu -x lichen share' : 'shimu -x ces publish --commons'}...`);
+for (const [k, h] of Object.entries(manifest.assets)) {
+  const fp = path.join(ASSETS_DIR, h);
+  const cmd = opts.useLichen
+    ? ['-x', 'lichen', 'share', fp]
+    : ['-x', 'ces', 'publish', '--commons', fp, ...epArgs];
+  const r = runShimu(shimuBin, cmd);
+  const out = (r.stdout || '').trim();
+  console.log(`  [${k}] /c/${h.slice(0, 12)}… (${(manifest.sizes[k] / 1024).toFixed(1)} KiB) -> ${out.split('\n')[0] || 'ok'}`);
+}
+
+console.log(`\nDeploying CES Compute Service '${opts.service}'...`);
+const probe = runShimu(shimuBin, ['-x', 'ces', 'service', 'resolve', opts.service, ...epArgs], { allowFail: true });
+if (probe.status === 0) {
+  runShimu(shimuBin, ['-x', 'ces', 'service', 'upgrade', opts.service, '--code', outLuaPath, ...epArgs]);
+  console.log(`Upgraded existing CES service '${opts.service}' (wallet & ces.kv preserved).`);
+} else {
+  runShimu(shimuBin, [
+    '-x', 'ces', 'service', 'create', opts.service,
+    '--code', outLuaPath,
+    '--deposit', opts.deposit,
+    '--wake', 'wake_on_call',
+    '--idle-sleep', opts.idleSleep,
+    '--tier', 'micro',
+    '--start',
+    ...epArgs,
+  ]);
+  console.log(`Created & started micro-tier CES service '${opts.service}'.`);
+}
+
+runShimu(shimuBin, [
+  '-x', 'ces', 'call', opts.service,
+  'pin-assets ' + JSON.stringify(manifest.assets),
+  ...epArgs,
+]);
+
+if (opts.alias) {
+  runShimu(shimuBin, ['-x', 'ces', 'service', 'alias', opts.alias, opts.service, ...epArgs]);
+  console.log(`Wired alias '${opts.alias}' -> '${opts.service}'.`);
+}
+
+const resolved = runShimu(shimuBin, ['-x', 'ces', 'service', 'resolve', opts.service, ...epArgs]);
+console.log('\n=== LIVE ZERO-VPS SPELL SERVICE ===');
+console.log(resolved.stdout.trim());

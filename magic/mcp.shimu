@@ -39,7 +39,11 @@
 (def _ACK_FILE   (path/join _STATE_DIR "ack.json"))
 (def _PUBLIC_URL (env/get "MAGIC_PUBLIC_URL" "https://fcecin.github.io/spell/magic/"))
 (def _LOCAL_PORT (env/get "MAGIC_PORT" "4319"))
-(def _BASE_HTTP  (str "http://127.0.0.1:" _LOCAL_PORT))
+(def _REMOTE_URL (str/trim (env/get "MAGIC_URL" "")))
+(def _BASE_HTTP  (if (> (str/len _REMOTE_URL) 0)
+                   (if (str/ends-with? _REMOTE_URL "/") (str/slice _REMOTE_URL 0 (- (str/len _REMOTE_URL) 1)) _REMOTE_URL)
+                   (str "http://127.0.0.1:" _LOCAL_PORT)))
+(def _IS_REMOTE  (> (str/len _REMOTE_URL) 0))
 (def _MAX_SRC_BYTES 524288) ; 512 KiB cap per cast/seal
 
 (load (path/join _SPELL_ROOT "ext/spell/boot.shimu"))
@@ -177,17 +181,20 @@
            "kind" (get hdr "kind")
            "delegates_to" (get hdr "ref" "")))))
 
-; ---- Tool 3: `cast` (Single-Writer Loopback HTTP -> Closed-Loop `/ack`!) ----
+; ---- Tool 3: `cast` (Single-Writer HTTP -> Closed-Loop `/ack` OR Live CES Room!) ----
 (defn tool-cast (args)
   (let ((src     (get args "source" ""))
         (name    (get args "name" "dream.spell"))
         (title   (get args "title" ""))
         (caption (get args "caption" ""))
+        (raw-rm  (str/trim (to-str (get args "room" ""))))
         (extras  (get args "extra_spells" (map))))
     (when (or (not (str? src)) (= (str/len src) 0))
       (error "cast: 'source' must be a non-empty .spell string"))
     (when (> (str/len src) _MAX_SRC_BYTES)
       (error (str "E_FUEL: source exceeds " _MAX_SRC_BYTES " byte cap")))
+    (when (and (> (str/len raw-rm) 0) (not (_valid-topic? raw-rm)))
+      (error "E_BAD_ROOM: room must match ^[a-z0-9-]{1,32}$"))
     ; Fail-closed SPELL/1 Line-0 validation before pushing to Glass!
     (boot/parse-header src)
     (let ((extra-clean (map))
@@ -206,9 +213,11 @@
             (set! extra-sealed (assoc extra-sealed ek (map "source" esrc "true_name" (_seal-blob! esrc)))))))
 
       (let ((disp-title (if (> (str/len (to-str title)) 0) (to-str title) name))
-            (stack (_extract-shebang-stack src)))
-        ; Try single-writer live HTTP POST to local `serve.mjs` first!
-        (let ((post-res (_http-post-json (str _BASE_HTTP "/cast")
+            (stack (_extract-shebang-stack src))
+            (cast-path (if (> (str/len raw-rm) 0) (str "/r/" raw-rm "/cast") "/cast"))
+            (view-url  (if (> (str/len raw-rm) 0) (str _BASE_HTTP "/r/" raw-rm) (str _BASE_HTTP "/"))))
+        ; Try live HTTP POST to local `serve.mjs` OR live CES `spell_service.lua` (`MAGIC_URL`)!
+        (let ((post-res (_http-post-json (str _BASE_HTTP cast-path)
                           (map "source" src "name" name "title" disp-title
                                "caption" (to-str caption) "extra_spells" extra-clean))))
           (if (get post-res "reachable" false)
@@ -216,8 +225,8 @@
               (if (get http-resp "ok" false)
                 (let ((seq (get http-resp "seq" 0))
                       (tref (get http-resp "true_name" ""))
-                      (clients (get http-resp "glass_clients" 0)))
-                  (let ((ack (if (> clients 0) (_poll-ack seq 4500) nil)))
+                      (clients (get http-resp "glass_clients" (get http-resp "notified_peers" 0))))
+                  (let ((ack (if (and (not _IS_REMOTE) (= raw-rm "") (> clients 0)) (_poll-ack seq 4500) nil)))
                     (let ((ack-map (if (map? ack) ack (map))))
                       (map "ok" true
                            "seq" seq
@@ -226,18 +235,18 @@
                            "true_name" tref
                            "bytes" (str/len src)
                            "stack" stack
-                           "glass_url" (str _BASE_HTTP "/")
+                           "glass_url" view-url
                            "glass_online" (> clients 0)
                            "isolated_worker" (get ack-map "isolated_worker" false)
-                           "manifested" (get ack-map "ok" false)
-                           "boot_err" (if (map? ack) (get ack "err" "") (if (= clients 0) "no glass browser tab connected" "ack timeout"))
+                           "manifested" (if _IS_REMOTE true (get ack-map "ok" false))
+                           "boot_err" (if _IS_REMOTE "" (if (map? ack) (get ack "err" "") (if (= clients 0) "no glass browser tab connected" "ack timeout")))
                            "bloom_ms" (get ack-map "bloom_ms" 0)
                            "tick_ms" (get ack-map "tick_ms" 0)
                            "lineage" (get ack-map "lineage" (list))
                            "pins" (get ack-map "pins" (list))
                            "wasm_bytes" (get ack-map "wasm_bytes" 0)))))
                 ; Server explicitly rejected cast (e.g. 400/413/507) — NEVER fall through to disk!
-                (error (get http-resp "err" "E_CAST_REJECTED: local glass server rejected cast"))))
+                (error (get http-resp "err" "E_CAST_REJECTED: glass server rejected cast"))))
             ; Offline fallback ONLY when `serve.mjs` is unreachable (e.g. headless stdio MCP)
             (let ((tref (_seal-blob! src))
                   (cur  (_read-json _STATE_FILE)))
@@ -413,7 +422,7 @@
                      raw-t)
                    (str "magic-" (str/slice (hash/sha256 (to-str (_now-ms))) 0 8)))))
       (let ((lichen-res (if (and want-lichen (not (= (env/get "SPELL_NO_EXTERNAL_PUBLISH" "0") "1")))
-                          (try (proc/run (list _SHIMU_BIN "-x" "lichen" "room" "create" topic) (map "timeout" 8000))
+                          (try (proc/run (list _SHIMU_BIN "-x" "lichen" "room" "new" topic) (map "timeout" 8000))
                             (catch e (map "code" 1 "out" "" "err" (to-str e))))
                           (map "code" 1 "out" "" "err" "not requested")))
             (sea-snippet (str "#! sea\nchan " topic "\nwindow peer-a 640x400 \"Peer A\" -> multi-board.spell [chan:" topic ", cas]\nwindow peer-b 640x400 \"Peer B\" -> multi-board.spell [chan:" topic ", amber]")))
@@ -454,6 +463,7 @@
                       "source"       (map "type" "string" "description" "Full plain-text .spell source starting with #! <tongue> (max 512 KiB)")
                       "name"         (map "type" "string" "description" "Short filename, e.g. synth.c.spell")
                       "title"        (map "type" "string" "description" "Title shown only inside the read-only Veil")
+                      "room"         (map "type" "string" "description" "Optional live room id ^[a-z0-9-]{1,32}$ (casts to /r/<room>/cast)")
                       "caption"      (map "type" "string" "description" "Optional 1-line note shown in the Veil")
                       "extra_spells" (map "type" "object" "description" "Optional map of custom helper tongue filename -> source text (cannot shadow core tongues)"))
                     "required" (list "source"))
