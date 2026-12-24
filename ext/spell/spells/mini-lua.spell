@@ -11,12 +11,16 @@
         (body (get ctx "body"))
         (name (get ctx "name"))
         (raw  (get ctx "raw"))
+        (sub-boot (get ctx "boot" nil))
         (globals (map))
         (funcs (map))
         (tables (list)) ; heap of mutable Lua tables addressed by integer handle!
         (steps 0)
-        (max-steps 180000))
+        (max-steps 500000))
     (when (nil? crt) (error "E_NO_PIN: mini-lua.spell requires pin 'crt'"))
+    (if (and (defined? cc/compile) (not (nil? (get pins "wasm" nil))) (not (get pins "no-aot" false)) (not (nil? sub-boot)))
+      (sub-boot (str "#! wasm-jit\n#! mini-lua\n" body) name pins)
+      (do
     (crt "mode" (list "video" 640 400))
     (crt "title" (list (str "spell — " name " (Mini-Lua on SPELL/1)")))
 
@@ -412,4 +416,4 @@
                            out))
       "reg"       (fn (k) (get globals k nil))
       "steps"     (fn () steps)
-      "set-inspect!" (fn (_) nil))))
+      "set-inspect!" (fn (_) nil))))))

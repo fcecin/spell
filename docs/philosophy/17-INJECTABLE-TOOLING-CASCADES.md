@@ -32,3 +32,14 @@ Look at what each single line injects without touching a single character below 
 - **Zero modification to the cartridge:** You don't fork `mandelbrot.c.spell` into `mandelbrot_fast.c` or `mandelbrot_profiled.c`. You inject `#! wasm-jit` or `#! profile` on Line 1 (or click `+ #! wasm-jit` / `+ #! profile` in the Layer-IDE, which literally edits Line 1 and reboots!).
 - **Every injected layer stays visible in `✦ Sea Graph`:** Clicking `✦ Sea Graph` on `amber-jit-mandelbrot.c.spell` lights up all **5 layers (`68,856 B` leveraged from the 44-node Sea)** simultaneously — proving the tooling isn't hidden host magic; it's inspectable plain text floating in the exact same Sea.
 - **Same mechanism scales to any advanced tooling:** debuggers (`#! trace`), time-travel replay recorders (`#! record`), determinism verifiers (`#! replay-check`), capability firewalls (`#! readonly-crt`), and future self-bootstrapped `.wasm` compilers (`#! /c/<compiler-wasm>`).
+
+---
+
+## 3. Why It's Actually Content-Addressed AOT (Not JIT)
+
+Calling this "JIT" is slightly misleading. We are not tracing hot loops mid-execution with deoptimization guards. What actually happens when you invoke a world is **blocking Content-Addressed Ahead-of-Time (AOT) compilation of the whole `#!` stack**:
+
+1. **The Sea contains zero pre-compiled binaries** — only plain UTF-8 source text (`/c/<sha256>`).
+2. **Invoking a world compiles the stack AOT at boot time** into `.wasm` binaries cached in client RAM (keyed by `SHA-256(compiler_tape || input_tape)`).
+3. **Shared downward path caching:** When a second world walks down the same `#!` path (`#! tiny-c`, `#! scheme`, `#! mini-lua`, `#! bf`, or a self-compiled compiler layer), it hits the already-AOT-compiled binary in client RAM (`0 ms` rebuild).
+4. **Default = AOT fast; `#! interp` = opt-in slow AST walker:** Clicking `mandelbrot.c.spell`, `fractal.scm.spell`, `life.lua.spell`, or `sierpinski.bf.spell` now AOT-compiles automatically on boot (`1.2–1.8 ms/f`, zero `E_FUEL` crash when spamming `Up` on `mandelbrot.c.spell`!), while injecting `#! interp` on Line 1 drops back to the AST interpreter on demand.

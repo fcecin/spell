@@ -200,6 +200,8 @@
                     ((= k "cc_ms")      cc-ms)
                     ((= k "run_ms")     run-ms)
                     ((= k "out")        out-str)
+                    ((= k "steps")      fuel-used)
+                    ((= k "halted")     (= status "HALT OK"))
                     ((= k "fuel")       fuel-used)
                     ((= k "status")     status)
                     (else nil))))))))))

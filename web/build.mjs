@@ -692,6 +692,7 @@ const html = `<!doctype html>
         <button id="btn-graph-toggle" class="conjure" title="Visualize the live spiderweb of #! languages & True Names you are standing on">✦ Sea Graph</button>
         <button id="btn-xray-cur">80×25 X-Ray</button>
         <button class="tiny inj-btn" data-inj="wasm-jit" title="Inject or remove #! wasm-jit on Line 1 of the current spell">+ #! wasm-jit</button>
+        <button class="tiny inj-btn" data-inj="interp" title="Inject #! interp to bypass AOT WASM32 and run slow AST interpreter">+ #! interp</button>
         <button class="tiny inj-btn" data-inj="profile" title="Inject or remove #! profile live profiler layer on Line 1">+ #! profile</button>
         <button class="tiny inj-btn" data-inj="amber-crt" title="Inject or remove #! amber-crt P3 phosphor layer on Line 1">+ #! amber-crt</button>
         <button id="btn-nav-back" class="tiny" title="Navigate Back">←</button>
@@ -723,7 +724,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
   const WASM_DEFLATE_B64 = ${JSON.stringify(wasmDeflateB64)};
 
   const MACHINE_FILES = new Set([
-    'wasm-jit.spell', 'profile.spell',
+    'wasm-jit.spell', 'profile.spell', 'interp.spell',
     'c-wasm.spell', 'lua-wasm.spell', 'bf-wasm.spell',
     'spell0.spell', 'crt.spell', 'arcade.spell', 'forms.spell',
     'scheme.spell', 'mini-lua.spell', 'tiny-c.spell', 'logo.spell',
@@ -746,7 +747,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     'invaders.spell', 'sheet.spell', 'mode40.spell'
   ];
   const MACHINE_ORDER = [
-    'wasm-jit.spell', 'profile.spell',
+    'wasm-jit.spell', 'profile.spell', 'interp.spell',
     'c-wasm.spell', 'lua-wasm.spell', 'bf-wasm.spell',
     'scheme.spell', 'mini-lua.spell', 'tiny-c.spell', 'logo.spell',
     'tracker.spell', 'bf.spell', 'basic.spell', 'forth.spell',
@@ -1287,7 +1288,12 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
         (set! HW (vmsdk/set-mode! HW (nth md 0) (nth md 1) (nth md 2)))))
 
     (defn web/boot-spell! (src name)
-      (let ((m (boot/run src name PINS "/spell/spells" (map "resolve" web/resolve))))
+      ; Auto-AOT #! scheme when cc/compile + wasm pin are available and #! interp is not active
+      (let ((boot-src (if (and (defined? cc/compile)
+                               (str/starts-with? (str/trim src) "#! scheme"))
+                        (str "#! wasm-jit\\n" src)
+                        src))
+            (m (boot/run boot-src name PINS "/spell/spells" (map "resolve" web/resolve))))
         (set! CUR_M m)
         (set! CUR_MODE (capture-mode))
         (set! XRAY_ON false)

@@ -8,6 +8,7 @@
         (body (get ctx "body"))
         (name (get ctx "name"))
         (raw  (get ctx "raw"))
+        (sub-boot (get ctx "boot" nil))
         (ops (list))
         (jmap (map))
         (tape (list/repeat 256 0))
@@ -15,6 +16,9 @@
         (out-str "")
         (max-run 320000))
     (when (nil? crt) (error "E_NO_PIN: bf.spell requires pin 'crt'"))
+    (if (and (defined? cc/compile) (not (nil? (get pins "wasm" nil))) (not (get pins "no-aot" false)) (not (nil? sub-boot)))
+      (sub-boot (str "#! bf-wasm\n" body) name pins)
+      (do
     (crt "mode" (list "video" 640 400))
     (crt "title" (list (str "spell — " name " (Visual Brainfuck Machine)")))
 
@@ -119,4 +123,4 @@
       "reg_list"  (fn () (list (list "steps" steps name) (list "dp" dp name) (list "out_len" (str/len out-str) name)))
       "reg"       (fn (k) (cond ((= k "out") out-str) ((= k "steps") steps) ((= k "halted") halted) (else nil)))
       "steps"     (fn () steps)
-      "set-inspect!" (fn (_) nil))))
+      "set-inspect!" (fn (_) nil))))))

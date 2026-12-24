@@ -10,12 +10,16 @@
         (body (get ctx "body"))
         (name (get ctx "name"))
         (raw  (get ctx "raw"))
+        (sub-boot (get ctx "boot" nil))
         (globals (map))
         (global-inits (list))
         (funcs (map))
         (steps 0)
-        (max-steps 500000))
+        (max-steps 2500000))
     (when (nil? crt) (error "E_NO_PIN: tiny-c.spell requires pin 'crt'"))
+    (if (and (defined? cc/compile) (not (nil? (get pins "wasm" nil))) (not (get pins "no-aot" false)) (not (nil? sub-boot)))
+      (sub-boot (str "#! wasm-jit\n#! tiny-c\n" body) name pins)
+      (do
     (crt "mode" (list "video" 640 400))
     (crt "title" (list (str "spell — " name " (Tiny-C on SPELL/1)")))
 
@@ -316,4 +320,4 @@
                            out))
       "reg"       (fn (k) (get globals k nil))
       "steps"     (fn () steps)
-      "set-inspect!" (fn (_) nil))))
+      "set-inspect!" (fn (_) nil))))))
