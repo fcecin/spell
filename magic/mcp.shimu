@@ -109,13 +109,14 @@
   (try
     (let ((txt (http/post url (json/encode obj) (map "Content-Type" "application/json"))))
       (let ((p (json/parse (to-str txt))))
-        (if (map? p) p nil)))
-    (catch _
-      (try
-        (let ((txt (http/post url (json/encode obj))))
-          (let ((p (json/parse (to-str txt))))
-            (if (map? p) p nil)))
-        (catch _ nil)))))
+        (if (map? p) (map "reachable" true "body" p) (map "reachable" true "body" (map "ok" false "err" (to-str txt))))))
+    (catch e
+      (let ((emsg (to-str e)))
+        ; If server replied with HTTP 4xx/5xx error (not unreachable), propagate it instead of falling back!
+        (if (or (str/contains? emsg "HTTP 4") (str/contains? emsg "HTTP 5")
+                (str/contains? emsg "400") (str/contains? emsg "403") (str/contains? emsg "413") (str/contains? emsg "507"))
+          (map "reachable" true "body" (map "ok" false "err" emsg))
+          (map "reachable" false "body" nil))))))
 
 (defn _poll-ack (target-seq max-ms)
   (let ((deadline (+ (sys/mono-ms) max-ms))
@@ -205,30 +206,34 @@
       (let ((disp-title (if (> (str/len (to-str title)) 0) (to-str title) name))
             (stack (_extract-shebang-stack src)))
         ; Try single-writer live HTTP POST to local `serve.mjs` first!
-        (let ((http-resp (_http-post-json (str _BASE_HTTP "/cast")
-                           (map "source" src "name" name "title" disp-title
-                                "caption" (to-str caption) "extra_spells" extra-clean))))
-          (if (and (map? http-resp) (get http-resp "ok" false))
-            (let ((seq (get http-resp "seq" 0))
-                  (tref (get http-resp "true_name" ""))
-                  (clients (get http-resp "glass_clients" 0)))
-              (let ((ack (if (> clients 0) (_poll-ack seq 1200) nil)))
-                (map "ok" true
-                     "seq" seq
-                     "name" name
-                     "title" disp-title
-                     "true_name" tref
-                     "bytes" (str/len src)
-                     "stack" stack
-                     "glass_url" (str _BASE_HTTP "/")
-                     "glass_online" (> clients 0)
-                     "manifested" (if (map? ack) (get ack "ok" false) false)
-                     "boot_err" (if (map? ack) (get ack "err" "") (if (= clients 0) "no glass browser tab connected" "ack timeout"))
-                     "bloom_ms" (if (map? ack) (get ack "bloom_ms" 0) 0)
-                     "lineage" (if (map? ack) (get ack "lineage" (list)) (list))
-                     "pins" (if (map? ack) (get ack "pins" (list)) (list))
-                     "wasm_bytes" (if (map? ack) (get ack "wasm_bytes" 0) 0))))
-            ; Offline fallback when `serve.mjs` is not running (e.g. headless stdio MCP)
+        (let ((post-res (_http-post-json (str _BASE_HTTP "/cast")
+                          (map "source" src "name" name "title" disp-title
+                               "caption" (to-str caption) "extra_spells" extra-clean))))
+          (if (get post-res "reachable" false)
+            (let ((http-resp (get post-res "body" (map))))
+              (if (get http-resp "ok" false)
+                (let ((seq (get http-resp "seq" 0))
+                      (tref (get http-resp "true_name" ""))
+                      (clients (get http-resp "glass_clients" 0)))
+                  (let ((ack (if (> clients 0) (_poll-ack seq 1200) nil)))
+                    (map "ok" true
+                         "seq" seq
+                         "name" name
+                         "title" disp-title
+                         "true_name" tref
+                         "bytes" (str/len src)
+                         "stack" stack
+                         "glass_url" (str _BASE_HTTP "/")
+                         "glass_online" (> clients 0)
+                         "manifested" (if (map? ack) (get ack "ok" false) false)
+                         "boot_err" (if (map? ack) (get ack "err" "") (if (= clients 0) "no glass browser tab connected" "ack timeout"))
+                         "bloom_ms" (if (map? ack) (get ack "bloom_ms" 0) 0)
+                         "lineage" (if (map? ack) (get ack "lineage" (list)) (list))
+                         "pins" (if (map? ack) (get ack "pins" (list)) (list))
+                         "wasm_bytes" (if (map? ack) (get ack "wasm_bytes" 0) 0))))
+                ; Server explicitly rejected cast (e.g. 400/413/507) — NEVER fall through to disk!
+                (error (get http-resp "err" "E_CAST_REJECTED: local glass server rejected cast"))))
+            ; Offline fallback ONLY when `serve.mjs` is unreachable (e.g. headless stdio MCP)
             (let ((tref (_seal-blob! src))
                   (cur  (_read-json _STATE_FILE)))
               (let ((seq (+ (get cur "seq" 0) 1)))
@@ -275,46 +280,73 @@
            "last_ack" ack
            "source" (get st "source" "")))))
 
-; ---- Tool 5: `publish_ces` (Seals Transitive `/c/` Closure!) ----
+; ---- Tool 5: `publish_ces` (Seals & Publishes Full Transitive `/c/` Closure!) ----
 (defn tool-publish-ces (args)
   (let ((st (_read-json _STATE_FILE))
         (src (let ((s (get args "source" "")))
                (if (> (str/len (to-str s)) 0) (to-str s) (get st "source" "")))))
     (when (= (str/len src) 0)
       (error "publish_ces: provide 'source' or cast a spell first"))
-    (let ((base-res (sea/driver-dir _SPELLS_DIR))
-          (sealed (try (boot/seal-closure src base-res) (catch _ nil))))
-      (let ((tref (if (map? sealed) (get sealed "root") (_seal-blob! src)))
-            (blobs (if (map? sealed) (get sealed "blobs" (map)) (map))))
-        ; Persist EVERY blob in the transitive closure to local CAS!
-        (for (bk (keys blobs))
-          (_seal-blob! (get blobs bk)))
-        (when (not (map? sealed)) (_seal-blob! src))
-        (let ((h (str/slice tref 3))
-              (tmp-file (path/join _CAS_DIR (str/slice tref 3)))
-              (res (try (proc/run (list _SHIMU_BIN "-x" "ces" "publish" "--commons" tmp-file) (map "timeout" 15000))
-                     (catch e (map "code" 1 "out" "" "err" (to-str e))))))
-          (let ((code (get res "code" 1))
-                (pub-url (str _PUBLIC_URL "#c=" h)))
-            (if (= code 0)
-              (do
-                (when (and (> (len (keys st)) 0) (= (get st "source" "") src))
-                  (_write-state! (assoc st "published_url" pub-url)))
-                (map "ok" true
-                     "published" true
-                     "true_name" tref
-                     "closure_blobs" (max 1 (len (keys blobs)))
-                     "share_url" pub-url
-                     "ces_output" (str/trim (get res "out" ""))
-                     "note" "Published sealed /c/ closure to CES commons."))
-              (map "ok" true
-                   "published" false
-                   "true_name" tref
-                   "closure_blobs" (max 1 (len (keys blobs)))
-                   "local_cas_path" tmp-file
-                   "share_url_hint" pub-url
-                   "ces_detail" (str/trim (str (get res "err" "") " " (get res "out" "")))
-                   "note" "Sealed closure locally in CAS; run `shimu -x ces doctor` to enable remote CES upload."))))))))
+    ; Include local CAS & extra_spells from current state so closure sealing never fails on cast helpers!
+    (let ((extras-map (get st "extra_spells" (map)))
+          (base-dir (sea/driver-dir _SPELLS_DIR)))
+      (let ((res-fn (fn (r)
+                      (let ((clean (str/trim (to-str r))))
+                        (cond
+                          ((has? extras-map clean)
+                           (let ((ev (get extras-map clean)))
+                             (list clean (if (map? ev) (get ev "source" "") (to-str ev)))))
+                          ((and (str/starts-with? clean "/c/") (fs/file? (path/join _CAS_DIR (str/slice clean 3))))
+                           (list clean (fs/read (path/join _CAS_DIR (str/slice clean 3)))))
+                          (else (base-dir clean)))))))
+        ; Fail cleanly if closure sealing fails (never silently publish unsealed source!)
+        (let ((sealed (boot/seal-closure src res-fn)))
+          (let ((tref (get sealed "root"))
+                (blobs (get sealed "blobs" (map)))
+                (dep-refs (list)))
+            ; Persist every blob in local CAS and upload dependencies BEFORE root!
+            (for (bk (list/sort (keys blobs)))
+              (_seal-blob! (get blobs bk))
+              (when (not (= bk tref))
+                (set! dep-refs (push dep-refs bk))))
+            (let ((upload-order (push dep-refs tref))
+                  (all-ok true)
+                  (uploaded 0)
+                  (last-out "")
+                  (last-err ""))
+              (for (ref upload-order)
+                (when all-ok
+                  (let ((fp (path/join _CAS_DIR (str/slice ref 3)))
+                        (res (try (proc/run (list _SHIMU_BIN "-x" "ces" "publish" "--commons" fp) (map "timeout" 15000))
+                               (catch e (map "code" 1 "out" "" "err" (to-str e))))))
+                    (if (= (get res "code" 1) 0)
+                      (do (set! uploaded (+ uploaded 1))
+                          (set! last-out (str/trim (get res "out" ""))))
+                      (do (set! all-ok false)
+                          (set! last-err (str/trim (str (get res "err" "") " " (get res "out" "")))))))))
+              (let ((h (str/slice tref 3))
+                    (pub-url (str _PUBLIC_URL "#c=" h)))
+                (if all-ok
+                  (do
+                    (when (and (> (len (keys st)) 0) (= (get st "source" "") src))
+                      (_write-state! (assoc st "published_url" pub-url)))
+                    (map "ok" true
+                         "published" true
+                         "true_name" tref
+                         "closure_blobs" (len upload-order)
+                         "uploaded_blobs" uploaded
+                         "share_url" pub-url
+                         "ces_output" last-out
+                         "note" "Published full sealed /c/ closure to CES commons."))
+                  (map "ok" true
+                       "published" false
+                       "true_name" tref
+                       "closure_blobs" (len upload-order)
+                       "uploaded_blobs" uploaded
+                       "local_cas_path" (path/join _CAS_DIR h)
+                       "share_url_hint" pub-url
+                       "ces_detail" last-err
+                       "note" "Sealed full closure locally in CAS; CES upload incomplete (run `shimu -x ces doctor`)."))))))))))
 
 ; ---- Tool 6: `open_room` (Strict Topic Regex + Pure 7-Pin `chan:` Snippet!) ----
 (defn tool-open-room (args)

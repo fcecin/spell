@@ -98,6 +98,10 @@ try {
   const rHost = await rawReq({ port, reqPath: '/agent.json', headers: { Host: 'evil.example:4319' } });
   check('DNS-rebinding Host header blocked with 403', rHost.status === 403);
 
+  // 1b. Malformed URL `//` returns 400 instead of crashing serve.mjs (M5!)
+  const rBadUrl = await rawReq({ port, reqPath: '//', headers: { Host: validHost } });
+  check('Malformed request target "//" returns 400 without crashing server (M5)', rBadUrl.status === 400);
+
   // 2. Cross-origin POST /cast, /ack, /reset blocked with 403
   for (const p of ['/cast', '/ack', '/reset']) {
     const r = await rawReq({

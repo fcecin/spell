@@ -286,6 +286,7 @@
         (allow-prefixes (get o "allow_prefixes" CLOUD_DEFAULT_ORIGINS))
         (transport (get o "transport" nil))
         (async-host (get o "async_host" false))
+        (hc (get o "host_call" (try host/call (catch _ nil))))
         (req-seq 1))
 
     (defn default-transport (rmap)
@@ -327,7 +328,7 @@
                rid)
              (if async-host
                (do
-                 (host/call "net" "req" (list rid method url hdrs body reply))
+                 (hc "net" "req" (list rid method url hdrs body reply))
                  rid)
                (let ((fn-tr (if (fn? transport) transport default-transport)))
                  (let ((resp (try (fn-tr (map "id" rid "method" method "url" url "headers" hdrs "body" body))
@@ -446,6 +447,7 @@
         (backend (get o "backend" "headless"))
         (max-surfaces (min 16 (max 1 (to-int (get o "max_surfaces" 8)))))
         (browser-host (= (get o "backend" "headless") "browser-host"))
+        (hc (get o "host_call" (try host/call (catch _ nil))))
         (surfs (map))
         (seq 0))
 
@@ -453,7 +455,7 @@
       (let ((s (get surfs sid nil)))
         (when (not (nil? s))
           (if browser-host
-            (try (host/call "surface" "close" (list sid)) (catch _ nil))
+            (try (hc "surface" "close" (list sid)) (catch _ nil))
             (do
               (try (gfx/fb-free (get s "fb")) (catch _ nil))
               (try (gfx/close (get s "win")) (catch _ nil))))
@@ -466,7 +468,7 @@
         (when (not (nil? s))
           (set! surfs (assoc surfs sid (assoc s "pins_badge" badge-str)))
           (when browser-host
-            (try (host/call "surface" "badge" (list sid badge-str)) (catch _ nil))))
+            (try (hc "surface" "badge" (list sid badge-str)) (catch _ nil))))
         true))
 
     (defn make-surface-pin (sid allow-sub)
@@ -477,12 +479,13 @@
           (cond
             ((= cmd "info")
              (map "id" sid "w" (get s "w") "h" (get s "h")
-                  "title" (get s "title") "kind" (get s "kind")))
+                  "title" (get s "title") "kind" (get s "kind")
+                  "pins_badge" (get s "pins_badge" "[surface]")))
             ((and (= cmd "title") (> (len av) 0))
              (let ((t (to-str (nth av 0))))
                (set! surfs (assoc surfs sid (assoc s "title" t)))
                (if browser-host
-                 (host/call "surface" "title" (list sid t))
+                 (hc "surface" "title" (list sid t))
                  (try (gfx/set-title (get s "win") t) (catch _ nil)))
                true))
             ((= cmd "filter")
@@ -490,13 +493,13 @@
                (let ((ramp (if (and (map? spec) (list? (get spec "ramp" nil))) (get spec "ramp") nil)))
                  (set! surfs (assoc surfs sid (assoc s "ramp" ramp "ramp_cache" (map))))
                  (when browser-host
-                   (host/call "surface" "filter" (list sid ramp)))
+                   (hc "surface" "filter" (list sid ramp)))
                  true)))
             ((and (= cmd "draw") (> (len av) 0))
              (let ((cmds (nth av 0))
                    (ramp (get s "ramp" nil)))
                (if browser-host
-                 (host/call "surface" "draw" (list sid cmds))
+                 (hc "surface" "draw" (list sid cmds))
                  (let ((fb (get s "fb"))
                        (rcache (get s "ramp_cache" (map))))
                    (defn mapped (col)
@@ -543,17 +546,17 @@
             ((and (= cmd "blit") (>= (len av) 4))
              (let ((ramp (if (and (>= (len av) 5) (list? (nth av 4))) (nth av 4) (get s "ramp" nil))))
                (when browser-host
-                 (host/call "surface" "blit" (list sid (nth av 0) (nth av 1) (nth av 2) (nth av 3) ramp))))
+                 (hc "surface" "blit" (list sid (nth av 0) (nth av 1) (nth av 2) (nth av 3) ramp))))
              true)
             ((= cmd "present")
              (if browser-host
-               (host/call "surface" "present" (list sid))
+               (hc "surface" "present" (list sid))
                (gfx/present (get s "win") (get s "fb")))
              (set! surfs (assoc surfs sid (assoc s "presents" (+ (get s "presents" 0) 1))))
              true)
             ((= cmd "poll")
              (if browser-host
-               (host/call "surface" "poll" (list sid))
+               (hc "surface" "poll" (list sid))
                (let ((evs (list)) (ev (gfx/poll-event (get s "win") 0)))
                  (while (not (nil? ev))
                    (set! evs (push evs ev))
@@ -584,7 +587,7 @@
           (if browser-host
             (do
               (when (not (get so "root" false))
-                (host/call "surface" "open" (list sid w h title "[surface]")))
+                (hc "surface" "open" (list sid w h title "[surface]")))
               (set! surfs (assoc surfs sid (map "id" sid "w" w "h" h "title" title "kind" kind
                                                 "root" (get so "root" false) "pins_badge" "[surface]"
                                                 "ramp" nil "ramp_cache" (map) "presents" 0))))

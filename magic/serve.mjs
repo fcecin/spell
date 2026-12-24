@@ -224,7 +224,14 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  const u = new URL(req.url || '/', `http://${HOST}:${actualPort}`);
+  let u;
+  try {
+    u = new URL(req.url || '/', `http://${HOST}:${actualPort}`);
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: false, err: 'E_BAD_URL: malformed request target' }));
+    return;
+  }
 
   if (u.pathname === '/' || u.pathname === '/index.html') {
     if (!fs.existsSync(HTML_PATH)) {

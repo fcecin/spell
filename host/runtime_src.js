@@ -346,7 +346,9 @@
     let fallbackCore = null;
     let respawnPromise = null;
     let nextReqId = 1;
-    let pendingRpcs = new Map();
+    let activeRpc = null;
+    let rpcQueue = [];
+    let bootingInFlight = false;
 
     // Scoped cross-tab BroadcastChannel (web vs magic isolated!)
     let bcast = null;
@@ -438,28 +440,43 @@
             tile.appendChild(bar); tile.appendChild(cv);
             cloudStageEl.appendChild(tile);
             const rec = { el: tile, canvas: cv, ctx: cv.getContext('2d'), titleEl: tSpan, badgeEl: pSpan, w: op.w, h: op.h, ramp: null };
-            cv.addEventListener('mousedown', (e) => {
-              cv.focus();
+            const tilePos = (e) => {
               const r = cv.getBoundingClientRect();
+              return [
+                Math.floor((e.clientX - r.left) * cv.width / r.width),
+                Math.floor((e.clientY - r.top) * cv.height / r.height),
+              ];
+            };
+            const sendTileMouse = (action, e) => {
+              const [x, y] = tilePos(e);
               pendingSurfEvents.push({
                 sid: op.sid,
-                ev: {
-                  type: 'mouse', action: 'down', button: e.button===0?1:(e.button===1?2:3),
-                  x: Math.floor((e.clientX - r.left) * cv.width / r.width),
-                  y: Math.floor((e.clientY - r.top) * cv.height / r.height),
-                },
+                ev: { type: 'mouse', action, button: e.button===0?1:(e.button===1?2:3), x, y },
               });
               onDirty();
-            });
-            cv.addEventListener('keydown', (e) => {
+            };
+            const sendTileKey = (action, e) => {
               const k = normKey(e);
               if (['space','left','right','up','down','tab','backspace'].includes(k)) e.preventDefault();
               pendingSurfEvents.push({
                 sid: op.sid,
-                ev: { type: 'key', key: k, action: 'down', text: (e.key.length===1 && !e.ctrlKey && !e.metaKey && !e.altKey) ? e.key : '' },
+                ev: { type: 'key', key: k, action, text: (e.key.length===1 && !e.ctrlKey && !e.metaKey && !e.altKey) ? e.key : '' },
               });
               onDirty();
+            };
+            let lastMoveTs = 0;
+            cv.addEventListener('mousedown', (e) => { cv.focus(); sendTileMouse('down', e); });
+            cv.addEventListener('mouseup', (e) => sendTileMouse('up', e));
+            cv.addEventListener('mousemove', (e) => {
+              const now = performance.now();
+              if (now - lastMoveTs < 16) return;
+              lastMoveTs = now;
+              const [x, y] = tilePos(e);
+              pendingSurfEvents.push({ sid: op.sid, ev: { type: 'mouse', action: 'move', button: 0, x, y } });
+              onDirty();
             });
+            cv.addEventListener('keydown', (e) => sendTileKey('down', e));
+            cv.addEventListener('keyup', (e) => sendTileKey('up', e));
             cloudSurfaces.set(op.sid, rec);
             syncCloudLayout();
           } else if (op.kind === 'surface_title') {
@@ -518,18 +535,38 @@
           }
         }
         try {
-          await callWorker({ cmd: 'deliver_net', replyCh: ev.replyCh, rid: ev.rid, url: ev.url, status, body, err }, 2000);
+          await callWorker({ cmd: 'deliver_net', epoch: ev.epoch, replyCh: ev.replyCh, rid: ev.rid, url: ev.url, status, body, err }, 2000);
           onDirty();
         } catch (_) {}
       }
     }
 
     function rejectAllPending(reason) {
-      for (const [, p] of pendingRpcs.entries()) {
-        clearTimeout(p.timer);
-        p.reject(new Error(reason));
+      if (activeRpc) {
+        clearTimeout(activeRpc.timer);
+        const cur = activeRpc;
+        activeRpc = null;
+        cur.reject(new Error(reason));
       }
-      pendingRpcs.clear();
+      const queued = rpcQueue.splice(0, rpcQueue.length);
+      for (const q of queued) q.reject(new Error(reason));
+    }
+
+    function dispatchNextRpc() {
+      if (activeRpc || rpcQueue.length === 0 || !worker) return;
+      const next = rpcQueue.shift();
+      activeRpc = next;
+      // Start watchdog timer ONLY when this RPC actually begins executing (fixes M2!)
+      next.timer = setTimeout(() => {
+        if (activeRpc !== next) return;
+        activeRpc = null;
+        terminateWorker();
+        const errMsg = 'E_FUEL: guest execution exceeded budget (' + next.timeoutMs + ' ms) — worker terminated';
+        rejectAllPending(errMsg);
+        next.reject(new Error(errMsg));
+        respawnPromise = spawnWorker().catch(() => {}).finally(() => { respawnPromise = null; });
+      }, next.timeoutMs);
+      worker.postMessage(Object.assign({ id: next.id }, next.msg));
     }
 
     function buildWorkerBlobUrl() {
@@ -573,12 +610,13 @@
               handleAsyncEvent(d);
               return;
             }
-            const p = pendingRpcs.get(d.id);
-            if (!p) return;
+            if (!activeRpc || activeRpc.id !== d.id) return;
+            const p = activeRpc;
+            activeRpc = null;
             clearTimeout(p.timer);
-            pendingRpcs.delete(d.id);
             if (d.ok) p.resolve(d.result);
             else p.reject(new Error(d.error || 'Worker error'));
+            dispatchNextRpc();
           };
           worker.onerror = (e) => {
             rejectAllPending('Worker crash: ' + (e && e.message || 'unknown'));
@@ -624,21 +662,15 @@
       if (!worker) return Promise.reject(new Error('Worker not initialized'));
       return new Promise((resolve, reject) => {
         const id = nextReqId++;
-        const timer = setTimeout(() => {
-          pendingRpcs.delete(id);
-          // HARD KILL runaway guest WASM/Shimu infinite loop!
-          terminateWorker();
-          rejectAllPending('E_FUEL: guest execution exceeded budget (' + timeoutMs + ' ms) — worker terminated');
-          reject(new Error('E_FUEL: guest execution exceeded budget (' + timeoutMs + ' ms) — worker terminated'));
-          // Respawn clean Worker automatically so next cast is instant!
-          respawnPromise = spawnWorker().catch(() => {}).finally(() => { respawnPromise = null; });
-        }, timeoutMs);
-        pendingRpcs.set(id, {
-          timer,
+        rpcQueue.push({
+          id,
+          msg,
+          timeoutMs,
+          timer: null,
           resolve(res) { applyOutput(res); resolve(res); },
           reject,
         });
-        worker.postMessage(Object.assign({ id }, msg));
+        dispatchNextRpc();
       });
     }
 
@@ -658,17 +690,26 @@
         return callWorker({ cmd: 'vfs_sync', spells: spellsObj, cas: casObj }, 3000);
       },
       async boot(source, name, extraSpells, casObj) {
+        // If a previous boot is stuck in-flight, hard-reset the Worker cleanly first (fixes M2!)
+        if (bootingInFlight && isolatedWorker) {
+          rejectAllPending('Superseded by new cast');
+          await spawnWorker();
+        }
         if (respawnPromise) await respawnPromise;
         if (!worker && isolatedWorker) await spawnWorker();
         clearCloudSurfaces();
-        const res = await callWorker({
-          cmd: 'boot',
-          source,
-          name,
-          extraSpells: extraSpells || {},
-          cas: casObj || {},
-        }, bootTimeoutMs);
-        return res;
+        bootingInFlight = true;
+        try {
+          return await callWorker({
+            cmd: 'boot',
+            source,
+            name,
+            extraSpells: extraSpells || {},
+            cas: casObj || {},
+          }, bootTimeoutMs);
+        } finally {
+          bootingInFlight = false;
+        }
       },
       step(doTick) {
         const bcastMsgs = pendingBcastMsgs.splice(0, pendingBcastMsgs.length);
@@ -683,9 +724,6 @@
       },
       toggleXray() {
         return callWorker({ cmd: 'toggle_xray' }, bootTimeoutMs);
-      },
-      evalVm(code) {
-        return callWorker({ cmd: 'eval_vm', code }, bootTimeoutMs);
       },
       injectRoomMsg(msg) {
         pendingBcastMsgs.push(String(msg));

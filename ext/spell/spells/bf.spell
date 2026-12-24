@@ -18,7 +18,7 @@
     (when (nil? crt) (error "E_NO_PIN: bf.spell requires pin 'crt'"))
     (let ((comp (get pins "compute" nil)))
       (if (and (fn? comp)
-               (or (get pins "_force_aot" false) (try (comp "has-exec?" (list)) (catch _ false)))
+               (or (try (comp "force-aot?" (list)) (catch _ false)) (try (comp "has-exec?" (list)) (catch _ false)))
                (not (nil? sub-boot)))
         (sub-boot (str "#! bf-wasm\n" body) name pins)
         (do

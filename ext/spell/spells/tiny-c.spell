@@ -20,7 +20,7 @@
     (when (nil? crt) (error "E_NO_PIN: tiny-c.spell requires pin 'crt'"))
     (let ((comp (get pins "compute" nil)))
       (if (and (fn? comp)
-               (or (get pins "_force_aot" false) (try (comp "has-exec?" (list)) (catch _ false)))
+               (or (try (comp "force-aot?" (list)) (catch _ false)) (try (comp "has-exec?" (list)) (catch _ false)))
                (not (nil? sub-boot)) (not (nil? res-fn)))
         (let ((rt-pair (res-fn "crt-rt"))
               (rt ((sub-boot (nth rt-pair 1) (nth rt-pair 0) pins) (map))))

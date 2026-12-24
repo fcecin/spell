@@ -279,8 +279,8 @@
 (let ((m17 (spell-machine/new _SPELLS_DIR)))
   (check-err "TV-17a unclosed '(' in machine.shimu fails cleanly (no infinite loop)" "spell parse:"
     (fn () ((get m17 "eval!") "reg x (+ 1 2\n" "unclosed_expr.spell")))
-  (check-err "TV-17b unclosed op param list fails cleanly (no infinite loop)" "spell parse:"
-    (fn () ((get m17 "eval!") "op f (a b {\n  set a 1\n}\n" "unclosed_params.spell")))
+  (check-err "TV-17b unclosed opcode param list fails cleanly (no infinite loop)" "spell parse:"
+    (fn () ((get m17 "eval!") "opcode f (a b {\n  set a 1\n}\n" "unclosed_params.spell")))
   (let ((huge-str (str "reg s \"" (str/join (list/repeat 2048 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") "") "\"\n")))
     (check-err "TV-17c oversized string literal hits byte-metered E_FUEL cap" "E_FUEL"
       (fn () ((get (spell-machine/new _SPELLS_DIR (map "max_steps" 500)) "eval!") huge-str "huge.spell"))))

@@ -11,6 +11,6 @@
         (sub-boot (get ctx "boot"))
         (comp (get pins "compute" nil)))
     (if (and (fn? comp)
-             (or (get pins "_force_aot" false) (try (comp "has-exec?" (list)) (catch _ false))))
+             (or (try (comp "force-aot?" (list)) (catch _ false)) (try (comp "has-exec?" (list)) (catch _ false))))
       (sub-boot (str "#! scheme-aot\n" body) name pins)
       (sub-boot (str "#! scheme-spell0\n" body) name pins))))

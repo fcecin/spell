@@ -60,17 +60,25 @@
                           (sea/driver-ces "https://ces.pubcom.org")
                           (sea/driver-web (map "allow_prefixes" CLOUD_DEFAULT_ORIGINS)))
                     (list (sea/driver-dir spells-dir)))))))
-      (let ((proc-mgr (cloud/new-proc-manager (map "resolve" res "cas" cas-obj "clock" clock-pin
-                                                   "shimu_bin" _CSHIMU "worker_path" worker-p))))
+      (let ((proc-mgr (cloud/new-proc-manager (map "resolve" res "cas" cas-obj "surf_mgr" surf-mgr
+                                                   "clock" clock-pin "shimu_bin" _CSHIMU "worker_path" worker-p)))
+            (comp-pin (if (defined? cc/compile)
+                        (fn (cmd av)
+                          (cond ((= cmd "has-exec?") false)
+                                ((and (= cmd "compile-c") (> (len av) 0))
+                                 (cc/compile (to-str (nth av 0)) (map "target" "wasm32" "preamble" false)))
+                                (else (error (str "compute pin: unknown command '" cmd "'")))))
+                        nil)))
         (try
           (let ((root-surf ((get surf-mgr "open!") (map "w" 640 "h" 400 "title" (str "spell cloud — " target)) true))
                 (root-proc ((get proc-mgr "make-pin") false)))
-            (let ((pins (map "surface" root-surf
-                             "proc"    root-proc
-                             "chan"    ch
-                             "cas"     cp
-                             "net"     (get net-obj "pin")
-                             "clock"   clock-pin)))
+            (let ((base-pins (map "surface" root-surf
+                                  "proc"    root-proc
+                                  "chan"    ch
+                                  "cas"     cp
+                                  "net"     (get net-obj "pin")
+                                  "clock"   clock-pin))
+                  (pins (if (fn? comp-pin) (assoc base-pins "compute" comp-pin) base-pins)))
               (let ((inst (if (fs/file? target)
                             (boot/run (boot/read-tape-file target) (path/basename target) pins spells-dir (map "resolve" res))
                             (boot/load target pins spells-dir (map "resolve" res))))

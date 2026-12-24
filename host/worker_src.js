@@ -181,13 +181,16 @@
     // Per-VM runtime state (cleared cleanly on every fresh VM reset!)
     let runJson = null;
     let vfsSetFn = null;
-    let jsCanvasShim = null;
+    let workerDocShim = null;
+    let jsCanvasWrap = null;
+    let vmEpoch = 0;
     let wasmInstances = new Map();
     let wasmNextId = 1;
     let lastWasmMeta = null;
     let surfaceRamps = new Map();
     let surfaceEvents = new Map();
     let roomInbox = [];
+    const MAX_ROOM_INBOX = 256;
 
     // Per-command collected outputs returned to main thread
     let outOps = [];
@@ -247,13 +250,28 @@
               cv = new OffscreenCanvas(640, 400);
               cv.style = {};
               cv.setAttribute = () => {};
+              if (typeof cv.addEventListener !== 'function') cv.addEventListener = () => {};
+              if (typeof cv.removeEventListener !== 'function') cv.removeEventListener = () => {};
+              if (typeof cv.focus !== 'function') cv.focus = () => {};
+              if (typeof cv.remove !== 'function') cv.remove = () => {};
+              if (typeof cv.getBoundingClientRect !== 'function') {
+                cv.getBoundingClientRect = () => ({ left: 0, top: 0, width: cv.width, height: cv.height });
+              }
             } else {
-              cv = { width: 640, height: 400, style: {}, getContext: () => null };
+              cv = {
+                width: 640, height: 400, style: {},
+                setAttribute() {}, addEventListener() {}, removeEventListener() {},
+                focus() {}, remove() {}, getContext: () => null,
+                getBoundingClientRect: () => ({ left: 0, top: 0, width: 640, height: 400 }),
+              };
             }
             canvases.push(cv);
             return cv;
           }
-          return { style: {}, appendChild() {}, remove() {}, querySelector: () => canvases[0] || null };
+          return {
+            style: {}, appendChild() {}, remove() {}, addEventListener() {},
+            querySelector: () => canvases[0] || null,
+          };
         },
       };
       return shim;
@@ -323,6 +341,7 @@
           const [rid, method, url, hdrs, body, replyCh] = args;
           emitAsync({
             type: 'net_req',
+            epoch: vmEpoch,
             rid: String(rid),
             method: String(method || 'GET'),
             url: String(url || ''),
@@ -479,160 +498,178 @@
       },
     };
 
+    // Sealed lexical harness: captures `host/call` and `cc/compile` inside a private
+    // closure and immediately seals the global bindings to throw `E_NO_PIN` before any
+    // guest floor tape can execute (fixes H1 & M1!).
     const SHIMU_HARNESS_BOOT = `
-      (def _HOST_BEEPS (list))
-      (defn vmsdk/beep! (hw f d)
-        (set! _HOST_BEEPS (push _HOST_BEEPS (list (to-int f) (to-int d))))
-        (assoc hw "beeps" (+ (get hw "beeps" 0) 1)))
-      (defn host/drain-beeps! ()
-        (let ((o _HOST_BEEPS)) (set! _HOST_BEEPS (list)) o))
+      (def host/boot-spell! nil)
+      (def host/step! nil)
+      (def host/key! nil)
+      (def host/mouse! nil)
+      (def host/toggle-xray! nil)
+      (def host/deliver-net! nil)
 
-      (def HW (vmsdk/new (map "backend" "browser" "audio" false)))
-      (def HW_REF (map "get" (fn () HW) "set" (fn (nh) (set! HW nh) nh)))
-      (def CRT_PIN (vmsdk/pin HW_REF))
-      (def CLOCK_PIN (fn (c _a)
-                       (cond ((= c "mono-ms") (sys/mono-ms))
-                             (else (error (str "clock pin: unknown command '" c "'"))))))
-      (def CUR_M nil)
-      (def CUR_MODE nil)
-      (def XRAY_M nil)
-      (def XRAY_ON false)
+      (let ((_hc host/call)
+            (_cc (if (defined? cc/compile) cc/compile nil))
+            (_beeps (list))
+            (hw (vmsdk/new (map "backend" "browser" "audio" false)))
+            (cur-m nil)
+            (cur-mode nil)
+            (xray-m nil)
+            (xray-on false))
 
-      (defn host/resolve (ref)
-        (let ((clean (str/trim (to-str ref))))
-          (let ((cas-h (boot/cas-hex clean)))
-            (cond
-              ((not (nil? cas-h))
-               (if (fs/exists? (str "/spell/cas/" cas-h))
-                 (list (str "/c/" (str/slice cas-h 0 12)) (fs/read (str "/spell/cas/" cas-h)))
-                 (error (str "E_NOT_FOUND: '" clean "' not in Sea CAS"))))
-              ((or (= (str/len clean) 0) (str/starts-with? clean "/") (str/contains? clean ".."))
-               (error (str "E_NOT_FOUND: unconfined ref '" clean "'")))
-              ((fs/exists? (str "/spell/spells/" clean))
-               (list clean (fs/read (str "/spell/spells/" clean))))
-              ((fs/exists? (str "/spell/spells/" clean ".spell"))
-               (list (str clean ".spell") (fs/read (str "/spell/spells/" clean ".spell"))))
-              (else (error (str "E_NOT_FOUND: '" clean "' not resolved in Sea VFS")))))))
+        (set! vmsdk/beep! (fn (h f d)
+          (set! _beeps (push _beeps (list (to-int f) (to-int d))))
+          (assoc h "beeps" (+ (get h "beeps" 0) 1))))
 
-      ; Strict 7-Pin Local Cloud Kernel: surface, compute, chan, cas, net, clock, proc
-      (def CLOUD_CAS_OBJ  (cloud/new-cas))
-      (def CLOUD_CHAN_OBJ (cloud/new-chan))
-      (def _RAW_CHAN_PIN  (get CLOUD_CHAN_OBJ "pin"))
-      (def CLOUD_CHAN_PIN
-        (fn (cmd av)
-          (cond
-            ((and (= cmd "send") (= (len av) 1)) (host/call "chan" "bcast_send" av))
-            ((= cmd "poll")                      (host/call "chan" "bcast_poll" (list)))
-            (else (_RAW_CHAN_PIN cmd av)))))
+        (defn drain-beeps! ()
+          (let ((o _beeps)) (set! _beeps (list)) o))
 
-      (def CLOUD_NET_OBJ  (cloud/new-net _RAW_CHAN_PIN (map "async_host" true)))
-      (def CLOUD_SURF_MGR (cloud/new-surface-manager (map "backend" "browser-host" "max_surfaces" 8)))
-      (def CLOUD_RESOLVE  ((get CLOUD_CAS_OBJ "resolver") host/resolve))
-      (def CLOUD_PROC_MGR (cloud/new-proc-manager (map "resolve" CLOUD_RESOLVE
-                                                       "cas" CLOUD_CAS_OBJ
-                                                       "surf_mgr" CLOUD_SURF_MGR
-                                                       "clock" CLOCK_PIN)))
-      (def CLOUD_ROOT_SURF ((get CLOUD_SURF_MGR "open!") (map "w" 640 "h" 400 "title" "Root" "root" true) true))
-      (def CLOUD_PROC_PIN  ((get CLOUD_PROC_MGR "make-pin") false))
+        (let ((hw-ref    (map "get" (fn () hw) "set" (fn (nh) (set! hw nh) nh)))
+              (clock-pin (fn (c _a)
+                           (cond ((= c "mono-ms") (sys/mono-ms))
+                                 (else (error (str "clock pin: unknown command '" c "'"))))))
+              (cas-obj   (cloud/new-cas))
+              (chan-obj  (cloud/new-chan)))
+          (let ((crt-pin      (vmsdk/pin hw-ref))
+                (raw-chan-pin (get chan-obj "pin")))
+            (let ((chan-pin (fn (cmd av)
+                              (cond
+                                ((and (= cmd "send") (= (len av) 1)) (_hc "chan" "bcast_send" av))
+                                ((= cmd "poll")                      (_hc "chan" "bcast_poll" (list)))
+                                (else (raw-chan-pin cmd av)))))
+                  (net-obj  (cloud/new-net raw-chan-pin (map "async_host" true "host_call" _hc)))
+                  (surf-mgr (cloud/new-surface-manager (map "backend" "browser-host" "max_surfaces" 8 "host_call" _hc)))
+                  (base-res (fn (ref)
+                              (let ((clean (str/trim (to-str ref))))
+                                (let ((cas-h (boot/cas-hex clean)))
+                                  (cond
+                                    ((not (nil? cas-h))
+                                     (if (fs/exists? (str "/spell/cas/" cas-h))
+                                       (list (str "/c/" (str/slice cas-h 0 12)) (fs/read (str "/spell/cas/" cas-h)))
+                                       (error (str "E_NOT_FOUND: '" clean "' not in Sea CAS"))))
+                                    ((or (= (str/len clean) 0) (str/starts-with? clean "/") (str/contains? clean ".."))
+                                     (error (str "E_NOT_FOUND: unconfined ref '" clean "'")))
+                                    ((fs/exists? (str "/spell/spells/" clean))
+                                     (list clean (fs/read (str "/spell/spells/" clean))))
+                                    ((fs/exists? (str "/spell/spells/" clean ".spell"))
+                                     (list (str clean ".spell") (fs/read (str "/spell/spells/" clean ".spell"))))
+                                    (else (error (str "E_NOT_FOUND: '" clean "' not resolved in Sea VFS")))))))))
+              (let ((cloud-resolve ((get cas-obj "resolver") base-res))
+                    (cas-pin (fn (cmd av)
+                               (cond
+                                 ((and (= cmd "put") (> (len av) 0))
+                                  (let ((ref ((get cas-obj "put!") (nth av 0))))
+                                    (try (_hc "cas" "put" (list (nth av 0))) (catch _ nil))
+                                    ref))
+                                 (else ((get cas-obj "pin") cmd av)))))
+                    (compute-pin
+                      (if (fn? _cc)
+                        (fn (cmd av)
+                          (cond
+                            ((= cmd "has-exec?") true)
+                            ((and (= cmd "compile-c") (> (len av) 0))
+                             (let ((csrc (to-str (nth av 0))))
+                               (let ((hit (_hc "compute" "cc_get" (list csrc))))
+                                 (if (list? hit)
+                                   hit
+                                   (let ((bs (_cc csrc (map "target" "wasm32" "preamble" false))))
+                                     (try (_hc "compute" "cc_put" (list csrc bs)) (catch _ nil))
+                                     bs)))))
+                            ; Strict allowlist of documented compute commands (blocks cc_put/cc_get!)
+                            ((or (= cmd "compile") (= cmd "call") (= cmd "read") (= cmd "write-i32") (= cmd "drop"))
+                             (_hc "compute" cmd av))
+                            (else (error (str "E_NO_PIN: compute command '" cmd "' not permitted")))))
+                        nil)))
+                (let ((proc-mgr  (cloud/new-proc-manager (map "resolve" cloud-resolve
+                                                              "cas" cas-obj
+                                                              "surf_mgr" surf-mgr
+                                                              "clock" clock-pin)))
+                      (root-surf ((get surf-mgr "open!") (map "w" 640 "h" 400 "title" "Root" "root" true) true)))
+                  (let ((proc-pin ((get proc-mgr "make-pin") false))
+                        (base-pins (map "surface" root-surf
+                                        "crt"     crt-pin
+                                        "chan"    chan-pin
+                                        "cas"     cas-pin
+                                        "net"     (get net-obj "pin")
+                                        "clock"   clock-pin)))
+                    (let ((pins (let ((p1 (assoc base-pins "proc" proc-pin)))
+                                  (if (fn? compute-pin) (assoc p1 "compute" compute-pin) p1))))
 
-      (def CLOUD_CAS_PIN
-        (fn (cmd av)
-          (cond
-            ((and (= cmd "put") (> (len av) 0))
-             (let ((ref ((get CLOUD_CAS_OBJ "put!") (nth av 0))))
-               (try (host/call "cas" "put" (list (nth av 0))) (catch _ nil))
-               ref))
-            (else ((get CLOUD_CAS_OBJ "pin") cmd av)))))
+                      (defn capture-mode ()
+                        (if (= (get hw "mode") "text")
+                          (list "text" (get hw "tcols") (get hw "trows"))
+                          (list "video" (get hw "vw") (get hw "vh"))))
 
-      (def COMPUTE_PIN
-        (if (defined? cc/compile)
-          (fn (cmd av)
-            (cond
-              ((= cmd "has-exec?") true)
-              ((and (= cmd "compile-c") (> (len av) 0))
-               (let ((csrc (to-str (nth av 0))))
-                 (let ((hit (host/call "compute" "cc_get" (list csrc))))
-                   (if (list? hit)
-                     hit
-                     (let ((bs (cc/compile csrc (map "target" "wasm32" "preamble" false))))
-                       (try (host/call "compute" "cc_put" (list csrc bs)) (catch _ nil))
-                       bs)))))
-              (else (host/call "compute" cmd av))))
-          nil))
+                      (defn apply-mode! (md)
+                        (when (not (nil? md))
+                          (set! hw (vmsdk/set-mode! hw (nth md 0) (nth md 1) (nth md 2)))))
 
-      (defn host/deliver-net! (reply-ch rid url status body err)
-        (_RAW_CHAN_PIN "send" (list reply-ch (map "id" rid "url" url "status" status "body" body "err" err))))
+                      (defn active-machine () (if xray-on xray-m cur-m))
 
-      (def PINS
-        (let ((base (map "surface" CLOUD_ROOT_SURF
-                         "crt"     CRT_PIN
-                         "chan"    CLOUD_CHAN_PIN
-                         "cas"     CLOUD_CAS_PIN
-                         "net"     (get CLOUD_NET_OBJ "pin")
-                         "clock"   CLOCK_PIN
-                         "proc"    CLOUD_PROC_PIN)))
-          (if (fn? COMPUTE_PIN) (assoc base "compute" COMPUTE_PIN) base)))
+                      (set! host/deliver-net!
+                        (fn (reply-ch rid url status body err)
+                          (raw-chan-pin "send" (list reply-ch (map "id" rid "url" url "status" status "body" body "err" err)))))
 
-      (defn capture-mode ()
-        (if (= (get HW "mode") "text")
-          (list "text" (get HW "tcols") (get HW "trows"))
-          (list "video" (get HW "vw") (get HW "vh"))))
+                      (set! host/boot-spell!
+                        (fn (src name)
+                          (when (and (map? cur-m) (fn? (get cur-m "dispose!" nil)))
+                            (try ((get cur-m "dispose!")) (catch _ nil)))
+                          ((get proc-mgr "kill-all!"))
+                          (let ((m (boot/run src name pins "/spell/spells" (map "resolve" cloud-resolve))))
+                            (set! cur-m m)
+                            (set! cur-mode (capture-mode))
+                            (set! xray-on false)
+                            (map "tick"    ((get m "has-hook?") "tick")
+                                 "fps"     (get m "fps" 30)
+                                 "clocks"  (get m "clocks" "event-driven")
+                                 "lineage" ((get m "lineage"))
+                                 "pins"    ((get m "pins"))
+                                 "readers" ((get m "readers"))
+                                 "ops"     ((get m "user_ops"))))))
 
-      (defn apply-mode! (md)
-        (when (not (nil? md))
-          (set! HW (vmsdk/set-mode! HW (nth md 0) (nth md 1) (nth md 2)))))
+                      (set! host/toggle-xray!
+                        (fn ()
+                          (if xray-on
+                            (do
+                              (set! xray-on false)
+                              (apply-mode! cur-mode)
+                              (list false ((get cur-m "has-hook?") "tick")))
+                            (do
+                              (when (nil? xray-m)
+                                (set! xray-m (boot/load "xray" pins "/spell/spells" (map "resolve" base-res))))
+                              (set! hw (vmsdk/set-mode! hw "text" 80 25))
+                              ((get xray-m "set-inspect!") cur-m)
+                              (set! xray-on true)
+                              (list true false)))))
 
-      (defn host/boot-spell! (src name)
-        (when (and (map? CUR_M) (fn? (get CUR_M "dispose!" nil)))
-          (try ((get CUR_M "dispose!")) (catch _ nil)))
-        ((get CLOUD_PROC_MGR "kill-all!"))
-        (let ((m (boot/run src name PINS "/spell/spells" (map "resolve" CLOUD_RESOLVE))))
-          (set! CUR_M m)
-          (set! CUR_MODE (capture-mode))
-          (set! XRAY_ON false)
-          (map "tick"    ((get m "has-hook?") "tick")
-               "fps"     (get m "fps" 30)
-               "clocks"  (get m "clocks" "event-driven")
-               "lineage" ((get m "lineage"))
-               "pins"    ((get m "pins"))
-               "readers" ((get m "readers"))
-               "ops"     ((get m "user_ops")))))
+                      (set! host/key!
+                        (fn (k act txt)
+                          (let ((m (active-machine)))
+                            (when (not (nil? m))
+                              ((get m "hook!") "key" (list k act txt))))))
 
-      (defn host/toggle-xray! ()
-        (if XRAY_ON
-          (do
-            (set! XRAY_ON false)
-            (apply-mode! CUR_MODE)
-            (list false ((get CUR_M "has-hook?") "tick")))
-          (do
-            (when (nil? XRAY_M)
-              (set! XRAY_M (boot/load "xray" PINS "/spell/spells" (map "resolve" host/resolve))))
-            (set! HW (vmsdk/set-mode! HW "text" 80 25))
-            ((get XRAY_M "set-inspect!") CUR_M)
-            (set! XRAY_ON true)
-            (list true false))))
+                      (set! host/mouse!
+                        (fn (act btn wx wy)
+                          (let ((m (active-machine)))
+                            (when (not (nil? m))
+                              (let ((tev (vmsdk/translate-event hw (map "type" "mouse" "action" act "button" btn "x" wx "y" wy))))
+                                ((get m "hook!") "mouse" (list act btn (get tev "vx" 0) (get tev "vy" 0))))))))
 
-      (defn active-machine () (if XRAY_ON XRAY_M CUR_M))
+                      (set! host/step!
+                        (fn (do-tick)
+                          (set! hw (assoc hw "ticks" (+ (get hw "ticks" 0) 1)))
+                          (let ((m (active-machine)))
+                            (when (not (nil? m))
+                              (when do-tick ((get m "hook!") "tick" (list)))
+                              ((get m "hook!") "draw" (list))
+                              (set! hw (vmsdk/present! hw))))
+                          (drain-beeps!))))))))))
 
-      (defn host/key! (k act txt)
-        (let ((m (active-machine)))
-          (when (not (nil? m))
-            ((get m "hook!") "key" (list k act txt)))))
-
-      (defn host/mouse! (act btn wx wy)
-        (let ((m (active-machine)))
-          (when (not (nil? m))
-            (let ((tev (vmsdk/translate-event HW (map "type" "mouse" "action" act "button" btn "x" wx "y" wy))))
-              ((get m "hook!") "mouse" (list act btn (get tev "vx" 0) (get tev "vy" 0)))))))
-
-      (defn host/step! (do-tick)
-        (set! HW (assoc HW "ticks" (+ (get HW "ticks" 0) 1)))
-        (let ((m (active-machine)))
-          (when (not (nil? m))
-            (when do-tick ((get m "hook!") "tick" (list)))
-            ((get m "hook!") "draw" (list))
-            (set! HW (vmsdk/present! HW))))
-        (host/drain-beeps!))
+        ; Seal ambient global escape hatches before any guest floor tape can execute!
+        (set! host/call (fn (_p _c _a) (error "E_NO_PIN: direct host/call is sealed")))
+        (when (defined? cc/compile)
+          (set! cc/compile (fn (& _) (error "E_NO_PIN: direct cc/compile is sealed; use pin 'compute'")))))
     `;
 
     function buildVfsMap(castExtras) {
@@ -660,9 +697,11 @@
     }
 
     async function resetVm(castExtras) {
+      vmEpoch += 1;
       wasmInstances = new Map();
       surfaceRamps = new Map();
       surfaceEvents = new Map();
+      roomInbox = [];
       lastWasmMeta = null;
       const vfs = buildVfsMap(castExtras);
 
@@ -682,15 +721,18 @@
         activeRuntime = 'wasm32';
         runJson = (code) => wvm.run(code);
         vfsSetFn = (p, txt) => wvm.vfsSet(p, txt);
-        jsCanvasShim = null;
+        jsCanvasWrap = null;
       } else {
+        // Persist a single Worker canvas shim across VM resets (fixes H2!)
         if (typeof root.document === 'undefined') {
-          jsCanvasShim = makeWorkerDocShim();
-          root.document = jsCanvasShim;
-        } else {
-          jsCanvasShim = null;
+          if (!workerDocShim) workerDocShim = makeWorkerDocShim();
+          root.document = workerDocShim;
+        }
+        if (workerDocShim && root.document === workerDocShim) {
+          workerDocShim.canvases.length = 0;
         }
         const wrap = root.document.createElement('div');
+        jsCanvasWrap = wrap;
         const jvm = root.Shimu.createVM({
           vfs,
           allow: ['core', 'fs-read', 'gui', 'audio', 'crypto-hash'],
@@ -702,7 +744,6 @@
         activeRuntime = 'js';
         runJson = (code) => JSON.parse(root.Shimu.valToJson(jvm.run(code)));
         vfsSetFn = (p, txt) => { vfs.set(p, txt); };
-        if (jsCanvasShim) jsCanvasShim.wrap = wrap;
       }
 
       runJson(payload.vmsdk);
@@ -713,7 +754,12 @@
 
     function captureJsCanvasFrame() {
       if (activeRuntime !== 'js' || rootBlittedThisStep) return;
-      const cv = jsCanvasShim && jsCanvasShim.canvases[jsCanvasShim.canvases.length - 1];
+      let cv = null;
+      if (workerDocShim && workerDocShim.canvases.length > 0) {
+        cv = workerDocShim.canvases[workerDocShim.canvases.length - 1];
+      } else if (jsCanvasWrap && typeof jsCanvasWrap.querySelector === 'function') {
+        cv = jsCanvasWrap.querySelector('canvas');
+      }
       if (!cv) return;
       const c2 = cv.getContext && cv.getContext('2d');
       if (!c2 || !c2.getImageData) return;
@@ -811,7 +857,9 @@
       if (msg.cmd === 'step') {
         const doTick = Boolean(msg.doTick);
         if (Array.isArray(msg.bcastMsgs)) {
-          for (const m of msg.bcastMsgs) roomInbox.push(String(m));
+          for (const m of msg.bcastMsgs) {
+            if (roomInbox.length < MAX_ROOM_INBOX) roomInbox.push(String(m));
+          }
         }
         if (Array.isArray(msg.surfEvents)) {
           for (const se of msg.surfEvents) {
@@ -844,23 +892,23 @@
       }
 
       if (msg.cmd === 'deliver_net') {
+        // Drop stale network replies from a previous VM epoch (fixes M3!)
+        if (typeof msg.epoch === 'number' && msg.epoch !== vmEpoch) {
+          return { ok: true, dropped: true, ...drainOutput() };
+        }
         runJson(`(host/deliver-net! ${JSON.stringify(String(msg.replyCh))} ${JSON.stringify(String(msg.rid))} ${JSON.stringify(String(msg.url))} ${Number(msg.status) | 0} ${JSON.stringify(String(msg.body || ''))} ${msg.err === null || msg.err === undefined ? 'nil' : JSON.stringify(String(msg.err))})`);
         return { ok: true, ...drainOutput() };
-      }
-
-      if (msg.cmd === 'eval_vm') {
-        const val = runJson(String(msg.code || 'nil'));
-        return { value: val, ...drainOutput() };
       }
 
       throw new Error('worker: unknown cmd ' + msg.cmd);
     }
 
-    return { handle };
+    return { handle, getEpoch: () => vmEpoch };
   }
 
-  // Export factory for direct in-process fallback (when strict file:// blocks Blob Workers)
+  // Export factory & validator utilities for strict file:// fallback and unit tests
   root.__SPELL_CREATE_CORE__ = createCore;
+  root.__SPELL_WORKER_UTILS__ = { validateWasmBinary, sha256U8, sha256Str };
 
   // When running inside a Web Worker, bind `self.onmessage` automatically!
   if (typeof self !== 'undefined' && typeof self.postMessage === 'function' && typeof window === 'undefined') {

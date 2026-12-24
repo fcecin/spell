@@ -123,6 +123,10 @@ case "$cmd" in
     for f in "$ROOT"/host/*.mjs "$ROOT"/host/*.js; do
       [ -f "$f" ] && node --check "$f"
     done
+    if [ -f "$ROOT/host/test_host.mjs" ]; then
+      echo "=== Running host/ Worker security, SSRF & Tier-0 JS suite ==="
+      node "$ROOT/host/test_host.mjs"
+    fi
     if [ -f "$ROOT/magic/test_serve.mjs" ]; then
       echo "=== Running magic/serve.mjs security & closed-loop suite ==="
       node "$ROOT/magic/test_serve.mjs"

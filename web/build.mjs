@@ -776,7 +776,10 @@ ${hostTags}
       const r = await H.fetchCappedBytes(url, {}, 1048576, 10000);
       if (!r.ok) throw new Error('E_NOT_FOUND: GitHub HTTP ' + r.status + ' for ' + clean);
       const raw = dec.decode(r.bytes);
-      const fname = sanitizeVfsName(clean.split('/').pop() || 'remote.spell');
+      const base = sanitizeVfsName(clean.split('/').pop() || 'remote.spell');
+      const h = H.sha256U8(r.bytes);
+      const fname = (spellFiles[base] !== undefined && spellFiles[base] !== raw)
+        ? ('remote-' + h.slice(0, 8) + '-' + base) : base;
       spellFiles[fname] = raw;
       indexCas(raw, fname);
       return { name: fname, raw, source: 'gh', aliasKey: clean };
@@ -791,7 +794,10 @@ ${hostTags}
       const r = await H.fetchCappedBytes(url, {}, 1048576, 10000);
       if (!r.ok) throw new Error('E_NOT_FOUND: Web HTTP ' + r.status + ' for ' + url);
       const raw = dec.decode(r.bytes);
-      const fname = sanitizeVfsName(url.split('/').pop().split('?')[0] || 'web.spell');
+      const base = sanitizeVfsName(url.split('/').pop().split('?')[0] || 'web.spell');
+      const h = H.sha256U8(r.bytes);
+      const fname = (spellFiles[base] !== undefined && spellFiles[base] !== raw)
+        ? ('remote-' + h.slice(0, 8) + '-' + base) : base;
       spellFiles[fname] = raw;
       indexCas(raw, fname);
       return { name: fname, raw, source: 'web', aliasKey: clean };
@@ -1504,6 +1510,7 @@ ${hostTags}
   });
 
   function sendKey(act, e) {
+    if (paused) return;
     const k = H.normKey(e);
     if (['space','left','right','up','down','tab','backspace','home'].includes(k)) e.preventDefault();
     const txt = (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) ? e.key : '';
@@ -1516,11 +1523,17 @@ ${hostTags}
     return [Math.floor((e.clientX - r.left) * canvas.width / r.width), Math.floor((e.clientY - r.top) * canvas.height / r.height)];
   }
   canvas.addEventListener('mousedown', (e) => {
+    if (paused) return;
     canvas.focus();
     const [x, y] = canvasPos(e);
     host.sendMouse('down', e.button===0?1:(e.button===1?2:3), x, y).then(() => { dirty = true; }).catch((err) => showErr(String(err && err.message || err)));
   });
-  canvas.addEventListener('mousemove', (e) => { pendingMove = canvasPos(e); });
+  canvas.addEventListener('mouseup', (e) => {
+    if (paused) return;
+    const [x, y] = canvasPos(e);
+    host.sendMouse('up', e.button===0?1:(e.button===1?2:3), x, y).then(() => { dirty = true; }).catch((err) => showErr(String(err && err.message || err)));
+  });
+  canvas.addEventListener('mousemove', (e) => { if (!paused) pendingMove = canvasPos(e); });
 
   let bootedFromUrl = false;
   const h = location.hash || '';
@@ -1595,7 +1608,6 @@ ${hostTags}
     getRunning: () => runningCart,
     compress: H.compressSpell,
     decompress: H.decompressSpell,
-    evalVm: async (code) => JSON.stringify((await host.evalVm(code)).value),
     bootedFromUrl,
     ready: true,
   };

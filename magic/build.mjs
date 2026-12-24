@@ -608,14 +608,21 @@ ${hostTags}
     }
   }
 
-  // ---- Safe Read-Only Veil (Zero XSS) ----
+  // ---- Safe Read-Only Veil (Tokenizes BEFORE Escaping — Zero Apostrophe Corruption M8!) ----
   function colorizeReadOnly(src) {
     return String(src).split('\\n').map((ln, idx) => {
       if (idx < 4 && ln.startsWith('#!')) return '<span class="t-sh">' + H.escHtml(ln) + '</span>';
       if (ln.trim().startsWith(';') || ln.trim().startsWith('//')) return '<span class="t-com">' + H.escHtml(ln) + '</span>';
-      return H.escHtml(ln)
-        .replace(/&quot;([^&]|&(?!quot;))*&quot;/g, '<span class="t-str">$&</span>')
-        .replace(/\\b-?\\d+\\b/g, '<span class="t-num">$&</span>');
+      let out = '';
+      const re = /"(?:\\\\.|[^"\\\\])*"|-?\\b\\d+\\b|[^"\\d-]+|./g;
+      let m;
+      while ((m = re.exec(ln)) !== null) {
+        const tok = m[0];
+        if (tok[0] === '"') out += '<span class="t-str">' + H.escHtml(tok) + '</span>';
+        else if (/^-?\\d+$/.test(tok)) out += '<span class="t-num">' + H.escHtml(tok) + '</span>';
+        else out += H.escHtml(tok);
+      }
+      return out;
     }).join('\\n');
   }
 
@@ -735,17 +742,26 @@ ${hostTags}
     return Promise.resolve(false);
   }
 
-  // ---- Input Routing ----
+  function handleRuntimeError(e) {
+    paused = true;
+    const emsg = String(e && e.message || e);
+    showErr(emsg);
+    if (curWorld && curWorld.seq) {
+      postAck({ seq: curWorld.seq, ok: false, err: emsg, runtime: host.runtime, isolated_worker: host.isolatedWorker });
+    }
+  }
+
+  // ---- Input Routing (Gated on !paused and Wired to handleRuntimeError — M2 & M4!) ----
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && veilOpen) { e.preventDefault(); setVeil(false); }
     else if (e.altKey && (e.key === 'v' || e.key === 'V')) { e.preventDefault(); setVeil(!veilOpen); }
   });
   function sendKey(act, e) {
-    if (veilOpen || !curWorld) return;
+    if (paused || veilOpen || !curWorld) return;
     const k = H.normKey(e);
     if (['space','left','right','up','down','tab','backspace','home'].includes(k)) e.preventDefault();
     const txt = (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) ? e.key : '';
-    host.sendKey(k, act, txt).then(() => { dirty = true; }).catch(() => {});
+    host.sendKey(k, act, txt).then(() => { dirty = true; }).catch(handleRuntimeError);
   }
   canvas.addEventListener('keydown', (e) => sendKey('down', e));
   canvas.addEventListener('keyup', (e) => sendKey('up', e));
@@ -754,12 +770,17 @@ ${hostTags}
     return [Math.floor((e.clientX - r.left) * canvas.width / r.width), Math.floor((e.clientY - r.top) * canvas.height / r.height)];
   }
   canvas.addEventListener('mousedown', (e) => {
-    if (veilOpen || !curWorld) return;
+    if (paused || veilOpen || !curWorld) return;
     canvas.focus();
     const [x, y] = canvasPos(e);
-    host.sendMouse('down', e.button===0?1:(e.button===1?2:3), x, y).then(() => { dirty = true; }).catch(() => {});
+    host.sendMouse('down', e.button===0?1:(e.button===1?2:3), x, y).then(() => { dirty = true; }).catch(handleRuntimeError);
   });
-  canvas.addEventListener('mousemove', (e) => { if (!veilOpen && curWorld) pendingMove = canvasPos(e); });
+  canvas.addEventListener('mouseup', (e) => {
+    if (paused || veilOpen || !curWorld) return;
+    const [x, y] = canvasPos(e);
+    host.sendMouse('up', e.button===0?1:(e.button===1?2:3), x, y).then(() => { dirty = true; }).catch(handleRuntimeError);
+  });
+  canvas.addEventListener('mousemove', (e) => { if (!paused && !veilOpen && curWorld) pendingMove = canvasPos(e); });
 
   // ---- Boot from URL Hash OR Silent Phosphor Horizon (?safe skips SSE replay!) ----
   let lastCastKey = '';
@@ -835,14 +856,7 @@ ${hostTags}
     onIdleStep(dt) {
       if (curWorld) lastFpsText = (curWorld.meta.clocks || 'live') + ' · ' + dt.toFixed(1) + ' ms';
     },
-    onError(e) {
-      paused = true;
-      const emsg = String(e && e.message || e);
-      showErr(emsg);
-      if (curWorld && curWorld.seq) {
-        postAck({ seq: curWorld.seq, ok: false, err: emsg, runtime: host.runtime, isolated_worker: host.isolatedWorker });
-      }
-    },
+    onError: handleRuntimeError,
   });
 
   window.__MAGIC__ = {
