@@ -1,0 +1,93 @@
+#!/bin/sh
+# dev.sh — Self-sufficient recursive Shimu + spell dev & demo harness.
+# Lets you build, run, learn, and develop `spell` 100% inside this repository
+# without ever modifying ~/shimu or polluting ~/.shimu/ext.
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+DEPS_SHIMU="$ROOT/.deps/shimu"
+
+find_shimu() {
+  if [ -n "${SHIMU_BIN:-}" ] && [ -x "${SHIMU_BIN}" ]; then
+    printf '%s\n' "$SHIMU_BIN"
+  elif [ -x "$DEPS_SHIMU/shimu" ]; then
+    printf '%s\n' "$DEPS_SHIMU/shimu"
+  elif command -v shimu >/dev/null 2>&1; then
+    command -v shimu
+  elif [ -x "$ROOT/../shimu/shimu" ]; then
+    printf '%s\n' "$ROOT/../shimu/shimu"
+  else
+    return 1
+  fi
+}
+
+cmd_bootstrap() {
+  mkdir -p "$ROOT/.deps"
+  if [ -d "$DEPS_SHIMU/.git" ]; then
+    echo "Updating local Shimu checkout in $DEPS_SHIMU..."
+    git -C "$DEPS_SHIMU" pull --ff-only
+  else
+    echo "Cloning Shimu into $DEPS_SHIMU..."
+    git clone --depth 1 https://github.com/fcecin/shimu.git "$DEPS_SHIMU"
+  fi
+  "$DEPS_SHIMU/shimu" --verify
+  echo "Ready: $DEPS_SHIMU/shimu"
+}
+
+export SPELL_ROOT="$ROOT"
+export SHIMU_EXT_PATH="$ROOT/ext${SHIMU_EXT_PATH:+:$SHIMU_EXT_PATH}"
+
+cmd="${1:-help}"
+if [ $# -gt 0 ]; then shift; fi
+
+case "$cmd" in
+  bootstrap)
+    cmd_bootstrap
+    ;;
+  shimu)
+    SHIMU=$(find_shimu) || { echo "shimu not found — run: ./dev.sh bootstrap" >&2; exit 1; }
+    exec "$SHIMU" "$@"
+    ;;
+  spell)
+    SHIMU=$(find_shimu) || { echo "shimu not found — run: ./dev.sh bootstrap" >&2; exit 1; }
+    exec "$SHIMU" -x ext run spell "$@"
+    ;;
+  showcase)
+    exec node "$ROOT/lab/live_showcase.mjs" "$@"
+    ;;
+  test)
+    SHIMU=$(find_shimu) || { echo "shimu not found — run: ./dev.sh bootstrap" >&2; exit 1; }
+    echo "=== Checking Shimu extension syntax & discovery ==="
+    "$SHIMU" --check "$ROOT/ext/spell/ext.shimu"
+    "$SHIMU" --check "$ROOT/ext.shimu"
+    "$SHIMU" -x ext check spell
+    "$SHIMU" -x ext run spell info >/dev/null
+    echo "=== Checking JS syntax across lab/ ==="
+    for f in "$ROOT"/lab/*.mjs "$ROOT"/lab/r0_ref/*.js "$ROOT"/lab/scratch_01_engine_v2.js; do
+      node --check "$f"
+    done
+    echo "=== Running Node lab suite (exp14) ==="
+    node "$ROOT/lab/exp14_ai_resident_and_cli_inspect.mjs" >/dev/null
+    if command -v luajit >/dev/null 2>&1; then
+      echo "=== Running LuaJIT lab suite (exp20) ==="
+      luajit "$ROOT/lab/exp20_server_lua_sandbox_test.lua"
+    fi
+    echo "ALL SPELL DEV CHECKS PASSED!"
+    ;;
+  help|-h|--help)
+    cat <<'EOF'
+spell self-contained dev & demo harness (./dev.sh)
+
+Usage:
+  ./dev.sh bootstrap        Clone/verify Shimu locally into .deps/shimu/ (zero touch to ~/shimu)
+  ./dev.sh showcase         Launch Landmark #1 (4-exhibit interactive browser showcase)
+  ./dev.sh spell [cmd...]   Run `shimu -x ext run spell ...` live from ./ext/spell/
+  ./dev.sh shimu [args...]  Run Shimu with SHIMU_EXT_PATH="$PWD/ext"
+  ./dev.sh test             Verify extension syntax, discovery, and lab suites
+EOF
+    ;;
+  *)
+    echo "dev.sh: unknown command '$cmd' (try: ./dev.sh --help)" >&2
+    exit 1
+    ;;
+esac

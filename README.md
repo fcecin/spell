@@ -5,12 +5,17 @@
 
 **spell** (*words are spelled; a spell is magic; stay a spell*) is a [Shimu](https://github.com/fcecin/shimu) extension exploring living, metered, sandboxed `#!` documents — writing software the way humans write stories, wikis, recipes, and tiny disposable tongues, backed by CES content-addressed coral (`/c/`) and Lichen P2P rooms.
 
-## Install as a Shimu extension
+## Install or run
 
 ```sh
+# Install as a Shimu extension
 shimu -x ext add https://github.com/fcecin/spell.git spell
-shimu -x ext info spell
 shimu -x ext run spell --help
+
+# Or hack & run the self-contained dev/demo environment directly from a clone
+./dev.sh showcase        # Launch Landmark #1 (4 live browser exhibits)
+./dev.sh spell --help    # Live-load ./ext/spell/ via SHIMU_EXT_PATH (zero touch to Shimu)
+./dev.sh bootstrap       # Optional: pull Shimu locally into .deps/shimu/
 ```
 
 ## Everything else

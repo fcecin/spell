@@ -8,4 +8,5 @@
 *.tmp
 node_modules/
 __pycache__/
+.deps/
 lab/friday_lunch_offline_v3.html
