@@ -20,13 +20,18 @@ The human does **not** edit code. They speak or type ideas to you (using their e
 ./dev.sh magic
 
 # 2. Connect your MCP client to the native Shimu JSON-RPC 2.0 server:
-./dev.sh shimu --mcp magic/mcp.shimu   # (or `shimu --mcp magic/mcp.shimu` if shimu is on PATH)
+./dev.sh shimu --mcp magic/mcp.shimu   # Localhost default (http://127.0.0.1:4319)
+# Or target a live zero-VPS CES social room (zero download/wallet for visitors):
+MAGIC_URL=https://ces.pubcom.org/@user/spell ./dev.sh shimu --mcp magic/mcp.shimu
 
-# (Or cast directly over loopback HTTP without MCP config:)
+# (Or cast directly over HTTP without MCP config — local or remote CES room:)
 curl -s http://127.0.0.1:4319/agent.json
-curl -s -X POST http://127.0.0.1:4319/cast -H 'Content-Type: application/json' \
+curl -s -X POST http://127.0.0.1:4319/r/commons/cast -H 'Content-Type: application/json' \
   -d '{"name":"wave.c.spell","source":"#! c-wasm\nint render(int t){for(int y=0;y<400;y++)for(int x=0;x<640;x++)fb[y*640+x]=(-16777216)|((x+t)&255)|((y&255)<<8)|(160<<16);return 0;}\n"}'
-# Safe recovery if a bad cast ever stalls: open http://127.0.0.1:4319/?safe (skips replay, stays live for new casts) or call MCP `reset` / POST /reset
+# Package & deploy your own zero-VPS CES service (bankrolled public rooms + /c/ runtime blobs):
+./dev.sh deploy-ces --build-only
+./dev.sh deploy-ces --live --service spell --alias spell
+# Safe recovery if a bad cast ever stalls: open ?safe (skips replay, stays live for new casts) or call MCP `reset` / POST /reset
 ```
 
 `magic/index.html` also embeds an invisible `<script type="application/json" id="magic-agent-manifest">` discovery block so any agent reading the URL immediately finds the MCP command, local port, and available tongues without cluttering the Glass.
@@ -38,7 +43,7 @@ curl -s -X POST http://127.0.0.1:4319/cast -H 'Content-Type: application/json' \
 | Tool | Purpose |
 |---|---|
 | `list_tongues` | List all installed `#!` tongues, 60 FPS WASM32 AOT compilers, 7-pin capabilities, and sample worlds. |
-| `cast` | `{ source, name?, title?, caption?, extra_spells? }` — validates Line 0 (`SPELL/1`), seals to `/c/<sha256>`, casts over loopback HTTP/SSE, and waits for browser `/ack` to return real `{ manifested, glass_online, boot_err, bloom_ms, lineage, pins, wasm_bytes }`. |
+| `cast` | `{ source, name?, title?, caption?, room?, extra_spells? }` — validates Line 0 (`SPELL/1`), seals to `/c/<sha256>`, casts over HTTP/WS (localhost or remote `MAGIC_URL` CES room), and waits for browser `/ack` on localhost to return `{ manifested, glass_online, boot_err, bloom_ms, lineage, pins, wasm_bytes }`. |
 | `peek` | Read the currently manifested spell, True Name, `#!` stack, last Glass `/ack` telemetry, and source. |
 | `seal` | `{ source, name? }` — content-address a helper tongue into `/c/<sha256>` without switching the Glass. |
 | `publish_ces` | `{ source? }` — seal the transitive `/c/<sha256>` `#!` header closure (fails closed with `E_UNSEALED_DEPS` on unsealed `#! sea` window targets) and publish dependencies-first to CES commons via `shimu -x ces`. |

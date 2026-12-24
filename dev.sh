@@ -103,6 +103,9 @@ case "$cmd" in
   deploy-ces)
     exec node "$ROOT/ces/deploy.mjs" "$@"
     ;;
+  e2e-ces)
+    exec node "$ROOT/ces/e2e_local_ces.mjs" "$@"
+    ;;
   showcase)
     exec node "$ROOT/lab/live_showcase.mjs" "$@"
     ;;
@@ -171,6 +174,7 @@ spell self-contained dev & demo harness (./dev.sh)
 Usage:
   ./dev.sh magic            Start zero-chrome Magic Glass (http://127.0.0.1:4319/) + live WS rooms & MCP
   ./dev.sh deploy-ces       Package /c/ runtime blobs & deploy zero-VPS CES service (default: --build-only)
+  ./dev.sh e2e-ces          Run full real-stack CES + cesweb + 2-tab headless Chrome multiplayer E2E
   ./dev.sh magic-build      Rebuild standalone magic/index.html
   ./dev.sh cloud            Launch native multi-window 7-Pin Local Cloud (#! sea)
   ./dev.sh machine          Launch live native VM-SDK window (Invaders / Sheet / X-Ray / Mode40)

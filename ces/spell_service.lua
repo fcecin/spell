@@ -648,7 +648,7 @@ local GLASS_CSP = table.concat({
   "worker-src blob:",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob:",
-  "connect-src 'self' wss: https://raw.githubusercontent.com https://fcecin.github.io https://ces.pubcom.org",
+  "connect-src 'self' ws://127.0.0.1:* ws://localhost:* wss: https://raw.githubusercontent.com https://fcecin.github.io https://ces.pubcom.org",
   "base-uri 'none'",
   "object-src 'none'",
   "form-action 'none'",
@@ -712,7 +712,8 @@ local function render_glass_shell(prefix, room)
   const hex = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2,'0')).join('');
   async function getCas(h) {
     if (!h) return '';
-    const r = await fetch('/c/' + h);
+    let r = await fetch('/c/' + h);
+    if (r.status === 400) r = await fetch('/p/cas/' + h);
     if (!r.ok) throw new Error('E_NOT_FOUND: /c/' + h + ' (' + r.status + ')');
     const buf = await r.arrayBuffer();
     if (crypto && crypto.subtle) {

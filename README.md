@@ -14,12 +14,14 @@
 
 ```sh
 ./dev.sh bootstrap                 # Clone/verify pinned Shimu in .deps/shimu (needed once on a clean clone)
-./dev.sh magic                     # Spike 2: zero-chrome Magic Glass (foreground server on http://127.0.0.1:4319/)
-./dev.sh shimu --mcp magic/mcp.shimu  # Connect any MCP-capable AI (Antigravity, Claude Code, Codex, Cursor)
+./dev.sh magic                     # Spike 2: zero-chrome Magic Glass (http://127.0.0.1:4319/ + live WS rooms)
+./dev.sh shimu --mcp magic/mcp.shimu  # Connect any MCP-capable AI (set MAGIC_URL for remote CES rooms)
+./dev.sh deploy-ces                # Package 9 /c/ runtime blobs & deploy zero-VPS social CES service (--live)
+./dev.sh e2e-ces                   # Real-stack E2E: 2 Chrome tabs <-> cesweb <-> cesluaworkerd spell_service.lua
 ./dev.sh cloud                     # 7-Pin Local Cloud: 3 real native OS windows via #! sea
 ./dev.sh machine                   # Native SPELL/1 runner (Wayland / X11 / Cocoa / Headless)
 ./dev.sh web                       # Rebuild Engine Room (web/index.html)
-SPELL_OFFLINE=1 ./dev.sh test      # Full offline conformance, AOT, Local Cloud, Host & MCP test suite
+SPELL_OFFLINE=1 ./dev.sh test      # Full offline conformance, AOT, Local Cloud, Host, LuaJIT & MCP suite
 ```
 
 Or install `spell` as a Shimu extension directly: `shimu -x ext add https://github.com/fcecin/spell`.

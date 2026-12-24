@@ -1,0 +1,357 @@
+#!/usr/bin/env node
+// ============================================================================
+// ces/e2e_local_ces.mjs — Full Real-Stack E2E Proof:
+//   2 Real Headless Chrome Tabs <-> Real `cesweb` (`service_proxy.js` +
+//   `file_cache.js` + `progws.js`) <-> Real `ces` + `cesluaworkerd` running
+//   `ces/dist/spell_service.lua` + 9 Immutable `/c/<sha256>` Runtime Blobs!
+//
+// Runs 100% in an ephemeral temp directory (zero edits to CES, cesweb, or
+// ~/.shimu/ces). Skips cleanly if local CES build / Chrome is absent.
+// ============================================================================
+
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.dirname(__dirname);
+
+function findDir(cands) {
+  for (const p of cands) {
+    if (p && fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+const CES_REPO = findDir([
+  process.env.CES_REPO_DIR,
+  path.join(ROOT, '..', 'pc', 'ces'),
+]);
+const CES_BIN_DIR = findDir([
+  process.env.CES_BIN_DIR,
+  CES_REPO && path.join(CES_REPO, 'build', 'debug'),
+  CES_REPO && path.join(CES_REPO, 'build', 'release'),
+]);
+const CESWEB_SERVER = CES_REPO && path.join(CES_REPO, 'cesweb', 'src', 'server.js');
+const CHROME_BIN = findDir([
+  process.env.CHROME_BIN,
+  '/usr/bin/google-chrome',
+  '/usr/bin/chromium',
+  '/usr/bin/chromium-browser',
+]);
+
+if (!CES_BIN_DIR || !fs.existsSync(path.join(CES_BIN_DIR, 'ces')) || !fs.existsSync(CESWEB_SERVER)) {
+  console.log('SKIP: local CES build or cesweb not found (set CES_REPO_DIR / CES_BIN_DIR).');
+  process.exit(0);
+}
+if (!CHROME_BIN) {
+  console.log('SKIP: headless Chrome/Chromium not found (set CHROME_BIN).');
+  process.exit(0);
+}
+
+const CES = path.join(CES_BIN_DIR, 'ces');
+const CESH = path.join(CES_BIN_DIR, 'cesh');
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.listen(0, '127.0.0.1', () => {
+      const p = s.address().port;
+      s.close(() => resolve(p));
+    });
+    s.on('error', reject);
+  });
+}
+
+function runSync(bin, args, opts = {}) {
+  const r = spawnSync(bin, args, { encoding: 'utf8', ...opts });
+  if (r.status !== 0) {
+    throw new Error(`Command failed (${r.status}): ${bin} ${args.join(' ')}\nSTDOUT: ${r.stdout}\nSTDERR: ${r.stderr}`);
+  }
+  return r.stdout;
+}
+
+function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+async function waitFor(fn, timeoutMs = 15000, stepMs = 100) {
+  const t0 = Date.now();
+  let lastErr;
+  while (Date.now() - t0 < timeoutMs) {
+    try {
+      const v = await fn();
+      if (v) return v;
+    } catch (e) { lastErr = e; }
+    await sleep(stepMs);
+  }
+  throw new Error('Timeout waiting for condition' + (lastErr ? ': ' + lastErr.message : ''));
+}
+
+// Minimal CDP client over Node 22 native WebSocket
+async function connectCdp(wsUrl) {
+  const ws = new WebSocket(wsUrl);
+  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
+  let nextId = 1;
+  const pending = new Map();
+  const consoleErrors = [];
+  ws.onmessage = (ev) => {
+    const m = JSON.parse(String(ev.data));
+    if (m.id && pending.has(m.id)) {
+      const p = pending.get(m.id);
+      pending.delete(m.id);
+      if (m.error) p.reject(new Error(m.error.message || JSON.stringify(m.error)));
+      else p.resolve(m.result);
+    } else if (m.method === 'Runtime.exceptionThrown') {
+      consoleErrors.push('EXCEPTION: ' + JSON.stringify(m.params?.exceptionDetails?.text || m.params));
+    } else if (m.method === 'Runtime.consoleAPICalled' && m.params?.type === 'error') {
+      consoleErrors.push('CONSOLE.ERROR: ' + (m.params.args || []).map((a) => a.value || a.description).join(' '));
+    }
+  };
+  const send = (method, params = {}) => new Promise((resolve, reject) => {
+    const id = nextId++;
+    pending.set(id, { resolve, reject });
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+  await send('Runtime.enable');
+  await send('Page.enable');
+  const evalJs = async (expr) => {
+    const r = await send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true });
+    if (r.exceptionDetails) throw new Error('JS exception: ' + JSON.stringify(r.exceptionDetails));
+    return r.result ? r.result.value : undefined;
+  };
+  return { ws, send, evalJs, consoleErrors, close: () => ws.close() };
+}
+
+let pass = 0;
+function check(label, cond, detail = '') {
+  assert.ok(cond, `FAIL: ${label}${detail ? ' -> ' + detail : ''}`);
+  console.log(`PASS: ${label}`);
+  pass++;
+}
+
+// Build fresh ces/dist/ bundle
+runSync(process.execPath, [path.join(__dirname, 'deploy.mjs'), '--build-only'], { cwd: ROOT });
+const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'dist', 'manifest.json'), 'utf8'));
+const distLua = path.join(__dirname, 'dist', 'spell_service.lua');
+
+const WORK = fs.mkdtempSync(path.join(os.tmpdir(), 'spell-ces-e2e-'));
+const DATA_DIR = path.join(WORK, 'data');
+const CACHE_DIR = path.join(WORK, 'cache');
+const CHROME_DIR = path.join(WORK, 'chrome');
+const WALLET = path.join(WORK, 'wallet.txt');
+fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(CACHE_DIR, { recursive: true });
+fs.mkdirSync(CHROME_DIR, { recursive: true });
+
+const CES_PORT = await getFreePort();
+const RPC_PORT = await getFreePort();
+const WEB_PORT = await getFreePort();
+const CDP_PORT = await getFreePort();
+
+const procs = [];
+const spawnTracked = (bin, args, logPath, opts = {}) => {
+  const out = fs.openSync(logPath, 'w');
+  const p = spawn(bin, args, { stdio: ['ignore', out, out], ...opts });
+  procs.push(p);
+  return p;
+};
+
+try {
+  // 1. Mint temp keypair & credit wallet on ephemeral CES node
+  const kp = runSync(CES, ['--genkeypair']);
+  const priv = kp.match(/private[^\n]*?([0-9a-fA-F]{64})/i)?.[1];
+  const pub = kp.match(/public[^\n]*?([0-9a-fA-F]{64})/i)?.[1];
+  assert.ok(priv && pub, 'Failed to parse ces --genkeypair output');
+  fs.writeFileSync(WALLET, `00${priv}\n`, 'utf8');
+  runSync(CES, ['-d', DATA_DIR, 'credit', '5000000000000', pub]);
+
+  // 2. Boot real CES server
+  spawnTracked(CES, [
+    '-d', DATA_DIR,
+    '--port', String(CES_PORT),
+    '--rpcport', String(RPC_PORT),
+    '--mindiff', '1',
+    '--nopowengine',
+    '--filestoremaxbytes', '64000000',
+    '--cesplexmount', '/ces/file/1=builtin:file',
+    '--cesplexmount', '/ces/compute/1=builtin:compute',
+    '--cesplexmount', '/ces/lua/1=builtin:lua',
+    '--computemaxinstances', '8',
+    '--computeuser', '',
+    '--webport', '0',
+  ], path.join(WORK, 'ces.log'));
+
+  await waitFor(() => {
+    const r = spawnSync(CESH, ['-q', '--server', `127.0.0.1:${CES_PORT}`, 'ping']);
+    return r.status === 0;
+  }, 15000, 150);
+  check('real CES server booted and answered ping', true);
+
+  // 3. Register handle `demo`, seal all 9 immutable /c/<sha256> runtime blobs, deploy `spell@demo`
+  const ceshBase = ['--server', `127.0.0.1:${CES_PORT}`, '--rpc-port', String(RPC_PORT), '-r', WALLET];
+  runSync(CESH, ['--server', `127.0.0.1:${CES_PORT}`, '-r', WALLET, 'keyname', 'register', 'demo']);
+
+  let casZone = '/c/';
+  for (const [k, h] of Object.entries(manifest.assets)) {
+    const localBlob = path.join(__dirname, 'dist', 'assets', h);
+    const stageName = `stage_${k}_${h.slice(0, 8)}`;
+    runSync(CESH, [...ceshBase, 'file', 'put', localBlob, stageName, '--deposit', '20000000']);
+    const sealOut = runSync(CESH, [...ceshBase, 'file', 'seal', stageName]);
+    if (sealOut.includes('/p/cas/')) casZone = '/p/cas/';
+  }
+  check(`sealed all 9 immutable runtime blobs to real CES ${casZone}<sha256>`, true);
+
+  runSync(CESH, [...ceshBase, 'file', 'put', distLua, 'spell_service.lua', '--deposit', '20000000']);
+  runSync(CESH, [...ceshBase, 'compute', 'service', 'create', 'spell@demo', '--code', `/h/${pub}/spell_service.lua`, '--deposit', '100000000']);
+  const pingOut = runSync(CESH, [...ceshBase, 'compute', 'call', 'spell@demo', '0', '--in', 'text:ping']);
+  check('real micro-tier cesluaworkerd spell@demo answered on_l2call ping', pingOut.includes('ok spell/ces/v1'), pingOut);
+
+  // 4. Boot real `cesweb` gateway
+  spawnTracked(process.execPath, [
+    CESWEB_SERVER,
+    '--listen', `127.0.0.1:${WEB_PORT}`,
+    '--cesh', CESH,
+    '--wallet', WALLET,
+    '--cache-dir', CACHE_DIR,
+    '--node', `127.0.0.1:${CES_PORT}`,
+  ], path.join(WORK, 'cesweb.log'));
+
+  const baseUrl = `http://127.0.0.1:${WEB_PORT}/@demo/spell`;
+  await waitFor(async () => {
+    const r = await fetch(`http://127.0.0.1:${WEB_PORT}/healthz`);
+    return r.ok;
+  }, 15000, 150);
+  check('real cesweb gateway healthy', true);
+
+  // Verify HTTP routes on real cesweb -> cesluaworkerd!
+  const agResp = await fetch(`${baseUrl}/agent.json`);
+  const agJson = await agResp.json();
+  check('GET /@demo/spell/agent.json served live through cesweb', agResp.status === 200 && agJson.name === 'spell', JSON.stringify(agJson));
+
+  // Verify sealed CAS blob served directly from cesweb file_cache.js
+  const cResp = await fetch(`http://127.0.0.1:${WEB_PORT}${casZone}${manifest.assets.sha256}`);
+  const cDetail = `url=${casZone}${manifest.assets.sha256} status=${cResp.status} acao=${cResp.headers.get('access-control-allow-origin')} body=${(await cResp.text()).slice(0, 120)}`;
+  const acaoOk = casZone === '/c/' ? cResp.headers.get('access-control-allow-origin') === '*' : true;
+  check(`GET ${casZone}<sha256> served directly from cesweb file_cache.js`,
+    cResp.status === 200 && acaoOk, cDetail);
+
+  // 5. Boot headless Chrome and open TWO REAL TABS to `/@demo/spell/r/arcade`!
+  spawnTracked(CHROME_BIN, [
+    '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
+    `--remote-debugging-port=${CDP_PORT}`,
+    `--user-data-dir=${CHROME_DIR}`,
+    'about:blank',
+  ], path.join(WORK, 'chrome.log'));
+
+  await waitFor(async () => (await fetch(`http://127.0.0.1:${CDP_PORT}/json/version`)).ok, 10000, 150);
+
+  const openTab = async (url) => {
+    const r = await fetch(`http://127.0.0.1:${CDP_PORT}/json/new?${encodeURIComponent(url)}`, { method: 'PUT' });
+    const meta = await r.json();
+    return connectCdp(meta.webSocketDebuggerUrl);
+  };
+
+  const tabA = await openTab(`${baseUrl}/r/arcade`);
+  const tabB = await openTab(`${baseUrl}/r/arcade`);
+
+  const waitTabReady = (tab) => waitFor(
+    () => tab.evalJs('Boolean(window.__MAGIC__ && window.__MAGIC__.ready && window.__MAGIC__.isRoomConnected())'),
+    25000, 150,
+  );
+  await waitTabReady(tabA);
+  await waitTabReady(tabB);
+
+  const infoA = await tabA.evalJs('({ rt: __MAGIC__.runtime, worker: __MAGIC__.isolatedWorker, room: __MAGIC__.room, world: __MAGIC__.getWorld()?.name })');
+  const infoB = await tabB.evalJs('({ rt: __MAGIC__.runtime, worker: __MAGIC__.isolatedWorker, room: __MAGIC__.room, world: __MAGIC__.getWorld()?.name })');
+  check('Tab A & Tab B loaded 9 /c/ blobs, booted isolated WASM32 Workers on magic-home.spell, and connected real cesweb progws WebSockets',
+    infoA.rt === 'wasm32' && infoA.worker && infoA.room === 'arcade' &&
+    infoB.rt === 'wasm32' && infoB.worker && infoB.room === 'arcade',
+    JSON.stringify({ infoA, infoB, errA: tabA.consoleErrors, errB: tabB.consoleErrors }));
+
+  // 6. Anonymous HTTP POST (ZERO wallet, ZERO cesh!) casts a real live multiplayer `#! coral-room` spell into room `arcade`!
+  const mpSpell = `#! coral-room
+; Real zero-VPS multiplayer pixel canvas over CES + cesweb progws!
+0 0 #ff6b9d
+`;
+  const castResp = await fetch(`${baseUrl}/r/arcade/cast`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ source: mpSpell, name: 'mp-coral.spell', title: 'CES Multiplayer Coral' }),
+  });
+  const castJson = await castResp.json();
+  check('Anonymous zero-wallet POST /@demo/spell/r/arcade/cast accepted and notified >= 2 WS tabs',
+    castResp.status === 200 && castJson.ok === true && castJson.notified_peers >= 2, JSON.stringify(castJson));
+
+  // Wait for BOTH Chrome tabs to hot-swap live to `mp-coral.spell`!
+  const waitWorld = (tab, name) => waitFor(async () => {
+    const st = await tab.evalJs('({ w: __MAGIC__.getWorld()?.name, err: document.getElementById("err-pill")?.textContent || "" })');
+    if (st.err) throw new Error('Tab err-pill: ' + st.err);
+    return st.w === name;
+  }, 15000, 150);
+  await waitWorld(tabA, 'mp-coral.spell');
+  await waitWorld(tabB, 'mp-coral.spell');
+  check('BOTH Chrome tabs hot-swapped live to mp-coral.spell via cesweb progws WebSocket', true);
+
+  // 7. Click cell (5, 5) inside Tab A -> WASM32 Worker sends `chan` "px 5 5 #5ce1e6" ->
+  //    cesweb progws -> cesluaworkerd -> cesweb progws -> Tab B WASM32 Worker paints #5ce1e6 at (117, 141)!
+  const readCellRgb = (tab) => tab.evalJs(`(() => {
+    const cv = document.getElementById('crt-canvas');
+    const px = cv.getContext('2d').getImageData(117, 141, 1, 1).data;
+    return [px[0], px[1], px[2]];
+  })()`);
+  const beforeB = await readCellRgb(tabB);
+
+  await tabA.evalJs(`(() => {
+    const cv = document.getElementById('crt-canvas');
+    const r = cv.getBoundingClientRect();
+    const cx = r.left + (117 / 640) * r.width;
+    const cy = r.top + (141 / 400) * r.height;
+    cv.focus();
+    cv.dispatchEvent(new PointerEvent('pointerdown', { clientX: cx, clientY: cy, button: 0, bubbles: true }));
+  })()`);
+
+  const afterB = await waitFor(async () => {
+    const rgb = await readCellRgb(tabB);
+    // #5ce1e6 = [92, 225, 230]
+    return (rgb[0] === 92 && rgb[1] === 225 && rgb[2] === 230) ? rgb : null;
+  }, 10000, 150);
+  check('Tab A WASM32 `chan` stroke traveled through REAL cesweb + cesluaworkerd and painted exact #5ce1e6 pixel on Tab B!',
+    Array.isArray(afterB) && beforeB[1] < 60 && afterB[1] === 225,
+    `beforeB=${JSON.stringify(beforeB)} afterB=${JSON.stringify(afterB)}`);
+
+  // Verify zero console/CSP errors in either tab!
+  check('ZERO console or CSP errors across both Chrome tabs on real cesweb',
+    tabA.consoleErrors.length === 0 && tabB.consoleErrors.length === 0,
+    JSON.stringify({ errA: tabA.consoleErrors, errB: tabB.consoleErrors }));
+
+  // Verify GET /sea & GET /blob/<sha256> on real cesweb!
+  const seaR = await (await fetch(`${baseUrl}/sea`)).json();
+  const blobTxt = await (await fetch(`${baseUrl}/blob/${castJson.sha256}`)).text();
+  check('GET /sea and GET /blob/<sha256> persisted in real CES ces.kv',
+    seaR.ok === true && seaR.entries[0]?.sha256 === castJson.sha256 && blobTxt === mpSpell);
+
+  tabA.close();
+  tabB.close();
+  console.log(`\nALL REAL CES + CESWEB + CHROME MULTIPLAYER E2E CHECKS PASSED (${pass}/${pass})!`);
+} catch (e) {
+  console.error('E2E FAILED:', e);
+  for (const lf of ['ces.log', 'cesweb.log', 'chrome.log']) {
+    const p = path.join(WORK, lf);
+    if (fs.existsSync(p)) {
+      console.error(`--- ${lf} (tail) ---\n` + fs.readFileSync(p, 'utf8').slice(-2000));
+    }
+  }
+  process.exitCode = 1;
+} finally {
+  for (const p of procs) {
+    try { p.kill('SIGTERM'); } catch {}
+  }
+  await sleep(300);
+  for (const p of procs) {
+    try { p.kill('SIGKILL'); } catch {}
+  }
+  try { fs.rmSync(WORK, { recursive: true, force: true }); } catch {}
+}
