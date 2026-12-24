@@ -1,17 +1,21 @@
 #!/usr/bin/env node
-// web/build.mjs — Generates the self-contained zero-server `web/index.html`
-// ("spell — Layer-IDE & Self-Rewriting Machine") directly from ext/spell/.
+// web/build.mjs — Generates the zero-server `web/index.html` ("spell — Sea Browser
+// & Layer-IDE") AND optional GitHub Pages static Sea mirror (`--pages <dir>`).
 //
 // Features:
-//   - 8-line Ouroboros `boot.shimu` running all 4 paradigms (`#! csv-sheet`,
-//     `#! md`, `#! arcade`/`#! forms`/`#! crt`/`#! spell0`, `#! forth`) on ONE law
+//   - SPELL/1 Level-1 `boot.shimu` running 5 paradigms (`#! csv-sheet`,
+//     `#! coral-room`, `#! md`, `#! forth`, `#! arcade`/`#! forms`/`#! crt`/`#! spell0`)
+//     plus curried OCap wrappers (`#! amber-crt`, `#! alias`) on ONE 6-line law
+//   - Live Mounted Sea Resolvers: `[vfs]` -> `[cas /c/<sha256>]` (SHA-256 verified,
+//     fail-closed E_INTEGRITY) -> `[gh:owner/repo@ref/path]` -> `[web:https://...]`
 //   - Dual-tier Shimu browser engine: Tier-1 `shimu.wasm` (C99 wasm32, zero-copy
 //     <canvas>, 31 ms boot) with automatic Tier-0 `01_engine.js` fallback
-//   - VS Code-y Layer-IDE: Spell VFS explorer (`+ New Spell`), vertical `#!`
-//     tower breadcrumb, inline `#!` peek drawer, live machine-driven token
-//     highlighting & Ctrl+Click go-to-definition across layers, Back/Forward nav
-//   - Pure 640x400 raw glass (zero etched chrome) + shareable `#play=`/`#s=` URLs
+//   - Live `pin "room"` (BroadcastChannel cross-tab multiplayer) + `pin "cas"`
+//     wired via universal `host/call`
+//   - Optional zero-server BYOK / local Ollama `Conjure` AI drawer
+//   - Pure 640x400 raw glass + shareable `#play=`, `#s=`, `#gh=`, `#c=`, `#web=` URLs
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -21,6 +25,18 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.dirname(__dirname);
 const EXT_DIR = path.join(ROOT, 'ext', 'spell');
 const SPELLS_DIR = path.join(EXT_DIR, 'spells');
+
+const sha256Hex = (str) => crypto.createHash('sha256').update(str, 'utf8').digest('hex');
+
+// Parse CLI flags (`--pages <dir>`)
+let pagesDir = null;
+const argv = process.argv.slice(2);
+for (let i = 0; i < argv.length; i++) {
+  if (argv[i] === '--pages' && argv[i + 1]) {
+    pagesDir = path.resolve(argv[i + 1]);
+    i++;
+  }
+}
 
 // Locate Tier-0 JS engine (`01_engine.js`)
 const engineCands = [
@@ -130,6 +146,12 @@ on draw () {
 }
 `;
 
+// Build True Name index (name -> sha256)
+const spellHashes = {};
+for (const [fname, content] of Object.entries(spells)) {
+  spellHashes[fname] = sha256Hex(content);
+}
+
 const escScript = (s) => JSON.stringify(s).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
 
 const payload = {
@@ -137,6 +159,7 @@ const payload = {
   machine: machineShimu,
   boot: bootShimu,
   spells,
+  hashes: spellHashes,
 };
 
 const html = `<!doctype html>
@@ -144,7 +167,7 @@ const html = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>spell — Layer-IDE &amp; Self-Rewriting Machine (640×400)</title>
+<title>spell — Sea Browser &amp; Layer-IDE (SPELL/1 · 640×400)</title>
 <style>
   :root {
     --bg: #0e1118;
@@ -158,6 +181,7 @@ const html = `<!doctype html>
     --ok: #7bf1a8;
     --gold: #ffe066;
     --pink: #ff6b9d;
+    --purple: #b794f4;
     --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
   * { box-sizing: border-box; }
@@ -190,6 +214,8 @@ const html = `<!doctype html>
     border: 1px solid var(--border);
   }
   .pill.wasm { color: var(--ok); border-color: #2c5a41; background: #12251c; }
+  .pill.hash { color: var(--gold); border-color: #4a4024; background: #1c1910; cursor: pointer; }
+  .pill.hash:hover { border-color: var(--gold); color: #fff; }
   button {
     font: 600 11.5px/1 system-ui, sans-serif;
     padding: 6px 10px;
@@ -203,8 +229,74 @@ const html = `<!doctype html>
   button.primary { background: var(--accent); border-color: #f07b51; color: #fff; }
   button.primary:hover { background: #ec6636; }
   button.active { border-color: var(--cyan); color: #fff; background: #1c3342; }
+  button.conjure { border-color: #6b46c1; color: #e9d8fd; background: #23193b; }
+  button.conjure:hover { background: #312352; border-color: var(--purple); }
   button.tiny { padding: 3px 7px; font: 600 11px var(--mono); }
   .spacer { flex: 1; }
+
+  /* ---- Sea Resolver Omnibar ---- */
+  .sea-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    background: #10141e;
+    border-bottom: 1px solid var(--border);
+    font: 11.5px var(--mono);
+  }
+  .drv-chip {
+    padding: 2px 7px;
+    border-radius: 4px;
+    border: 1px solid #2b4a42;
+    background: #122220;
+    color: var(--ok);
+    cursor: pointer;
+    user-select: none;
+    font: 600 10.5px var(--mono);
+  }
+  .drv-chip.off {
+    border-color: #2b3242;
+    background: #161a24;
+    color: #5b667d;
+    text-decoration: line-through;
+  }
+  .sea-input {
+    flex: 1;
+    min-width: 240px;
+    background: #0a0d14;
+    color: #e6eefc;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 4px 8px;
+    font: 11.5px var(--mono);
+    outline: none;
+  }
+  .sea-input:focus { border-color: var(--cyan); }
+  body.veil-dropped .sea-bar, body.veil-dropped .conjure-bar { display: none !important; }
+
+  /* ---- Collapsible Conjure AI Drawer (0% server CPU, BYOK / Ollama) ---- */
+  .conjure-bar {
+    display: none;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 7px;
+    padding: 8px 12px;
+    background: #161326;
+    border-bottom: 1px solid #4c3575;
+    font: 11.5px var(--mono);
+  }
+  .conjure-bar.open { display: flex; }
+  .conjure-bar select, .conjure-bar input {
+    background: #0d0b18;
+    color: #efe9ff;
+    border: 1px solid #3c2c5e;
+    border-radius: 5px;
+    padding: 4px 7px;
+    font: 11.5px var(--mono);
+    outline: none;
+  }
+  .conjure-bar input.prompt { flex: 1; min-width: 260px; }
 
   main {
     flex: 1;
@@ -223,7 +315,7 @@ const html = `<!doctype html>
   /* ---- Left Side: VS Code-y Layer-IDE ---- */
   .ide-shell {
     display: grid;
-    grid-template-columns: 212px 1fr;
+    grid-template-columns: 218px 1fr;
     background: var(--panel);
     border: 1px solid var(--border);
     border-radius: 10px;
@@ -261,7 +353,7 @@ const html = `<!doctype html>
     gap: 6px;
     padding: 5px 9px;
     cursor: pointer;
-    font: 12px/1.25 var(--mono);
+    font: 11.5px/1.25 var(--mono);
     color: #c7d2e4;
     border-left: 2px solid transparent;
     user-select: none;
@@ -350,7 +442,7 @@ const html = `<!doctype html>
     position: relative;
     display: grid;
     grid-template-columns: 38px 1fr;
-    height: 410px;
+    height: 395px;
     background: #0a0d14;
     overflow: hidden;
   }
@@ -497,16 +589,43 @@ const html = `<!doctype html>
 </head>
 <body>
 <header>
-  <div class="brand"><span>spell</span> // LAYER-IDE &amp; MACHINE</div>
+  <div class="brand"><span>spell</span> // SEA &amp; LAYER-IDE</div>
   <span id="rt-pill" class="pill" title="Click to switch Shimu WASM32 vs Tier-0 JS" style="cursor:pointer">Booting…</span>
   <span id="url-bytes" class="pill">URL: 0 B</span>
   <span id="fps-pill" class="pill">…</span>
   <div class="spacer"></div>
-  <button id="btn-copy-play" class="primary" title="Copy direct full-CRT playable URL (#play=...)">Copy Playable URL</button>
-  <button id="btn-copy-work" title="Copy split workbench URL (#s=...)">Copy Workbench URL</button>
-  <button id="btn-veil">Drop Veil (Full CRT)</button>
-  <button id="btn-sound">Sound: ON</button>
+  <button id="btn-conjure-toggle" class="conjure" title="Open zero-server BYOK / Ollama AI cartridge generator">✦ Conjure</button>
+  <button id="btn-copy-play" class="primary" title="Copy direct full-CRT playable URL (#play=...)">Play URL</button>
+  <button id="btn-copy-work" title="Copy split workbench URL (#s=...)">IDE URL</button>
+  <button id="btn-veil">Full CRT</button>
+  <button id="btn-sound">SFX: ON</button>
 </header>
+
+<div class="sea-bar" id="sea-bar">
+  <span style="color:var(--muted);font-weight:700">SEA DRIVERS:</span>
+  <span class="drv-chip" data-drv="vfs" title="Local in-memory Spell VFS">vfs</span>
+  <span class="drv-chip" data-drv="cas" title="Content-addressed /c/<sha256> with cryptographic E_INTEGRITY check">cas:/c/</span>
+  <span class="drv-chip" data-drv="gh" title="Live raw.githubusercontent.com CORS fetch">gh:</span>
+  <span class="drv-chip" data-drv="web" title="Live HTTPS web origin fetch">web:</span>
+  <input id="sea-input" class="sea-input" placeholder="gh:fcecin/spell@main/ext/spell/spells/budget.csv.spell  or  /c/<sha256>  or  https://..." />
+  <button id="btn-sea-boot" class="tiny">Fetch &amp; Boot</button>
+  <button id="btn-sea-gh-demo" class="tiny" title="Fetch &amp; boot budget.csv.spell live from GitHub">Live gh:</button>
+  <span id="true-name-pill" class="pill hash" title="Click to copy #! /c/<sha256> True Name of open file">sha256: …</span>
+</div>
+
+<div class="conjure-bar" id="conjure-bar">
+  <span style="color:var(--purple);font-weight:700">✦ CONJURE (0% server CPU):</span>
+  <select id="cj-provider" title="AI endpoint">
+    <option value="ollama">Ollama (localhost:11434)</option>
+    <option value="openai">OpenAI-compatible</option>
+    <option value="gemini">Gemini API</option>
+  </select>
+  <input id="cj-model" style="width:150px" value="qwen2.5-coder:7b" placeholder="model" />
+  <input id="cj-key" type="password" style="width:140px" placeholder="API key (local only)" />
+  <input id="cj-prompt" class="prompt" placeholder="Describe a new .spell world using the open tongue (e.g. breakout game in #! arcade)..." />
+  <button id="btn-cj-go" class="conjure">Conjure → CRT</button>
+  <span id="cj-status" style="color:var(--gold)"></span>
+</div>
 
 <main>
   <section class="ide-shell">
@@ -549,7 +668,7 @@ const html = `<!doctype html>
       <canvas id="crt-canvas" width="640" height="400" tabindex="0"></canvas>
     </div>
     <div class="crt-hint">
-      Pure 640×400 raw glass — zero etched bars, zero HTML/DOM inside the machine. Ctrl+Click any <code>#!</code>, macro, or opcode in the editor to jump into the layer that invented it.
+      Pure 640×400 raw glass — SPELL/1 Level-1 compliant. Ctrl+Click any <code>#!</code>, macro, or opcode to jump layers. Open 2 tabs on <code>multi-board.spell</code> for live peer-to-peer room sync!
     </div>
   </section>
 </main>
@@ -564,15 +683,18 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
 
   const MACHINE_FILES = new Set([
     'spell0.spell', 'crt.spell', 'arcade.spell', 'forms.spell',
-    'csv-sheet.spell', 'md.spell', 'forth.spell', 'xray.spell'
+    'csv-sheet.spell', 'md.spell', 'forth.spell',
+    'amber-crt.spell', 'coral-room.spell', 'alias.spell', 'xray.spell'
   ]);
   const CARTRIDGE_ORDER = [
-    'tiny_1kb.spell', 'budget.csv.spell', 'manifesto.md.spell',
-    'stars.forth.spell', 'invaders.spell', 'sheet.spell', 'mode40.spell'
+    'tiny_1kb.spell', 'budget.csv.spell', 'amber-budget.csv.spell',
+    'multi-board.spell', 'manifesto.md.spell', 'stars.forth.spell',
+    'invaders.spell', 'sheet.spell', 'mode40.spell'
   ];
   const MACHINE_ORDER = [
     'arcade.spell', 'forms.spell', 'crt.spell', 'spell0.spell',
-    'csv-sheet.spell', 'md.spell', 'forth.spell', 'xray.spell'
+    'csv-sheet.spell', 'coral-room.spell', 'amber-crt.spell',
+    'md.spell', 'forth.spell', 'alias.spell', 'xray.spell'
   ];
 
   const canvas = document.getElementById('crt-canvas');
@@ -593,6 +715,8 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
   const veilBtn = document.getElementById('btn-veil');
   const soundBtn = document.getElementById('btn-sound');
   const xrayBtn = document.getElementById('btn-xray-cur');
+  const seaInput = document.getElementById('sea-input');
+  const trueNamePill = document.getElementById('true-name-pill');
 
   // ---- Deflate-Raw + Base64URL Codec ----
   function u8ToB64Url(u8) {
@@ -653,20 +777,136 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     } catch (_) {}
   }
 
-  // ---- Live Spell VFS + Dual-Tier Shimu Boot ----
+  // ---- Live Spell VFS + CAS Store + BroadcastChannel Room Port ----
   const spellFiles = Object.assign({}, PAYLOAD.spells);
+  const casMap = new Map();       // sha256 -> raw text
+  const hashToName = new Map();   // sha256 -> friendly VFS name
   const vfs = new Map();
   for (const [fname, content] of Object.entries(spellFiles)) {
     vfs.set('/spell/spells/' + fname, content);
+    const h = PAYLOAD.hashes && PAYLOAD.hashes[fname];
+    if (h) {
+      casMap.set(h, content);
+      hashToName.set(h, fname);
+      vfs.set('/spell/cas/' + h, content);
+    }
   }
 
-  const params = new URLSearchParams(location.search);
-  const forceJs = params.get('rt') === 'js';
+  // Live Cross-Tab Room Port (BroadcastChannel — 0% server CPU!)
+  const roomInbox = [];
+  let roomChannel = null;
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      roomChannel = new BroadcastChannel('spell-coral-room-v1');
+      roomChannel.onmessage = (ev) => {
+        if (typeof ev.data === 'string') {
+          roomInbox.push(ev.data);
+          dirty = true;
+        }
+      };
+    }
+  } catch (_) {}
+
   let activeRuntime = 'js';
   let runJson = null;
   let vfsSetFn = null;
   let hiddenCanvasWrap = null;
   let srcCanvas = null;
+
+  // Pure JS FIPS 180-4 SHA-256 (works on file:// & https://, safe inside synchronous host/call ports!)
+  const _SHA_K = new Uint32Array([
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+  ]);
+  function jsSha256(txt) {
+    const bytes = new TextEncoder().encode(String(txt));
+    const bitLen = bytes.length * 8;
+    const padLen = ((bytes.length + 9 + 63) & ~63);
+    const buf = new Uint8Array(padLen);
+    buf.set(bytes);
+    buf[bytes.length] = 0x80;
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000), false);
+    dv.setUint32(padLen - 4, bitLen >>> 0, false);
+    let h0=0x6a09e667,h1=0xbb67ae85,h2=0x3c6ef372,h3=0xa54ff53a,h4=0x510e527f,h5=0x9b05688c,h6=0x1f83d9ab,h7=0x5be0cd19;
+    const w = new Uint32Array(64);
+    for (let off = 0; off < padLen; off += 64) {
+      for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
+      for (let i = 16; i < 64; i++) {
+        const s0 = ((w[i-15]>>>7)|(w[i-15]<<25)) ^ ((w[i-15]>>>18)|(w[i-15]<<14)) ^ (w[i-15]>>>3);
+        const s1 = ((w[i-2]>>>17)|(w[i-2]<<15)) ^ ((w[i-2]>>>19)|(w[i-2]<<13)) ^ (w[i-2]>>>10);
+        w[i] = (w[i-16] + s0 + w[i-7] + s1) >>> 0;
+      }
+      let a=h0,b=h1,c=h2,d=h3,e=h4,f=h5,g=h6,h=h7;
+      for (let i = 0; i < 64; i++) {
+        const S1 = ((e>>>6)|(e<<26)) ^ ((e>>>11)|(e<<21)) ^ ((e>>>25)|(e<<7));
+        const ch = (e & f) ^ (~e & g);
+        const t1 = (h + S1 + ch + _SHA_K[i] + w[i]) >>> 0;
+        const S0 = ((a>>>2)|(a<<30)) ^ ((a>>>13)|(a<<19)) ^ ((a>>>22)|(a<<10));
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const t2 = (S0 + maj) >>> 0;
+        h=g; g=f; f=e; e=(d+t1)>>>0; d=c; c=b; b=a; a=(t1+t2)>>>0;
+      }
+      h0=(h0+a)>>>0; h1=(h1+b)>>>0; h2=(h2+c)>>>0; h3=(h3+d)>>>0;
+      h4=(h4+e)>>>0; h5=(h5+f)>>>0; h6=(h6+g)>>>0; h7=(h7+h)>>>0;
+    }
+    return [h0,h1,h2,h3,h4,h5,h6,h7].map((x) => x.toString(16).padStart(8, '0')).join('');
+  }
+  function vmSha256(txt) { return jsSha256(txt); }
+
+  function indexCas(txt, preferredName) {
+    const h = jsSha256(txt);
+    casMap.set(h, txt);
+    if (vfsSetFn) vfsSetFn('/spell/cas/' + h, txt);
+    if (preferredName && !hashToName.has(h)) hashToName.set(h, preferredName);
+    return h;
+  }
+
+  const hostPorts = {
+    room(cmd, arg) {
+      const args = Array.isArray(arg) ? arg : [];
+      if (cmd === 'send' && args.length > 0) {
+        if (roomChannel) {
+          try { roomChannel.postMessage(String(args[0])); } catch (_) {}
+        }
+        return true;
+      }
+      if (cmd === 'poll') {
+        const out = roomInbox.splice(0, roomInbox.length);
+        return out;
+      }
+      return null;
+    },
+    cas(cmd, arg) {
+      const args = Array.isArray(arg) ? arg : [];
+      if (cmd === 'put' && args.length > 0) {
+        const txt = String(args[0]);
+        const h = indexCas(txt, null);
+        const snapName = 'snap-' + h.slice(0, 8) + '.spell';
+        spellFiles[snapName] = txt;
+        vfsSetFn('/spell/spells/' + snapName, txt);
+        hashToName.set(h, snapName);
+        renderVfsTree();
+        return '/c/' + h;
+      }
+      if (cmd === 'get' && args.length > 0) {
+        const rawRef = String(args[0]).trim();
+        const h = rawRef.startsWith('/c/') ? rawRef.slice(3) : rawRef;
+        return casMap.has(h) ? casMap.get(h) : null;
+      }
+      return null;
+    },
+  };
+
+  // ---- Dual-Tier Shimu Boot (Tier-1 WASM32 + Tier-0 JS Fallback) ----
+  const params = new URLSearchParams(location.search);
+  const forceJs = params.get('rt') === 'js';
 
   if (!forceJs && WASM_DEFLATE_B64 && typeof WebAssembly !== 'undefined' && typeof DecompressionStream !== 'undefined' && window.ShimuWasm) {
     try {
@@ -675,7 +915,8 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
       const wvm = await window.ShimuWasm.createVM({
         wasmBytes,
         vfs,
-        allow: ['core', 'fs-read', 'gui', 'audio'],
+        allow: ['core', 'fs-read', 'gui', 'audio', 'crypto-hash'],
+        ports: hostPorts,
         canvas,
         maxMemoryMB: 64,
       });
@@ -695,7 +936,8 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     document.body.appendChild(hiddenCanvasWrap);
     const jvm = window.Shimu.createVM({
       vfs,
-      allow: ['core', 'fs-read', 'gui', 'audio'],
+      allow: ['core', 'fs-read', 'gui', 'audio', 'crypto-hash'],
+      ports: hostPorts,
       canvasContainer: hiddenCanvasWrap,
     });
     jvm.run(\`
@@ -705,7 +947,6 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     \`);
     runJson = (code) => JSON.parse(window.Shimu.valToJson(jvm.run(code)));
     vfsSetFn = (p, txt) => { vfs.set(p, txt); };
-    srcCanvas = hiddenCanvasWrap.querySelector('canvas');
     rtPill.textContent = 'Shimu JS (Tier-0)';
   }
 
@@ -714,7 +955,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     location.href = location.pathname + next + location.hash;
   });
 
-  // Boot unmodified vmsdk.shimu + machine.shimu + 8-line boot.shimu on Shimu!
+  // Boot unmodified vmsdk.shimu + machine.shimu + SPELL/1 Level-1 boot.shimu!
   runJson(PAYLOAD.vmsdk);
   runJson(PAYLOAD.machine);
   runJson(PAYLOAD.boot);
@@ -729,12 +970,26 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
 
     (def HW (vmsdk/new (map "backend" "browser" "audio" false)))
     (def HW_REF (map "get" (fn () HW) "set" (fn (nh) (set! HW nh) nh)))
-    (def CRT_PIN (vmsdk/pin HW_REF))
-    (def PINS (map "crt" CRT_PIN))
+    (def CRT_PIN  (vmsdk/pin HW_REF))
+    (def ROOM_PIN (fn (cmd args) (host/call "room" cmd args)))
+    (def CAS_PIN  (fn (cmd args) (host/call "cas"  cmd args)))
+    (def PINS (map "crt" CRT_PIN "room" ROOM_PIN "cas" CAS_PIN))
     (def CUR_M nil)
     (def CUR_MODE nil)
     (def XRAY_M nil)
     (def XRAY_ON false)
+
+    (defn web/resolve (ref)
+      (let ((clean (str/trim (to-str ref))))
+        (let ((cas-h (boot/cas-hex clean)))
+          (cond
+            ((and (not (nil? cas-h)) (fs/exists? (str "/spell/cas/" cas-h)))
+             (list (str "/c/" (str/slice cas-h 0 12)) (fs/read (str "/spell/cas/" cas-h))))
+            ((fs/exists? (str "/spell/spells/" clean))
+             (list clean (fs/read (str "/spell/spells/" clean))))
+            ((fs/exists? (str "/spell/spells/" clean ".spell"))
+             (list (str clean ".spell") (fs/read (str "/spell/spells/" clean ".spell"))))
+            (else (error (str "E_NOT_FOUND: '" clean "' not resolved in Sea VFS")))))))
 
     (defn capture-mode ()
       (if (= (get HW "mode") "text")
@@ -746,7 +1001,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
         (set! HW (vmsdk/set-mode! HW (nth md 0) (nth md 1) (nth md 2)))))
 
     (defn web/boot-spell! (src name)
-      (let ((m (boot/run src name PINS "/spell/spells")))
+      (let ((m (boot/run src name PINS "/spell/spells" (map "resolve" web/resolve))))
         (set! CUR_M m)
         (set! CUR_MODE (capture-mode))
         (set! XRAY_ON false)
@@ -765,7 +1020,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
           (list false ((get CUR_M "has-hook?") "tick")))
         (do
           (when (nil? XRAY_M)
-            (set! XRAY_M (boot/load "xray" PINS "/spell/spells")))
+            (set! XRAY_M (boot/load "xray" PINS "/spell/spells" (map "resolve" web/resolve))))
           (set! HW (vmsdk/set-mode! HW "text" 80 25))
           ((get XRAY_M "set-inspect!") CUR_M)
           (set! XRAY_ON true)
@@ -794,6 +1049,162 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
       (web/drain-beeps!))
   \`);
 
+  // ---- Mounted Sea Drivers (User-Toggleable!) ----
+  const enabledDrivers = { vfs: true, cas: true, gh: true, web: true };
+  const CAS_GATEWAYS = [
+    ...(location.protocol.startsWith('http') ? [location.origin + location.pathname.replace(/[^/]*$/, '')] : []),
+    'https://fcecin.github.io/spell/',
+    'https://ces.pubcom.org/',
+  ];
+
+  for (const el of document.querySelectorAll('.drv-chip')) {
+    el.addEventListener('click', () => {
+      const k = el.dataset.drv;
+      enabledDrivers[k] = !enabledDrivers[k];
+      el.classList.toggle('off', !enabledDrivers[k]);
+    });
+  }
+
+  function ghRefToUrl(ref) {
+    if (!ref.startsWith('gh:')) return null;
+    const parts = ref.slice(3).split('/');
+    if (parts.length < 3) return null;
+    const owner = parts[0];
+    const repoAt = parts[1];
+    const rest = parts.slice(2).join('/');
+    const at = repoAt.indexOf('@');
+    const repo = at < 0 ? repoAt : repoAt.slice(0, at);
+    const branch = at < 0 ? 'main' : repoAt.slice(at + 1);
+    return 'https://raw.githubusercontent.com/' + owner + '/' + repo + '/' + branch + '/' + rest;
+  }
+
+  async function fetchOneSeaRef(ref) {
+    const clean = String(ref || '').trim();
+    if (!clean) throw new Error('E_BAD_HEADER: empty Sea reference');
+
+    // 1. Local VFS
+    if (enabledDrivers.vfs) {
+      if (spellFiles[clean] !== undefined) return { name: clean, raw: spellFiles[clean], source: 'vfs' };
+      if (spellFiles[clean + '.spell'] !== undefined) return { name: clean + '.spell', raw: spellFiles[clean + '.spell'], source: 'vfs' };
+    }
+
+    // 2. Content-Addressed /c/<64-hex> with strict cryptographic SHA-256 verification (E_INTEGRITY!)
+    if (/^\\/c\\/[0-9a-f]{64}$/.test(clean)) {
+      const expected = clean.slice(3);
+      if (casMap.has(expected)) {
+        const raw = casMap.get(expected);
+        const nm = hashToName.get(expected) || ('c-' + expected.slice(0, 10) + '.spell');
+        return { name: nm, raw, source: 'cas-local' };
+      }
+      if (!enabledDrivers.cas) throw new Error('E_NOT_FOUND: cas:/c/ driver is disabled for ' + clean);
+      for (const gw of CAS_GATEWAYS) {
+        try {
+          const url = gw.replace(/\\/$/, '') + '/c/' + expected;
+          const resp = await fetch(url);
+          if (!resp.ok) continue;
+          const raw = await resp.text();
+          const actual = vmSha256(raw);
+          if (actual !== expected) {
+            throw new Error('E_INTEGRITY: ' + clean + ' digest mismatch from ' + gw + ' (got ' + actual + ')');
+          }
+          const nm = 'c-' + expected.slice(0, 10) + '.spell';
+          spellFiles[nm] = raw;
+          vfsSetFn('/spell/spells/' + nm, raw);
+          indexCas(raw, nm);
+          return { name: nm, raw, source: 'cas:' + gw };
+        } catch (err) {
+          if (String(err && err.message || err).includes('E_INTEGRITY')) throw err;
+        }
+      }
+      throw new Error('E_NOT_FOUND: ' + clean + ' not found in mounted /c/ gateways');
+    }
+
+    // 3. GitHub gh:<owner>/<repo>[@<ref>]/<path>
+    if (clean.startsWith('gh:')) {
+      if (!enabledDrivers.gh) throw new Error('E_NOT_FOUND: gh: driver is disabled for ' + clean);
+      const url = ghRefToUrl(clean);
+      if (!url) throw new Error('E_NOT_FOUND: invalid gh: ref ' + clean);
+      const resp = await fetch(url);
+      if (!resp.ok) throw new Error('E_NOT_FOUND: GitHub HTTP ' + resp.status + ' for ' + clean);
+      const raw = await resp.text();
+      const base = clean.split('/').pop() || 'remote.spell';
+      const fname = base.endsWith('.spell') ? base : (base + '.spell');
+      // Store under both exact ref and basename so #! gh:... resolves seamlessly
+      spellFiles[fname] = raw;
+      vfsSetFn('/spell/spells/' + clean, raw);
+      vfsSetFn('/spell/spells/' + fname, raw);
+      indexCas(raw, fname);
+      return { name: fname, raw, source: 'gh' };
+    }
+
+    // 4. Direct web:https://... or https://...
+    if (clean.startsWith('web:') || clean.startsWith('https://')) {
+      if (!enabledDrivers.web) throw new Error('E_NOT_FOUND: web: driver is disabled for ' + clean);
+      const url = clean.startsWith('web:') ? clean.slice(4) : clean;
+      const resp = await fetch(url);
+      if (!resp.ok) throw new Error('E_NOT_FOUND: Web HTTP ' + resp.status + ' for ' + url);
+      const raw = await resp.text();
+      const base = url.split('/').pop().split('?')[0] || 'web.spell';
+      const fname = base.endsWith('.spell') ? base : (base + '.spell');
+      spellFiles[fname] = raw;
+      vfsSetFn('/spell/spells/' + clean, raw);
+      vfsSetFn('/spell/spells/' + fname, raw);
+      indexCas(raw, fname);
+      return { name: fname, raw, source: 'web' };
+    }
+
+    throw new Error('E_NOT_FOUND: no mounted Sea driver resolved "' + clean + '"');
+  }
+
+  function extractShebangRef(src) {
+    if (!src || !src.startsWith('#!')) return null;
+    const nl = src.indexOf('\\n');
+    const line = (nl < 0 ? src.slice(2) : src.slice(2, nl)).replace(/\\r$/, '').trim();
+    if (!line) return null;
+    return line.split(/[ \\t]+/)[0];
+  }
+
+  async function preResolveSea(src, seenRefs) {
+    const seen = seenRefs || new Set();
+    let cur = src;
+    for (let hop = 0; hop < 16; hop++) {
+      const ref = extractShebangRef(cur);
+      if (!ref || seen.has(ref)) break;
+      seen.add(ref);
+      // Also pre-resolve targets inside #! alias headers!
+      if (ref === 'alias' || ref === 'alias.spell') {
+        const lines = cur.split('\\n');
+        for (let i = 1; i < lines.length; i++) {
+          const t = lines[i].trim();
+          if (t === '---') {
+            await preResolveSea(lines.slice(i + 1).join('\\n'), seen);
+            break;
+          }
+          const eq = t.indexOf('=');
+          if (eq > 0 && !t.startsWith(';')) {
+            const tgt = t.slice(eq + 1).trim();
+            if (tgt && !seen.has(tgt)) {
+              try {
+                const fetched = await fetchOneSeaRef(tgt);
+                await preResolveSea(fetched.raw, seen);
+              } catch (_) {}
+            }
+          }
+        }
+      }
+      // If curried wrapper (e.g. #! amber-crt followed by #! csv-sheet), pre-resolve line 2 too!
+      const nl = cur.indexOf('\\n');
+      if (nl >= 0) {
+        const rest = cur.slice(nl + 1);
+        if (rest.startsWith('#!')) {
+          await preResolveSea(rest, seen);
+        }
+      }
+      const res = await fetchOneSeaRef(ref);
+      cur = res.raw;
+    }
+  }
+
   // ---- IDE State ----
   let viewingFile = null;
   let runningCart = 'tiny_1kb.spell';
@@ -805,20 +1216,20 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
   let dirty = true;
   let pendingMove = null;
   let liveMeta = { clocks: '', lineage: [], pins: ['crt'], readers: [], ops: [] };
+  let curTrueName = '';
 
   function resolveRefName(ref) {
     const clean = String(ref || '').trim();
     if (!clean) return null;
+    if (/^\\/c\\/[0-9a-f]{64}$/.test(clean)) {
+      const h = clean.slice(3);
+      return hashToName.get(h) || null;
+    }
     if (spellFiles[clean] !== undefined) return clean;
     if (spellFiles[clean + '.spell'] !== undefined) return clean + '.spell';
+    const base = clean.split('/').pop();
+    if (base && spellFiles[base] !== undefined) return base;
     return null;
-  }
-
-  function extractShebang(src) {
-    if (!src || !src.startsWith('#!')) return null;
-    const nl = src.indexOf('\\n');
-    const ref = (nl < 0 ? src.slice(2) : src.slice(2, nl)).trim();
-    return ref || null;
   }
 
   function computeStaticTower(fname) {
@@ -828,7 +1239,18 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     while (cur && !seen.has(cur) && spellFiles[cur] !== undefined) {
       seen.add(cur);
       chain.unshift(cur);
-      const ref = extractShebang(spellFiles[cur]);
+      const src = spellFiles[cur];
+      const ref = extractShebangRef(src);
+      // If line 2 is ALSO #! (curried attenuator like amber-crt -> csv-sheet), include line-2 parent too
+      const nl = src.indexOf('\\n');
+      if (nl >= 0) {
+        const ref2 = extractShebangRef(src.slice(nl + 1));
+        const tgt2 = ref2 ? resolveRefName(ref2) : null;
+        if (tgt2 && !seen.has(tgt2)) {
+          seen.add(tgt2);
+          chain.unshift(tgt2);
+        }
+      }
       cur = ref ? resolveRefName(ref) : null;
     }
     return chain;
@@ -844,7 +1266,9 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     if (lineNo === 0 && line.startsWith('#!')) {
       return '<span class="tok-shebang">' + escapeHtml(line) + '</span>';
     }
-    // Split comment outside quotes
+    if (lineNo === 1 && line.startsWith('#!')) {
+      return '<span class="tok-shebang">' + escapeHtml(line) + '</span>';
+    }
     let codePart = line, comPart = '';
     let inStr = false, esc = false;
     for (let i = 0; i < line.length; i++) {
@@ -861,7 +1285,6 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
         break;
       }
     }
-    // Tokenize codePart preserving exact character widths for pixel-perfect caret alignment!
     let out = '';
     const re = /"(?:\\\\.|[^"\\\\])*"|[A-Za-z_@#][A-Za-z0-9_.*?!-]*|-?\\b\\d+\\b|\\s+|./g;
     let m;
@@ -904,6 +1327,22 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
   }
   tapeEl.addEventListener('scroll', syncScroll);
 
+  function updateTrueNameBadge(src, fname) {
+    try {
+      curTrueName = indexCas(src, fname);
+      trueNamePill.textContent = 'sha256: ' + curTrueName.slice(0, 12) + '..';
+    } catch (_) {}
+  }
+
+  trueNamePill.addEventListener('click', async () => {
+    if (!curTrueName) return;
+    const snippet = '#! /c/' + curTrueName;
+    try { await navigator.clipboard.writeText(snippet); } catch (_) {}
+    const orig = trueNamePill.textContent;
+    trueNamePill.textContent = 'Copied #! /c/' + curTrueName.slice(0, 8) + '..';
+    setTimeout(() => { trueNamePill.textContent = orig; }, 1400);
+  });
+
   // ---- VFS Explorer + Tower Breadcrumb + Inline #! Peek + Provenance Strip ----
   function renderVfsTree() {
     const allNames = Object.keys(spellFiles);
@@ -917,14 +1356,14 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     ];
 
     function itemHtml(f) {
-      const sh = extractShebang(spellFiles[f]);
+      const sh = extractShebangRef(spellFiles[f]);
       const cls = ['vfs-item', f === viewingFile ? 'viewing' : '', f === runningCart ? 'running' : ''].filter(Boolean).join(' ');
-      const tag = sh ? ('#!' + sh) : 'root';
+      const tag = sh ? ('#!' + (sh.length > 12 ? sh.slice(0, 11) + '…' : sh)) : 'floor';
       return '<div class="' + cls + '" data-file="' + escapeHtml(f) + '"><span class="dot"></span><span class="fname">' + escapeHtml(f) + '</span><span class="tag">' + escapeHtml(tag) + '</span></div>';
     }
     vfsTreeEl.innerHTML =
       '<div class="vfs-group">Cartridges (Worlds)</div>' + carts.map(itemHtml).join('') +
-      '<div class="vfs-group">Machines &amp; Tongues</div>' + machs.map(itemHtml).join('');
+      '<div class="vfs-group">Machines &amp; Drivers</div>' + machs.map(itemHtml).join('');
 
     for (const el of vfsTreeEl.querySelectorAll('.vfs-item')) {
       el.addEventListener('click', () => openFile(el.dataset.file, true, !MACHINE_FILES.has(el.dataset.file)));
@@ -933,7 +1372,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
 
   function renderTowerAndShebang() {
     const tower = computeStaticTower(viewingFile);
-    let html = '<span class="tower-node ribosome" title="Compiled C99 Shimu substrate">[' + activeRuntime + ']</span>';
+    let html = '<span class="tower-node ribosome" title="Compiled C99 Shimu Translucent Floor">[' + activeRuntime + ']</span>';
     for (const f of tower) {
       html += '<span class="tower-sep">›</span><span class="tower-node ' + (f === viewingFile ? 'current' : '') + '" data-jump="' + escapeHtml(f) + '">' + escapeHtml(f) + '</span>';
     }
@@ -947,20 +1386,19 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     const br = document.getElementById('btn-back-running');
     if (br) br.addEventListener('click', () => openFile(runningCart, true, false));
 
-    // Inline #! Hyperlink + Peek bar
-    const ref = extractShebang(tapeEl.value);
+    const ref = extractShebangRef(tapeEl.value);
     const target = ref ? resolveRefName(ref) : null;
     if (ref && target) {
       shebangBarEl.classList.add('visible');
       shebangBarEl.innerHTML =
-        '<span>↳ Line 1 hands bytes to</span>' +
+        '<span>↳ Line 1 delegates to</span>' +
         '<span class="shebang-link" id="sb-open">#! ' + escapeHtml(ref) + ' → ' + escapeHtml(target) + ' ↗</span>' +
         '<button class="tiny" id="sb-peek">' + (peekOpen ? '▾ Hide Peek' : '▸ Peek Inline') + '</button>';
       document.getElementById('sb-open').addEventListener('click', () => openFile(target, true, false));
       document.getElementById('sb-peek').addEventListener('click', () => { peekOpen = !peekOpen; renderTowerAndShebang(); });
       if (peekOpen) {
         const psrc = spellFiles[target] || '';
-        const pref = extractShebang(psrc);
+        const pref = extractShebangRef(psrc);
         const ptgt = pref ? resolveRefName(pref) : null;
         peekDrawerEl.classList.add('open');
         peekDrawerEl.innerHTML =
@@ -1008,8 +1446,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     let hitLine = -1;
     for (let i = 0; i < lines.length; i++) {
       const ln = lines[i];
-      const tr = ln.trim();
-      if (tr.startsWith(';')) continue;
+      if (ln.trim().startsWith(';')) continue;
       if (ln.includes('reader ' + sym) || ln.includes('opcode ' + sym) || ln.includes('def ' + sym) || ln.includes('def-imm ' + sym) || ln.includes('(defn ' + sym)) {
         hitLine = i;
         break;
@@ -1031,7 +1468,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     castStatus.textContent = 'Jumped to ' + sym + ' in ' + resolved + ':' + (hitLine + 1);
   }
 
-  // Ctrl+Click (or Cmd+Click) anywhere inside the editor jumps straight to #! / reader / opcode origin!
+  // Ctrl+Click (or Cmd+Click) anywhere inside editor jumps straight to #! / reader / opcode origin!
   tapeEl.addEventListener('click', (e) => {
     if (!e.ctrlKey && !e.metaKey) return;
     const pos = tapeEl.selectionStart || 0;
@@ -1039,25 +1476,22 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     const lineStart = src.lastIndexOf('\\n', pos - 1) + 1;
     const lineEnd = src.indexOf('\\n', pos);
     const line = src.slice(lineStart, lineEnd < 0 ? src.length : lineEnd);
-    if (lineStart === 0 && line.startsWith('#!')) {
-      const tgt = resolveRefName(line.slice(2).trim());
+    if (line.startsWith('#!')) {
+      const tgt = resolveRefName(line.slice(2).trim().split(/[ \\t]+/)[0]);
       if (tgt) { openFile(tgt, true, false); return; }
     }
-    // Extract token under caret
     let a = pos, b = pos;
     const isTok = (c) => c && /[A-Za-z0-9_.*?!@-]/.test(c);
     while (a > 0 && isTok(src[a - 1])) a--;
     while (b < src.length && isTok(src[b])) b++;
     const tok = src.slice(a, b);
     if (!tok) return;
-    // Check live readers (including prefix match like hw.clear -> hw.)
     for (const [rd, orig] of (liveMeta.readers || [])) {
       if (tok === rd || (rd.endsWith('.') && tok.startsWith(rd))) {
         jumpToSymbol(orig, rd);
         return;
       }
     }
-    // Check live opcodes
     for (const [op, orig] of (liveMeta.ops || [])) {
       if (tok === op && orig) {
         jumpToSymbol(orig, op);
@@ -1107,14 +1541,16 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
   function saveToVfs(fname, src) {
     spellFiles[fname] = src;
     vfsSetFn('/spell/spells/' + fname, src);
+    try { indexCas(src, fname); } catch (_) {}
   }
 
-  function bootCartridge(fname) {
+  async function bootCartridge(fname) {
     showErr('');
     paused = false;
     try {
       const src = spellFiles[fname];
-      if (src === undefined) throw new Error('Missing VFS file: ' + fname);
+      if (src === undefined) throw new Error('E_NOT_FOUND: missing VFS file ' + fname);
+      await preResolveSea(src);
       const info = runJson(\`(web/boot-spell! \${JSON.stringify(src)} \${JSON.stringify(fname)})\`);
       runningCart = fname;
       hasTickLoop = Boolean(info && info.tick);
@@ -1126,6 +1562,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
       renderTowerAndShebang();
       renderProvenanceStrip();
       renderMirrorAndGutter();
+      updateTrueNameBadge(tapeEl.value, viewingFile);
       castStatus.textContent = 'Booted ' + fname + ' (' + src.length + ' B)';
       return true;
     } catch (e) {
@@ -1138,9 +1575,8 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     }
   }
 
-  function openFile(fname, pushHistory, alsoBoot) {
+  async function openFile(fname, pushHistory, alsoBoot) {
     if (spellFiles[fname] === undefined) return;
-    // Persist unsaved edits in current buffer before switching away
     if (viewingFile && viewingFile !== fname && spellFiles[viewingFile] !== undefined) {
       saveToVfs(viewingFile, tapeEl.value);
     }
@@ -1154,9 +1590,10 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     tapeEl.value = spellFiles[fname];
     tapeEl.scrollTop = 0;
     syncScroll();
+    updateTrueNameBadge(tapeEl.value, fname);
     updateUrlBadge(tapeEl.value, false);
     if (alsoBoot) {
-      bootCartridge(fname);
+      await bootCartridge(fname);
     } else {
       renderVfsTree();
       renderTowerAndShebang();
@@ -1167,11 +1604,121 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     }
   }
 
+  async function bootFromSeaRef(ref) {
+    showErr('');
+    castStatus.textContent = 'Resolving ' + ref + ' across Sea...';
+    try {
+      const fetched = await fetchOneSeaRef(ref);
+      await preResolveSea(fetched.raw);
+      await openFile(fetched.name, true, true);
+      castStatus.textContent = 'Booted ' + fetched.name + ' from [' + fetched.source + ']';
+      return true;
+    } catch (e) {
+      showErr(String(e && e.message || e));
+      castStatus.textContent = '';
+      return false;
+    }
+  }
+
+  // ---- Sea Omnibar Controls ----
+  document.getElementById('btn-sea-boot').addEventListener('click', () => {
+    const r = seaInput.value.trim();
+    if (r) bootFromSeaRef(r);
+  });
+  seaInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      const r = seaInput.value.trim();
+      if (r) bootFromSeaRef(r);
+    }
+  });
+  document.getElementById('btn-sea-gh-demo').addEventListener('click', () => {
+    const ref = 'gh:fcecin/spell@main/ext/spell/spells/budget.csv.spell';
+    seaInput.value = ref;
+    bootFromSeaRef(ref);
+  });
+
+  // ---- Conjure AI Drawer (0% server CPU — Ollama / OpenAI / Gemini) ----
+  const conjureBar = document.getElementById('conjure-bar');
+  const cjProvider = document.getElementById('cj-provider');
+  const cjModel = document.getElementById('cj-model');
+  const cjKey = document.getElementById('cj-key');
+  const cjPrompt = document.getElementById('cj-prompt');
+  const cjStatus = document.getElementById('cj-status');
+
+  try {
+    cjKey.value = localStorage.getItem('spell_cj_key') || '';
+    cjKey.addEventListener('input', () => localStorage.setItem('spell_cj_key', cjKey.value));
+  } catch (_) {}
+
+  cjProvider.addEventListener('change', () => {
+    if (cjProvider.value === 'ollama') cjModel.value = 'qwen2.5-coder:7b';
+    else if (cjProvider.value === 'openai') cjModel.value = 'gpt-4o-mini';
+    else if (cjProvider.value === 'gemini') cjModel.value = 'gemini-2.5-flash';
+  });
+
+  document.getElementById('btn-conjure-toggle').addEventListener('click', () => {
+    conjureBar.classList.toggle('open');
+    if (conjureBar.classList.contains('open')) cjPrompt.focus();
+  });
+
+  document.getElementById('btn-cj-go').addEventListener('click', async () => {
+    const promptTxt = cjPrompt.value.trim();
+    if (!promptTxt) return;
+    const tongueRef = extractShebangRef(tapeEl.value) || 'arcade';
+    const tongueFile = resolveRefName(tongueRef) || 'arcade.spell';
+    const tongueSrc = spellFiles[tongueFile] || '';
+    const sysMsg = 'You write concise, playable .spell cartridges for SPELL/1. Output ONLY raw .spell text starting with #! ' + tongueRef + ' (no markdown code fences, no explanation). Reference tongue (' + tongueFile + '):\\n\\n' + tongueSrc;
+    cjStatus.textContent = 'Conjuring...';
+    showErr('');
+    try {
+      let outText = '';
+      const prov = cjProvider.value;
+      const model = cjModel.value.trim();
+      const key = cjKey.value.trim();
+      if (prov === 'gemini') {
+        if (!key) throw new Error('Enter a Gemini API key (stored locally in browser only)');
+        const resp = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(key), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ contents: [{ parts: [{ text: sysMsg + '\\n\\nUser request: ' + promptTxt }] }] }),
+        });
+        const j = await resp.json();
+        if (!resp.ok) throw new Error(j.error ? j.error.message : ('HTTP ' + resp.status));
+        outText = j.candidates[0].content.parts[0].text;
+      } else {
+        const endpoint = prov === 'ollama' ? 'http://localhost:11434/v1/chat/completions' : 'https://api.openai.com/v1/chat/completions';
+        const headers = { 'Content-Type': 'application/json' };
+        if (key) headers['Authorization'] = 'Bearer ' + key;
+        const resp = await fetch(endpoint, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            model,
+            messages: [{ role: 'system', content: sysMsg }, { role: 'user', content: promptTxt }],
+            temperature: 0.4,
+          }),
+        });
+        const j = await resp.json();
+        if (!resp.ok) throw new Error(j.error ? j.error.message : ('HTTP ' + resp.status));
+        outText = j.choices[0].message.content;
+      }
+      // Strip accidental markdown fences if model emitted them
+      outText = outText.trim().replace(/^\\x60\\x60\\x60[^\\n]*\\n/, '').replace(/\\n\\x60\\x60\\x60$/, '').trim() + '\\n';
+      const fname = 'conjured.spell';
+      saveToVfs(fname, outText);
+      await openFile(fname, true, true);
+      cjStatus.textContent = 'Conjured ' + outText.length + ' B!';
+    } catch (e) {
+      cjStatus.textContent = '';
+      showErr('Conjure: ' + String(e && e.message || e));
+    }
+  });
+
   // ---- IDE Controls ----
   document.getElementById('btn-cast').addEventListener('click', async () => {
     saveToVfs(viewingFile, tapeEl.value);
     const target = MACHINE_FILES.has(viewingFile) ? runningCart : viewingFile;
-    if (bootCartridge(target)) {
+    if (await bootCartridge(target)) {
       await updateUrlBadge(spellFiles[runningCart], true);
       if (MACHINE_FILES.has(viewingFile)) {
         castStatus.textContent = 'Saved ' + viewingFile + ' & rebooted ' + runningCart + ' live!';
@@ -1181,7 +1728,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
   });
 
   document.getElementById('btn-new-spell').addEventListener('click', () => {
-    let nm = prompt('New .spell filename (e.g. my-world.spell or my-sheet.csv.spell):', 'custom.spell');
+    let nm = prompt('New .spell filename (e.g. my-world.spell, my-sheet.csv.spell, my-note.md.spell):', 'custom.spell');
     if (!nm) return;
     nm = nm.trim();
     if (!nm.endsWith('.spell')) nm += '.spell';
@@ -1189,7 +1736,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
       const tmpl = nm.includes('.csv.')
         ? '#! csv-sheet\\nItem,Qty,Price,Total\\nWidget,4,250,=B1*C1\\nTotal,,,=SUM(D1:D1)\\n'
         : nm.includes('.md.')
-          ? '#! md\\n# New Living Note\\n\\nWrite calm prose here — click #! md to edit the paper machine.\\n'
+          ? '#! md\\n# New Living Note\\n\\nWrite calm prose here -- click #! md to edit the paper machine.\\n'
           : '#! crt\\n; New custom spell!\\nhw.mode "video" 320 200\\non draw () {\\n  hw.clear "#0b1020"\\n  hw.text 24 90 "HELLO FROM ' + nm.toUpperCase() + '" "#5ce1e6" 1 "8x8"\\n}\\n';
       saveToVfs(nm, tmpl);
     }
@@ -1229,6 +1776,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     spellFiles[viewingFile] = tapeEl.value;
     renderMirrorAndGutter();
     renderTowerAndShebang();
+    updateTrueNameBadge(tapeEl.value, viewingFile);
     updateUrlBadge(tapeEl.value, false);
   });
 
@@ -1246,7 +1794,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
   document.getElementById('btn-copy-work').addEventListener('click', (e) => copyShareUrl('s', e.target));
 
   function syncVeilBtn() {
-    veilBtn.textContent = document.body.classList.contains('veil-dropped') ? 'Lift Veil (Show Layer-IDE)' : 'Drop Veil (Full CRT)';
+    veilBtn.textContent = document.body.classList.contains('veil-dropped') ? 'Show IDE' : 'Full CRT';
   }
   veilBtn.addEventListener('click', () => {
     document.body.classList.toggle('veil-dropped');
@@ -1254,7 +1802,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
   });
   soundBtn.addEventListener('click', () => {
     soundOn = !soundOn;
-    soundBtn.textContent = 'Sound: ' + (soundOn ? 'ON' : 'OFF');
+    soundBtn.textContent = 'SFX: ' + (soundOn ? 'ON' : 'OFF');
   });
 
   // ---- Normalized Keyboard & Coalesced Mouse Input ----
@@ -1296,17 +1844,29 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
   });
   canvas.addEventListener('mousemove', (e) => { pendingMove = canvasPos(e); });
 
-  // ---- Boot from URL Hash ('#s=...' or '#play=...') OR Default Starter ----
+  // ---- Boot from URL Hash ('#gh=', '#c=', '#web=', '#play=', '#s=') OR Default ----
   let bootedFromUrl = false;
   const h = location.hash || '';
-  if (h.startsWith('#play=') || h.startsWith('#s=')) {
+  if (h.startsWith('#gh=')) {
+    const ref = 'gh:' + decodeURIComponent(h.slice(4));
+    seaInput.value = ref;
+    bootedFromUrl = await bootFromSeaRef(ref);
+  } else if (h.startsWith('#c=')) {
+    const ref = '/c/' + decodeURIComponent(h.slice(3)).replace(/^\\/c\\//, '');
+    seaInput.value = ref;
+    bootedFromUrl = await bootFromSeaRef(ref);
+  } else if (h.startsWith('#web=')) {
+    const ref = 'web:' + decodeURIComponent(h.slice(5));
+    seaInput.value = ref;
+    bootedFromUrl = await bootFromSeaRef(ref);
+  } else if (h.startsWith('#play=') || h.startsWith('#s=')) {
     const isPlay = h.startsWith('#play=');
     const tok = h.slice(isPlay ? 6 : 3);
     try {
       const decoded = await decompressSpell(tok);
       saveToVfs('url.spell', decoded);
       if (isPlay) { document.body.classList.add('veil-dropped'); syncVeilBtn(); }
-      openFile('url.spell', true, true);
+      await openFile('url.spell', true, true);
       await updateUrlBadge(decoded, false);
       bootedFromUrl = true;
     } catch (e) {
@@ -1314,7 +1874,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     }
   }
   if (!bootedFromUrl) {
-    openFile('tiny_1kb.spell', false, true);
+    await openFile('tiny_1kb.spell', false, true);
     await updateUrlBadge(spellFiles['tiny_1kb.spell'], false);
   }
 
@@ -1365,8 +1925,12 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     runtime: activeRuntime,
     openFile,
     bootCartridge,
+    bootFromSeaRef,
     saveToVfs,
     spellFiles,
+    casMap,
+    vmSha256,
+    injectRoomMsg: (msg) => { roomInbox.push(String(msg)); dirty = true; },
     getViewing: () => viewingFile,
     getRunning: () => runningCart,
     compress: compressSpell,
@@ -1386,3 +1950,47 @@ const outPath = path.join(ROOT, 'web', 'index.html');
 fs.writeFileSync(outPath, html, 'utf8');
 const kib = (Buffer.byteLength(html, 'utf8') / 1024).toFixed(1);
 console.log(`Built ${outPath} (${kib} KiB raw, ${Object.keys(spells).length} VFS spells, wasm32=${hasWasm ? (wasmDeflateB64.length / 1024).toFixed(1) + ' KiB b64' : 'off'})`);
+
+// Optional static GitHub Pages + `/c/<sha256>` Sea Mirror export
+if (pagesDir) {
+  fs.mkdirSync(path.join(pagesDir, 'spells'), { recursive: true });
+  fs.mkdirSync(path.join(pagesDir, 'c'), { recursive: true });
+  fs.writeFileSync(path.join(pagesDir, '.nojekyll'), '', 'utf8');
+  fs.writeFileSync(path.join(pagesDir, 'index.html'), html, 'utf8');
+
+  const manifest = {
+    spec: 'SPELL/1',
+    generated_at: new Date().toISOString(),
+    spells: {},
+    cas_chains: {},
+  };
+
+  for (const [fname, content] of Object.entries(spells)) {
+    const h = sha256Hex(content);
+    fs.writeFileSync(path.join(pagesDir, 'spells', fname), content, 'utf8');
+    fs.writeFileSync(path.join(pagesDir, 'c', h), content, 'utf8');
+    manifest.spells[fname] = {
+      true_name: '/c/' + h,
+      bytes: Buffer.byteLength(content, 'utf8'),
+      url: 'spells/' + fname,
+    };
+  }
+
+  // Also emit pure `#include <hash>` zero-alias CAS-pinned chains (`budget.csv` + `amber-budget.csv`)!
+  const hCsv = sha256Hex(spells['csv-sheet.spell']);
+  const hAmber = sha256Hex(spells['amber-crt.spell']);
+  const budgetBody = spells['budget.csv.spell'].slice(spells['budget.csv.spell'].indexOf('\n') + 1);
+  const budgetCas = `#! /c/${hCsv}\n${budgetBody}`;
+  const hBudgetCas = sha256Hex(budgetCas);
+  fs.writeFileSync(path.join(pagesDir, 'c', hBudgetCas), budgetCas, 'utf8');
+
+  const amberBudgetCas = `#! /c/${hAmber}\n#! /c/${hCsv}\n${budgetBody}`;
+  const hAmberBudgetCas = sha256Hex(amberBudgetCas);
+  fs.writeFileSync(path.join(pagesDir, 'c', hAmberBudgetCas), amberBudgetCas, 'utf8');
+
+  manifest.cas_chains['budget_cas'] = '/c/' + hBudgetCas;
+  manifest.cas_chains['amber_budget_cas'] = '/c/' + hAmberBudgetCas;
+
+  fs.writeFileSync(path.join(pagesDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+  console.log(`Exported GitHub Pages Sea mirror -> ${pagesDir} (${Object.keys(spells).length + 2} /c/ True Names)`);
+}
