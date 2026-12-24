@@ -624,6 +624,7 @@ const html = `<!doctype html>
   <span id="rt-pill" class="pill" title="Click to switch Shimu WASM32 vs Tier-0 JS" style="cursor:pointer">Booting…</span>
   <span id="url-bytes" class="pill">URL: 0 B</span>
   <span id="fps-pill" class="pill">…</span>
+  <span id="wasm-pill" class="pill wasm" style="display:none;cursor:pointer" title="Live compiled .wasm artifact in client RAM (click to copy SHA-256)"></span>
   <div class="spacer"></div>
   <button id="btn-conjure-toggle" class="conjure" title="Open zero-server BYOK / Ollama AI cartridge generator">✦ Conjure</button>
   <button id="btn-copy-play" class="primary" title="Copy direct full-CRT playable URL (#play=...)">Play URL</button>
@@ -719,12 +720,16 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
   const WASM_DEFLATE_B64 = ${JSON.stringify(wasmDeflateB64)};
 
   const MACHINE_FILES = new Set([
+    'c-wasm.spell', 'lua-wasm.spell', 'bf-wasm.spell',
     'spell0.spell', 'crt.spell', 'arcade.spell', 'forms.spell',
     'scheme.spell', 'mini-lua.spell', 'tiny-c.spell', 'logo.spell',
     'bf.spell', 'basic.spell', 'tracker.spell',
     'csv-sheet.spell', 'md.spell', 'forth.spell',
     'amber-crt.spell', 'coral-room.spell', 'alias.spell', 'xray.spell'
   ]);
+  const WASM_ZOO_ORDER = [
+    'mandelbrot_hd.c.spell', 'life_hd.lua.spell', 'sierpinski_jit.bf.spell'
+  ];
   const ZOO_ORDER = [
     'fractal.scm.spell', 'life.lua.spell', 'mandelbrot.c.spell',
     'spiro.logo.spell', 'heist.tracker.spell', 'sierpinski.bf.spell',
@@ -736,6 +741,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     'invaders.spell', 'sheet.spell', 'mode40.spell'
   ];
   const MACHINE_ORDER = [
+    'c-wasm.spell', 'lua-wasm.spell', 'bf-wasm.spell',
     'scheme.spell', 'mini-lua.spell', 'tiny-c.spell', 'logo.spell',
     'tracker.spell', 'bf.spell', 'basic.spell', 'forth.spell',
     'arcade.spell', 'forms.spell', 'crt.spell', 'spell0.spell',
@@ -757,6 +763,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
   const rtPill = document.getElementById('rt-pill');
   const urlBytesEl = document.getElementById('url-bytes');
   const fpsPill = document.getElementById('fps-pill');
+  const wasmPill = document.getElementById('wasm-pill');
   const castStatus = document.getElementById('cast-status');
   const veilBtn = document.getElementById('btn-veil');
   const soundBtn = document.getElementById('btn-sound');
@@ -876,8 +883,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
     0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
   ]);
-  function jsSha256(txt) {
-    const bytes = new TextEncoder().encode(String(txt));
+  function jsSha256U8(bytes) {
     const bitLen = bytes.length * 8;
     const padLen = ((bytes.length + 9 + 63) & ~63);
     const buf = new Uint8Array(padLen);
@@ -910,7 +916,49 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     }
     return [h0,h1,h2,h3,h4,h5,h6,h7].map((x) => x.toString(16).padStart(8, '0')).join('');
   }
+  function jsSha256(txt) { return jsSha256U8(new TextEncoder().encode(String(txt))); }
   function vmSha256(txt) { return jsSha256(txt); }
+
+  // ---- Translucent WASM-1 Execution Floor + Content-Addressed RAM Compile Cache ----
+  const wasmModCache = new Map(); // sha256(wasmBytes) -> { mod, bytes, compileMs }
+  const wasmInstances = new Map(); // id -> { inst, bytes, sha256, compileMs, cached }
+  let wasmNextId = 1;
+  let wasmBlittedThisFrame = false;
+  let lastBlitWasWasm = false;
+  let lastWasmMeta = null;
+  let wasmOffCanvas = null;
+  let wasmOffCtx = null;
+
+  function decodeWasmBytes(src) {
+    if (typeof src === 'string') {
+      const bin = atob(src);
+      const u8 = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+      return u8;
+    }
+    if (Array.isArray(src)) return new Uint8Array(src);
+    throw new Error('E_BAD_WASM: expected base64 string or byte list');
+  }
+
+  function updateWasmPill(meta) {
+    lastWasmMeta = meta;
+    if (!meta) {
+      wasmPill.style.display = 'none';
+      return;
+    }
+    wasmPill.style.display = 'inline-block';
+    const cacheTag = meta.cached ? 'RAM cache' : (meta.compile_ms.toFixed(1) + ' ms JIT');
+    wasmPill.textContent = '⚡ WASM: ' + meta.bytes.toLocaleString() + ' B (' + cacheTag + ')';
+    wasmPill.title = 'Compiled \\x00asm binary in client RAM — sha256: ' + meta.sha256 + ' (click to copy)';
+  }
+
+  wasmPill.addEventListener('click', () => {
+    if (!lastWasmMeta) return;
+    navigator.clipboard?.writeText(lastWasmMeta.sha256).catch(() => {});
+    const orig = wasmPill.textContent;
+    wasmPill.textContent = 'Copied wasm sha256: ' + lastWasmMeta.sha256.slice(0, 12) + '..';
+    setTimeout(() => { wasmPill.textContent = orig; }, 1400);
+  });
 
   function indexCas(txt, preferredName) {
     const h = jsSha256(txt);
@@ -951,6 +999,135 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
         const rawRef = String(args[0]).trim();
         const h = rawRef.startsWith('/c/') ? rawRef.slice(3) : rawRef;
         return casMap.has(h) ? casMap.get(h) : null;
+      }
+      return null;
+    },
+    wasm(cmd, arg) {
+      const args = Array.isArray(arg) ? arg : [];
+      if (cmd === 'compile' && args.length > 0) {
+        const u8 = decodeWasmBytes(args[0]);
+        if (u8.length < 8 || u8[0] !== 0 || u8[1] !== 97 || u8[2] !== 115 || u8[3] !== 109) {
+          throw new Error('E_BAD_WASM: missing \\x00asm magic bytes');
+        }
+        const sha = jsSha256U8(u8);
+        let entry = wasmModCache.get(sha);
+        let cached = true;
+        let compileMs = 0;
+        if (!entry) {
+          cached = false;
+          const t0 = performance.now();
+          const mod = new WebAssembly.Module(u8);
+          compileMs = performance.now() - t0;
+          entry = { mod, bytes: u8, compileMs };
+          wasmModCache.set(sha, entry);
+        }
+        const inst = new WebAssembly.Instance(entry.mod, {
+          wasi_snapshot_preview1: {
+            fd_write() { return 0; },
+            fd_read() { return 0; },
+            proc_exit() {},
+          },
+        });
+        if (wasmInstances.size >= 16) {
+          const oldest = wasmInstances.keys().next().value;
+          wasmInstances.delete(oldest);
+        }
+        const id = 'w' + (wasmNextId++);
+        wasmInstances.set(id, { inst, bytes: u8, sha256: sha, compileMs, cached });
+        const meta = {
+          id,
+          bytes: u8.length,
+          sha256: sha,
+          compile_ms: Math.round(compileMs * 100) / 100,
+          cached,
+          exports: Object.keys(inst.exports),
+        };
+        updateWasmPill(meta);
+        return meta;
+      }
+      if (cmd === 'call' && args.length >= 2) {
+        const rec = wasmInstances.get(String(args[0]));
+        if (!rec) throw new Error('E_WASM_HANDLE: unknown instance ' + args[0]);
+        const fn = rec.inst.exports[String(args[1])];
+        if (typeof fn !== 'function') throw new Error('E_WASM_EXPORT: missing fn ' + args[1]);
+        const callArgs = args.slice(2).map((v) => (Number(v) | 0));
+        const res = fn(...callArgs);
+        return typeof res === 'bigint' ? Number(res) : (Number(res) || 0);
+      }
+      if (cmd === 'blit' && args.length >= 4) {
+        const rec = wasmInstances.get(String(args[0]));
+        if (!rec || !rec.inst.exports.memory) throw new Error('E_WASM_MEM: missing memory');
+        const ptr = Number(args[1]) | 0;
+        const w = Number(args[2]) | 0;
+        const h = Number(args[3]) | 0;
+        const hud = Array.isArray(args[4]) ? args[4] : [];
+        const byteLen = w * h * 4;
+        const memBuf = rec.inst.exports.memory.buffer;
+        if (ptr < 0 || ptr + byteLen > memBuf.byteLength) {
+          throw new Error('E_WASM_OOB: blit range exceeds linear memory');
+        }
+        const pixels = new Uint8ClampedArray(memBuf, ptr, byteLen);
+        if (w === 640 && h === 400) {
+          ctx.putImageData(new ImageData(pixels, 640, 400), 0, 0);
+        } else {
+          if (!wasmOffCanvas || wasmOffCanvas.width !== w || wasmOffCanvas.height !== h) {
+            wasmOffCanvas = document.createElement('canvas');
+            wasmOffCanvas.width = w;
+            wasmOffCanvas.height = h;
+            wasmOffCtx = wasmOffCanvas.getContext('2d');
+          }
+          wasmOffCtx.putImageData(new ImageData(pixels, w, h), 0, 0);
+          ctx.imageSmoothingEnabled = false;
+          ctx.drawImage(wasmOffCanvas, 0, 0, 640, 400);
+        }
+        if (hud.length > 0) {
+          ctx.save();
+          ctx.font = 'bold 12px ui-monospace, SFMono-Regular, Menlo, monospace';
+          ctx.textBaseline = 'top';
+          for (const item of hud) {
+            if (!Array.isArray(item) || item.length < 3) continue;
+            const hx = Number(item[0]) || 0;
+            const hy = Number(item[1]) || 0;
+            const htxt = String(item[2]);
+            const hcol = String(item[3] || '#ffffff');
+            const hbg = item[4] ? String(item[4]) : null;
+            if (hbg) {
+              ctx.fillStyle = hbg;
+              ctx.fillRect(0, hy - 4, 640, 20);
+            }
+            ctx.fillStyle = hcol;
+            ctx.fillText(htxt, hx, hy);
+          }
+          ctx.restore();
+        }
+        wasmBlittedThisFrame = true;
+        lastBlitWasWasm = true;
+        return true;
+      }
+      if (cmd === 'read-bytes' && args.length >= 3) {
+        const rec = wasmInstances.get(String(args[0]));
+        if (!rec || !rec.inst.exports.memory) return '';
+        const ptr = Number(args[1]) | 0;
+        const len = Math.max(0, Number(args[2]) | 0);
+        const asStr = Boolean(args[3]);
+        const memBuf = rec.inst.exports.memory.buffer;
+        const safeLen = Math.min(len, Math.max(0, memBuf.byteLength - ptr));
+        const slice = new Uint8Array(memBuf, ptr, safeLen);
+        if (asStr) return new TextDecoder('utf-8', { fatal: false }).decode(slice);
+        return Array.from(slice);
+      }
+      if (cmd === 'write-i32' && args.length >= 3) {
+        const rec = wasmInstances.get(String(args[0]));
+        if (!rec || !rec.inst.exports.memory) return false;
+        const ptr = Number(args[1]) | 0;
+        const val = Number(args[2]) | 0;
+        new DataView(rec.inst.exports.memory.buffer).setInt32(ptr, val, true);
+        return true;
+      }
+      if (cmd === 'blitted?') {
+        const was = wasmBlittedThisFrame;
+        wasmBlittedThisFrame = false;
+        return was;
       }
       return null;
     },
@@ -1025,7 +1202,8 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     (def CRT_PIN  (vmsdk/pin HW_REF))
     (def ROOM_PIN (fn (cmd args) (host/call "room" cmd args)))
     (def CAS_PIN  (fn (cmd args) (host/call "cas"  cmd args)))
-    (def PINS (map "crt" CRT_PIN "room" ROOM_PIN "cas" CAS_PIN))
+    (def WASM_PIN (fn (cmd args) (host/call "wasm" cmd args)))
+    (def PINS (map "crt" CRT_PIN "room" ROOM_PIN "cas" CAS_PIN "wasm" WASM_PIN))
     (def CUR_M nil)
     (def CUR_MODE nil)
     (def XRAY_M nil)
@@ -1058,6 +1236,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
         (set! CUR_MODE (capture-mode))
         (set! XRAY_ON false)
         (map "tick"    ((get m "has-hook?") "tick")
+             "fps"     (get m "fps" 30)
              "clocks"  (get m "clocks" "event-driven")
              "lineage" ((get m "lineage"))
              "pins"    ((get m "pins"))
@@ -1097,7 +1276,8 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
         (when (not (nil? m))
           (when do-tick ((get m "hook!") "tick" (list)))
           ((get m "hook!") "draw" (list))
-          (set! HW (vmsdk/present! HW))))
+          (when (not (host/call "wasm" "blitted?" (list)))
+            (set! HW (vmsdk/present! HW)))))
       (web/drain-beeps!))
   \`);
 
@@ -1395,14 +1575,16 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     setTimeout(() => { trueNamePill.textContent = orig; }, 1400);
   });
 
-  // ---- VFS Explorer (3 Shelves) + Sea Constellation Graph + Tower Breadcrumb ----
+  // ---- VFS Explorer (4 Shelves) + Sea Constellation Graph + Tower Breadcrumb ----
   function renderVfsTree() {
     const allNames = Object.keys(spellFiles);
+    const wasmSet = new Set(WASM_ZOO_ORDER);
     const zooSet = new Set(ZOO_ORDER);
+    const wasmZoo = WASM_ZOO_ORDER.filter((f) => spellFiles[f] !== undefined);
     const zoo = ZOO_ORDER.filter((f) => spellFiles[f] !== undefined);
     const carts = [
       ...CARTRIDGE_ORDER.filter((f) => spellFiles[f] !== undefined),
-      ...allNames.filter((f) => !MACHINE_FILES.has(f) && !zooSet.has(f) && !CARTRIDGE_ORDER.includes(f)).sort()
+      ...allNames.filter((f) => !MACHINE_FILES.has(f) && !wasmSet.has(f) && !zooSet.has(f) && !CARTRIDGE_ORDER.includes(f)).sort()
     ];
     const machs = [
       ...MACHINE_ORDER.filter((f) => spellFiles[f] !== undefined),
@@ -1416,6 +1598,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
       return '<div class="' + cls + '" data-file="' + escapeHtml(f) + '"><span class="dot"></span><span class="fname">' + escapeHtml(f) + '</span><span class="tag">' + escapeHtml(tag) + '</span></div>';
     }
     vfsTreeEl.innerHTML =
+      '<div class="vfs-group" style="color:var(--ok)">⚡ WASM JIT (60 FPS)</div>' + wasmZoo.map(itemHtml).join('') +
       '<div class="vfs-group">Language Zoo (Marvels)</div>' + zoo.map(itemHtml).join('') +
       '<div class="vfs-group">Worlds &amp; Sea</div>' + carts.map(itemHtml).join('') +
       '<div class="vfs-group">Languages &amp; Drivers</div>' + machs.map(itemHtml).join('');
@@ -1714,11 +1897,12 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
   }
 
   function stepOnce(doTick) {
+    lastBlitWasWasm = false;
     const t0 = performance.now();
     const beeps = runJson('(web/step-frame! ' + (doTick ? 'true' : 'false') + ')') || [];
     const dt = performance.now() - t0;
     for (const b of beeps) playBeep(b[0], b[1]);
-    if (activeRuntime === 'js') {
+    if (activeRuntime === 'js' && !lastBlitWasWasm) {
       if (!srcCanvas && hiddenCanvasWrap) srcCanvas = hiddenCanvasWrap.querySelector('canvas');
       if (srcCanvas) ctx.drawImage(srcCanvas, 0, 0);
     }
@@ -1744,6 +1928,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
   async function bootCartridge(fname) {
     showErr('');
     paused = false;
+    updateWasmPill(null);
     try {
       const src = spellFiles[fname];
       if (src === undefined) throw new Error('E_NOT_FOUND: missing VFS file ' + fname);
@@ -2088,7 +2273,8 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
         } catch (_) {}
       }
       if (hasTickLoop) {
-        if (now - lastTick >= 32) {
+        const minStep = (liveMeta && liveMeta.fps >= 60) ? 14 : 32;
+        if (now - lastTick >= minStep) {
           lastTick = now;
           try {
             const dt = stepOnce(true);
@@ -2126,6 +2312,8 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     saveToVfs,
     spellFiles,
     casMap,
+    wasmModCache,
+    getLastWasmMeta: () => lastWasmMeta,
     vmSha256,
     injectRoomMsg: (msg) => { roomInbox.push(String(msg)); dirty = true; },
     getViewing: () => viewingFile,
@@ -2202,11 +2390,29 @@ if (pagesDir) {
   const hMandelCas = sha256Hex(mandelCas);
   fs.writeFileSync(path.join(pagesDir, 'c', hMandelCas), mandelCas, 'utf8');
 
+  const hCWasm = sha256Hex(spells['c-wasm.spell']);
+  const mandelHdCas = `#! /c/${hCWasm}\n` + spells['mandelbrot_hd.c.spell'].slice(spells['mandelbrot_hd.c.spell'].indexOf('\n') + 1);
+  const hMandelHdCas = sha256Hex(mandelHdCas);
+  fs.writeFileSync(path.join(pagesDir, 'c', hMandelHdCas), mandelHdCas, 'utf8');
+
+  const hLuaWasm = sha256Hex(spells['lua-wasm.spell']);
+  const lifeHdCas = `#! /c/${hLuaWasm}\n` + spells['life_hd.lua.spell'].slice(spells['life_hd.lua.spell'].indexOf('\n') + 1);
+  const hLifeHdCas = sha256Hex(lifeHdCas);
+  fs.writeFileSync(path.join(pagesDir, 'c', hLifeHdCas), lifeHdCas, 'utf8');
+
+  const hBfWasm = sha256Hex(spells['bf-wasm.spell']);
+  const bfJitCas = `#! /c/${hBfWasm}\n` + spells['sierpinski_jit.bf.spell'].slice(spells['sierpinski_jit.bf.spell'].indexOf('\n') + 1);
+  const hBfJitCas = sha256Hex(bfJitCas);
+  fs.writeFileSync(path.join(pagesDir, 'c', hBfJitCas), bfJitCas, 'utf8');
+
   manifest.cas_chains['budget_cas'] = '/c/' + hBudgetCas;
   manifest.cas_chains['amber_budget_cas'] = '/c/' + hAmberBudgetCas;
   manifest.cas_chains['fractal_scm_cas'] = '/c/' + hFractalCas;
   manifest.cas_chains['mandelbrot_c_cas'] = '/c/' + hMandelCas;
+  manifest.cas_chains['mandelbrot_hd_cas'] = '/c/' + hMandelHdCas;
+  manifest.cas_chains['life_hd_cas'] = '/c/' + hLifeHdCas;
+  manifest.cas_chains['sierpinski_jit_cas'] = '/c/' + hBfJitCas;
 
   fs.writeFileSync(path.join(pagesDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
-  console.log(`Exported GitHub Pages Sea mirror -> ${pagesDir} (${Object.keys(spells).length + 6} /c/ True Names)`);
+  console.log(`Exported GitHub Pages Sea mirror -> ${pagesDir} (${Object.keys(spells).length + 9} /c/ True Names)`);
 }

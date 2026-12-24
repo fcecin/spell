@@ -90,6 +90,8 @@ case "$cmd" in
     SPELL_OFFLINE="${SPELL_OFFLINE:-0}" "$SHIMU" "$ROOT/lab/exp16_sea_swarm.shimu"
     echo "=== Running 7-Language Zoo & 5-Layer Bootstrap Suite (exp17) ==="
     "$SHIMU" "$ROOT/lab/exp17_language_zoo.shimu"
+    echo "=== Running Live Spell->Shimu->C99->WASM32 JIT Suite (exp18) ==="
+    "$SHIMU" "$ROOT/lab/exp18_wasm_jit.shimu"
     echo "=== Checking JS syntax across lab/ ==="
     for f in "$ROOT"/lab/*.mjs "$ROOT"/lab/r0_ref/*.js "$ROOT"/lab/scratch_01_engine_v2.js; do
       node --check "$f"

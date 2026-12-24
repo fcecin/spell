@@ -1,0 +1,290 @@
+; ============================================================================
+; lua-wasm.spell — 3-Stage Lua -> C99 -> WASM32 (\x00asm) JIT Compiler
+;
+; Pipeline: Spell (#! lua-wasm) -> Shimu (Lua->C99 compiler) -> cc/compile
+;           (target: wasm32) -> \x00asm -> V8 TurboFan JIT @ 60 FPS!
+;
+; Compiles clean, readable Lua syntax directly into native WebAssembly:
+;   arr = array(N)                 -> int arr[N];
+;   g = expr                       -> int g = expr;
+;   function f(a, b) ... end       -> int f(int a, int b) { ... }
+;   local x = expr                 -> int x = expr;
+;   for i = a, b do ... end        -> { int i; for (i = a; i <= b; i = i + 1) { ... } }
+;   while cond do ... end          -> while (cond) { ... }
+;   if c then ... elseif ... else  -> if (c) { ... } else if ... else { ... }
+;   and / or / not / ~= / //       -> && / || / ! / != / /
+;   rgba(r, g, b)                  -> 32-bit little-endian RGBA pixel helper
+; ============================================================================
+
+(fn (ctx)
+  (let ((pins (get ctx "pins"))
+        (crt  (get pins "crt" nil))
+        (wasm (get pins "wasm" nil))
+        (body (get ctx "body"))
+        (name (get ctx "name"))
+        (raw  (get ctx "raw")))
+    (when (nil? crt) (error "E_NO_PIN: lua-wasm requires pin \"crt\""))
+
+    (if (not (defined? cc/compile))
+      (map
+        "clocks" "Requires WASM32 Tier-1 (cc/compile)"
+        "fps" 30
+        "has-hook?" (fn (h) (= h "draw"))
+        "hook!" (fn (h args)
+          (when (= h "draw")
+            (crt "mode" (list "video" 640 400))
+            (crt "clear" (list "#0d0f18"))
+            (crt "text" (list 24 140 "lua-wasm requires Tier-1 Shimu WASM32 (cc/compile)." "#ff6b9d" 1 "8x8"))))
+        "root_name" (fn () name)
+        "tape"      (fn () raw)
+        "lineage"   (fn () (list "lua-wasm.spell" name))
+        "pins"      (fn () (keys pins))
+        "readers"   (fn () (list (list "Lua->C->WASM" "lua-wasm.spell")))
+        "user_ops"  (fn () (list))
+        "reg"       (fn (k) nil))
+
+      (do
+        ; ---- Lua -> C99 Transpiler Helpers ----
+    (defn strip-comment (ln)
+      (let ((idx (str/index-of ln "--")))
+        (str/trim (if (>= idx 0) (str/slice ln 0 idx) ln))))
+
+    (defn lua-expr->c (expr)
+      (let ((s (str/trim expr)))
+        (set! s (str/replace s "~=" "!="))
+        (set! s (str/replace s "//" "/"))
+        (set! s (str/replace s " and " " && "))
+        (set! s (str/replace s " or " " || "))
+        (set! s (str/replace s "(not " "(!"))
+        (when (str/starts-with? s "not ")
+          (set! s (str "!" (str/slice s 4 (str/len s)))))
+        (set! s (str/replace s " not " " !"))
+        s))
+
+    (defn compile-lua->c (src)
+      (let ((lines (str/split src "\n"))
+            (out (list
+              "int fb[256000];"
+              "int get_fb(void) { return (int)fb; }"
+              "int rgba(int r, int g, int b) { return (-16777216) | (r & 255) | ((g & 255) << 8) | ((b & 255) << 16); }"))
+            (blocks (list)) ; stack of "fn" | "for" | "blk"
+            (in-fn false)
+            (fn-names (list)))
+        (for (raw-ln lines)
+          (let ((ln (strip-comment raw-ln)))
+            (when (> (str/len ln) 0)
+              (cond
+                ; function name(a, b)
+                ((str/starts-with? ln "function ")
+                 (let ((rest (str/trim (str/slice ln 9 (str/len ln))))
+                       (lp (str/index-of rest "("))
+                       (rp (str/index-of rest ")"))
+                       (fnm (str/trim (str/slice rest 0 lp)))
+                       (pstr (str/trim (str/slice rest (+ lp 1) rp)))
+                       (cparams (if (= (str/len pstr) 0)
+                                  "void"
+                                  (let ((ps (str/split pstr ","))
+                                        (cp (list)))
+                                    (for (p ps) (set! cp (push cp (str "int " (str/trim p)))))
+                                    (str/join cp ", ")))))
+                   (set! fn-names (push fn-names fnm))
+                   (set! out (push out (str "int " fnm "(" cparams ") {")))
+                   (set! blocks (push blocks "fn"))
+                   (set! in-fn true)))
+
+                ; end
+                ((= ln "end")
+                 (let ((top (if (> (len blocks) 0) (nth blocks (- (len blocks) 1)) "blk")))
+                   (set! blocks (list/slice blocks 0 (max 0 (- (len blocks) 1))))
+                   (cond
+                     ((= top "for") (set! out (push out "  } }")))
+                     ((= top "fn")
+                      (set! out (push out "  return 0;\n}"))
+                      (set! in-fn (> (len blocks) 0)))
+                     (else (set! out (push out "  }"))))))
+
+                ; elseif cond then
+                ((str/starts-with? ln "elseif ")
+                 (let ((th (str/index-of ln " then"))
+                       (cond-s (lua-expr->c (str/slice ln 7 (if (>= th 0) th (str/len ln))))))
+                   (set! out (push out (str "  } else if (" cond-s ") {")))))
+
+                ; else
+                ((= ln "else")
+                 (set! out (push out "  } else {")))
+
+                ; if cond then [single-line-stmt end]
+                ((str/starts-with? ln "if ")
+                 (let ((th (str/index-of ln " then")))
+                   (let ((cond-s (lua-expr->c (str/slice ln 3 th)))
+                         (after (str/trim (str/slice ln (+ th 5) (str/len ln)))))
+                     (if (> (str/len after) 0)
+                       (let ((body-s (if (str/ends-with? after " end")
+                                       (str/trim (str/slice after 0 (- (str/len after) 4)))
+                                       after)))
+                         (set! out (push out (str "  if (" cond-s ") { " (lua-expr->c body-s) "; }"))))
+                       (do
+                         (set! out (push out (str "  if (" cond-s ") {")))
+                         (set! blocks (push blocks "blk")))))))
+
+                ; while cond do
+                ((str/starts-with? ln "while ")
+                 (let ((di (str/index-of ln " do"))
+                       (cond-s (lua-expr->c (str/slice ln 6 (if (>= di 0) di (str/len ln))))))
+                   (set! out (push out (str "  while (" cond-s ") {")))
+                   (set! blocks (push blocks "blk"))))
+
+                ; for v = start, stop do
+                ((str/starts-with? ln "for ")
+                 (let ((di (str/index-of ln " do"))
+                       (hdr (str/trim (str/slice ln 4 (if (>= di 0) di (str/len ln)))))
+                       (eq (str/index-of hdr "="))
+                       (vnm (str/trim (str/slice hdr 0 eq)))
+                       (rhs (str/trim (str/slice hdr (+ eq 1) (str/len hdr))))
+                       (cm (str/index-of rhs ","))
+                       (s0 (lua-expr->c (str/slice rhs 0 cm)))
+                       (s1 (lua-expr->c (str/slice rhs (+ cm 1) (str/len rhs)))))
+                   (set! out (push out (str "  { int " vnm "; for (" vnm " = " s0 "; " vnm " <= " s1 "; " vnm " = " vnm " + 1) {")))
+                   (set! blocks (push blocks "for"))))
+
+                ; local x = expr
+                ((str/starts-with? ln "local ")
+                 (let ((rest (str/trim (str/slice ln 6 (str/len ln)))))
+                   (set! out (push out (str "  int " (lua-expr->c rest) ";")))))
+
+                ; return expr
+                ((str/starts-with? ln "return ")
+                 (let ((rest (lua-expr->c (str/slice ln 7 (str/len ln)))))
+                   (set! out (push out (str "  return " rest ";")))))
+
+                ; Top-level array or scalar global vs statement inside function
+                (else
+                 (if (not in-fn)
+                   (let ((eq (str/index-of ln "=")))
+                     (when (>= eq 0)
+                       (let ((lhs (str/trim (str/slice ln 0 eq)))
+                             (rhs (str/trim (str/slice ln (+ eq 1) (str/len ln)))))
+                         (if (str/starts-with? rhs "array(")
+                           (let ((rp (str/index-of rhs ")"))
+                                 (sz (str/trim (str/slice rhs 6 rp))))
+                             (set! out (push out (str "int " lhs "[" sz "];"))))
+                           (set! out (push out (str "int " lhs " = " (lua-expr->c rhs) ";")))))))
+                   (set! out (push out (str "  " (lua-expr->c ln) ";")))))))))
+        (set! out (push out "int main(void) { return 0; }"))
+        (list (str/join out "\n") fn-names)))
+
+    (let ((compiled (compile-lua->c body))
+          (c-src (nth compiled 0))
+          (fn-names (nth compiled 1))
+          (t0 (sys/mono-ms))
+          (wasm-bytes (cc/compile c-src (map "target" "wasm32" "preamble" false)))
+          (cc-ms (max 0 (- (sys/mono-ms) t0)))
+          (wid nil)
+          (fb-ptr 0)
+          (fw 160)
+          (fh 100)
+          (has-init false)
+          (has-tick false)
+          (has-render false)
+          (has-key false)
+          (has-mouse false)
+          (ticks 0)
+          (gen-val 0)
+          (mouse-down false))
+
+      (when (not (nil? wasm))
+        (let ((m (wasm "compile" (list wasm-bytes name)))
+              (exps (get m "exports" (list))))
+          (defn exp? (s)
+            (let ((ok false))
+              (for (e exps) (when (= e s) (set! ok true)))
+              ok))
+          (set! wid (get m "id"))
+          (set! has-init   (exp? "init"))
+          (set! has-tick   (exp? "tick"))
+          (set! has-render (exp? "render"))
+          (set! has-key    (exp? "on_key"))
+          (set! has-mouse  (exp? "on_mouse"))
+          (set! fb-ptr (wasm "call" (list wid "get_fb")))
+          (when (exp? "frame_w") (set! fw (wasm "call" (list wid "frame_w"))))
+          (when (exp? "frame_h") (set! fh (wasm "call" (list wid "frame_h"))))
+          (when has-init (wasm "call" (list wid "init")))))
+
+      (defn key->code (k)
+        (cond
+          ((= k "space") 5) ((= k "r") 6) ((= k "s") 8) ((= k "g") 9) ((= k "c") 10)
+          ((= k "up") 1) ((= k "down") 2) ((= k "left") 3) ((= k "right") 4)
+          (else 0)))
+
+      (defn tick! ()
+        (set! ticks (+ ticks 1))
+        (when (and (not (nil? wid)) has-tick)
+          (set! gen-val (wasm "call" (list wid "tick")))))
+
+      (defn draw! ()
+        (if (nil? wid)
+          (do
+            (crt "mode" (list "video" 640 400))
+            (crt "clear" (list "#080c14"))
+            (crt "text" (list 16 16 (str "LUA->C->WASM32 COMPILED: " (len wasm-bytes) " B in " cc-ms " ms (headless)") "#7bf1a8" 1 "8x8")))
+          (do
+            (let ((alive (if has-render (wasm "call" (list wid "render" ticks)) 0))
+                  (hud (list
+                    (list 10 6
+                      (str "LUA->WASM32 | " fw "x" fh " (" (/ (* fw fh) 1000) "k cells) | Gen " gen-val " | Alive " alive " | " (len wasm-bytes) " B .wasm")
+                      "#7bf1a8" "rgba(8,12,22,0.74)")
+                    (list 10 382
+                      "Drag: Paint Life | Space: Play/Pause | S: Step | G: Gun | R: Soup | C: Clear"
+                      "#d8e2ec" "rgba(8,12,22,0.74)"))))
+              (wasm "blit" (list wid fb-ptr fw fh hud))))))
+
+      (defn on-key! (args)
+        (when (and (not (nil? wid)) has-key (= (nth args 1) "down"))
+          (let ((code (key->code (nth args 0))))
+            (when (> code 0)
+              (set! gen-val (wasm "call" (list wid "on_key" code)))))))
+
+      (defn on-mouse! (args)
+        (when (and (not (nil? wid)) has-mouse)
+          (let ((act (nth args 0))
+                (vx (to-int (nth args 2)))
+                (vy (to-int (nth args 3))))
+            (cond
+              ((= act "down")
+               (set! mouse-down true)
+               (wasm "call" (list wid "on_mouse" 1 vx vy)))
+              ((= act "up")
+               (set! mouse-down false))
+              ((and (= act "move") mouse-down)
+               (wasm "call" (list wid "on_mouse" 2 vx vy)))
+              (else nil)))))
+
+      (map
+        "clocks" "Lua->WASM32 (60 FPS)"
+        "fps" 60
+        "has-hook?" (fn (h)
+          (cond ((= h "draw") true)
+                ((= h "tick") has-tick)
+                ((= h "key") has-key)
+                ((= h "mouse") has-mouse)
+                (else false)))
+        "hook!" (fn (h args)
+          (cond ((= h "tick")  (tick!))
+                ((= h "draw")  (draw!))
+                ((= h "key")   (on-key! args))
+                ((= h "mouse") (on-mouse! args))
+                (else nil)))
+        "root_name" (fn () name)
+        "tape"      (fn () raw)
+        "lineage"   (fn () (list "lua-wasm.spell" name))
+        "pins"      (fn () (keys pins))
+        "readers"   (fn () (list (list "Lua->C99" "lua-wasm.spell") (list "cc/compile->wasm32" "lua-wasm.spell")))
+        "user_ops"  (fn () (let ((u (list))) (for (f fn-names) (set! u (push u (list f name)))) u))
+        "reg"       (fn (k)
+          (cond ((= k "wasm_bytes") wasm-bytes)
+                ((= k "wasm_len")   (len wasm-bytes))
+                ((= k "cc_ms")      cc-ms)
+                ((= k "c_src")      c-src)
+                ((= k "gen")        gen-val)
+                ((= k "ticks")      ticks)
+                (else nil)))))))))
