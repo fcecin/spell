@@ -131,7 +131,7 @@ case "$cmd" in
     echo "=== Running Native MCP JSON-RPC 2.0 Suite for magic (exp20) ==="
     SPELL_NO_EXTERNAL_PUBLISH=1 "$SHIMU" "$ROOT/lab/exp20_magic_mcp.shimu"
     echo "=== Checking JS syntax across host/, web/, magic/ & lab/ ==="
-    for f in "$ROOT"/web/*.mjs "$ROOT"/magic/*.mjs "$ROOT"/lab/*.mjs "$ROOT"/lab/r0_ref/*.js "$ROOT"/lab/scratch_01_engine_v2.js; do
+    for f in "$ROOT"/host/*.mjs "$ROOT"/host/*.js "$ROOT"/web/*.mjs "$ROOT"/web/*.js "$ROOT"/magic/*.mjs "$ROOT"/magic/*.js "$ROOT"/lab/*.mjs "$ROOT"/lab/r0_ref/*.js "$ROOT"/lab/scratch_01_engine_v2.js; do
       [ -f "$f" ] && node --check "$f"
     done
     for f in "$ROOT"/host/*.mjs "$ROOT"/host/*.js; do
