@@ -447,6 +447,36 @@ const html = `<!doctype html>
     background: #0a0d14;
     overflow: hidden;
   }
+  .code-wrap.hidden { display: none; }
+  .graph-wrap {
+    display: none;
+    flex-direction: column;
+    height: 395px;
+    background: radial-gradient(circle at 25% 50%, #111b2e 0%, #090c14 75%);
+    overflow: auto;
+    position: relative;
+  }
+  .graph-wrap.open { display: flex; }
+  .graph-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    background: rgba(16, 20, 30, 0.92);
+    border-bottom: 1px solid var(--border);
+    font: 11px var(--mono);
+    color: var(--gold);
+  }
+  #sea-graph-svg {
+    width: 100%;
+    min-height: 358px;
+    display: block;
+    user-select: none;
+  }
+  .g-node { cursor: pointer; }
+  .g-node rect { transition: stroke 0.12s, fill 0.12s; }
+  .g-node:hover rect { stroke: #ffffff !important; stroke-width: 2; }
   .gutter {
     background: #0e121b;
     border-right: 1px solid #1e2433;
@@ -643,7 +673,7 @@ const html = `<!doctype html>
       <div class="shebang-bar" id="shebang-bar"></div>
       <div class="peek-drawer" id="peek-drawer"></div>
 
-      <div class="code-wrap">
+      <div class="code-wrap" id="code-wrap">
         <div class="gutter" id="gutter">1</div>
         <div class="editor-stack">
           <pre id="code-mirror" aria-hidden="true"></pre>
@@ -651,9 +681,15 @@ const html = `<!doctype html>
         </div>
       </div>
 
+      <div class="graph-wrap" id="graph-wrap">
+        <div class="graph-meta" id="graph-meta">Click any node in the Sea Constellation to touch &amp; boot it live!</div>
+        <svg id="sea-graph-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+      </div>
+
       <div class="ed-bar">
         <button id="btn-cast" class="primary">Cast / Reboot (Ctrl+Enter)</button>
-        <button id="btn-xray-cur">Inspect in 80×25 X-Ray</button>
+        <button id="btn-graph-toggle" class="conjure" title="Visualize the live spiderweb of #! languages & True Names you are standing on">✦ Sea Graph</button>
+        <button id="btn-xray-cur">80×25 X-Ray</button>
         <button id="btn-nav-back" class="tiny" title="Navigate Back">←</button>
         <button id="btn-nav-fwd" class="tiny" title="Navigate Forward">→</button>
         <span id="cast-status" style="color:var(--ok);font:11.5px var(--mono)"></span>
@@ -684,18 +720,27 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
 
   const MACHINE_FILES = new Set([
     'spell0.spell', 'crt.spell', 'arcade.spell', 'forms.spell',
+    'scheme.spell', 'mini-lua.spell', 'tiny-c.spell', 'logo.spell',
+    'bf.spell', 'basic.spell', 'tracker.spell',
     'csv-sheet.spell', 'md.spell', 'forth.spell',
     'amber-crt.spell', 'coral-room.spell', 'alias.spell', 'xray.spell'
   ]);
+  const ZOO_ORDER = [
+    'fractal.scm.spell', 'life.lua.spell', 'mandelbrot.c.spell',
+    'spiro.logo.spell', 'heist.tracker.spell', 'sierpinski.bf.spell',
+    'bounce.bas.spell'
+  ];
   const CARTRIDGE_ORDER = [
     'tiny_1kb.spell', 'budget.csv.spell', 'amber-budget.csv.spell',
     'multi-board.spell', 'manifesto.md.spell', 'stars.forth.spell',
     'invaders.spell', 'sheet.spell', 'mode40.spell'
   ];
   const MACHINE_ORDER = [
+    'scheme.spell', 'mini-lua.spell', 'tiny-c.spell', 'logo.spell',
+    'tracker.spell', 'bf.spell', 'basic.spell', 'forth.spell',
     'arcade.spell', 'forms.spell', 'crt.spell', 'spell0.spell',
     'csv-sheet.spell', 'coral-room.spell', 'amber-crt.spell',
-    'md.spell', 'forth.spell', 'alias.spell', 'xray.spell'
+    'md.spell', 'alias.spell', 'xray.spell'
   ];
 
   const canvas = document.getElementById('crt-canvas');
@@ -718,6 +763,12 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
   const xrayBtn = document.getElementById('btn-xray-cur');
   const seaInput = document.getElementById('sea-input');
   const trueNamePill = document.getElementById('true-name-pill');
+  const codeWrapEl = document.getElementById('code-wrap');
+  const graphWrapEl = document.getElementById('graph-wrap');
+  const graphMetaEl = document.getElementById('graph-meta');
+  const seaGraphSvg = document.getElementById('sea-graph-svg');
+  const graphBtn = document.getElementById('btn-graph-toggle');
+  let graphOpen = false;
 
   // ---- Deflate-Raw + Base64URL Codec ----
   function u8ToB64Url(u8) {
@@ -1344,12 +1395,14 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     setTimeout(() => { trueNamePill.textContent = orig; }, 1400);
   });
 
-  // ---- VFS Explorer + Tower Breadcrumb + Inline #! Peek + Provenance Strip ----
+  // ---- VFS Explorer (3 Shelves) + Sea Constellation Graph + Tower Breadcrumb ----
   function renderVfsTree() {
     const allNames = Object.keys(spellFiles);
+    const zooSet = new Set(ZOO_ORDER);
+    const zoo = ZOO_ORDER.filter((f) => spellFiles[f] !== undefined);
     const carts = [
       ...CARTRIDGE_ORDER.filter((f) => spellFiles[f] !== undefined),
-      ...allNames.filter((f) => !MACHINE_FILES.has(f) && !CARTRIDGE_ORDER.includes(f)).sort()
+      ...allNames.filter((f) => !MACHINE_FILES.has(f) && !zooSet.has(f) && !CARTRIDGE_ORDER.includes(f)).sort()
     ];
     const machs = [
       ...MACHINE_ORDER.filter((f) => spellFiles[f] !== undefined),
@@ -1359,17 +1412,160 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     function itemHtml(f) {
       const sh = extractShebangRef(spellFiles[f]);
       const cls = ['vfs-item', f === viewingFile ? 'viewing' : '', f === runningCart ? 'running' : ''].filter(Boolean).join(' ');
-      const tag = sh ? ('#!' + (sh.length > 12 ? sh.slice(0, 11) + '…' : sh)) : 'floor';
+      const tag = sh ? ('#!' + (sh.length > 10 ? sh.slice(0, 9) + '…' : sh)) : 'floor';
       return '<div class="' + cls + '" data-file="' + escapeHtml(f) + '"><span class="dot"></span><span class="fname">' + escapeHtml(f) + '</span><span class="tag">' + escapeHtml(tag) + '</span></div>';
     }
     vfsTreeEl.innerHTML =
-      '<div class="vfs-group">Cartridges (Worlds)</div>' + carts.map(itemHtml).join('') +
-      '<div class="vfs-group">Machines &amp; Drivers</div>' + machs.map(itemHtml).join('');
+      '<div class="vfs-group">Language Zoo (Marvels)</div>' + zoo.map(itemHtml).join('') +
+      '<div class="vfs-group">Worlds &amp; Sea</div>' + carts.map(itemHtml).join('') +
+      '<div class="vfs-group">Languages &amp; Drivers</div>' + machs.map(itemHtml).join('');
 
     for (const el of vfsTreeEl.querySelectorAll('.vfs-item')) {
       el.addEventListener('click', () => openFile(el.dataset.file, true, !MACHINE_FILES.has(el.dataset.file)));
     }
+    if (graphOpen) renderSeaGraph();
   }
+
+  function directParents(fname) {
+    const src = spellFiles[fname];
+    if (!src) return [];
+    const out = [];
+    const r1 = extractShebangRef(src);
+    const t1 = r1 ? resolveRefName(r1) : null;
+    if (t1 && t1 !== fname) out.push(t1);
+    const nl = src.indexOf('\\n');
+    if (nl >= 0) {
+      const r2 = extractShebangRef(src.slice(nl + 1));
+      const t2 = r2 ? resolveRefName(r2) : null;
+      if (t2 && t2 !== fname && !out.includes(t2)) out.push(t2);
+    }
+    return out;
+  }
+
+  function renderSeaGraph() {
+    const names = Object.keys(spellFiles);
+    const depthMap = new Map();
+    function getDepth(f, vis) {
+      if (depthMap.has(f)) return depthMap.get(f);
+      if (vis.has(f)) return 1;
+      vis.add(f);
+      const ps = directParents(f);
+      const d = ps.length === 0 ? 1 : (1 + Math.max(...ps.map((p) => getDepth(p, vis))));
+      depthMap.set(f, d);
+      return d;
+    }
+    for (const f of names) getDepth(f, new Set());
+
+    // Compute active glowing ancestor set strictly from runningCart + total leveraged bytes!
+    const activeSpine = new Set([runningCart]);
+    const queue = [runningCart];
+    while (queue.length > 0) {
+      const cur = queue.shift();
+      for (const p of directParents(cur)) {
+        if (!activeSpine.has(p)) { activeSpine.add(p); queue.push(p); }
+      }
+    }
+    let spineBytes = 0;
+    for (const f of activeSpine) spineBytes += (spellFiles[f] || '').length;
+    const maxD = Math.max(1, ...Array.from(depthMap.values()));
+
+    graphMetaEl.innerHTML =
+      '<span>STANDING ON: <b>' + escapeHtml(runningCart) + '</b></span>' +
+      '<span>·</span><span>' + activeSpine.size + ' layers (' + spineBytes.toLocaleString() + ' B leveraged from ' + names.length + '-node Sea)</span>' +
+      '<span class="spacer"></span><span style="color:var(--cyan)">Click world to boot · click language to inspect</span>';
+
+    // Group nodes by depth column (0 = [wasm32] Floor)
+    const cols = Array.from({ length: maxD + 1 }, () => []);
+    cols[0].push('__FLOOR__');
+    for (const f of names) cols[depthMap.get(f)].push(f);
+    for (let c = 1; c < cols.length; c++) {
+      cols[c].sort((a, b) => {
+        const sa = activeSpine.has(a) ? 0 : 1;
+        const sb = activeSpine.has(b) ? 0 : 1;
+        return sa !== sb ? sa - sb : a.localeCompare(b);
+      });
+    }
+
+    const colW = 148, nodeW = 122, nodeH = 22, rowGap = 27, padX = 14, padY = 24;
+    const maxRows = Math.max(...cols.map((c) => c.length));
+    const svgW = Math.max(620, padX * 2 + cols.length * colW);
+    const svgH = Math.max(358, padY * 2 + maxRows * rowGap);
+    const pos = new Map();
+    for (let c = 0; c < cols.length; c++) {
+      const list = cols[c];
+      const totalH = list.length * rowGap;
+      const startY = Math.max(padY, Math.floor((svgH - totalH) / 2));
+      for (let r = 0; r < list.length; r++) {
+        pos.set(list[r], { x: padX + c * colW, y: startY + r * rowGap });
+      }
+    }
+
+    let dimEdgesSvg = '';
+    let hotEdgesSvg = '';
+    for (const f of names) {
+      const to = pos.get(f);
+      const ps = directParents(f);
+      const sources = ps.length > 0 ? ps : ['__FLOOR__'];
+      for (const p of sources) {
+        const fr = pos.get(p);
+        if (!fr || !to) continue;
+        const hot = activeSpine.has(f) && (p === '__FLOOR__' || activeSpine.has(p));
+        const x1 = fr.x + nodeW, y1 = fr.y + nodeH / 2;
+        const x2 = to.x, y2 = to.y + nodeH / 2;
+        const mx = (x1 + x2) / 2;
+        const path = '<path d="M' + x1 + ' ' + y1 + ' C' + mx + ' ' + y1 + ' ' + mx + ' ' + y2 + ' ' + x2 + ' ' + y2 + '" fill="none" stroke="' +
+          (hot ? '#ffe066' : '#25324a') + '" stroke-width="' + (hot ? '2.4' : '1') + '" opacity="' + (hot ? '0.96' : '0.55') + '"/>';
+        if (hot) hotEdgesSvg += path; else dimEdgesSvg += path;
+      }
+    }
+
+    let nodesSvg = '';
+    for (const [id, pt] of pos.entries()) {
+      const isFloor = id === '__FLOOR__';
+      const hot = isFloor || activeSpine.has(id);
+      const isRun = id === runningCart;
+      const isView = id === viewingFile && !isRun;
+      const isMach = MACHINE_FILES.has(id);
+      const fill = isFloor ? '#12291f' : (isRun ? '#2f2010' : (hot ? '#182b3f' : (isMach ? '#131926' : '#111520')));
+      const stroke = isFloor ? '#7bf1a8' : (isRun ? '#e05a2b' : (isView ? '#a78bfa' : (hot ? '#5ce1e6' : '#2c374f')));
+      const label = isFloor ? ('[' + activeRuntime + ' floor]') : id.replace(/\\.spell$/, '');
+      const shortLbl = label.length > 16 ? label.slice(0, 15) + '…' : label;
+      const titleTxt = isFloor ? 'Translucent Floor substrate' : (id + ' (' + (spellFiles[id] || '').length + ' B)');
+      nodesSvg += '<g class="g-node" data-gnode="' + escapeHtml(id) + '"><title>' + escapeHtml(titleTxt) + '</title>' +
+        '<rect x="' + pt.x + '" y="' + pt.y + '" width="' + nodeW + '" height="' + nodeH + '" rx="5" fill="' + fill + '" stroke="' + stroke + '" stroke-width="' + (hot || isView ? '1.8' : '1') + '"' + (isView ? ' stroke-dasharray="3,2"' : '') + '/>' +
+        '<text x="' + (pt.x + 8) + '" y="' + (pt.y + 15) + '" fill="' + (hot || isView ? '#ffffff' : '#8fa0ba') + '" font-family="ui-monospace,monospace" font-size="10.5">' + escapeHtml(shortLbl) + '</text></g>';
+    }
+
+    seaGraphSvg.setAttribute('viewBox', '0 0 ' + svgW + ' ' + svgH);
+    seaGraphSvg.setAttribute('width', String(svgW));
+    seaGraphSvg.setAttribute('height', String(svgH));
+    seaGraphSvg.innerHTML = dimEdgesSvg + hotEdgesSvg + nodesSvg;
+
+    for (const g of seaGraphSvg.querySelectorAll('[data-gnode]')) {
+      g.addEventListener('click', () => {
+        const id = g.getAttribute('data-gnode');
+        if (!id || id === '__FLOOR__') return;
+        const isMach = MACHINE_FILES.has(id);
+        openFile(id, true, !isMach);
+        if (isMach && graphOpen) {
+          graphOpen = false;
+          graphWrapEl.classList.remove('open');
+          codeWrapEl.classList.remove('hidden');
+          graphBtn.classList.remove('active');
+          graphBtn.textContent = '✦ Sea Graph';
+        }
+      });
+    }
+  }
+
+  graphBtn.addEventListener('click', () => {
+    graphOpen = !graphOpen;
+    graphWrapEl.classList.toggle('open', graphOpen);
+    codeWrapEl.classList.toggle('hidden', graphOpen);
+    graphBtn.classList.toggle('active', graphOpen);
+    graphBtn.textContent = graphOpen ? '✦ Code View' : '✦ Sea Graph';
+    if (graphOpen) renderSeaGraph();
+  });
 
   function renderTowerAndShebang() {
     const tower = computeStaticTower(viewingFile);
@@ -1508,7 +1704,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
 
   function syncXrayBtn(on) {
     xrayBtn.classList.toggle('active', Boolean(on));
-    xrayBtn.textContent = on ? 'Return to Running Machine' : 'Inspect in 80×25 X-Ray';
+    xrayBtn.textContent = on ? 'Exit X-Ray' : '80×25 X-Ray';
   }
 
   function showErr(msg) {
@@ -1989,9 +2185,28 @@ if (pagesDir) {
   const hAmberBudgetCas = sha256Hex(amberBudgetCas);
   fs.writeFileSync(path.join(pagesDir, 'c', hAmberBudgetCas), amberBudgetCas, 'utf8');
 
+  // Also emit pure zero-alias `/c/` chains for Bootstrapped Scheme, Tiny-C Mandelbrot, Mini-Lua Life, and Logo!
+  const hSpell0 = sha256Hex(spells['spell0.spell']);
+  const crtCas = `#! /c/${hSpell0}\n` + spells['crt.spell'].slice(spells['crt.spell'].indexOf('\n') + 1);
+  const hCrtCas = sha256Hex(crtCas);
+  fs.writeFileSync(path.join(pagesDir, 'c', hCrtCas), crtCas, 'utf8');
+  const scmCas = `#! /c/${hCrtCas}\n` + spells['scheme.spell'].slice(spells['scheme.spell'].indexOf('\n') + 1);
+  const hScmCas = sha256Hex(scmCas);
+  fs.writeFileSync(path.join(pagesDir, 'c', hScmCas), scmCas, 'utf8');
+  const fractalCas = `#! /c/${hScmCas}\n` + spells['fractal.scm.spell'].slice(spells['fractal.scm.spell'].indexOf('\n') + 1);
+  const hFractalCas = sha256Hex(fractalCas);
+  fs.writeFileSync(path.join(pagesDir, 'c', hFractalCas), fractalCas, 'utf8');
+
+  const hTinyC = sha256Hex(spells['tiny-c.spell']);
+  const mandelCas = `#! /c/${hTinyC}\n` + spells['mandelbrot.c.spell'].slice(spells['mandelbrot.c.spell'].indexOf('\n') + 1);
+  const hMandelCas = sha256Hex(mandelCas);
+  fs.writeFileSync(path.join(pagesDir, 'c', hMandelCas), mandelCas, 'utf8');
+
   manifest.cas_chains['budget_cas'] = '/c/' + hBudgetCas;
   manifest.cas_chains['amber_budget_cas'] = '/c/' + hAmberBudgetCas;
+  manifest.cas_chains['fractal_scm_cas'] = '/c/' + hFractalCas;
+  manifest.cas_chains['mandelbrot_c_cas'] = '/c/' + hMandelCas;
 
   fs.writeFileSync(path.join(pagesDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
-  console.log(`Exported GitHub Pages Sea mirror -> ${pagesDir} (${Object.keys(spells).length + 2} /c/ True Names)`);
+  console.log(`Exported GitHub Pages Sea mirror -> ${pagesDir} (${Object.keys(spells).length + 6} /c/ True Names)`);
 }

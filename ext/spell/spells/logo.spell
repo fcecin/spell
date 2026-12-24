@@ -167,7 +167,7 @@
 
     (defn draw! ()
       (crt "clear" (list "#080b14"))
-      (crt "text" (list 16 12 (str "LOGO TURTLE  |  " name "  |  Segments: " (len segs)) "#ffe066" 1 "8x8"))
+      (crt "text" (list 16 12 (str "LOGO | " name " | Segs: " (len segs)) "#ffe066" 1 "8x8"))
       (crt "text" (list 418 12 (str "Twist: " twist "deg  Scale: " scale-pct "%") "#7bf1a8" 1 "8x8"))
       (for (sg segs)
         (crt "line" (list (nth sg 0) (nth sg 1) (nth sg 2) (nth sg 3) (nth sg 4))))
