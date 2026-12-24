@@ -1,0 +1,32 @@
+# AGENTS.md — Operating Directive for `spell`
+
+Welcome to **`spell`**, an experimental public laboratory and [Shimu](https://github.com/fcecin/shimu) extension. Read this before doing anything.
+
+## 1. Write Everything Down (Zero Hidden `local/` Folders)
+- Unlike other repositories where exploratory drafts hide in an untracked `local/` folder, **everything in `spell` is version-tracked and public**.
+- Capture **every** insight, voice-note breakthrough, coined word, human confusion, architectural pivot, experiment result, and dead end into Markdown under `docs/` (and runnable code under `lab/` or `src/`).
+- Treat git history as the living fossil record of how this idea discovered itself. Do not let insights evaporate into chat transcripts.
+
+## 2. Organize Freely as Knowledge Piles Up
+- Notes will pile up without bound. You are explicitly trusted and encouraged to **reorganize, split, merge, rename, cross-link, and refactor `docs/`** whenever the structure becomes clearer.
+- Keep [`docs/INDEX.md`](docs/INDEX.md) and [`docs/LEXICON.md`](docs/LEXICON.md) current whenever new concepts or vocabulary emerge.
+- Keep [`README.md`](README.md) **extremely short** (chaos warning + one-paragraph essence + Shimu extension install + link to `docs/`). Stuff everything else into `docs/`.
+
+## 3. Respect the Shimu Extension Boundary
+- `spell` is a standalone **Shimu extension** (`ext.shimu` at repo root, installable via `shimu -x ext add <dir|url> spell`).
+- Never violently shove experimental `spell` chaos into `~/shimu`'s `main` branch. Keep Shimu's core clean; evolve `spell` here first.
+
+## 4. Commit and Push Freely (With Public Hygiene)
+- This repo is openly experimental — commit small milestones often and push freely when advancing work here.
+- **Public privacy rail:** Never commit personal names, private handles, private host paths (`/home/<user>/...`), secrets, or private repo references. Use generic personas (`alice`, `bob`, `market-bot`) and relative paths everywhere.
+- Everything published in this repository is dedicated to the public domain under [`UNLICENSE`](UNLICENSE).
+
+## 5. Protect the Soul of `spell` (The Platform 9¾ Rule)
+- Remember our founding UX lesson: a 30-year computing veteran opened our first prototype showcase and saw security-auditor jargon (`CommonMark §4.5`, `CAS Pins`, `Backtick Pin Spoof`, `E_FUEL_STEPS`) instead of magic.
+- **Separate internal red-team test harnesses from human-facing spells.**
+- Plain prose must stay serene zero-JS paper until someone invokes a spell or lifts the veil.
+- Every vertical `#!` layer should make the surface **shorter, quieter, and more human** (**glass**, not **mud**). If a layer makes writing louder or heavier, kill it.
+
+## 6. Division of Labor With the Human
+- The human brings intuition, philosophy, taste, voice-note sparks, and real-world pattern recognition ("rubbing two flints together").
+- The AI brings synthesis, systems/PL engineering, empirical verification, naming rigor, and relentless documentation so no spark is ever lost.

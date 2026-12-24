@@ -1,0 +1,43 @@
+# `spell` — Documentation & Laboratory Index
+
+Everything in this repository is tracked publicly in git as the idea evolves. Start with **Philosophy & Lexicon** for the soul of the project, **Master Architecture** for the converged engineering design, or **Runnable Lab** to run the prototypes live.
+
+## 1. Philosophy & Living Vocabulary
+
+- [**`philosophy/00-GENESIS-SPELL.md`**](philosophy/00-GENESIS-SPELL.md) — **Start here.** How a blog post turned into the anatomy of magic, why the name is *spell*, vertical vs. horizontal links, glass vs. mud, painting with an alien brain, Spell + Lichen ("cartoon boom vs. gravity wells"), and our founding UX lesson.
+- [**`LEXICON.md`**](LEXICON.md) — Living dictionary of ordinary English words appropriated to describe exploded `#!` layers and how they flow (*spell*, *sealed*, *spelled in*, *chalk circle*, *hearth*, *reef*, *glass*, *mud*, *veil*, *for a spell*).
+
+## 2. Converged Architecture & Design Trail (`architecture/`)
+
+The overnight design & experimentation trail (v5.1/v5.2, validated across Chrome, Firefox, WebKit, Node, GCC ASan+UBSan, POSIX `sh`, and LuaJIT):
+
+| # | Document | What's Inside |
+|---|---|---|
+| **07** | [**07-MASTER-ARCHITECTURE-ADR-0010.md**](architecture/07-MASTER-ARCHITECTURE-ADR-0010.md) | **Master Architecture.** Three physical strata, single-file `ces-kernel/2` (`15.9 KiB gz`), per-island prototype-locked Workers, CommonMark §4.5 publish compiler, air-gapped self-bootstrapping `paper-editor`, reflective `shimu` PL, and `shimu-offline/3` standalone offline `.html`. |
+| **08** | [**08-IMPLEMENTATION-PLAYBOOK.md**](architecture/08-IMPLEMENTATION-PLAYBOOK.md) | Six-slice "Infinite Bread" implementation plan (zero `cesweb` patches required thanks to native `/c/` & `/k/`). |
+| **09** | [**09-EXPERIMENTS-AND-KNOWLEDGE-LOG.md**](architecture/09-EXPERIMENTS-AND-KNOWLEDGE-LOG.md) | Full chronological lab notebook: 22 empirical entries, 9 audit rounds, killed assumptions, and open taste forks. |
+| 00 | [00-SUBSTRATE-PHYSICS.md](architecture/00-SUBSTRATE-PHYSICS.md) | Measured limits of `cesweb`, `cesluaworkerd`, Caddy compression, and `01_engine.js`. |
+| 01 | [01-AUTOPSY-FEAT-KERNEL-RINGS.md](architecture/01-AUTOPSY-FEAT-KERNEL-RINGS.md) | Forensic post-mortem of the earliest monolithic prototype (why layer inversion failed and what was salvaged). |
+| 02 | [02-KERNEL-ABI-SPEC.md](architecture/02-KERNEL-ABI-SPEC.md) | Locked `ces-kernel/2` ABI: Byte-Zero `#!` EBNF, 6 domain-agnostic `MessagePort` primitives, and Three-Plane CSP envelope. |
+| 03 | [03-KEYBOARD-WITCHCRAFT-AND-EDITOR.md](architecture/03-KEYBOARD-WITCHCRAFT-AND-EDITOR.md) | Keystroke-time editing, air-gapped `execve` editors, folded pins, and unbrickable Rescue fallback. |
+| 04 | [04-RING2-BLOGGERISH-SHELL.md](architecture/04-RING2-BLOGGERISH-SHELL.md) | `/bin/sh` for prose: inert mutable data (`~ref`) piped into hash-pinned immutable spells. |
+| 05 | [05-RING3-SHIMU-METAPROGRAMMING.md](architecture/05-RING3-SHIMU-METAPROGRAMMING.md) | Reflective PL design for `shimu`: generative `T_RECORD`, `defunion`, Layered-Mark Chain hygiene, and dual fuel. |
+| 06 | [06-ECONOMICS-CAS-AND-SECURITY.md](architecture/06-ECONOMICS-CAS-AND-SECURITY.md) | `/c/` reef economics, red-team threat model, 3-engine security matrix, and offline `.html` portability. |
+| 10 | [10-REFERENCE-KERNEL-BENCHMARK.md](architecture/10-REFERENCE-KERNEL-BENCHMARK.md) | `r0_ref/shell.js` 3-engine benchmark & security proofs (`exp11`). |
+| 11 | [11-RING3-PL-IMPL-LAB.md](architecture/11-RING3-PL-IMPL-LAB.md) | 135/135 reflective PL assertions (`exp12`) + GCC C11 ASan/UBSan GC layout probe (`exp19`). |
+| 12 | [12-EDITOR-AND-PUBLISH-LAB.md](architecture/12-EDITOR-AND-PUBLISH-LAB.md) | CommonMark §4.5 publish compiler, LuaJIT interop, Save Diff, and visibility-aware Broker LKG (`exp13`). |
+| 13 | [13-CESWEB-SERVER-AND-AI-RESIDENTS.md](architecture/13-CESWEB-SERVER-AND-AI-RESIDENTS.md) | O(N) ReDoS-proof LuaJIT HTML allowlist (`exp20`), AI Residents, and CLI inspection verbs (`exp14`). |
+| 14 | [14-MULTI-HOP-LANGUAGE-HIERARCHY.md](architecture/14-MULTI-HOP-LANGUAGE-HIERARCHY.md) | 4-hop Reflective Lunch DSL + 3-hop Brainfuck + `+[]` dual-fuel halt (`exp15`). |
+| 15 | [15-LIVE-ROOMS-AND-OFFLINE-CONVERGENCE.md](architecture/15-LIVE-ROOMS-AND-OFFLINE-CONVERGENCE.md) | Lazy WS rooms (`exp16`), ~100 KiB 3-plane `file://` offline round-trip (`exp17`), progressive WebGL + 2D walker (`exp18`). |
+
+## 3. Cold Isolated Audits (`audits/`)
+
+25 quarantined specialist reviews across 9 rounds ([`docs/audits/`](audits/)).
+
+## 4. Runnable Prototypes (`../lab/`)
+
+- **`lab/live_showcase.mjs`** — Interactive local browser showcase (`shimu -x ext run spell showcase`, or `node lab/live_showcase.mjs`).
+- **`lab/r0_ref/shell.js`** — Hardened single-file `ces-kernel/2` reference supervisor (`1,050 LOC / 15.9 KiB gz`).
+- **`lab/scratch_01_engine_v2.js`** — Hardened reflective Shimu Lisp-1 engine (`record/define`, `fields`, `defunion`, hygienic macros, dual fuel).
+- **`lab/server_v2_snippet.lua`** — O(N) LuaJIT HTML allowlist & manifest emitter.
+- **`lab/exp01a_*` .. `lab/exp20_*`** — The 24 empirical browser, Node, C11, POSIX `sh`, and LuaJIT verification suites.

@@ -1,0 +1,10 @@
+# Everything conceptual, experimental, and philosophical in `spell` is
+# intentionally version-tracked in public git history (no hidden `local/`).
+# Only ignore ephemeral OS/editor/runtime detritus.
+.DS_Store
+*.swp
+*.swo
+*~
+*.tmp
+node_modules/
+__pycache__/

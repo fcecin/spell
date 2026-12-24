@@ -1,0 +1,106 @@
+#!/usr/bin/env shimu
+; ============================================================================
+; ext.shimu — `spell` Shimu Extension (Experimental Living `#!` Documents)
+;
+; Install from GitHub or a local checkout:
+;   shimu -x ext add https://github.com/fcecin/spell.git spell
+;   shimu -x ext add ~/spell spell
+;
+; Usage:
+;   shimu -x ext info spell
+;   shimu -x ext check spell
+;   shimu -x ext run spell [help|info|docs|lexicon|showcase]
+; ============================================================================
+
+(def _SPELL_SELF_DIR
+  (let ((sp (try (sys/script-path) (catch _ "")))
+        (sd (try (sys/script-dir) (catch _ ""))))
+    (cond
+      ((and (str? sp) (> (str/len sp) 0))
+       (path/dirname (try (fs/realpath sp) (catch _ sp))))
+      ((and (str? sd) (> (str/len sd) 0)) sd)
+      (else ""))))
+
+(def SPELL_DIR _SPELL_SELF_DIR)
+
+(defn _spell-dir (ctx)
+  (let ((cd (if (map? ctx) (get ctx "dir" "") "")))
+    (cond
+      ((and (str? cd) (> (str/len cd) 0) (fs/dir? cd)) cd)
+      ((and (str? SPELL_DIR) (> (str/len SPELL_DIR) 0) (fs/dir? SPELL_DIR)) SPELL_DIR)
+      (else (sys/cwd)))))
+
+(defn spell-detect-impl (ctx)
+  (let ((dir (_spell-dir ctx))
+        (node-bin (sys/which "node"))
+        (has-docs (fs/file? (path/join dir "docs" "INDEX.md")))
+        (has-lab  (fs/file? (path/join dir "lab" "live_showcase.mjs"))))
+    (map "ready" has-docs
+         "dir" dir
+         "node" (if (nil? node-bin) "" node-bin)
+         "has_docs" has-docs
+         "has_lab" has-lab
+         "detail" (str "spell lab at " dir
+                       (if has-lab " (live showcase ready)" "")
+                       (if (nil? node-bin) " [node not on PATH for lab demos]" "")))))
+
+(defn spell/info (& ctx-opt)
+  (spell-detect-impl (if (> (len ctx-opt) 0) (nth ctx-opt 0) (map))))
+
+(defn spell/usage ()
+  (println "spell — experimental Shimu extension for living #! documents")
+  (println "")
+  (println "Usage:")
+  (println "  shimu -x ext run spell info       Show extension paths & lab readiness (JSON)")
+  (println "  shimu -x ext run spell docs       Print docs/INDEX.md")
+  (println "  shimu -x ext run spell lexicon    Print docs/LEXICON.md")
+  (println "  shimu -x ext run spell showcase   Run the live browser lab showcase (requires node)")
+  (println "  shimu -x ext run spell --help     Show this message"))
+
+(defn _spell-cat (p)
+  (if (fs/file? p)
+    (do (println (fs/read p)) 0)
+    (do (eprintln (str "spell: file not found: " p)) 1)))
+
+(defn spell/run (ctx args)
+  (let ((dir (_spell-dir ctx))
+        (cmd (if (> (len args) 0) (nth args 0) "--help")))
+    (cond
+      ((or (= cmd "--help") (= cmd "-h") (= cmd "help"))
+       (spell/usage) 0)
+      ((= cmd "info")
+       (println (json/encode (spell-detect-impl ctx) true)) 0)
+      ((= cmd "docs")
+       (_spell-cat (path/join dir "docs" "INDEX.md")))
+      ((= cmd "lexicon")
+       (_spell-cat (path/join dir "docs" "LEXICON.md")))
+      ((= cmd "showcase")
+       (let ((node-bin (sys/which "node"))
+             (script (path/join dir "lab" "live_showcase.mjs")))
+         (cond
+           ((nil? node-bin)
+            (eprintln "spell: 'node' is required to run lab/live_showcase.mjs") 1)
+           ((not (fs/file? script))
+            (eprintln (str "spell: showcase script not found at " script)) 1)
+           (else
+            (let ((r (proc/run (list node-bin script) (map "inherit_tty" true))))
+              (get r "code" 0))))))
+      (else
+       (eprintln (str "spell: unknown subcommand '" cmd "' (try: shimu -x ext run spell --help)"))
+       1))))
+
+(ext/define (map
+  "name"     "spell"
+  "kind"     "tool"
+  "version"  "0.0.1-chaos"
+  "summary"  "Living, metered, sandboxed #! documents & tongues for Shimu + CES + Lichen (experimental)"
+  "license"  "Unlicense"
+  "upstream" (map "url" "https://github.com/fcecin/spell" "ref" "main")
+  "needs"    (list "exec" "fs-read" "net")
+  "detect"   spell-detect-impl
+  "api"      (map "info" spell/info "run" spell/run)
+  "exports"  (fn (ctx)
+               (let ((d (if (map? ctx) (get ctx "dir" "") "")))
+                 (when (and (str? d) (> (str/len d) 0)) (set! SPELL_DIR d)))
+               nil)
+  "run"      spell/run))
