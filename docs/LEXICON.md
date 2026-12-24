@@ -26,6 +26,9 @@ Software engineering's inherited vocabulary ("dependencies", "frameworks", "micr
 | **UTF-8 machine** | Turing tape of human characters | A virtual machine whose opcodes and registers are plain UTF-8 words that a spell can dynamically redefine mid-stream, turning the exact same machine from an arcade console into a spreadsheet. |
 | **wire** | patch cable / synth modular jack | An explicit, bezel-visible capability plugged into the VM-SDK (`Silicon`, `Grammar`, `CES/Lichen`, `Conjure`). Infrastructure is just building clean wires; the AI plays the instrument. |
 | **conjure** | speaking something into being | Talking or typing plain English to an AI wired into the machine so it emits a live `.spell` cartridge straight into the CRT and URL. |
+| **floor** *(translucent hole)* | glass floor / aperture | The `else` branch of the 8-line Ouroboros (`no #!`): where the Spell spec intentionally stops pretending to own physics and lets bytes fall straight into the host World's native substrate (Shimu, LuaJIT, Wasm, ELF). |
+| **world** | physical universe | A concrete instantiation of the Spell spec on a real machine (one chosen **floor** + one set of physically wired **pins**). Until moved into a world, Spell is only a floating mathematical object. |
+| **world-bound** | grounded in local physics | Behavior at the Floor (not C++ "undefined behavior" — 100% physically defined by the exact cat inside *this* world's electron, while everything above line 1 remains portable across worlds). |
 
 ---
 
