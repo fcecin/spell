@@ -187,6 +187,49 @@
   }
 
   // ---- Build One Isolated Engine Core ----
+  function randHex32() {
+    const b = new Uint8Array(32);
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      crypto.getRandomValues(b);
+    } else {
+      for (let i = 0; i < 32; i++) b[i] = (Math.random() * 256) | 0;
+    }
+    let s = '';
+    for (let i = 0; i < 32; i++) s += b[i].toString(16).padStart(2, '0');
+    return s;
+  }
+
+  // Encode JS strings safely for Shimu's reader (never emit \b, \f, \uXXXX escapes
+  // or NUL bytes inside str/from-bytes; for boot sources with NUL, encode as raw octet list!)
+  function encodeShimuStr(val, allowBinaryList = false) {
+    const s = String(val ?? '');
+    if (s.indexOf('\x00') >= 0) {
+      if (allowBinaryList) {
+        return `(list ${enc.encode(s).join(' ')})`;
+      }
+      // Shimu strings cannot contain 0x00; replace NUL cleanly for text-channel replies
+      const safe = s.replace(/\x00/g, '\ufffd');
+      return encodeShimuStr(safe, false);
+    }
+    if (!/[\x01-\x08\x0b\x0c\x0e-\x1f]/.test(s)) {
+      return JSON.stringify(s);
+    }
+    return `(str/from-bytes (list ${enc.encode(s).join(' ')}))`;
+  }
+
+  function applyLuminanceRamp(src, byteLen, ramp) {
+    const [r0, r1, g0, g1, b0, b1] = ramp.map(Number);
+    const out = new Uint8ClampedArray(byteLen);
+    for (let i = 0; i < byteLen; i += 4) {
+      const lum = (src[i] * 30 + src[i + 1] * 59 + src[i + 2] * 11) / 25500;
+      out[i]     = Math.max(0, Math.min(255, (r0 + lum * r1) | 0));
+      out[i + 1] = Math.max(0, Math.min(255, (g0 + lum * g1) | 0));
+      out[i + 2] = Math.max(0, Math.min(255, (b0 + lum * b1) | 0));
+      out[i + 3] = 255;
+    }
+    return out;
+  }
+
   function createCore(emitAsync) {
     let payload = null;
     let wasmBytesCache = null;
@@ -214,36 +257,6 @@
     let vmCallSeq = 0;
     let castCasStore = new Map();
     let wasmInstances = new Map();
-
-    function randHex32() {
-      const b = new Uint8Array(32);
-      if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-        crypto.getRandomValues(b);
-      } else {
-        for (let i = 0; i < 32; i++) b[i] = (Math.random() * 256) | 0;
-      }
-      let s = '';
-      for (let i = 0; i < 32; i++) s += b[i].toString(16).padStart(2, '0');
-      return s;
-    }
-
-    // Encode JS strings safely for Shimu's reader (never emit \b, \f, \uXXXX escapes
-    // or NUL bytes inside str/from-bytes; for boot sources with NUL, encode as raw octet list!)
-    function encodeShimuStr(val, allowBinaryList = false) {
-      const s = String(val ?? '');
-      if (s.indexOf('\x00') >= 0) {
-        if (allowBinaryList) {
-          return `(list ${enc.encode(s).join(' ')})`;
-        }
-        // Shimu strings cannot contain 0x00; replace NUL cleanly for text-channel replies
-        const safe = s.replace(/\x00/g, '\ufffd');
-        return encodeShimuStr(safe, false);
-      }
-      if (!/[\x01-\x08\x0b\x0c\x0e-\x1f]/.test(s)) {
-        return JSON.stringify(s);
-      }
-      return `(str/from-bytes (list ${enc.encode(s).join(' ')}))`;
-    }
 
     function callHarness(op, argForms) {
       vmCallSeq += 1;
@@ -274,19 +287,6 @@
       castCasStore.set(h, txt);
       if (vfsSetFn) vfsSetFn('/spell/cas/' + h, txt);
       return h;
-    }
-
-    function applyLuminanceRamp(src, byteLen, ramp) {
-      const [r0, r1, g0, g1, b0, b1] = ramp.map(Number);
-      const out = new Uint8ClampedArray(byteLen);
-      for (let i = 0; i < byteLen; i += 4) {
-        const lum = (src[i] * 30 + src[i + 1] * 59 + src[i + 2] * 11) / 25500;
-        out[i]     = Math.max(0, Math.min(255, (r0 + lum * r1) | 0));
-        out[i + 1] = Math.max(0, Math.min(255, (g0 + lum * g1) | 0));
-        out[i + 2] = Math.max(0, Math.min(255, (b0 + lum * b1) | 0));
-        out[i + 3] = 255;
-      }
-      return out;
     }
 
     function copyBlitFrame(sid, rec, ptr, w, h, rampArg) {

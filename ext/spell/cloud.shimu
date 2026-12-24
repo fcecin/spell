@@ -731,6 +731,74 @@
       (for (pid (keys procs)) (kill-proc! pid))
       true)
 
+    (defn ipc-request! (h req fail-err eof-err)
+      (proc/ipc-write h (str (json/encode req) "\n"))
+      (let ((line (proc/ipc-read-line h 5000)))
+        (let ((resp (if (nil? line) nil (json/parse line))))
+          (when (or (not (map? resp)) (not (get resp "ok" false)))
+            (_error (if (map? resp) (get resp "err" fail-err) eof-err)))
+          resp)))
+
+    (defn spawn-isolated! (pid nm raw tid cpins surf)
+      ; True ZERO-CAPABILITY OS-process isolation via `shimu --allow "" --ipc-fds 3,4`!
+      (when (or (= (str/len shimu-bin) 0) (= (str/len worker-path) 0))
+        (_error "E_FLOOR: isolated OS spawn requires shimu_bin and worker_path"))
+      (when (or (> (len (keys cpins)) 0) (fn? surf))
+        (_error "E_NO_PIN: isolated OS spawn runs with 0 pins (cannot attach pins or surface)"))
+      (let ((bsrc (if (> (str/len boot-src) 0)
+                    boot-src
+                    (fs/read (path/join (path/dirname worker-path) "boot.shimu"))))
+            (cas-snap (if (and (map? cas-obj) (fn? (get cas-obj "snapshot" nil)))
+                        ((get cas-obj "snapshot"))
+                        (map)))
+            (h (proc/spawn (list shimu-bin "--allow" "" "--ipc-fds" "3,4" worker-path)
+                           (map "ipc" true "stderr" "null"))))
+        ; Reap OS child cleanly on any IPC handshake failure
+        (try
+          (do
+            (ipc-request! h (map "op" "init" "boot" bsrc)
+                          "E_FLOOR: isolated worker init failed"
+                          "E_FLOOR: isolated worker init EOF/invalid JSON")
+            (let ((resp (ipc-request! h (map "op" "boot" "raw" raw "name" nm "cas" cas-snap)
+                                      "E_FLOOR: isolated spawn failed"
+                                      "E_FLOOR: isolated worker boot EOF/invalid JSON")))
+              (set! procs (assoc procs pid
+                (map "pid" pid "name" nm "true_name" tid "alive" true "isolated" true
+                     "os_handle" h "pin_names" (list)
+                     "frames" 0 "last_ms" 0 "last_err" "" "value" (get resp "value" nil)
+                     "clocks" "OS-isolated (--allow '')")))
+              pid))
+          (catch e
+            (try (proc/kill h) (catch _ nil))
+            (try (proc/wait h) (catch _ nil))
+            (_error e)))))
+
+    (defn spawn-coop! (pid nm raw tid cpins surf)
+      ; Cooperative Local-Cloud process booted via SPELL/1 `boot/run`
+      (let ((eff-pins (if (and (fn? surf) (not (has? cpins "crt")))
+                        (_assoc (_assoc cpins "surface" surf) "crt" (cloud/surface->crt surf))
+                        (if (fn? surf) (_assoc cpins "surface" surf) cpins)))
+            (real-pin-names (_list-sort (_keys (if (fn? surf) (_assoc cpins "surface" true) cpins))))
+            (chan-eps (let ((ep (get cpins "chan" nil)))
+                        (if (fn? ep) (list ep) (list)))))
+        ; Host stamps the Event Horizon pin badge from actual granted keys (closure-captured helpers)
+        (when (and (fn? surf) (map? surf-mgr) (fn? (get surf-mgr "set-host-badge!" nil)))
+          (let ((sinfo (try (surf "info" (list)) (catch _ nil))))
+            (when (map? sinfo)
+              ((get surf-mgr "set-host-badge!")
+               (get sinfo "id")
+               (_str "[" (_str-join real-pin-names ", ") "]")))))
+        (let ((t0 (now-ms))
+              (inst (_boot-run raw nm eff-pins "" (map "resolve" base-resolve)))
+              (bms (max 0 (- (now-ms) t0))))
+          (set! procs (assoc procs pid
+            (map "pid" pid "name" nm "true_name" tid "alive" true "isolated" false
+                 "inst" inst "surface" surf "chan_eps" chan-eps
+                 "pin_names" real-pin-names
+                 "frames" 0 "last_ms" bms "last_err" ""
+                 "value" (if (map? inst) nil inst))))
+          pid)))
+
     (defn make-pin (read-only?)
       (fn (cmd av)
         (cond
@@ -766,69 +834,8 @@
                      (raw (nth raw-and-name 1))
                      (tid (_boot-tname raw)))
                  (if iso
-                   ; True ZERO-CAPABILITY OS-process isolation via `shimu --allow "" --ipc-fds 3,4`!
-                   (do
-                     (when (or (= (str/len shimu-bin) 0) (= (str/len worker-path) 0))
-                       (_error "E_FLOOR: isolated OS spawn requires shimu_bin and worker_path"))
-                     (when (or (> (len (keys cpins)) 0) (fn? surf))
-                       (_error "E_NO_PIN: isolated OS spawn runs with 0 pins (cannot attach pins or surface)"))
-                     (let ((bsrc (if (> (str/len boot-src) 0)
-                                   boot-src
-                                   (fs/read (path/join (path/dirname worker-path) "boot.shimu"))))
-                           (cas-snap (if (and (map? cas-obj) (fn? (get cas-obj "snapshot" nil)))
-                                       ((get cas-obj "snapshot"))
-                                       (map)))
-                           (h (proc/spawn (list shimu-bin "--allow" "" "--ipc-fds" "3,4" worker-path)
-                                          (map "ipc" true "stderr" "null"))))
-                       ; Bulletproof reap on ANY failure during IPC handshake (kills H7 leak!)
-                       (try
-                         (do
-                           (proc/ipc-write h (str (json/encode (map "op" "init" "boot" bsrc)) "\n"))
-                           (let ((init-line (proc/ipc-read-line h 5000)))
-                             (let ((ires (if (nil? init-line) nil (json/parse init-line))))
-                               (when (or (not (map? ires)) (not (get ires "ok" false)))
-                                 (_error (if (map? ires) (get ires "err" "E_FLOOR: isolated worker init failed")
-                                          "E_FLOOR: isolated worker init EOF/invalid JSON")))))
-                           (proc/ipc-write h (str (json/encode (map "op" "boot" "raw" raw "name" nm "cas" cas-snap)) "\n"))
-                           (let ((rline (proc/ipc-read-line h 5000)))
-                             (let ((resp (if (nil? rline) nil (json/parse rline))))
-                               (when (or (not (map? resp)) (not (get resp "ok" false)))
-                                 (_error (if (map? resp) (get resp "err" "E_FLOOR: isolated spawn failed")
-                                          "E_FLOOR: isolated worker boot EOF/invalid JSON")))
-                               (set! procs (assoc procs pid
-                                 (map "pid" pid "name" nm "true_name" tid "alive" true "isolated" true
-                                      "os_handle" h "pin_names" (list)
-                                      "frames" 0 "last_ms" 0 "last_err" "" "value" (get resp "value" nil)
-                                      "clocks" "OS-isolated (--allow '')")))
-                               pid)))
-                         (catch e
-                           (try (proc/kill h) (catch _ nil))
-                           (try (proc/wait h) (catch _ nil))
-                           (_error e)))))
-                   ; Cooperative Local-Cloud process booted via SPELL/1 `boot/run`
-                   (let ((eff-pins (if (and (fn? surf) (not (has? cpins "crt")))
-                                     (_assoc (_assoc cpins "surface" surf) "crt" (cloud/surface->crt surf))
-                                     (if (fn? surf) (_assoc cpins "surface" surf) cpins)))
-                         (real-pin-names (_list-sort (_keys (if (fn? surf) (_assoc cpins "surface" true) cpins))))
-                         (chan-eps (let ((ep (get cpins "chan" nil)))
-                                     (if (fn? ep) (list ep) (list)))))
-                     ; Host stamps the Event Horizon pin badge from actual granted keys (closure-captured helpers)
-                     (when (and (fn? surf) (map? surf-mgr) (fn? (get surf-mgr "set-host-badge!" nil)))
-                       (let ((sinfo (try (surf "info" (list)) (catch _ nil))))
-                         (when (map? sinfo)
-                           ((get surf-mgr "set-host-badge!")
-                            (get sinfo "id")
-                            (_str "[" (_str-join real-pin-names ", ") "]")))))
-                     (let ((t0 (now-ms))
-                           (inst (_boot-run raw nm eff-pins "" (map "resolve" base-resolve)))
-                           (bms (max 0 (- (now-ms) t0))))
-                       (set! procs (assoc procs pid
-                         (map "pid" pid "name" nm "true_name" tid "alive" true "isolated" false
-                              "inst" inst "surface" surf "chan_eps" chan-eps
-                              "pin_names" real-pin-names
-                              "frames" 0 "last_ms" bms "last_err" ""
-                              "value" (if (map? inst) nil inst))))
-                       pid)))))))
+                   (spawn-isolated! pid nm raw tid cpins surf)
+                   (spawn-coop! pid nm raw tid cpins surf))))))
 
           ((and (= cmd "step") (> (len av) 0))
            (when read-only?

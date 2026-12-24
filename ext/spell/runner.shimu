@@ -67,14 +67,7 @@
                 (else (error (str "compute pin: unsupported native command '" cmd "'"))))))
           p)))
     (def sea-resolve
-      ((get cas-obj "resolver")
-       (sea/mount
-         (if sea-remote
-           (list (sea/driver-dir spells-dir)
-                 (sea/driver-gh)
-                 (sea/driver-ces "https://ces.pubcom.org")
-                 (sea/driver-web (map "allow_prefixes" CLOUD_DEFAULT_ORIGINS)))
-           (list (sea/driver-dir spells-dir))))))
+      ((get cas-obj "resolver") (sea/mount-default spells-dir sea-remote CLOUD_DEFAULT_ORIGINS)))
 
     (defn remember-mode! (id)
       (let ((h (cur-hw)))

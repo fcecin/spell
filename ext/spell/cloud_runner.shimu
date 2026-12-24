@@ -53,14 +53,7 @@
     (let ((cp (get cas-obj "pin"))
           (ch (get ch-obj "pin"))
           (net-obj (cloud/new-net ch))
-          (res ((get cas-obj "resolver")
-                (sea/mount
-                  (if sea-remote
-                    (list (sea/driver-dir spells-dir)
-                          (sea/driver-gh)
-                          (sea/driver-ces "https://ces.pubcom.org")
-                          (sea/driver-web (map "allow_prefixes" CLOUD_DEFAULT_ORIGINS)))
-                    (list (sea/driver-dir spells-dir)))))))
+          (res ((get cas-obj "resolver") (sea/mount-default spells-dir sea-remote CLOUD_DEFAULT_ORIGINS))))
       (let ((proc-mgr (cloud/new-proc-manager (map "resolve" res "cas" cas-obj "surf_mgr" surf-mgr
                                                    "clock" clock-pin "shimu_bin" _CSHIMU "worker_path" worker-p)))
             (comp-pin (if (defined? cc/compile)

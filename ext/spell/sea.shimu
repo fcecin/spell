@@ -271,3 +271,12 @@
             (set! cache (assoc cache key found))
             (set! cache-order (push cache-order key))
             found))))))
+
+(defn sea/mount-default (spells-dir allow-remote allow-prefixes)
+  (sea/mount
+    (if allow-remote
+      (list (sea/driver-dir spells-dir)
+            (sea/driver-gh)
+            (sea/driver-ces "https://ces.pubcom.org")
+            (sea/driver-web (map "allow_prefixes" allow-prefixes)))
+      (list (sea/driver-dir spells-dir)))))

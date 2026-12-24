@@ -285,6 +285,21 @@
     ctx.restore();
   }
 
+  function filterSafeHeaders(rawHdrs) {
+    if (!rawHdrs || typeof rawHdrs !== 'object') return undefined;
+    const forbidden = new Set(['host', 'origin', 'cookie', 'referer', 'connection', 'content-length']);
+    const out = {};
+    let n = 0;
+    for (const [k, v] of Object.entries(rawHdrs)) {
+      const lk = String(k).trim().toLowerCase();
+      if (!lk || forbidden.has(lk) || lk.startsWith('sec-') || lk.startsWith('proxy-')) continue;
+      out[k] = String(v);
+      n++;
+      if (n >= 16) break;
+    }
+    return n > 0 ? out : undefined;
+  }
+
   // ---- Main-Thread Worker Host with Hard `worker.terminate()` Watchdog ----
   async function createHost(opts) {
     const payload = opts.payload;
@@ -514,21 +529,6 @@
         for (const b of res.beeps) audio.play(b[0], b[1]);
       }
       if (onWasmMeta && res.wasmMeta) onWasmMeta(res.wasmMeta);
-    }
-
-    function filterSafeHeaders(rawHdrs) {
-      if (!rawHdrs || typeof rawHdrs !== 'object') return undefined;
-      const forbidden = new Set(['host', 'origin', 'cookie', 'referer', 'connection', 'content-length']);
-      const out = {};
-      let n = 0;
-      for (const [k, v] of Object.entries(rawHdrs)) {
-        const lk = String(k).trim().toLowerCase();
-        if (!lk || forbidden.has(lk) || lk.startsWith('sec-') || lk.startsWith('proxy-')) continue;
-        out[k] = String(v);
-        n++;
-        if (n >= 16) break;
-      }
-      return n > 0 ? out : undefined;
     }
 
     // Handle async `net_req` & topic-scoped `chan_*` messages from Worker with JS-host enforcement!

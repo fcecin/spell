@@ -243,6 +243,61 @@ function readJsonBody(req, res, onJson) {
   });
 }
 
+function commitCast(body, actualPort) {
+  const src = String(body.source || '');
+  validateSpellLine0(src);
+  const extraRaw = (body.extra_spells && typeof body.extra_spells === 'object') ? body.extra_spells : {};
+  const extraKeys = Object.keys(extraRaw);
+  if (extraKeys.length > 16) throw new Error('E_FUEL: too many extra_spells (max 16)');
+  const extraSealed = {};
+  for (const ek of extraKeys) {
+    const ev = typeof extraRaw[ek] === 'string' ? extraRaw[ek] : String(extraRaw[ek] && extraRaw[ek].source || '');
+    validateSpellLine0(ev);
+    extraSealed[ek] = { source: ev, true_name: writeCasBlob(ev) };
+  }
+  const tref = writeCasBlob(src);
+  const prev = readJsonFile(STATE_FILE);
+  const prevSeq = (prev && typeof prev.seq === 'number') ? prev.seq : 0;
+  const lines = src.split('\n');
+  const stack = [];
+  for (let i = 0; i < lines.length && i < 8; i++) {
+    const ln = lines[i].trim();
+    if (!ln.startsWith('#!')) break;
+    const rest = ln.slice(2).trim();
+    if (rest) stack.push(rest.split(/[ \t]+/)[0]);
+  }
+  const next = {
+    seq: prevSeq + 1,
+    updated_ms: Date.now(),
+    name: String(body.name || 'dream.spell'),
+    title: String(body.title || body.name || 'dream'),
+    caption: String(body.caption || ''),
+    source: src,
+    true_name: tref,
+    bytes: Buffer.byteLength(src, 'utf8'),
+    stack,
+    extra_spells: extraSealed,
+    published_url: String(body.published_url || ''),
+  };
+  atomicWriteJson(STATE_FILE, next);
+  lastStateHash = crypto.createHash('sha256').update(JSON.stringify(next), 'utf8').digest('hex');
+  try {
+    const st = fs.statSync(STATE_FILE);
+    lastStatSig = `${st.mtimeMs}:${st.size}`;
+  } catch {}
+  if (clients.size > 0) deliveredAtBySeq.set(next.seq, Date.now());
+  broadcastEvent('cast', next);
+  return {
+    ok: true,
+    seq: next.seq,
+    true_name: next.true_name,
+    bytes: next.bytes,
+    stack: next.stack,
+    glass_clients: clients.size,
+    glass_url: `http://${HOST}:${actualPort}/`,
+  };
+}
+
 let actualPort = PORT;
 
 const server = http.createServer((req, res) => {
@@ -302,58 +357,7 @@ const server = http.createServer((req, res) => {
   if (u.pathname === '/cast' && req.method === 'POST') {
     readJsonBody(req, res, (body) => {
       try {
-        const src = String(body.source || '');
-        validateSpellLine0(src);
-        const extraRaw = (body.extra_spells && typeof body.extra_spells === 'object') ? body.extra_spells : {};
-        const extraKeys = Object.keys(extraRaw);
-        if (extraKeys.length > 16) throw new Error('E_FUEL: too many extra_spells (max 16)');
-        const extraSealed = {};
-        for (const ek of extraKeys) {
-          const ev = typeof extraRaw[ek] === 'string' ? extraRaw[ek] : String(extraRaw[ek] && extraRaw[ek].source || '');
-          validateSpellLine0(ev);
-          extraSealed[ek] = { source: ev, true_name: writeCasBlob(ev) };
-        }
-        const tref = writeCasBlob(src);
-        const prev = readJsonFile(STATE_FILE);
-        const prevSeq = (prev && typeof prev.seq === 'number') ? prev.seq : 0;
-        const lines = src.split('\n');
-        const stack = [];
-        for (let i = 0; i < lines.length && i < 8; i++) {
-          const ln = lines[i].trim();
-          if (!ln.startsWith('#!')) break;
-          const rest = ln.slice(2).trim();
-          if (rest) stack.push(rest.split(/[ \t]+/)[0]);
-        }
-        const next = {
-          seq: prevSeq + 1,
-          updated_ms: Date.now(),
-          name: String(body.name || 'dream.spell'),
-          title: String(body.title || body.name || 'dream'),
-          caption: String(body.caption || ''),
-          source: src,
-          true_name: tref,
-          bytes: Buffer.byteLength(src, 'utf8'),
-          stack,
-          extra_spells: extraSealed,
-          published_url: String(body.published_url || ''),
-        };
-        atomicWriteJson(STATE_FILE, next);
-        lastStateHash = crypto.createHash('sha256').update(JSON.stringify(next), 'utf8').digest('hex');
-        try {
-          const st = fs.statSync(STATE_FILE);
-          lastStatSig = `${st.mtimeMs}:${st.size}`;
-        } catch {}
-        if (clients.size > 0) deliveredAtBySeq.set(next.seq, Date.now());
-        broadcastEvent('cast', next);
-        sendJson(res, 200, {
-          ok: true,
-          seq: next.seq,
-          true_name: next.true_name,
-          bytes: next.bytes,
-          stack: next.stack,
-          glass_clients: clients.size,
-          glass_url: `http://${HOST}:${actualPort}/`,
-        });
+        sendJson(res, 200, commitCast(body, actualPort));
       } catch (e) {
         const status = (e && e.httpStatus) || 400;
         sendJson(res, status, { ok: false, err: String(e && e.message || e) });
