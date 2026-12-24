@@ -10,16 +10,16 @@
 - **Pure Glass (`magic`, zero IDE chrome):** [**`https://fcecin.github.io/spell/magic/`**](https://fcecin.github.io/spell/magic/) ([`magic/`](magic/README.md))
 - **Engine Room (`spell` Sea Browser & Layer-IDE):** [**`https://fcecin.github.io/spell/`**](https://fcecin.github.io/spell/)
 
-## Run
+## Run *(Requires Node.js 20+ for browser Glass/builds)*
 
 ```sh
-./dev.sh bootstrap                 # Clone/verify local Shimu in .deps/shimu (needed once on a clean clone)
-./dev.sh magic                     # Spike 2: zero-chrome Magic Glass (serves http://127.0.0.1:4319/) + MCP ready
+./dev.sh bootstrap                 # Clone/verify pinned Shimu in .deps/shimu (needed once on a clean clone)
+./dev.sh magic                     # Spike 2: zero-chrome Magic Glass (foreground server on http://127.0.0.1:4319/)
 ./dev.sh shimu --mcp magic/mcp.shimu  # Connect any MCP-capable AI (Antigravity, Claude Code, Codex, Cursor)
 ./dev.sh cloud                     # 7-Pin Local Cloud: 3 real native OS windows via #! sea
-./dev.sh machine                   # Native SPELL/1 runner (Wayland / X11 / Cocoa / Win32 / Headless)
+./dev.sh machine                   # Native SPELL/1 runner (Wayland / X11 / Cocoa / Headless)
 ./dev.sh web                       # Rebuild Engine Room (web/index.html)
-./dev.sh test                      # Full headless conformance, AOT, Local Cloud, Host & MCP test suite
+SPELL_OFFLINE=1 ./dev.sh test      # Full offline conformance, AOT, Local Cloud, Host & MCP test suite
 ```
 
 Or install `spell` as a Shimu extension directly: `shimu -x ext add https://github.com/fcecin/spell`.
@@ -28,7 +28,7 @@ Or install `spell` as a Shimu extension directly: `shimu -x ext add https://gith
 
 - **Cold-AI Entry Point:** [`AI.md`](AI.md)
 - **Normative Specification:** [`spec/SPELL-1.md`](spec/SPELL-1.md) (`1.0-rc.1`) & [`spec/worlds/SHIMU-1.md`](spec/worlds/SHIMU-1.md)
-- **7-Pin Local Cloud ABI:** [`docs/architecture/16-LOCAL-CLOUD-6PIN-ABI.md`](docs/architecture/16-LOCAL-CLOUD-6PIN-ABI.md)
+- **7-Pin Local Cloud ABI:** [`docs/architecture/16-LOCAL-CLOUD-7PIN-ABI.md`](docs/architecture/16-LOCAL-CLOUD-7PIN-ABI.md)
 - **All Landmarks, Philosophy, Lexicon, Cold Audits & Lab:** [`docs/INDEX.md`](docs/INDEX.md)
 
 ## License

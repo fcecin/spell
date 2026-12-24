@@ -748,9 +748,10 @@
       return initFallbackCore(myGen);
     }
 
-    function callWorker(msg, timeoutMs, front = false) {
+    function callWorker(msg, timeoutMs, front = false, clearBeforeApply = false) {
       if (!isolatedWorker && fallbackCore) {
         const run = fallbackChain.then(() => fallbackCore.handle(msg)).then((res) => {
+          if (clearBeforeApply) clearCloudSurfaces();
           applyOutput(res);
           return res;
         });
@@ -765,7 +766,11 @@
           msg,
           timeoutMs,
           timer: null,
-          resolve(res) { applyOutput(res); resolve(res); },
+          resolve(res) {
+            if (clearBeforeApply) clearCloudSurfaces();
+            applyOutput(res);
+            resolve(res);
+          },
           reject,
         };
         if (front) rpcQueue.unshift(entry);
@@ -795,7 +800,7 @@
           await respawnPromise;
           if (myBoot !== bootSeq) throw new Error('Superseded by new cast');
         }
-        if (!worker && isolatedWorker) {
+        if (!worker && !fallbackCore) {
           await spawnWorker();
           if (myBoot !== bootSeq) throw new Error('Superseded by new cast');
         }
@@ -808,7 +813,7 @@
             name,
             extraSpells: extraSpells || {},
             cas: casObj || {},
-          }, bootTimeoutMs);
+          }, bootTimeoutMs, false, true);
         } finally {
           if (myBoot === bootSeq) bootingInFlight = false;
         }

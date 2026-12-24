@@ -72,7 +72,7 @@ case "$cmd" in
     echo "Built: $ROOT/magic/index.html (run ./dev.sh magic to serve over http://127.0.0.1:4319/ with Web Worker isolation)"
     ;;
   magic)
-    if [ -n "${SHIMU_JS_ENGINE:-}" ] || [ -f "$DEPS_SHIMU/src/web/01_engine.js" ] || [ -f "$ROOT/../shimu/src/web/01_engine.js" ]; then
+    if [ -n "${SHIMU_ENGINE_JS:-}" ] || [ -f "$DEPS_SHIMU/src/web/01_engine.js" ] || [ -f "$ROOT/../shimu/src/web/01_engine.js" ]; then
       node "$ROOT/magic/build.mjs"
     elif [ -f "$ROOT/magic/index.html" ]; then
       echo "Note: Shimu web source tree not found locally — serving prebuilt magic/index.html (run ./dev.sh bootstrap to rebuild)." >&2
@@ -83,6 +83,10 @@ case "$cmd" in
     exec node "$ROOT/magic/serve.mjs" "$@"
     ;;
   pages)
+    if [ "${CONFIRM_PAGES:-0}" != "1" ]; then
+      echo "Refusing force-push to gh-pages without CONFIRM_PAGES=1 (run: CONFIRM_PAGES=1 ./dev.sh pages)" >&2
+      exit 1
+    fi
     TMP_P=$(mktemp -d)
     trap 'rm -rf "$TMP_P"' EXIT
     node "$ROOT/magic/build.mjs"
@@ -125,7 +129,7 @@ case "$cmd" in
     echo "=== Running 7-Pin Local Cloud & Black Hole Suite (exp19) ==="
     "$SHIMU" "$ROOT/lab/exp19_local_cloud.shimu"
     echo "=== Running Native MCP JSON-RPC 2.0 Suite for magic (exp20) ==="
-    "$SHIMU" "$ROOT/lab/exp20_magic_mcp.shimu"
+    SPELL_NO_EXTERNAL_PUBLISH=1 "$SHIMU" "$ROOT/lab/exp20_magic_mcp.shimu"
     echo "=== Checking JS syntax across host/, web/, magic/ & lab/ ==="
     for f in "$ROOT"/web/*.mjs "$ROOT"/magic/*.mjs "$ROOT"/lab/*.mjs "$ROOT"/lab/r0_ref/*.js "$ROOT"/lab/scratch_01_engine_v2.js; do
       [ -f "$f" ] && node --check "$f"

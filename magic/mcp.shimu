@@ -356,20 +356,23 @@
               (when (not (= bk tref))
                 (set! dep-refs (push dep-refs bk))))
             (let ((upload-order (push dep-refs tref))
+                  (skip-ext (= (env/get "SPELL_NO_EXTERNAL_PUBLISH" "0") "1"))
                   (all-ok true)
                   (uploaded 0)
                   (last-out "")
                   (last-err ""))
-              (for (ref upload-order)
-                (when all-ok
-                  (let ((fp (path/join _CAS_DIR (str/slice ref 3)))
-                        (res (try (proc/run (list _SHIMU_BIN "-x" "ces" "publish" "--commons" fp) (map "timeout" 15000))
-                               (catch e (map "code" 1 "out" "" "err" (to-str e))))))
-                    (if (= (get res "code" 1) 0)
-                      (do (set! uploaded (+ uploaded 1))
-                          (set! last-out (str/trim (get res "out" ""))))
-                      (do (set! all-ok false)
-                          (set! last-err (str/trim (str (get res "err" "") " " (get res "out" "")))))))))
+              (if skip-ext
+                (do (set! all-ok false) (set! last-err "external CES publish disabled (SPELL_NO_EXTERNAL_PUBLISH=1)"))
+                (for (ref upload-order)
+                  (when all-ok
+                    (let ((fp (path/join _CAS_DIR (str/slice ref 3)))
+                          (res (try (proc/run (list _SHIMU_BIN "-x" "ces" "publish" "--commons" fp) (map "timeout" 15000))
+                                 (catch e (map "code" 1 "out" "" "err" (to-str e))))))
+                      (if (= (get res "code" 1) 0)
+                        (do (set! uploaded (+ uploaded 1))
+                            (set! last-out (str/trim (get res "out" ""))))
+                        (do (set! all-ok false)
+                            (set! last-err (str/trim (str (get res "err" "") " " (get res "out" ""))))))))))
               (let ((h (str/slice tref 3))
                     (pub-url (str _PUBLIC_URL "#c=" h)))
                 (if all-ok
@@ -396,15 +399,18 @@
 
 ; ---- Tool 6: `open_room` (Strict Topic Regex + Pure 7-Pin `chan:` Snippet!) ----
 (defn tool-open-room (args)
-  (let ((raw-t (str/trim (to-str (get args "topic" "")))))
+  (let ((raw-t (str/trim (to-str (get args "topic" ""))))
+        (want-lichen (get args "create_lichen" false)))
     (let ((topic (if (> (str/len raw-t) 0)
                    (do
                      (when (not (_valid-topic? raw-t))
                        (error "E_BAD_TOPIC: topic must match ^[a-z0-9-]{1,32}$"))
                      raw-t)
                    (str "magic-" (str/slice (hash/sha256 (to-str (_now-ms))) 0 8)))))
-      (let ((lichen-res (try (proc/run (list _SHIMU_BIN "-x" "lichen" "room" "create" topic) (map "timeout" 8000))
-                          (catch e (map "code" 1 "out" "" "err" (to-str e))))))
+      (let ((lichen-res (if (and want-lichen (not (= (env/get "SPELL_NO_EXTERNAL_PUBLISH" "0") "1")))
+                          (try (proc/run (list _SHIMU_BIN "-x" "lichen" "room" "create" topic) (map "timeout" 8000))
+                            (catch e (map "code" 1 "out" "" "err" (to-str e))))
+                          (map "code" 1 "out" "" "err" "not requested"))))
         (if (= (get lichen-res "code" 1) 0)
           (map "ok" true
                "backend" "local-cloud-chan+lichen-token"
@@ -417,6 +423,16 @@
                "topic" topic
                "sea_snippet" (str "#! sea\nchan " topic "\nwindow peer-a 640x400 \"Peer A\" -> multi-board.spell [chan:" topic ", cas]\nwindow peer-b 640x400 \"Peer B\" -> multi-board.spell [chan:" topic ", amber]")
                "note" "Local Cloud bounded pub/sub channel ready (in-memory multi-window + topic-scoped same-browser BroadcastChannel)."))))))
+
+; ---- Tool 7: `reset` (Inverse Verb of `cast` — Clears Active Cast & Returns to Resting Glass!) ----
+(defn tool-reset (_args)
+  (let ((post-res (_http-post-json (str _BASE_HTTP "/reset") (map))))
+    (if (get post-res "reachable" false)
+      (map "ok" true "reset" true "via" "http")
+      (do
+        (try (fs/rm _STATE_FILE) (catch _ nil))
+        (try (fs/rm _ACK_FILE) (catch _ nil))
+        (map "ok" true "reset" true "via" "local-state")))))
 
 ; ---- MCP Server Registry ----
 (map
@@ -469,8 +485,15 @@
 
     "open_room"
     (map
-      "description" "Provision a collaborative room (Lichen P2P if configured, or Local Cloud bounded chan) and return a safe #! sea snippet."
+      "description" "Generate a ready #! sea multi-window Local Cloud channel snippet (pass create_lichen:true to also request an external Lichen room token)."
       "schema" (map "type" "object"
                     "properties" (map
-                      "topic" (map "type" "string" "description" "Optional room slug matching ^[a-z0-9-]{1,32}$")))
-      "handler" tool-open-room)))
+                      "topic"         (map "type" "string" "description" "Optional room slug matching ^[a-z0-9-]{1,32}$")
+                      "create_lichen" (map "type" "boolean" "description" "Optional: explicitly invoke shimu -x lichen room create (default false)")))
+      "handler" tool-open-room)
+
+    "reset"
+    (map
+      "description" "Clear the currently manifested cast and return the Magic Glass to its quiet resting state."
+      "schema" (map "type" "object" "properties" (map))
+      "handler" tool-reset)))

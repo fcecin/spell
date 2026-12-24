@@ -1522,12 +1522,16 @@ ${hostTags}
     soundBtn.textContent = 'SFX: ' + (on ? 'ON' : 'OFF');
   });
 
+  function handleInputErr(err) {
+    paused = true;
+    showErr(String(err && err.message || err));
+  }
   function sendKey(act, e) {
     if (paused) return;
     const k = H.normKey(e);
     if (['space','left','right','up','down','tab','backspace','home'].includes(k)) e.preventDefault();
     const txt = (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) ? e.key : '';
-    host.sendKey(k, act, txt).then(() => { dirty = true; }).catch((err) => showErr(String(err && err.message || err)));
+    host.sendKey(k, act, txt).then(() => { dirty = true; }).catch(handleInputErr);
   }
   canvas.addEventListener('keydown', (e) => sendKey('down', e));
   canvas.addEventListener('keyup', (e) => sendKey('up', e));
@@ -1539,12 +1543,12 @@ ${hostTags}
     if (paused) return;
     canvas.focus();
     const [x, y] = canvasPos(e);
-    host.sendMouse('down', e.button===0?1:(e.button===1?2:3), x, y).then(() => { dirty = true; }).catch((err) => showErr(String(err && err.message || err)));
+    host.sendMouse('down', e.button===0?1:(e.button===1?2:3), x, y).then(() => { dirty = true; }).catch(handleInputErr);
   });
   canvas.addEventListener('mouseup', (e) => {
     if (paused) return;
     const [x, y] = canvasPos(e);
-    host.sendMouse('up', e.button===0?1:(e.button===1?2:3), x, y).then(() => { dirty = true; }).catch((err) => showErr(String(err && err.message || err)));
+    host.sendMouse('up', e.button===0?1:(e.button===1?2:3), x, y).then(() => { dirty = true; }).catch(handleInputErr);
   });
   canvas.addEventListener('mousemove', (e) => { if (!paused) pendingMove = canvasPos(e); });
 

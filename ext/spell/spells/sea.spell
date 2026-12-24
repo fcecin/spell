@@ -209,7 +209,8 @@
                  (set! win-specs (push win-specs ws))
                  (set! errors (push errors (str "window: malformed directive '" ln "'"))))))
 
-            (else nil)))))
+            (else
+             (set! errors (push errors (str "sea: unknown directive '" ln "'"))))))))
 
     ; 2. Spawn one window spec (with real host-computed pin badge, zero guest forging!)
     (defn spawn-one-window! (ws)

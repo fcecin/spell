@@ -37,11 +37,11 @@ Everything in this repository is tracked publicly in git as the idea evolves. St
 
 ## 2. Architecture & Historical Design Trail (`architecture/`)
 
-Active current architecture is [`16-LOCAL-CLOUD-6PIN-ABI.md`](architecture/16-LOCAL-CLOUD-6PIN-ABI.md) (**7-Pin Local Cloud ABI & Event Horizon**). Documents `00`–`15` below record the earlier Spike-0 `ces-kernel/2` design & experimentation trail (now **superseded** by `SPELL/1` + `host/` Web Worker + 7-Pin Local Cloud + `magic/`):
+Active current architecture is [`16-LOCAL-CLOUD-7PIN-ABI.md`](architecture/16-LOCAL-CLOUD-7PIN-ABI.md) (**7-Pin Local Cloud ABI & Event Horizon**). Documents `00`–`15` below record the earlier Spike-0 `ces-kernel/2` design & experimentation trail (now **superseded** by `SPELL/1` + `host/` Web Worker + 7-Pin Local Cloud + `magic/`):
 
 | # | Document | What's Inside |
 |---|---|---|
-| **16** | [**16-LOCAL-CLOUD-6PIN-ABI.md**](architecture/16-LOCAL-CLOUD-6PIN-ABI.md) | **Active: The 7-Pin Local Cloud ABI & Event Horizon (`Shimu-World/1`).** Exact specs for `surface`, `compute`, `chan`, `cas`, `net`, `clock`, `proc`, the `#! sea` declarative grammar, and the 5 irreducible Host Custody invariants. |
+| **16** | [**16-LOCAL-CLOUD-7PIN-ABI.md**](architecture/16-LOCAL-CLOUD-7PIN-ABI.md) | **Active: The 7-Pin Local Cloud ABI & Event Horizon (`Shimu-World/1`).** Exact specs for `surface`, `compute`, `chan`, `cas`, `net`, `clock`, `proc`, the `#! sea` declarative grammar, and the 5 irreducible Host Custody invariants. |
 | 07 | [07-MASTER-ARCHITECTURE-ADR-0010.md](architecture/07-MASTER-ARCHITECTURE-ADR-0010.md) | *(Superseded Spike-0)* Three physical strata, `ces-kernel/2`, CommonMark §4.5 publish compiler, and `shimu-offline/3`. |
 | **08** | [**08-IMPLEMENTATION-PLAYBOOK.md**](architecture/08-IMPLEMENTATION-PLAYBOOK.md) | Six-slice "Infinite Bread" implementation plan (zero `cesweb` patches required thanks to native `/c/` & `/k/`). |
 | **09** | [**09-EXPERIMENTS-AND-KNOWLEDGE-LOG.md**](architecture/09-EXPERIMENTS-AND-KNOWLEDGE-LOG.md) | Full chronological lab notebook: 22 empirical entries, 9 audit rounds, killed assumptions, and open taste forks. |

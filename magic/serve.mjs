@@ -286,7 +286,7 @@ const server = http.createServer((req, res) => {
       state_url: `http://${HOST}:${actualPort}/state`,
       cas_prefix: `http://${HOST}:${actualPort}/c/`,
       ai_manual: 'AI.md',
-      tools: ['cast', 'list_tongues', 'peek', 'seal', 'publish_ces', 'open_room'],
+      tools: ['cast', 'list_tongues', 'peek', 'seal', 'publish_ces', 'open_room', 'reset'],
       glass_clients: clients.size,
       honest_scope: 'Client-side 60 FPS worlds, public /c/<sha256> CES commons, and same-browser cross-tab / Local Cloud channels. Not a custodial SaaS database.',
     }, null, 2) + '\n');
@@ -471,6 +471,15 @@ const server = http.createServer((req, res) => {
 
   res.writeHead(404, { 'Content-Type': 'text/plain' });
   res.end('Not found');
+});
+
+server.on('error', (err) => {
+  if (err && err.code === 'EADDRINUSE') {
+    console.error(`magic glass: port ${PORT} on ${HOST} is already in use (set MAGIC_PORT=<port> or stop the existing server).`);
+    process.exit(1);
+  }
+  console.error('magic glass server error:', err && err.message || err);
+  process.exit(1);
 });
 
 server.listen(PORT, HOST, () => {

@@ -343,7 +343,7 @@ const html = `<!doctype html>
 <body>
 <div class="stage">
   <div class="glass-shell" id="glass-shell">
-    <canvas id="crt-canvas" width="640" height="400" tabindex="0"></canvas>
+    <canvas id="crt-canvas" width="640" height="400" tabindex="0" aria-label="Magic Glass" style="touch-action:none"></canvas>
   </div>
   <div class="cloud-stage" id="cloud-stage"></div>
 </div>
@@ -384,7 +384,7 @@ const html = `<!doctype html>
   "local_glass_url": "http://127.0.0.1:4319/",
   "local_agent_discovery": "http://127.0.0.1:4319/agent.json",
   "local_http_cast": "POST http://127.0.0.1:4319/cast (Content-Type: application/json -> {source, name, title, caption})",
-  "tools": ["cast", "list_tongues", "peek", "seal", "publish_ces", "open_room"],
+  "tools": ["cast", "list_tongues", "peek", "seal", "publish_ces", "open_room", "reset"],
   "fast_aot_tongues": ["c-wasm", "lua-wasm", "bf-wasm"],
   "self_optimizing_tongues": ["tiny-c", "mini-lua", "scheme", "bf"],
   "honest_scope": "Zero-custody client-side 60 FPS worlds, public /c/<sha256> CES commons, and same-browser cross-tab / Local Cloud channels. Not a custodial SaaS database."
@@ -573,6 +573,8 @@ ${hostTags}
   async function manifestSpell(opts) {
     const myGen = ++castGen;
     showErr('');
+    const wasRunning = Boolean(curWorld) && !paused;
+    let bootStarted = false;
     paused = true;
     lastWasmMeta = null;
     const myOverlay = Object.create(null);
@@ -603,6 +605,7 @@ ${hostTags}
       castOverlay = myOverlay;
 
       // Pass ONLY THIS cast's resolved CAS closure (never prior casts from earlier sessions!)
+      bootStarted = true;
       const res = await host.boot(src, name, myOverlay, neededCas);
       if (myGen !== castGen) return false;
       const meta = res.meta || {};
@@ -647,6 +650,8 @@ ${hostTags}
       return true;
     } catch (e) {
       if (myGen !== castGen) return false;
+      // If pre-boot fetch/validation failed, keep the previous living world running!
+      if (!bootStarted && wasRunning) paused = false;
       const emsg = String(e && e.message || e);
       showErr(emsg);
       await postAck({
@@ -767,10 +772,14 @@ ${hostTags}
     let url = curWorld.publishedUrl;
     if (!url) {
       const tok = await H.compressSpell(curWorld.source);
-      url = location.origin + location.pathname + '#play=' + tok;
-      history.replaceState(null, '', '#play=' + tok);
+      const base = isLocalHost
+        ? 'https://fcecin.github.io/spell/magic/'
+        : (location.origin + location.pathname);
+      url = base + '#play=' + tok;
+      if (!isLocalHost) history.replaceState(null, '', '#play=' + tok);
       navigator.clipboard?.writeText(url).catch(() => {});
-      flashToast('Link copied (' + ('#play=' + tok).length + ' B)');
+      const hasExtras = Object.keys(castOverlay).some((k) => k !== curWorld.name);
+      flashToast((hasExtras ? 'Link copied (root only, ' : 'Link copied (') + ('#play=' + tok).length + ' B)');
     } else {
       navigator.clipboard?.writeText(url).catch(() => {});
       flashToast('Public CES link copied');
@@ -822,18 +831,18 @@ ${hostTags}
     const r = canvas.getBoundingClientRect();
     return [Math.floor((e.clientX - r.left) * canvas.width / r.width), Math.floor((e.clientY - r.top) * canvas.height / r.height)];
   }
-  canvas.addEventListener('mousedown', (e) => {
+  canvas.addEventListener('pointerdown', (e) => {
     if (paused || veilOpen || !curWorld) return;
     canvas.focus();
     const [x, y] = canvasPos(e);
     host.sendMouse('down', e.button===0?1:(e.button===1?2:3), x, y).then(() => { dirty = true; }).catch(handleRuntimeError);
   });
-  canvas.addEventListener('mouseup', (e) => {
+  canvas.addEventListener('pointerup', (e) => {
     if (paused || veilOpen || !curWorld) return;
     const [x, y] = canvasPos(e);
     host.sendMouse('up', e.button===0?1:(e.button===1?2:3), x, y).then(() => { dirty = true; }).catch(handleRuntimeError);
   });
-  canvas.addEventListener('mousemove', (e) => { if (!paused && !veilOpen && curWorld) pendingMove = canvasPos(e); });
+  canvas.addEventListener('pointermove', (e) => { if (!paused && !veilOpen && curWorld) pendingMove = canvasPos(e); });
 
   // ---- Boot from URL Hash OR Silent Phosphor Horizon (?safe skips SSE replay!) ----
   let lastCastKey = '';

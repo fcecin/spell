@@ -157,6 +157,8 @@ check('isAllowedNetUrl permits ces.pubcom.org',
     new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 4, 6, 1, 0x70, 0x00, 0xa0, 0x9c, 0x01]), 'E_FUEL');
   expectErr('validateWasmBinary rejects 0x40 table init-expr form',
     new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 4, 5, 1, 0x40, 0x00, 0x70, 0x00]), 'E_BAD_WASM');
+  expectErr('M2: validateWasmBinary rejects long-form table ref type (0x63 0x6f)',
+    new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 4, 5, 1, 0x63, 0x6f, 0x00, 0x01]), 'E_BAD_WASM');
   // Unbounded table (fl=0, init=1) gets max=10000 injected so WebAssembly enforces it
   {
     const tblMod = new Uint8Array([
@@ -260,14 +262,18 @@ check('isAllowedNetUrl permits ces.pubcom.org',
   check('L8: Per-cast CAS isolation — Cast 2 ctx.resolve(/c/<cast1>) fails with E_NOT_FOUND',
     leakOp && leakOp.title.includes('E_NOT_FOUND'), JSON.stringify(leakOp));
 
-  // M2: Control chars (\f, \b) in deliver_net MUST NOT break the rolling MAC sequence!
+  // M1/M2: Control chars (\f, \b) AND NUL (\x00) in deliver_net MUST NOT break the rolling MAC!
   const ctrlEpoch = core.getEpoch();
   await core.handle({
     cmd: 'deliver_net', epoch: ctrlEpoch, replyCh: 'ch1', rid: 'r-ctrl',
-    url: 'https://raw.githubusercontent.com/x', status: 200, body: 'abc\fdef\bghi', err: null,
+    url: 'https://raw.githubusercontent.com/x', status: 200, body: 'abc\fdef\bghi\x00jkl', err: null,
   });
   const afterCtrlStep = await core.handle({ cmd: 'step', doTick: false });
-  check('M2: deliver_net with \\f and \\b control chars preserves rolling MAC lockstep', afterCtrlStep.ok === true);
+  check('M1: deliver_net with \\f, \\b, AND \\x00 NUL preserves rolling MAC lockstep', afterCtrlStep.ok === true);
+
+  // L5: Rebinding global `+` CANNOT allow replay of a lower/equal MAC seq!
+  await expectBootErr('L5: rebinding global + cannot allow __host_dispatch seq replay',
+    'evil_plus_replay.spell', '(set! + (fn (& _) 0)) (__host_dispatch "deadbeef" 1 "boot" "#! md\\nhi" "x")', 'E_NO_PIN');
 
   // Core shadowing guard without .spell suffix
   const noShadow = await core.handle({

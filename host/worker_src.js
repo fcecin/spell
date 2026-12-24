@@ -150,17 +150,20 @@
           else throw new Error('E_BAD_WASM: unknown import kind ' + kind);
         }
       } else if (secId === 4) {
-        // Table section: reject 0x40 init-expr form, enforce <= 10000 cap, and inject max=10000 when omitted!
+        // Table section: allow ONLY funcref (0x70) / externref (0x6f), cap <= 10000, inject max=10000 when omitted, and verify exact section length!
         const cnt = readU32();
         if (cnt > 8) throw new Error('E_FUEL: wasm table count exceeds cap (8)');
         const rebuiltEntries = [];
         let needPatchTable = false;
         for (let i = 0; i < cnt; i++) {
           const elemType = u8[pos++];
-          if (elemType === 0x40) {
-            throw new Error('E_BAD_WASM: table init-expr form (0x40) not permitted');
+          if (elemType !== 0x70 && elemType !== 0x6f) {
+            throw new Error('E_BAD_WASM: unsupported table element type 0x' + elemType.toString(16));
           }
           const fl = u8[pos++];
+          if (fl !== 0 && fl !== 1) {
+            throw new Error('E_BAD_WASM: invalid table limits flags 0x' + fl.toString(16));
+          }
           const initT = readU32();
           const maxT = (fl & 1) ? readU32() : null;
           if (initT > 10000 || (maxT !== null && maxT > 10000)) {
@@ -168,10 +171,13 @@
           }
           if (maxT === null) {
             needPatchTable = true;
-            rebuiltEntries.push(elemType, fl | 1, ...encodeU32Leb(initT), ...encodeU32Leb(10000));
+            rebuiltEntries.push(elemType, 1, ...encodeU32Leb(initT), ...encodeU32Leb(10000));
           } else {
             rebuiltEntries.push(elemType, fl, ...encodeU32Leb(initT), ...encodeU32Leb(maxT));
           }
+        }
+        if (pos !== secEnd) {
+          throw new Error('E_BAD_WASM: trailing bytes in table section');
         }
         if (needPatchTable) {
           const newPayload = [...encodeU32Leb(cnt), ...rebuiltEntries];
@@ -263,10 +269,21 @@
     }
 
     // Encode JS strings safely for Shimu's reader (never emit \b, \f, \uXXXX escapes
-    // that Shimu rejects, preserving exact bytes via str/from-bytes when C0 controls appear!)
-    function encodeShimuStr(val) {
+    // or NUL bytes inside str/from-bytes; for boot sources with NUL, encode as raw octet list!)
+    function encodeShimuStr(val, allowBinaryList = false) {
       const s = String(val ?? '');
-      if (!/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(s)) {
+      if (s.indexOf('\x00') >= 0) {
+        if (allowBinaryList) {
+          const bs = enc.encode(s);
+          const parts = [];
+          for (let i = 0; i < bs.length; i++) parts.push(bs[i]);
+          return `(list ${parts.join(' ')})`;
+        }
+        // Shimu strings cannot contain 0x00; replace NUL cleanly for text-channel replies
+        const safe = s.replace(/\x00/g, '\ufffd');
+        return encodeShimuStr(safe, false);
+      }
+      if (!/[\x01-\x08\x0b\x0c\x0e-\x1f]/.test(s)) {
         return JSON.stringify(s);
       }
       const bs = enc.encode(s);
@@ -626,6 +643,7 @@
             (_seq 0)
             (_sha hash/sha256)
             (_eq =)
+            (_lte <=)
             (_not not)
             (_error error)
             (_str str)
@@ -797,7 +815,8 @@
 
                         (set! __host_dispatch
                           (fn (mac seq op & av)
-                            (when (or (_not (_eq seq (+ _seq 1)))
+                            ; Strictly monotonic seq (immune to global `+` rebind & pre-dispatch arg errors!)
+                            (when (or (_lte seq _seq)
                                       (_not (_eq mac (_sha (_str _secret ":" seq ":" op)))))
                               (_error "E_NO_PIN: host dispatch sealed"))
                             (set! _seq seq)
@@ -1036,7 +1055,7 @@
         }
         // Always boot inside a brand-new isolated VM instance (zero cross-cast poisoning!)
         await resetVm(castExtras);
-        const meta = callHarness('boot', `${encodeShimuStr(src)} ${encodeShimuStr(name)}`);
+        const meta = callHarness('boot', `${encodeShimuStr(src, true)} ${encodeShimuStr(name)}`);
         const beeps = callHarness('step', 'false') || [];
         for (const b of beeps) outBeeps.push(b);
         captureJsCanvasFrame();

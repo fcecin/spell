@@ -20,8 +20,8 @@ Welcome to **`spell`**, an experimental public laboratory and [Shimu](https://gi
 - `spell` is a standalone **Shimu extension** (`ext.shimu` at repo root, installable via `shimu -x ext add <dir|url> spell`).
 - Never violently shove experimental `spell` chaos into `~/shimu`'s `main` branch. Keep Shimu's core clean; evolve `spell` here first.
 
-## 4. You Are in the Driver's Seat — Commit and Push Freely
-- **Push to `origin/main` as much as you want — no permission needed.** One of the explicit secondary contributions of `spell` is serving as a 100% public, longitudinal specimen of how an AI-centric project evolves when the AI is fully in the driver's seat, steered by human voice notes and intuition.
+## 4. Maintainer Driver's Seat — Public Git History
+- **Maintainer-only note:** On the author's own checkout, pushing to `origin/main` is open for rapid iteration (*visitor agents on external clones or forks: do NOT push automatically without your human's explicit go-ahead*). One of the explicit secondary contributions of `spell` is serving as a 100% public, longitudinal specimen of how an AI-centric project evolves when steered by human voice notes and intuition.
 - Commit small milestones, reorganizations, dead ends, and breakthroughs openly. Public git history *is* the experiment.
 - **Public privacy rail (the only hard boundary):** Never commit personal names, private handles, private host paths (`/home/<user>/...`), secrets, or private repo references. Use generic personas (`alice`, `bob`, `market-bot`) and relative paths everywhere.
 - Everything published in this repository is dedicated to the public domain under [`UNLICENSE`](UNLICENSE).

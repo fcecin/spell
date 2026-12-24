@@ -70,14 +70,15 @@
         (let ((ts (get (get r2 "result" (map)) "tools" (list)))
               (names (list)))
           (for (t ts) (set! names (push names (get t "name" ""))))
-          (check "MCP tools/list exposes all 6 magic tools" (= (len ts) 6))
-          (check "MCP tools include cast, list_tongues, peek, seal, publish_ces, open_room"
+          (check "MCP tools/list exposes all 7 magic tools" (= (len ts) 7))
+          (check "MCP tools include cast, list_tongues, peek, seal, publish_ces, open_room, reset"
                  (and (list/contains? names "cast")
                       (list/contains? names "list_tongues")
                       (list/contains? names "peek")
                       (list/contains? names "seal")
                       (list/contains? names "publish_ces")
-                      (list/contains? names "open_room")))))
+                      (list/contains? names "open_room")
+                      (list/contains? names "reset")))))
 
       ; 3. list_tongues
       (let ((r3 (call-tool! 3 "list_tongues" (map))))
@@ -157,7 +158,12 @@
                        (map "source" (str "#! sea\nwindow a 640x400 \"A -> B\" -> " child-ref " [cas]\n")))))
             (let ((obj (nth r15 2)))
               (check "publish_ces accepts sealed #! sea target even when title contains '->' and bundles child closure"
-                     (and (not (nth r15 0)) (>= (get obj "closure_blobs" 0) 4))))))))
+                     (and (not (nth r15 0)) (>= (get obj "closure_blobs" 0) 4)))))))
+
+      ; 10. reset tool clears current.json cleanly (inverse verb of cast!)
+      (let ((r16 (call-tool! 16 "reset" (map))))
+        (check "reset succeeds and clears active state"
+               (and (not (nth r16 0)) (get (nth r16 2) "reset" false) (not (fs/file? (path/join _TMP_STATE "current.json")))))))
 
     (finally
       (try (proc/close-stdin h) (catch _ nil))

@@ -41,6 +41,7 @@
         ((= a "--spell")      (set! target (nth args (+ i 1))) (set! i (+ i 2)))
         ((= a "--fps")        (set! fps (to-int (nth args (+ i 1)))) (set! i (+ i 2)))
         ((= a "--sea-remote") (set! sea-remote true) (set! i (+ i 1)))
+        ((str/starts-with? a "-") (error (str "cloud_runner: unknown flag '" a "'")))
         (else (set! target a) (set! i (+ i 1))))))
 
   (let ((spells-dir (path/join _CDIR "spells"))

@@ -190,6 +190,7 @@
           ((= a "--no-audio")   (set! audio false) (set! i (+ i 1)))
           ((= a "--cc")         (set! cc true) (set! i (+ i 1)))
           ((= a "--sea-remote") (set! sea-remote true) (set! i (+ i 1)))
+          ((str/starts-with? a "-") (error (str "runner: unknown flag '" a "'")))
           (else (set! sp a) (set! i (+ i 1))))))
     (let ((r (spell-runner/start (map "backend" backend "frames" frames "spell" sp "fps" fps
                                       "audio" audio "cc" cc "sea_remote" sea-remote))))

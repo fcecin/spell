@@ -10,21 +10,23 @@ The human does **not** edit code. They speak or type ideas to you (using their e
 
 ---
 
-## 2. Boot Commands
+## 2. Boot Commands *(Requires Node.js 20+)*
 
 ```sh
-# 0. On a clean clone without Shimu on PATH, bootstrap once:
+# 0. On a clean clone without Shimu on PATH, bootstrap pinned Shimu once:
 ./dev.sh bootstrap
 
-# 1. Start the human's zero-chrome Glass server (serves http://127.0.0.1:4319/ — open in browser)
+# 1. Start the human's zero-chrome Glass server (foreground process on http://127.0.0.1:4319/ — open in browser)
 ./dev.sh magic
 
 # 2. Connect your MCP client to the native Shimu JSON-RPC 2.0 server:
 ./dev.sh shimu --mcp magic/mcp.shimu   # (or `shimu --mcp magic/mcp.shimu` if shimu is on PATH)
 
-# (Or without MCP config, discover / cast / reset directly over loopback HTTP:)
+# (Or cast directly over loopback HTTP without MCP config:)
 curl -s http://127.0.0.1:4319/agent.json
-# Safe recovery if a bad cast ever stalls: open http://127.0.0.1:4319/?safe (skips replay, stays live for new casts) or POST /reset
+curl -s -X POST http://127.0.0.1:4319/cast -H 'Content-Type: application/json' \
+  -d '{"name":"wave.c.spell","source":"#! c-wasm\nint render(int t){for(int y=0;y<400;y++)for(int x=0;x<640;x++)fb[y*640+x]=(-16777216)|((x+t)&255)|((y&255)<<8)|(160<<16);return 0;}\n"}'
+# Safe recovery if a bad cast ever stalls: open http://127.0.0.1:4319/?safe (skips replay, stays live for new casts) or call MCP `reset` / POST /reset
 ```
 
 `magic/index.html` also embeds an invisible `<script type="application/json" id="magic-agent-manifest">` discovery block so any agent reading the URL immediately finds the MCP command, local port, and available tongues without cluttering the Glass.
@@ -40,16 +42,26 @@ curl -s http://127.0.0.1:4319/agent.json
 | `peek` | Read the currently manifested spell, True Name, `#!` stack, last Glass `/ack` telemetry, and source. |
 | `seal` | `{ source, name? }` — content-address a helper tongue into `/c/<sha256>` without switching the Glass. |
 | `publish_ces` | `{ source? }` — seal the transitive `/c/<sha256>` `#!` header closure (fails closed with `E_UNSEALED_DEPS` on unsealed `#! sea` window targets) and publish dependencies-first to CES commons via `shimu -x ces`. |
-| `open_room` | `{ topic? }` — generate a ready `#! sea` multi-window Local Cloud channel snippet (`^[a-z0-9-]{1,32}$`; in-memory + same-browser BroadcastChannel; also returns an optional external Lichen token if `shimu -x lichen` is configured). |
+| `open_room` | `{ topic?, create_lichen? }` — generate a ready `#! sea` multi-window Local Cloud channel snippet (`^[a-z0-9-]{1,32}$`; pass `create_lichen: true` to also request an external Lichen room token). |
+| `reset` | `{}` — clear the active cast and return the Glass to its quiet resting state. |
 
 ---
 
 ## 4. Four Fast Recipes (Zero-Server, 60 FPS Client-Side WASM32 AOT)
 
-1. **60 FPS Pixel / Synth World (`#! c-wasm`):**
+1. **60 Hz Pixel World (`#! c-wasm`):**
    - `int fb[256000];` (`640×400` RGBA32 little-endian: `(-16777216) | (r&255) | ((g&255)<<8) | ((b&255)<<16)`).
-   - Export optional `int frame_w(void)`, `int frame_h(void)`, `int init(void)`, `int tick(void)`, `int render(int tick)`, `int on_key(int code)` (`1=Up 2=Dn 3=Lt 4=Rt 5=Space 6=R 7=P`), `int on_mouse(int act, int x, int y)`.
+   - Required export: `int render(int tick)`. Optional exports: `int frame_w(void)`, `int frame_h(void)`, `int init(void)`, `int tick(void)`, `int on_key(int code)` (`1=Up 2=Dn 3=Lt 4=Rt 5=Space 6=R 7=P`), `int on_mouse(int act, int x, int y)` (`x,y` in 640×400 glass coords).
    - Exported C functions MUST have `<= 6` params and NOT start with `_`.
+   ```c
+   #! c-wasm
+   int render(int t) {
+     for (int y = 0; y < 400; y++)
+       for (int x = 0; x < 640; x++)
+         fb[y * 640 + x] = (-16777216) | ((x + t) & 255) | ((y & 255) << 8) | (140 << 16);
+     return 0;
+   }
+   ```
 2. **60 Hz Lua-Subset World (`#! lua-wasm`):**
    - Integer-only Lua-like subset compiled to C99 → WASM32 (no tables, strings, floats, or closures).
    - Write RGBA32 pixels into `fb[y * w + x] = rgba(r, g, b)` — **default frame is `160×100`** (override by defining `function frame_w() return 320 end` and `function frame_h() return 200 end`).
