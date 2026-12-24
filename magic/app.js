@@ -476,23 +476,29 @@
     try {
       if (!snapCanvas) {
         snapCanvas = document.createElement('canvas');
-        snapCanvas.width = 320;
-        snapCanvas.height = 200;
         snapCtx = snapCanvas.getContext('2d');
       }
       if (!snapCtx) return null;
-      snapCtx.imageSmoothingEnabled = true;
-      snapCtx.drawImage(canvas, 0, 0, 320, 200);
-      let url = snapCanvas.toDataURL('image/jpeg', 0.78);
-      let idx = url.indexOf(',');
-      let b64 = idx >= 0 ? url.slice(idx + 1) : '';
-      if (b64.length > 24000) {
-        url = snapCanvas.toDataURL('image/jpeg', 0.52);
-        idx = url.indexOf(',');
-        b64 = idx >= 0 ? url.slice(idx + 1) : '';
+      const attempts = [
+        [320, 200, 0.76],
+        [320, 200, 0.50],
+        [240, 150, 0.55],
+      ];
+      for (const [w, h, q] of attempts) {
+        if (snapCanvas.width !== w || snapCanvas.height !== h) {
+          snapCanvas.width = w;
+          snapCanvas.height = h;
+        }
+        snapCtx.imageSmoothingEnabled = true;
+        snapCtx.drawImage(canvas, 0, 0, w, h);
+        const url = snapCanvas.toDataURL('image/jpeg', q);
+        const idx = url.indexOf(',');
+        const b64 = idx >= 0 ? url.slice(idx + 1) : '';
+        if (b64 && b64.length <= 25500) {
+          return { mime: 'image/jpeg', w, h, data: b64 };
+        }
       }
-      if (!b64 || b64.length > 25500) return null;
-      return { mime: 'image/jpeg', w: 320, h: 200, data: b64 };
+      return null;
     } catch (_) { return null; }
   }
 
@@ -597,7 +603,9 @@
         runtime: host.runtime,
         isolated_worker: host.isolatedWorker,
       });
-      scheduleSnap(myGen, seq, hasTickLoop ? 260 : 80);
+      // Send immediate post-boot frame + follow-up animated frame so `look` never sees a stale seq
+      scheduleSnap(myGen, seq, 60);
+      if (hasTickLoop) scheduleSnap(myGen, seq, 450);
       return true;
     } catch (e) {
       if (myGen !== castGen) return false;

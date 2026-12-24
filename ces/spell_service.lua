@@ -647,6 +647,7 @@ local function perform_cast(room, body, is_owner_call)
     extra_spells = extra_sealed,
   }
   state.rooms[room] = { seq = next_seq, current = meta }
+  state.snaps[room] = nil -- Drop pre-cast snapshot so `look` never serves a stale image
   kv_put_safe("r:" .. room, json_encode(meta), KEY_DEPOSIT_RAW)
   touch_persisted_room(room)
 
@@ -1462,6 +1463,10 @@ local function handle_mcp_request(req, default_room, origin_base, cas_origin)
       end
       local rm = load_room_meta(rm_name)
       local snap = state.snaps[rm_name]
+      if not snap and peers > 0 and not refresh_sent then
+        room_broadcast(rm_name, { type = "snap_req", ts_ms = now_ms() }, nil)
+        refresh_sent = true
+      end
       if not snap then
         return mcp_tool_result(id, {
           ok = true,

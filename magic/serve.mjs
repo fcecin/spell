@@ -290,6 +290,10 @@ function handleMcpHttp(req, res, defaultRoom, port) {
         }
         const ack = roomAcks.get(rm) || (rm === 'commons' ? readJsonFile(ACK_FILE) : null);
         const snap = roomSnaps.get(rm);
+        if (!snap && totalRoomPeers(rm) > 0 && !refreshSent) {
+          broadcastRoomWs(rm, { type: 'snap_req', ts_ms: Date.now() });
+          refreshSent = true;
+        }
         if (!snap) {
           toolRes({ ok: true, has_image: false, room: rm, peers, refresh_requested: refreshSent, last_ack: ack || undefined }, false);
           return;
@@ -706,6 +710,7 @@ function commitCast(body, actualPort, room = 'commons') {
     published_url: String(body.published_url || ''),
   };
   roomCasts.set(room, next);
+  roomSnaps.delete(room); // Drop pre-cast snapshot so `look` never serves a stale image
   recordSeaEntry(room, next);
   if (room === 'commons') {
     atomicWriteJson(STATE_FILE, next);

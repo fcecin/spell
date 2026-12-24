@@ -391,7 +391,7 @@
       if (!roomWsUrl) return false;
       let text;
       try { text = JSON.stringify(obj); } catch (_) { return false; }
-      if (text.length > 16384) return false;
+      if (text.length > 32768) return false;
       if (roomWs && roomWsOpen && roomWs.readyState === 1) {
         try { roomWs.send(text); return true; } catch (_) { return false; }
       }
