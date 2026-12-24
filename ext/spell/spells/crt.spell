@@ -1,3 +1,4 @@
+#! spell0
 ; spells/crt.spell — Zero-Overhead Userland CRT/VGA/Audio Device Driver!
 ; Pure UTF-8 `.spell`: compiles `hw.<cmd> args...` directly into
 ; `pin "crt" "<cmd>" args...` at READ TIME via a single `reader hw.` macro.

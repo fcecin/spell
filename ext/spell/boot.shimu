@@ -1,0 +1,60 @@
+; ============================================================================
+; ext/spell/boot.shimu — The 8-Line Ouroboros Bootloader
+;
+; "A machine is a language, and a language is a machine."
+;
+; Every `.spell` file is either:
+;   - Starting with `#! <ref>`: delegates its remaining bytes to `<ref>`.
+;   - Starting without `#!`: speaks directly to the Shimu ribosome (1x native
+;     C99 / wasm32 speed, zero double interpretation!), returning either a
+;     machine function `(fn (tail pins resolve) -> instance)` or a live app map.
+; ============================================================================
+
+(defn boot/resolve-file (spells-dir ref)
+  (let ((clean (str/trim (to-str ref))))
+    (let ((fp (cond
+                ((fs/file? clean) clean)
+                ((fs/file? (path/join spells-dir clean)) (path/join spells-dir clean))
+                ((fs/file? (path/join spells-dir (str clean ".spell"))) (path/join spells-dir (str clean ".spell")))
+                (else (error (str "boot: cannot find spell '" clean "' in " spells-dir))))))
+      (list (path/basename fp) (fs/read fp)))))
+
+(defn boot/collect-chain (src name resolve-fn seen)
+  (when (list/contains? seen name)
+    (error (str "boot: cyclic #! chain at '" name "'")))
+  (let ((seen2 (push seen name)))
+    (if (str/starts-with? src "#!")
+      (let ((nl (str/index-of src "\n")))
+        (let ((ref  (str/trim (str/slice src 2 (if (< nl 0) (str/len src) nl))))
+              (rest (if (< nl 0) "" (str/slice src (+ nl 1)))))
+          (if (= (str/len ref) 0)
+            (list (list name rest src))
+            (let ((pr (resolve-fn ref)))
+              (let ((parent-chain (boot/collect-chain (nth pr 1) (nth pr 0) resolve-fn seen2)))
+                (push parent-chain (list name rest src)))))))
+      (list (list name src src)))))
+
+(defn boot/run (src name pins spells-dir & opts-arg)
+  (let ((o (if (and (> (len opts-arg) 0) (map? (nth opts-arg 0))) (nth opts-arg 0) (map)))
+        (resolve-fn (get o "resolve" (fn (r) (boot/resolve-file spells-dir r))))
+        (chain (boot/collect-chain src name resolve-fn (list))))
+    (let ((root (nth chain 0))
+          (tail (list/slice chain 1 (len chain))))
+      (let ((root-name (nth root 0))
+            (root-src  (nth root 1)))
+        (let ((val (eval (concat (list (quote let) (list)) (parse root-src)))))
+          (cond
+            ((fn? val)
+             (val (map "root_name" root-name
+                       "tail" tail
+                       "chain" chain
+                       "pins" pins
+                       "spells_dir" spells-dir
+                       "resolve" resolve-fn)))
+            ((map? val) val)
+            (else (error (str "boot: root machine '" root-name "' returned neither fn nor app map")))))))))
+
+(defn boot/load (ref pins spells-dir & opts-arg)
+  (let ((pr (boot/resolve-file spells-dir ref)))
+    (boot/run (nth pr 1) (nth pr 0) pins spells-dir
+              (if (> (len opts-arg) 0) (nth opts-arg 0) (map)))))

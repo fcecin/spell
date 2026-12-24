@@ -1,0 +1,17 @@
+; spells/spell0.spell — Root Ribosome Machine for the `spell0` Brace/Macro Family
+; Boots `crt.spell`, `arcade.spell`, `forms.spell`, `invaders.spell`, `sheet.spell`,
+; `mode40.spell`, `xray.spell`, and `tiny_1kb.spell` cleanly through `boot.shimu`!
+
+(fn (ctx)
+  (let ((tail (get ctx "tail"))
+        (pins (get ctx "pins"))
+        (sdir (get ctx "spells_dir"))
+        (m (spell-machine/new sdir (map "pins" pins))))
+    (when (> (len tail) 0)
+      (let ((top (nth tail (- (len tail) 1))))
+        ; Evaluate the top spell (full original src with #! intact) so machine.shimu
+        ; walks its #! lineage cleanly and records exact readers/opcodes/regs!
+        ((get m "eval!") (nth top 2) (nth top 0))))
+    (assoc m
+      "clocks" (if ((get m "has-hook?") "tick") "2-clock (30 FPS)" "2-clock (event-driven)")
+      "lineage" (fn () (concat (list "spell0.spell") ((get m "lineage")))))))

@@ -27,6 +27,7 @@
 
 (load (path/join _TDIR "vmsdk.shimu"))
 (load (path/join _TDIR "machine.shimu"))
+(load (path/join _TDIR "boot.shimu"))
 
 (def PASS 0)
 (def FAIL 0)
@@ -211,7 +212,45 @@
           (let ((ef (try ((get m-bomb "eval!") "reg x 0\nwhile true {\n  set x (+ x 1)\n}\n" "bomb.spell")
                          (catch e (to-str e)))))
             (check "E_FUEL halts hostile infinite loop cleanly"
-                   (str/contains? ef "E_FUEL") true))))))
+                   (str/contains? ef "E_FUEL") true)))
+
+        ; 7. 8-Line Ouroboros (`boot.shimu`) boots ALL 4 Paradigms through ONE law!
+        (let ((pins (map "crt" CRT_PIN)))
+          ; 7a. `#! csv-sheet` (1x ribosome raw CSV -> live spreadsheet)
+          (let ((mc (boot/load "budget.csv" pins SPELLS_DIR)))
+            (check "boot.shimu csv-sheet lineage" ((get mc "lineage")) (list "csv-sheet.spell" "budget.csv.spell"))
+            (check "boot.shimu csv-sheet initial =SUM(D1:D3) = 7300" (get ((get mc "reg") "vals") "D4") 7300)
+            ((get mc "hook!") "mouse" (list "down" 1 40 48)) ; +1 Cell on B1
+            (check "boot.shimu csv-sheet +1 Cell updates B1=3, D4=9550"
+                   (list (get ((get mc "reg") "vals") "B1") (get ((get mc "reg") "vals") "D4")) (list 3 9550))
+            (let ((t0 (sys/mono-ms)) (f 0))
+              (while (< f 10)
+                ((get mc "hook!") "draw" (list))
+                (put-hw! (vmsdk/present! (cur-hw)))
+                (set! f (+ f 1)))
+              (println (str "BENCH budget.csv (1x ribosome csv-sheet): 10 frames in " (max 1 (- (sys/mono-ms) t0)) " ms"))))
+
+          ; 7b. `#! md` (0-clock static Markdown paper)
+          (let ((mm (boot/load "manifesto.md" pins SPELLS_DIR)))
+            (check "boot.shimu md lineage" ((get mm "lineage")) (list "md.spell" "manifesto.md.spell"))
+            (check "boot.shimu md is 0-clock (no tick loop)" ((get mm "has-hook?") "tick") false)
+            ((get mm "hook!") "draw" (list))
+            ((get mm "hook!") "key" (list "down" "down" ""))
+            (check "boot.shimu md scrolls on Down key" (> ((get mm "reg") "scroll") 0) true)
+            (put-hw! (vmsdk/present! (cur-hw))))
+
+          ; 7c. `#! forth` (zero-grammar Quantum Floor stack machine)
+          (let ((mf (boot/load "stars.forth" pins SPELLS_DIR)))
+            (check "boot.shimu forth lineage" ((get mf "lineage")) (list "forth.spell" "stars.forth.spell"))
+            ((get mf "hook!") "tick" (list))
+            ((get mf "hook!") "draw" (list))
+            (put-hw! (vmsdk/present! (cur-hw)))
+            (check "boot.shimu forth ticked t == 3" ((get mf "reg") "t") 3))
+
+          ; 7d. `#! arcade -> #! crt -> #! spell0` full 4-layer tower via boot/load
+          (let ((mi (boot/load "invaders" pins SPELLS_DIR)))
+            (check "boot.shimu 4-layer invaders lineage"
+                   ((get mi "lineage")) (list "spell0.spell" "crt.spell" "arcade.spell" "invaders.spell")))))))
   (finally
     (put-hw! (vmsdk/close! (cur-hw)))))
 

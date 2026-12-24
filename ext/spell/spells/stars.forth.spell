@@ -1,0 +1,38 @@
+#! forth
+; stars.forth.spell — Zero-Grammar Quantum Floor Stack Machine Demo!
+; Runs live on the exact same 8-line `boot.shimu` + 640x400 glass as
+; Markdown, CSV-Sheet, and Space Invaders. `hw.rect` collapses to flat PIN!
+
+" video" 320 200 hw.mode
+0 " t" store
+3 " speed" store
+
+def on-key
+  " act" load " down" = if
+    " key" load " up" = if " speed" load 1 + " speed" store 720 18 hw.beep then
+    " key" load " down" = if " speed" load 1 - dup 1 < if drop 1 then " speed" store 420 18 hw.beep then
+  then
+end
+
+def on-tick
+  " t" load " speed" load + " t" store
+end
+
+def on-draw
+  " #070b16" hw.clear
+  10 8 " FORTH QUANTUM FLOOR  (Up/Down: Speed)" " #7bf1a8" hw.text
+  10 22 " Tick: " " t" load to-str scat "   Speed: " scat " speed" load to-str scat " #ffe066" hw.text
+  ; Draw 28 parallax stars using pure collapsed flat bytecode!
+  0 " i" store
+  begin
+    " i" load 28 <
+  while
+    " i" load 37 * " t" load " i" load 3 % 1 + * + 312 % 4 +
+    " i" load 5 * 44 +
+    " i" load 3 % 2 + dup
+    " i" load 2 % 0 = if " #5ce1e6" else " #ff6b9d" then
+    hw.rect
+    " i" load 1 + " i" store
+  repeat
+  24 186 " Byte-0 Forth VM | Click #! forth" " #9fb3c8" hw.text
+end
