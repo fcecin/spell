@@ -111,7 +111,7 @@ const html = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>spell — The URL Is the Machine (640×420 Self-Rewriting CRT)</title>
+<title>spell — The URL Is the Machine (640×400 Self-Rewriting Machine)</title>
 <style>
   :root {
     --bg: #10131a;
@@ -244,10 +244,10 @@ const html = `<!doctype html>
   #crt-canvas {
     display: block;
     width: 640px;
-    height: 420px;
+    height: 400px;
     max-width: calc(100vw - 44px);
     height: auto;
-    aspect-ratio: 640 / 420;
+    aspect-ratio: 640 / 400;
     image-rendering: pixelated;
     border-radius: 4px;
     cursor: default;
@@ -290,11 +290,10 @@ const html = `<!doctype html>
 <main>
   <section class="editor-col">
     <div class="tabs" id="preset-tabs">
-      <button data-spell="tiny_1kb.spell" class="active">1 KB URL Game</button>
-      <button data-spell="invaders.spell">F1: Invaders</button>
-      <button data-spell="sheet.spell">F2: Forms Sheet</button>
-      <button data-spell="xray.spell">F3: VGA X-Ray</button>
-      <button data-spell="mode40.spell">F4: 40x25 @ Macro</button>
+      <button data-spell="tiny_1kb.spell" class="active">1 KB Star Catcher</button>
+      <button data-spell="invaders.spell">Space Invaders</button>
+      <button data-spell="sheet.spell">Forms Sheet</button>
+      <button data-spell="mode40.spell">40x25 @ Macro</button>
       <button data-spell="arcade.spell">Tongue: arcade</button>
       <button data-spell="forms.spell">Tongue: forms</button>
       <button data-spell="crt.spell">Driver: crt</button>
@@ -302,7 +301,7 @@ const html = `<!doctype html>
     <textarea id="tape" spellcheck="false" aria-label="UTF-8 Spell Tape"></textarea>
     <div class="ed-bar">
       <button id="btn-cast" class="primary">Cast into Machine (Ctrl+Enter)</button>
-      <button id="btn-xray-cur">Inspect This Machine in 80×25 X-Ray</button>
+      <button id="btn-xray-cur">Inspect Live Machine (80×25 X-Ray)</button>
       <span id="cast-status" style="color:var(--ok);font:12px ui-monospace,monospace"></span>
     </div>
     <div id="err-box"></div>
@@ -310,10 +309,10 @@ const html = `<!doctype html>
 
   <section class="crt-col">
     <div class="crt-frame">
-      <canvas id="crt-canvas" width="640" height="420" tabindex="0"></canvas>
+      <canvas id="crt-canvas" width="640" height="400" tabindex="0"></canvas>
     </div>
     <div class="crt-hint">
-      Click the CRT to focus keyboard · <kbd>F1</kbd> Invaders · <kbd>F2</kbd> Forms Sheet · <kbd>F3</kbd> 80×25 VGA X-Ray · <kbd>F4</kbd> 40×25 · Click top Bezel tabs too! · Zero server, zero HTML/DOM inside the CRT.
+      Pure 640×400 raw glass — zero etched bars, zero hardcoded chrome, zero HTML/DOM inside the machine. Click the screen to focus keyboard.
     </div>
   </section>
 </main>
@@ -429,101 +428,79 @@ const html = `<!doctype html>
     (def HW_REF (map "get" (fn () HW) "set" (fn (nh) (set! HW nh) nh)))
     (def CRT_PIN (vmsdk/pin HW_REF))
     (def CRT_OPTS (map "pins" (map "crt" CRT_PIN)))
-    (def SLOTS (map))
-    (def SLOT_MODES (map))
-    (def ACTIVE_ID 1)
-    (def LAST_APP_ID 1)
+    (def CUR_M nil)
+    (def CUR_MODE nil)
+    (def XRAY_M nil)
+    (def XRAY_ON false)
 
-    (defn remember-mode! (id)
+    (defn capture-mode ()
       (if (= (get HW "mode") "text")
-        (set! SLOT_MODES (assoc SLOT_MODES (to-str id) (list "text" (get HW "tcols") (get HW "trows"))))
-        (set! SLOT_MODES (assoc SLOT_MODES (to-str id) (list "video" (get HW "vw") (get HW "vh"))))))
+        (list "text" (get HW "tcols") (get HW "trows"))
+        (list "video" (get HW "vw") (get HW "vh"))))
 
-    (defn restore-mode! (id)
-      (let ((md (get SLOT_MODES (to-str id) nil)))
-        (when (not (nil? md))
-          (set! HW (vmsdk/set-mode! HW (nth md 0) (nth md 1) (nth md 2))))))
+    (defn apply-mode! (md)
+      (when (not (nil? md))
+        (set! HW (vmsdk/set-mode! HW (nth md 0) (nth md 1) (nth md 2)))))
 
-    (defn boot-slot-file! (id name)
-      (let ((m (spell-machine/new "/spell/spells" CRT_OPTS)))
-        ((get m "load!") name)
-        (set! SLOTS (assoc SLOTS (to-str id) m))
-        (remember-mode! id)
-        m))
-
-    (defn boot-custom-str! (src name)
+    (defn web/boot-spell! (src name)
       (let ((m (spell-machine/new "/spell/spells" CRT_OPTS)))
         ((get m "eval!") src name)
-        (set! SLOTS (assoc SLOTS "5" m))
-        (remember-mode! 5)
-        (set! LAST_APP_ID 5)
-        (set! ACTIVE_ID 5)
-        (let ((md (if (= (get HW "mode") "text")
-                    (str "TXT " (get HW "tcols") "x" (get HW "trows"))
-                    (str "VID " (get HW "vw") "x" (get HW "vh")))))
-          (set! HW (assoc HW "active_tab" 1 "bezel_info" (str md " | " name))))
+        (set! CUR_M m)
+        (set! CUR_MODE (capture-mode))
+        (set! XRAY_ON false)
         true))
 
-    (defn switch-slot! (id)
-      (let ((k (to-str id)))
-        (when (has? SLOTS k)
-          (when (!= ACTIVE_ID 3) (set! LAST_APP_ID ACTIVE_ID))
-          (set! ACTIVE_ID id)
-          (restore-mode! id)
-          (when (= id 3)
-            (let ((xm (get SLOTS "3"))
-                  (tm (get SLOTS (to-str LAST_APP_ID))))
-              ((get xm "set-inspect!") tm)))
-          (let ((m (get SLOTS k)))
-            (let ((md (if (= (get HW "mode") "text")
-                        (str "TXT " (get HW "tcols") "x" (get HW "trows"))
-                        (str "VID " (get HW "vw") "x" (get HW "vh")))))
-              (set! HW (assoc HW "active_tab" id "bezel_info" (str md " | " ((get m "root_name"))))))))))
+    (defn web/toggle-xray! ()
+      (if XRAY_ON
+        (do
+          (set! XRAY_ON false)
+          (apply-mode! CUR_MODE)
+          false)
+        (do
+          (when (nil? XRAY_M)
+            (set! XRAY_M (spell-machine/new "/spell/spells" CRT_OPTS))
+            ((get XRAY_M "load!") "xray"))
+          (set! HW (vmsdk/set-mode! HW "text" 80 25))
+          ((get XRAY_M "set-inspect!") CUR_M)
+          (set! XRAY_ON true)
+          true)))
+
+    (defn active-machine () (if XRAY_ON XRAY_M CUR_M))
 
     (defn web/send-key! (k act txt)
-      (cond
-        ((and (= act "down") (= k "f1")) (switch-slot! 1))
-        ((and (= act "down") (= k "f2")) (switch-slot! 2))
-        ((and (= act "down") (= k "f3")) (switch-slot! 3))
-        ((and (= act "down") (= k "f4")) (switch-slot! 4))
-        (else
-         (let ((m (get SLOTS (to-str ACTIVE_ID))))
-           ((get m "hook!") "key" (list k act txt))))))
+      (let ((m (active-machine)))
+        (when (not (nil? m))
+          ((get m "hook!") "key" (list k act txt)))))
 
     (defn web/send-mouse! (act btn wx wy)
-      (let ((bhit (if (and (= act "down") (= btn 1)) (vmsdk/bezel-hit wx wy) nil)))
-        (cond
-          ((= bhit "tab1") (switch-slot! 1))
-          ((= bhit "tab2") (switch-slot! 2))
-          ((= bhit "tab3") (switch-slot! 3))
-          ((= bhit "tab4") (switch-slot! 4))
-          ((not (nil? bhit)) nil)
-          (else
-           (let ((tev (vmsdk/translate-event HW (map "type" "mouse" "action" act "button" btn "x" wx "y" wy))))
-             (when (get tev "in_crt" false)
-               (let ((m (get SLOTS (to-str ACTIVE_ID))))
-                 ((get m "hook!") "mouse" (list act btn (get tev "vx" 0) (get tev "vy" 0))))))))))
+      (let ((m (active-machine)))
+        (when (not (nil? m))
+          (let ((tev (vmsdk/translate-event HW (map "type" "mouse" "action" act "button" btn "x" wx "y" wy))))
+            ((get m "hook!") "mouse" (list act btn (get tev "vx" 0) (get tev "vy" 0)))))))
 
     (defn web/step-frame! ()
       (set! HW (assoc HW "ticks" (+ (get HW "ticks" 0) 1)))
-      (let ((m (get SLOTS (to-str ACTIVE_ID))))
-        ((get m "hook!") "tick" (list))
-        ((get m "hook!") "draw" (list))
-        (set! HW (vmsdk/present! HW)))
+      (let ((m (active-machine)))
+        (when (not (nil? m))
+          ((get m "hook!") "tick" (list))
+          ((get m "hook!") "draw" (list))
+          (set! HW (vmsdk/present! HW))))
       (web/drain-beeps!))
-
-    (boot-slot-file! 4 "mode40")
-    (boot-slot-file! 3 "xray")
-    (boot-slot-file! 2 "sheet")
-    (boot-slot-file! 1 "invaders")
-    (switch-slot! 1)
   \`);
 
   // Find the internal canvas created by 01_engine.js and blit it onto our visible CRT canvas every frame
   const srcCanvas = hiddenCanvasWrap.querySelector('canvas');
 
   let currentName = 'tiny_1kb.spell';
+  let lastCartName = 'tiny_1kb.spell';
+  let lastCartSrc = PAYLOAD.spells['tiny_1kb.spell'];
   let paused = false;
+  const xrayBtn = document.getElementById('btn-xray-cur');
+
+  function syncXrayBtn(on) {
+    xrayBtn.classList.toggle('active', Boolean(on));
+    xrayBtn.textContent = on ? 'Return to Running Machine' : 'Inspect Live Machine (80×25 X-Ray)';
+  }
 
   function showErr(msg) {
     if (!msg) { errBox.style.display = 'none'; errBox.textContent = ''; return; }
@@ -543,20 +520,31 @@ const html = `<!doctype html>
   function castString(src, label) {
     showErr('');
     try {
-      // Save tongue / driver edits cleanly into VFS if user edited crt.spell / arcade.spell / forms.spell!
+      // If editing a base driver/tongue, save it into VFS AND re-cast the active cartridge live!
       if (label === 'crt.spell' || label === 'arcade.spell' || label === 'forms.spell') {
         vfs.set('/spell/spells/' + label, src);
-        castStatus.textContent = 'Updated ' + label + ' in VFS — now cast a spell using #! ' + label.replace('.spell','');
+        PAYLOAD.spells[label] = src;
+        const litCart = JSON.stringify(lastCartSrc);
+        const litNm = JSON.stringify(lastCartName);
+        vm.run(\`(web/boot-spell! \${litCart} \${litNm})\`);
+        syncXrayBtn(false);
+        const beeps = JSON.parse(window.Shimu.valToJson(vm.run('(web/step-frame!)')));
+        for (const b of beeps) playBeep(b[0], b[1]);
+        if (srcCanvas) ctx.drawImage(srcCanvas, 0, 0);
+        castStatus.textContent = 'Updated ' + label + ' & rebooted ' + lastCartName + ' live!';
         return true;
       }
+      lastCartName = label || 'url.spell';
+      lastCartSrc = src;
       const litSrc = JSON.stringify(src);
-      const litNm = JSON.stringify(label || 'url.spell');
-      vm.run(\`(boot-custom-str! \${litSrc} \${litNm})\`);
+      const litNm = JSON.stringify(lastCartName);
+      vm.run(\`(web/boot-spell! \${litSrc} \${litNm})\`);
+      syncXrayBtn(false);
       // Render immediately
       const beeps = JSON.parse(window.Shimu.valToJson(vm.run('(web/step-frame!)')));
       for (const b of beeps) playBeep(b[0], b[1]);
       if (srcCanvas) ctx.drawImage(srcCanvas, 0, 0);
-      castStatus.textContent = 'Cast OK (' + src.length + ' chars UTF-8)';
+      castStatus.textContent = 'Booted ' + lastCartName + ' (' + src.length + ' chars UTF-8)';
       return true;
     } catch (e) {
       showErr(String(e && e.message || e));
@@ -577,23 +565,26 @@ const html = `<!doctype html>
       setActivePresetBtn(name);
       tapeEl.value = PAYLOAD.spells[name] || '';
       await updateUrlBadge(tapeEl.value, false);
-      if (name === 'invaders.spell') vm.run('(switch-slot! 1)');
-      else if (name === 'sheet.spell') vm.run('(switch-slot! 2)');
-      else if (name === 'xray.spell') vm.run('(switch-slot! 3)');
-      else if (name === 'mode40.spell') vm.run('(switch-slot! 4)');
-      else if (name === 'tiny_1kb.spell') castString(tapeEl.value, name);
-      else castStatus.textContent = 'Editing tongue ' + name + ' (Ctrl+Enter saves to VFS)';
+      if (name === 'crt.spell' || name === 'arcade.spell' || name === 'forms.spell') {
+        castStatus.textContent = 'Editing ' + name + ' (Ctrl+Enter saves to VFS & reboots ' + lastCartName + ')';
+      } else {
+        castString(tapeEl.value, name);
+      }
     });
   }
 
   document.getElementById('btn-cast').addEventListener('click', async () => {
     if (castString(tapeEl.value, currentName)) {
-      await updateUrlBadge(tapeEl.value, true);
+      await updateUrlBadge(lastCartSrc, true);
       canvas.focus();
     }
   });
-  document.getElementById('btn-xray-cur').addEventListener('click', () => {
-    vm.run('(switch-slot! 3)');
+  xrayBtn.addEventListener('click', () => {
+    const on = JSON.parse(window.Shimu.valToJson(vm.run('(web/toggle-xray!)')));
+    syncXrayBtn(on);
+    const beeps = JSON.parse(window.Shimu.valToJson(vm.run('(web/step-frame!)')));
+    for (const b of beeps) playBeep(b[0], b[1]);
+    if (srcCanvas) ctx.drawImage(srcCanvas, 0, 0);
     canvas.focus();
   });
   tapeEl.addEventListener('keydown', (e) => {

@@ -2,7 +2,7 @@
 
 *Recorded: 2026-12-23 · Status: Working native Wayland/X11/Cocoa/Win32 + headless CI milestone · Zero browser, zero HTML, zero external SDL*
 
-> **Why this landmark matters:** Landmark #1 ran inside Chrome. Landmark #2 strips away the web browser completely to prove what **`spell` itself** can do on raw hardware silicon: one bounded `640×420` native Shimu window (`20px` unhijackable **Bezel** + `640×400` **CRT Glass**) driven by a **100% domain-blind self-rewriting UTF-8 virtual machine**.
+> **Why this landmark matters:** Landmark #1 ran inside Chrome. Landmark #2 strips away the web browser completely to prove what **`spell` itself** can do on raw hardware silicon: one pure **`640×400` raw glass** window — **zero etched bezel, zero hardcoded chrome** — driven by a **100% host- & domain-blind self-rewriting UTF-8 virtual machine**. Pixel `(0, 0)..(639, 399)` belongs completely to whatever `.spell` boots on the machine.
 
 ---
 
@@ -19,8 +19,8 @@ shimu -x ext run spell machine
 shimu -x ext run spell test
 ```
 
-### Inside the Live Window (`640×420` — One Native Window, Zero Browser)
-Click the top 20px **Bezel** tabs or press **`F1`–`F4`** (`F12` or `[X]` to close):
+### Inside the Pure `640×400` Glass Window (Zero Etched Chrome, Zero Browser)
+Zero hardcoded tabs or bars are painted onto the screen. In the default native showcase (`./dev.sh machine`), host hotkeys **`F1`–`F4`** swap between 4 bundled cartridges (`F12` closes); with `--spell <file>` or in the browser workbench ([`web/index.html`](../../web/index.html)), every pixel and keystroke belongs 100% to the booted spell:
 
 | Key / Tab | Cartridge (`.spell`) | Vertical `#!` Lineage | Hardware Mode | What It Proves |
 |---|---|---|---|---|

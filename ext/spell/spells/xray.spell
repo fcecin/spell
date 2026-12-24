@@ -84,5 +84,5 @@ on draw () {
     }
   }
 
-  hw.tputs 0 24 " Mode: text 80x25 (IBM VGA 8x16) | Same single window, zero browser!            " "#0a1020" "#384b68"
+  hw.tputs 0 24 " Mode: text 80x25 (IBM VGA 8x16) | Tab: ISA / Raw Tape | Pure UTF-8 .spell      " "#0a1020" "#384b68"
 }

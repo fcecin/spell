@@ -67,13 +67,8 @@
             (let ((xm (get slots "3"))
                   (tm (get slots (to-str last-app-id))))
               ((get xm "set-inspect!") tm)))
-          (let ((m (get slots k))
-                (h (cur-hw)))
-            (let ((md (if (= (get h "mode") "text")
-                        (str "TXT " (get h "tcols") "x" (get h "trows"))
-                        (str "VID " (get h "vw") "x" (get h "vh")))))
-              (put-hw! (assoc h "active_tab" id
-                              "bezel_info" (str md " | " ((get m "root_name"))))))))))
+          (let ((m (get slots k)))
+            (try (gfx/set-title (get (cur-hw) "win") (str "spell — " ((get m "root_name")))) (catch _ nil))))))
 
     (try
       (do
@@ -112,22 +107,10 @@
                                 ((get m "hook!") "key" (list k act txt)))))))
                         ((= et "mouse")
                          (let ((act (get ev "action" "move"))
-                               (btn (get ev "button" 0))
-                               (wx  (get ev "x" 0))
-                               (wy  (get ev "y" 0)))
-                           (let ((bhit (if (and (= act "down") (= btn 1)) (vmsdk/bezel-hit wx wy) nil)))
-                             (cond
-                               ((= bhit "close") (set! running false))
-                               ((= bhit "tab1")  (switch-tab! 1))
-                               ((= bhit "tab2")  (switch-tab! 2))
-                               ((= bhit "tab3")  (switch-tab! 3))
-                               ((= bhit "tab4")  (switch-tab! 4))
-                               ((not (nil? bhit)) nil)
-                               (else
-                                (let ((tev (vmsdk/translate-event (cur-hw) ev)))
-                                  (when (get tev "in_crt" false)
-                                    (let ((m (get slots (to-str active-id))))
-                                      ((get m "hook!") "mouse" (list act btn (get tev "vx" 0) (get tev "vy" 0)))))))))))
+                               (btn (get ev "button" 0)))
+                           (let ((tev (vmsdk/translate-event (cur-hw) ev)))
+                             (let ((m (get slots (to-str active-id))))
+                               ((get m "hook!") "mouse" (list act btn (get tev "vx" 0) (get tev "vy" 0)))))))
                         (else nil)))
                     (when running (set! ev (vmsdk/poll-event (cur-hw) 0)))))
                 (when running

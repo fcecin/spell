@@ -1,23 +1,22 @@
 ; ============================================================================
-; ext/spell/vmsdk.shimu — Shimu Virtual Machine Application SDK (v0.1)
+; ext/spell/vmsdk.shimu — Shimu Virtual Machine Application SDK (v0.2)
 ;
-; Strictly hardware silicon — ZERO game, widget, spreadsheet, or parser logic.
-; Provides one bounded 640x420 window (20px unhijackable Bezel + 640x400 CRT
-; glass) with polymorphic DOS-style hardware modes:
+; Strictly raw hardware silicon — ZERO game, widget, spreadsheet, parser, or
+; etched bezel/chrome logic. Pixel (0,0)..(639,399) belongs 100% to the
+; software booted on the machine:
 ;   - video 320 200  (Mode 13h pixel framebuffer, blitted 2x onto 640x400 CRT)
 ;   - video 640 400  (Hi-Res VGA pixel framebuffer, 1:1 onto 640x400 CRT)
 ;   - text  80  25   (80x25 UTF-8 cell grid, IBM VGA 8x16 font = exact 640x400)
 ;   - text  40  25   (40x25 chunky cell grid, 8x8 @ 2x = exact 640x400)
 ;
-; Runs identically on native Wayland/X11/Cocoa/Win32 AND deterministically
-; under `backend: "headless"` for zero-flake GitHub CI verification.
+; Runs identically on native Wayland/X11/Cocoa/Win32, browser JS, AND
+; deterministically under `backend: "headless"` for zero-flake GitHub CI.
 ; ============================================================================
 
 (def VMSDK_CRT_W 640)
 (def VMSDK_CRT_H 400)
-(def VMSDK_BEZEL_H 20)
 (def VMSDK_WIN_W 640)
-(def VMSDK_WIN_H 420)
+(def VMSDK_WIN_H 400)
 
 (defn vmsdk/new (& opts-arg)
   (let ((o (if (and (> (len opts-arg) 0) (map? (nth opts-arg 0))) (nth opts-arg 0) (map)))
@@ -27,8 +26,8 @@
         (win (gfx/open VMSDK_WIN_W VMSDK_WIN_H
                        (map "title" title
                             "backend" backend
-                            "titlebar_h" VMSDK_BEZEL_H
-                            "close_right_w" 24)))
+                            "titlebar_h" 0
+                            "close_right_w" 0)))
         (crt-fb (gfx/fb VMSDK_WIN_W VMSDK_WIN_H "#0b0d12"))
         (mode-fb (gfx/fb 640 400 "#0b0d12"))
         (aud (if (and use-audio (not (= backend "headless")))
@@ -57,9 +56,7 @@
       "audio" aud
       "beeps" 0
       "ticks" 0
-      "closed" false
-      "active_tab" 1
-      "bezel_info" "")))
+      "closed" false)))
 
 (defn _vmsdk-init-text-cells! (hw cols rows fg bg)
   (let ((n (* cols rows)))
@@ -239,61 +236,23 @@
         (try (audio/write aud samples) (catch _ nil))))
     (assoc hw "beeps" (+ (get hw "beeps" 0) 1))))
 
-; ---- Unhijackable 20px Physical Bezel + CRT Blit + Present ----
-(defn _vmsdk-draw-bezel! (hw)
-  (let ((fb (get hw "crt_fb"))
-        (tab (get hw "active_tab" 1))
-        (info (get hw "bezel_info" "")))
-    (gfx/rect fb 0 0 VMSDK_WIN_W VMSDK_BEZEL_H "#14171f" true)
-    (gfx/line fb 0 (- VMSDK_BEZEL_H 1) (- VMSDK_WIN_W 1) (- VMSDK_BEZEL_H 1) "#333b4d")
-    (let ((tabs (list (list 1 4   108 "F1:Invaders")
-                      (list 2 116 94  "F2:Sheet")
-                      (list 3 214 94  "F3:X-Ray")
-                      (list 4 312 94  "F4:Mode40")))
-          (i 0))
-      (while (< i (len tabs))
-        (let ((t (nth tabs i)))
-          (let ((id (nth t 0)) (tx (nth t 1)) (tw (nth t 2)) (lbl (nth t 3)))
-            (let ((act (= id tab)))
-              (gfx/rect fb tx 2 tw 15 (if act "#c44922" "#232836") true)
-              (gfx/rect fb tx 2 tw 15 (if act "#f2a679" "#3a4254") false)
-              (gfx/text fb (+ tx 6) 6 lbl (if act "#ffffff" "#b8c2d0") 1 "8x8"))))
-        (set! i (+ i 1))))
-    ; Right status + unhijackable Close [X]
-    (when (> (str/len info) 0)
-      (gfx/text fb 414 6 info "#9fb3c8" 1 "5x7"))
-    (gfx/rect fb (- VMSDK_WIN_W 20) 2 16 15 "#7a2323" true)
-    (gfx/text fb (- VMSDK_WIN_W 16) 6 "X" "#ffffff" 1 "8x8")))
-
-(defn vmsdk/bezel-hit (x y)
-  ; Returns hardware bezel action if (x, y) is inside top 20px Bezel, else nil
-  (if (or (< y 0) (>= y VMSDK_BEZEL_H))
-    nil
-    (cond
-      ((>= x (- VMSDK_WIN_W 22)) "close")
-      ((and (>= x 4)   (< x 112)) "tab1")
-      ((and (>= x 116) (< x 210)) "tab2")
-      ((and (>= x 214) (< x 308)) "tab3")
-      ((and (>= x 312) (< x 406)) "tab4")
-      (else "bezel"))))
-
+; ---- Pure 640x400 CRT Blit & Present (Zero Etched Chrome!) ----
 (defn vmsdk/present! (hw)
   (let ((hw2 (_vmsdk-flush-text! hw)))
-    (_vmsdk-draw-bezel! hw2)
-    (gfx/blit (get hw2 "crt_fb") (get hw2 "mode_fb") 0 VMSDK_BEZEL_H
+    (gfx/blit (get hw2 "crt_fb") (get hw2 "mode_fb") 0 0
               (map "scale" (get hw2 "scale" 1)))
     (gfx/present (get hw2 "win") (get hw2 "crt_fb"))
     hw2))
 
 (defn vmsdk/translate-event (hw ev)
-  ; Translates window mouse coords into virtual CRT coordinates (subtracting 20px bezel & scaling)
+  ; Translates raw 640x400 glass coordinates into current hardware mode coordinates
   (if (and (map? ev) (= (get ev "type" "") "mouse"))
     (let ((wx (get ev "x" 0)) (wy (get ev "y" 0))
           (sc (max 1 (get hw "scale" 1)))
           (mode (get hw "mode" "video")))
       (let ((vx (/ wx sc))
-            (vy (/ (- wy VMSDK_BEZEL_H) sc)))
-        (let ((base (assoc ev "wx" wx "wy" wy "vx" vx "vy" vy "in_crt" (>= wy VMSDK_BEZEL_H))))
+            (vy (/ wy sc)))
+        (let ((base (assoc ev "wx" wx "wy" wy "vx" vx "vy" vy "in_crt" true)))
           (if (= mode "text")
             (let ((cw 8) (ch (if (= (get hw "tcols" 80) 80) 16 8)))
               (assoc base "col" (/ vx cw) "row" (/ vy ch)))

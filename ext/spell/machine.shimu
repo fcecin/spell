@@ -694,7 +694,13 @@
 
     (map
       "load!"      load-root-file!
-      "eval!"      (fn (src nm) (set! steps 0) (parse-and-run-str! src nm))
+      "eval!"      (fn (src nm)
+                     (when (= root-name "")
+                       (set! root-name (to-str nm))
+                       (set! root-tape (to-str src)))
+                     (set! steps 0)
+                     (set! last-err "")
+                     (parse-and-run-str! src nm))
       "hook!"      dispatch-hook!
       "mount!"     mount-pin!
       "unmount!"   unmount-pin!

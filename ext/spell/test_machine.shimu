@@ -120,8 +120,10 @@
       (check "space invaders laser destroyed an invader (inv_left < 24)" (< ((get m-inv "reg") "inv_left") 24) true)
       (check "space invaders score increased (> 0)" (> ((get m-inv "reg") "score") 0) true)
       (check "space invaders emitted audio bleeps" (> (get (cur-hw) "beeps") 0) true)
+      (check "vmsdk CRT is pure 640x400 raw glass (zero etched bezel chrome)"
+             (list (get (cur-hw) "win_w") (get (cur-hw) "win_h")) (list 640 400))
       (let ((bmp-hash (hash/sha256-bytes (gfx/to-bmp (get (cur-hw) "crt_fb")))))
-        (check "space invaders rendered valid 640x420 CRT BMP" (= (str/len bmp-hash) 64) true))
+        (check "space invaders rendered valid 640x400 CRT BMP" (= (str/len bmp-hash) 64) true))
 
       ; 3. Forms Spreadsheet (`sheet.spell` -> `#! forms` -> `#! crt` -> 640x400 VGA Forms Mode)
       (let ((m-sh (spell-machine/new SPELLS_DIR CRT_OPTS)))
