@@ -325,6 +325,40 @@ try {
     peekTxt.ok === true && peekTxt.last_ack?.ok === true && peekTxt.last_ack?.runtime === 'wasm32' && peekTxt.source.includes('Arcade Room Live'),
     rMcpPeek.body);
 
+  // 10. GET /atlas + MCP atlas_search / atlas_inspect / atlas_packs
+  const rAtlas = await rawReq({ port, reqPath: '/atlas', headers: { Host: validHost } });
+  const atlJson = JSON.parse(rAtlas.body);
+  check('GET /atlas returns spell-atlas/1 merging repo pack + live room cast',
+    rAtlas.status === 200 && atlJson.format === 'spell-atlas/1' && Boolean(atlJson.nodes[rcJson.sha256]) && Object.keys(atlJson.nodes).length >= 50,
+    `nodes=${Object.keys(atlJson.nodes || {}).length}`);
+
+  const rAS = await rawReq({
+    port, method: 'POST', reqPath: '/r/arcade/mcp',
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'atlas_search', arguments: { query: 'mandelbrot' } } }),
+  });
+  const asTxt = JSON.parse(JSON.parse(rAS.body).result.content[0].text);
+  check('MCP atlas_search finds mandelbrot programs in merged atlas',
+    asTxt.ok === true && asTxt.total >= 2, rAS.body);
+
+  const rAI = await rawReq({
+    port, method: 'POST', reqPath: '/r/arcade/mcp',
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'atlas_inspect', arguments: { ref: 'c-wasm' } } }),
+  });
+  const aiTxt = JSON.parse(JSON.parse(rAI.body).result.content[0].text);
+  check('MCP atlas_inspect returns c-wasm DAG reverse used_by_nodes + source',
+    aiTxt.ok === true && aiTxt.used_by_nodes.length >= 1 && typeof aiTxt.source === 'string' && aiTxt.source.includes('c-wasm'), rAI.body);
+
+  const rAP = await rawReq({
+    port, method: 'POST', reqPath: '/r/arcade/mcp',
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'atlas_packs', arguments: {} } }),
+  });
+  const apTxt = JSON.parse(JSON.parse(rAP.body).result.content[0].text);
+  check('MCP atlas_packs returns spell-pack/1 refs and atlas_url',
+    apTxt.ok === true && apTxt.packs.length >= 1 && apTxt.atlas_url.endsWith('/atlas'), rAP.body);
+
   peerA.ws.close();
   peerB.ws.close();
 

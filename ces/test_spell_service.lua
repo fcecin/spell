@@ -286,8 +286,8 @@ local _, _, bd_list = http_req("POST", "/r/arcade/mcp",
   svc.json_encode({ jsonrpc = "2.0", id = 2, method = "tools/list", params = {} }),
   { ["Content-Type"] = "application/json" })
 local j_list = svc.json_decode(bd_list)
-check("MCP tools/list exposes 5 tools (cast, peek, sea, fetch_blob, list_tongues)",
-  j_list.result and #j_list.result.tools == 5 and j_list.result.tools[1].name == "cast", bd_list)
+check("MCP tools/list exposes 8 tools (cast..list_tongues + atlas_search/inspect/packs)",
+  j_list.result and #j_list.result.tools == 8 and j_list.result.tools[1].name == "cast" and j_list.result.tools[6].name == "atlas_search", bd_list)
 
 local mcp_src = "#! coral-room\n5 5 #5ce1e6\n"
 local _, _, bd_mcast = http_req("POST", "/r/arcade/mcp",
@@ -311,6 +311,46 @@ local _, _, bd_peek = http_req("POST", "/r/arcade/mcp",
 local peek_inner = svc.json_decode(svc.json_decode(bd_peek).result.content[1].text)
 check("MCP tools/call peek returns real WS browser ack telemetry + source",
   peek_inner.ok == true and peek_inner.last_ack and peek_inner.last_ack.ok == true and peek_inner.last_ack.runtime == "wasm32" and peek_inner.source == mcp_src, bd_peek)
+
+-- 9.6 Live `GET /atlas` + MCP `atlas_search`, `atlas_inspect`, `atlas_packs`
+local st_atl, _, bd_atl = http_req("GET", "/atlas")
+local atl = svc.json_decode(bd_atl)
+check("GET /atlas returns spell-atlas/1 containing live cast node",
+  st_atl == 200 and atl.format == "spell-atlas/1" and atl.nodes[mcast_inner.sha256] ~= nil, bd_atl)
+
+local _, _, bd_as = http_req("POST", "/r/arcade/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 5, method = "tools/call",
+    params = { name = "atlas_search", arguments = { parent = "coral-room" } } }),
+  { ["Content-Type"] = "application/json" })
+local as_inner = svc.json_decode(svc.json_decode(bd_as).result.content[1].text)
+check("MCP atlas_search finds live cast by parent tongue",
+  as_inner.ok == true and as_inner.total >= 1 and as_inner.results[1].sha256 == mcast_inner.sha256, bd_as)
+
+local _, _, bd_ai = http_req("POST", "/r/arcade/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 6, method = "tools/call",
+    params = { name = "atlas_inspect", arguments = { ref = mcast_inner.sha256:sub(1, 12) } } }),
+  { ["Content-Type"] = "application/json" })
+local ai_inner = svc.json_decode(svc.json_decode(bd_ai).result.content[1].text)
+check("MCP atlas_inspect resolves 12-hex prefix and returns live source from ces.kv",
+  ai_inner.ok == true and ai_inner.node.sha256 == mcast_inner.sha256 and ai_inner.source == mcp_src, bd_ai)
+
+local _, _, bd_ap = http_req("POST", "/r/arcade/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 7, method = "tools/call",
+    params = { name = "atlas_packs", arguments = {} } }),
+  { ["Content-Type"] = "application/json" })
+local ap_inner = svc.json_decode(svc.json_decode(bd_ap).result.content[1].text)
+check("MCP atlas_packs returns mounted /c/ URLs and atlas_url",
+  ap_inner.ok == true and ap_inner.assets.pack:find("/c/" .. fake_h, 1, true) ~= nil and ap_inner.atlas_url:find("/atlas", 1, true) ~= nil, bd_ap)
+
+-- Regression: 100 KiB query token storm in atlas_search stays bounded (micro-tier DoS defense)
+local big_q = string.rep("e ", 50000)
+local st_dos, _, bd_dos = http_req("POST", "/r/arcade/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 8, method = "tools/call",
+    params = { name = "atlas_search", arguments = { query = big_q } } }),
+  { ["Content-Type"] = "application/json" })
+local dos_inner = svc.json_decode(svc.json_decode(bd_dos).result.content[1].text)
+check("MCP atlas_search bounds huge 100 KiB token-storm query safely",
+  st_dos == 200 and dos_inner.ok == true)
 
 -- 10. O(1) persisted room LRU eviction (70 random rooms -> <= 64 persisted in ces.kv, oldest evicted!)
 for i = 1, 70 do

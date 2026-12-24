@@ -375,11 +375,38 @@ try {
     tabA.consoleErrors.length === 0 && tabB.consoleErrors.length === 0,
     JSON.stringify({ errA: tabA.consoleErrors, errB: tabB.consoleErrors }));
 
-  // Verify GET /sea & GET /blob/<sha256> on real cesweb!
+  // Verify GET /sea, GET /blob/<sha256>, GET /atlas, Remote MCP Atlas tools & Chrome IndexedDB CAS cache!
   const seaR = await (await fetch(`${baseUrl}/sea`)).json();
   const blobTxt = await (await fetch(`${baseUrl}/blob/${castJson.sha256}`)).text();
   check('GET /sea and GET /blob/<sha256> persisted in real CES ces.kv',
     seaR.ok === true && seaR.entries.some((e) => e.sha256 === castJson.sha256) && blobTxt === mpSpell);
+
+  const atlR = await (await fetch(`${baseUrl}/atlas`)).json();
+  const mAtlSearch = await mcpRpc({
+    jsonrpc: '2.0', id: 7, method: 'tools/call',
+    params: { name: 'atlas_search', arguments: { parent: 'coral-room' } },
+  });
+  const atlSearch = JSON.parse(mAtlSearch.json.result.content[0].text);
+  const mAtlInspect = await mcpRpc({
+    jsonrpc: '2.0', id: 8, method: 'tools/call',
+    params: { name: 'atlas_inspect', arguments: { ref: 'coral-room' } },
+  });
+  const atlInspect = JSON.parse(mAtlInspect.json.result.content[0].text);
+  check('GET /atlas + Remote MCP atlas_search/inspect serve stamped 33-file pack + live DAG used_by edges',
+    atlR.format === 'spell-atlas/1' && Object.keys(atlR.nodes || {}).length >= 34 &&
+    atlSearch.ok === true && atlSearch.results.some((r) => r.sha256 === castJson.sha256) &&
+    atlInspect.ok === true && atlInspect.used_by_nodes.some((u) => u.sha256 === castJson.sha256),
+    JSON.stringify({ nodes: Object.keys(atlR.nodes || {}).length, atlSearch, usedBy: atlInspect.used_by_nodes }));
+
+  const idbA = await tabA.evalJs('__MAGIC__.casStats()');
+  const tabC = await openTab(`${baseUrl}/r/arcade?safe=1`);
+  await waitTabReady(tabC);
+  const idbC = await tabC.evalJs('__MAGIC__.casStats()');
+  const fetchedFromIdb = await tabC.evalJs(`__MAGIC__.fetchRef('/c/${castJson.sha256}').then(r => r.raw)`);
+  check('Browser IndexedDB CAS cache (spell-cas-v1) persists /c/<sha256> across fresh tab load & SHA-256 verifies it',
+    idbA.idb_enabled && idbA.idb_count >= 1 && idbC.idb_count >= 1 && fetchedFromIdb === mpSpell,
+    JSON.stringify({ idbA, idbC }));
+  tabC.close();
 
   tabA.close();
   tabB.close();

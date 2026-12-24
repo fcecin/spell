@@ -21,6 +21,11 @@ import {
   locateShimuAssets,
   sha256Hex,
 } from '../host/build_lib.mjs';
+import {
+  buildAtlas,
+  buildRepoAtlas,
+  mergeAtlases,
+} from '../host/atlas.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.dirname(__dirname);
@@ -175,10 +180,12 @@ if (pagesDir) {
     };
   }
 
+  const chainSpells = {};
   function emitChain(key, raw) {
     const h = sha256Hex(raw);
     fs.writeFileSync(path.join(pagesDir, 'c', h), raw, 'utf8');
     manifest.cas_chains[key] = '/c/' + h;
+    chainSpells[key + '.spell'] = raw;
     return h;
   }
 
@@ -210,6 +217,22 @@ if (pagesDir) {
     `#! /c/${hashOf('profile.spell')}\n#! /c/${hAmber}\n#! /c/${hashOf('wasm-jit.spell')}\n#! /c/${hashOf('tiny-c.spell')}\n` + bodyOf('mandelbrot.c.spell')
   );
 
+  // Export deterministic `spell-pack/1` bundles + unified `spell-atlas/1` World Map mirror on GitHub Pages!
+  const { atlas: repoAtlas, magicPack, fullPack } = buildRepoAtlas(ROOT);
+  fs.writeFileSync(path.join(pagesDir, 'c', magicPack.sha256), magicPack.gzBuf);
+  fs.writeFileSync(path.join(pagesDir, 'c', fullPack.sha256), fullPack.gzBuf);
+  const chainAtlas = buildAtlas({
+    spells: chainSpells,
+    defaultSources: ['gh-pages:/c/{sha}'],
+  });
+  const pagesAtlas = mergeAtlases(repoAtlas, chainAtlas);
+  manifest.packs = {
+    magic: magicPack.ref,
+    all: fullPack.ref,
+  };
+  manifest.atlas = 'atlas.json';
+
   fs.writeFileSync(path.join(pagesDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
-  console.log(`Exported GitHub Pages Sea mirror -> ${pagesDir} (${Object.keys(spells).length + Object.keys(manifest.cas_chains).length} /c/ True Names)`);
+  fs.writeFileSync(path.join(pagesDir, 'atlas.json'), JSON.stringify(pagesAtlas, null, 2) + '\n', 'utf8');
+  console.log(`Exported GitHub Pages Sea + Atlas mirror -> ${pagesDir} (${Object.keys(pagesAtlas.nodes).length} atlas nodes, magic pack ${magicPack.ref}, full pack ${fullPack.ref})`);
 }

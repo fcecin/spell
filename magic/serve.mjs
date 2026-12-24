@@ -17,9 +17,33 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  atlasFromSea,
+  buildRepoAtlas,
+  inspectNode,
+  mergeAtlases,
+  searchAtlas,
+  sha256Text,
+} from '../host/atlas.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.dirname(__dirname);
 const HTML_PATH = path.join(__dirname, 'index.html');
+let cachedRepoAtlas = null;
+function getRepoAtlasBundle() {
+  if (!cachedRepoAtlas) {
+    cachedRepoAtlas = buildRepoAtlas(ROOT);
+    cachedRepoAtlas.sourceBySha = new Map();
+    for (const txt of Object.values(cachedRepoAtlas.allSpells)) {
+      cachedRepoAtlas.sourceBySha.set(sha256Text(txt), txt);
+    }
+  }
+  return cachedRepoAtlas;
+}
+function buildLiveLocalAtlas(baseUrl) {
+  const b = getRepoAtlasBundle();
+  return mergeAtlases(b.atlas, atlasFromSea({ entries: seaRing }, baseUrl));
+}
 const PORT = Number(process.env.MAGIC_PORT || 4319);
 const HOST = process.env.MAGIC_HOST || '127.0.0.1';
 const STATE_DIR = process.env.MAGIC_STATE_DIR || path.join(os.homedir(), '.shimu', 'magic');
@@ -95,7 +119,31 @@ const MCP_TOOLS = [
   },
   {
     name: 'list_tongues',
-    description: 'List built-in SPELL/1 tongues, 60 FPS WASM32 AOT compilers, multiplayer coral-room, and recipes.',
+    description: 'List built-in SPELL/1 tongues, 60 FPS WASM32 AOT compilers, multiplayer coral-room, and mounted pack info.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'atlas_search',
+    description: 'Search the content-indexed spell-atlas/1 World Map (repo + live room casts) by query, kind, parent tongue, or OCap pin.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string' },
+        kind: { type: 'string' },
+        parent: { type: 'string' },
+        pin: { type: 'string' },
+        limit: { type: 'number' },
+      },
+    },
+  },
+  {
+    name: 'atlas_inspect',
+    description: 'Inspect a node in spell-atlas/1 by name or /c/<sha256>: returns metadata, #! parents, reverse used_by backlinks, closure, and source.',
+    inputSchema: { type: 'object', properties: { ref: { type: 'string' } }, required: ['ref'] },
+  },
+  {
+    name: 'atlas_packs',
+    description: 'List content-addressed spell-pack/1 bundles, /atlas endpoint, and mirrors.',
     inputSchema: { type: 'object', properties: {} },
   },
 ];
@@ -188,16 +236,51 @@ function handleMcpHttp(req, res, defaultRoom, port) {
         return;
       }
       if (tname === 'list_tongues') {
+        const b = getRepoAtlasBundle();
         toolRes({
           ok: true,
           spec: 'SPELL/1 (1.0-rc.1)',
           room: defaultRoom,
           room_url: `${baseUrl}/r/${defaultRoom}`,
           mcp_url: `${baseUrl}/r/${defaultRoom}/mcp`,
+          atlas_url: `${baseUrl}/atlas`,
+          pack_ref: b.magicPack.ref,
           fast_aot_tongues: ['c-wasm', 'lua-wasm', 'bf-wasm'],
           multiplayer_tongues: ['coral-room', 'sea'],
           composable_layers: ['amber-crt', 'profile', 'wasm-jit', 'interp', 'alias', 'sea'],
           pins: ['surface', 'compute', 'chan', 'cas', 'net', 'clock', 'proc'],
+        }, false);
+        return;
+      }
+      if (tname === 'atlas_search') {
+        const atlas = buildLiveLocalAtlas(baseUrl);
+        toolRes(Object.assign({ ok: true }, searchAtlas(atlas, args)), false);
+        return;
+      }
+      if (tname === 'atlas_inspect') {
+        const atlas = buildLiveLocalAtlas(baseUrl);
+        const res = inspectNode(atlas, args.ref);
+        if (!res.ok) { toolRes(res, true); return; }
+        const sha = res.node.sha256;
+        const b = getRepoAtlasBundle();
+        let src = b.sourceBySha.get(sha);
+        if (src === undefined) {
+          const fp = path.join(CAS_DIR, sha);
+          if (fs.existsSync(fp)) src = fs.readFileSync(fp, 'utf8');
+        }
+        if (src !== undefined) res.source = src;
+        toolRes(res, false);
+        return;
+      }
+      if (tname === 'atlas_packs') {
+        const b = getRepoAtlasBundle();
+        toolRes({
+          ok: true,
+          format: 'spell-atlas/1',
+          atlas_url: `${baseUrl}/atlas`,
+          packs: b.atlas.packs,
+          live_sea_entries: seaRing.length,
+          mirrors: b.atlas.mirrors,
         }, false);
         return;
       }
@@ -600,6 +683,7 @@ const server = http.createServer((req, res) => {
       room_cast: `POST http://${HOST}:${actualPort}/r/<room>/cast`,
       room_ws: `ws://${HOST}:${actualPort}/ws?room=<room>`,
       sea_url: `http://${HOST}:${actualPort}/sea`,
+      atlas_url: `http://${HOST}:${actualPort}/atlas`,
       http_ack: `GET/POST http://${HOST}:${actualPort}/ack`,
       http_reset: `POST http://${HOST}:${actualPort}/reset`,
       events_sse: `http://${HOST}:${actualPort}/events`,
@@ -651,6 +735,12 @@ const server = http.createServer((req, res) => {
   if (u.pathname === '/sea' && req.method === 'GET') {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
     res.end(JSON.stringify({ ok: true, count: seaRing.length, entries: seaRing }));
+    return;
+  }
+
+  if (u.pathname === '/atlas' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(buildLiveLocalAtlas(`http://${HOST}:${actualPort}`)));
     return;
   }
 

@@ -97,8 +97,11 @@ case "$cmd" in
     node "$ROOT/web/build.mjs" --pages "$TMP_P"
     mkdir -p "$TMP_P/magic"
     cp "$ROOT/magic/index.html" "$TMP_P/magic/index.html"
-    (cd "$TMP_P" && git init -q -b gh-pages && git add -A && git commit -q -m "deploy: SPELL/1 Sea Browser + Magic Glass" && git push -f git@github.com:fcecin/spell.git gh-pages:gh-pages)
-    echo "Deployed -> https://fcecin.github.io/spell/  &  https://fcecin.github.io/spell/magic/"
+    (cd "$TMP_P" && git init -q -b gh-pages && git add -A && git commit -q -m "deploy: SPELL/1 Sea Browser, Magic Glass & spell-atlas/1 mirror" && git push -f git@github.com:fcecin/spell.git gh-pages:gh-pages)
+    echo "Deployed -> https://fcecin.github.io/spell/  &  https://fcecin.github.io/spell/magic/  &  atlas.json"
+    ;;
+  atlas)
+    exec node "$ROOT/host/atlas.mjs" "$@"
     ;;
   deploy-ces)
     exec node "$ROOT/ces/deploy.mjs" "$@"
@@ -149,6 +152,10 @@ case "$cmd" in
       echo "=== Running host/ Worker security, SSRF & Tier-0 JS suite ==="
       node "$ROOT/host/test_host.mjs"
     fi
+    if [ -f "$ROOT/host/test_atlas.mjs" ]; then
+      echo "=== Running host/ spell-atlas/1 & spell-pack/1 DAG suite ==="
+      node "$ROOT/host/test_atlas.mjs"
+    fi
     if [ -f "$ROOT/magic/test_serve.mjs" ]; then
       echo "=== Running magic/serve.mjs security & closed-loop suite ==="
       node "$ROOT/magic/test_serve.mjs"
@@ -173,6 +180,7 @@ spell self-contained dev & demo harness (./dev.sh)
 
 Usage:
   ./dev.sh magic            Start zero-chrome Magic Glass (http://127.0.0.1:4319/) + live WS rooms & MCP
+  ./dev.sh atlas <cmd>      Build, search, inspect, verify, pack, or merge spell-atlas/1 catalogs
   ./dev.sh deploy-ces       Package /c/ runtime blobs & deploy zero-VPS CES service (default: --build-only)
   ./dev.sh e2e-ces          Run full real-stack CES + cesweb + 2-tab headless Chrome multiplayer E2E
   ./dev.sh magic-build      Rebuild standalone magic/index.html

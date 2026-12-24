@@ -50,6 +50,11 @@ local DEFAULT_ASSETS = {
 }
 --SPELL_DEFAULT_ASSETS_END--
 
+-- Compact (~3.5 KiB) content-indexed pack catalog stamped by `ces/deploy.mjs` (ADR-002)
+--SPELL_DEFAULT_PACK_INDEX_BEGIN--
+local DEFAULT_PACK_INDEX_JSON = [===[[]]===]
+--SPELL_DEFAULT_PACK_INDEX_END--
+
 -- ---- Byte & String Utilities (Zero ReDoS, LuaJIT 5.1 Safe) ----
 local function tohex(s)
   if type(s) ~= "string" then return "" end
@@ -744,28 +749,33 @@ local function render_glass_shell(prefix, room, origin_base)
   const qsPack = (new URLSearchParams(location.search).get('pack') || '').replace(/^\/c\//, '');
   const packHash = /^[0-9a-f]{64}$/.test(qsPack) ? qsPack : A.pack;
   if (!A.wasm || !A.host || !packHash) { console.error('E_ASSETS: missing /c/ hashes'); return; }
-  const hex = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2,'0')).join('');
-  const u8ToB64 = (u8) => {
-    let s = '';
-    for (let i = 0; i < u8.length; i += 8192) s += String.fromCharCode.apply(null, u8.subarray(i, i + 8192));
-    return btoa(s);
-  };
+  const hex = (b) => Array.from(new Uint8Array(b), (x) => x.toString(16).padStart(2,'0')).join('');
+  const u8ToB64 = (u8) => { let s = ''; for (let i = 0; i < u8.length; i += 8192) s += String.fromCharCode.apply(null, u8.subarray(i, i + 8192)); return btoa(s); };
   async function getCasBuf(h) {
     let r = await fetch('/c/' + h);
     if (r.status === 400) r = await fetch('/p/cas/' + h);
-    if (!r.ok) throw new Error('E_NOT_FOUND: /c/' + h + ' (' + r.status + ')');
-    const buf = await r.arrayBuffer();
-    if (crypto && crypto.subtle) {
-      const got = hex(await crypto.subtle.digest('SHA-256', buf));
-      if (got !== h) throw new Error('E_INTEGRITY: /c/' + h);
-    }
-    return buf;
+    if (!r.ok) throw new Error('E_NOT_FOUND: /c/' + h);
+    const b = await r.arrayBuffer();
+    if (crypto && crypto.subtle && hex(await crypto.subtle.digest('SHA-256', b)) !== h) throw new Error('E_INTEGRITY: /c/' + h);
+    return b;
   }
-  const gunzipJson = (buf) => new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'))).json();
+  async function decJson(buf) {
+    const u8 = new Uint8Array(buf), max = 16 << 20;
+    let ch = [u8];
+    if (u8[0] === 31 && u8[1] === 139) {
+      const rd = new Blob([u8]).stream().pipeThrough(new DecompressionStream('gzip')).getReader();
+      ch = []; let tot = 0, r;
+      while (!(r = await rd.read()).done) {
+        if ((tot += r.value.byteLength) > max) { rd.cancel().catch(() => {}); throw new Error('E_FUEL'); }
+        ch.push(r.value);
+      }
+    } else if (u8.byteLength > max) throw new Error('E_FUEL');
+    return JSON.parse(await new Blob(ch).text());
+  }
   try {
     const [wasmBuf, hostBuf, packBuf] = await Promise.all([getCasBuf(A.wasm), getCasBuf(A.host), getCasBuf(packHash)]);
-    const [H, P] = await Promise.all([gunzipJson(hostBuf), gunzipJson(packBuf)]);
-    if (!P || P.format !== 'spell-pack/1' || !P.files) throw new Error('E_BAD_PACK: expected spell-pack/1');
+    const [H, P] = await Promise.all([decJson(hostBuf), decJson(packBuf)]);
+    if (!P || P.format !== 'spell-pack/1' || !P.files || typeof P.files !== 'object' || Array.isArray(P.files)) throw new Error('E_BAD_PACK');
     const st = document.createElement('style'); st.textContent = H.app_css; document.head.appendChild(st);
     const addTxt = (id, txt) => { const s = document.createElement('script'); s.type='text/plain'; s.id=id; s.textContent=txt; document.body.appendChild(s); };
     const runJs = (txt) => { const s = document.createElement('script'); s.textContent = txt; document.body.appendChild(s); };
@@ -821,6 +831,311 @@ local function parse_query(qs)
   return out
 end
 
+-- ---- Live Content-Indexed `spell-atlas/1` Builder (Pack Index + Live `state.sea`) ----
+local PACK_INDEX_CACHE = nil
+local function get_pack_index()
+  if PACK_INDEX_CACHE ~= nil then return PACK_INDEX_CACHE end
+  local parsed = json_decode(DEFAULT_PACK_INDEX_JSON)
+  PACK_INDEX_CACHE = (type(parsed) == "table") and parsed or {}
+  return PACK_INDEX_CACHE
+end
+
+local function list_contains(arr, val)
+  for i = 1, #arr do if arr[i] == val then return true end end
+  return false
+end
+
+local function list_add_uniq(arr, val)
+  if val and #val > 0 and not list_contains(arr, val) then arr[#arr + 1] = val end
+end
+
+local function to_json_arr(arr)
+  if #arr == 0 then return { _empty_array = true } end
+  return arr
+end
+
+local function build_live_atlas(origin_base, cas_origin)
+  local pack_idx = get_pack_index()
+  local pack_hash = tostring(state.assets.pack or "")
+  local pack_src = (#pack_hash == 64) and ("pack:" .. cas_origin .. "/c/" .. pack_hash) or "pack:default"
+  local nodes = {}
+  local name_to_sha = {}
+
+  local function register_name(nm, sha)
+    if type(nm) ~= "string" or #nm == 0 then return end
+    if not name_to_sha[nm] then name_to_sha[nm] = sha end
+    if nm:sub(-6) == ".spell" then
+      local bare = nm:sub(1, #nm - 6)
+      if #bare > 0 and not name_to_sha[bare] then name_to_sha[bare] = sha end
+    end
+  end
+
+  -- 1. Seed from stamped compact `spell-pack/1` index
+  for i = 1, #pack_idx do
+    local e = pack_idx[i]
+    if type(e) == "table" and is_hex64(e.h) then
+      local sha = e.h
+      local nd = nodes[sha]
+      if not nd then
+        local st_arr = {}
+        if type(e.st) == "table" then for j = 1, #e.st do st_arr[j] = tostring(e.st[j]) end end
+        local pin_arr = {}
+        if type(e.pins) == "table" then for j = 1, #e.pins do pin_arr[j] = tostring(e.pins[j]) end end
+        local raw_p = {}
+        if type(e.p) == "table" then for j = 1, #e.p do raw_p[j] = tostring(e.p[j]) end end
+        nd = {
+          sha256 = sha,
+          names = {},
+          kind = tostring(e.k or "tongue"),
+          bytes = tonumber(e.b) or 0,
+          stack = st_arr,
+          _raw_parents = raw_p,
+          parents = {},
+          used_by = {},
+          pins = pin_arr,
+          summary = tostring(e.s or ""),
+          sources = { pack_src },
+        }
+        nodes[sha] = nd
+      end
+      if type(e.n) == "string" and #e.n > 0 then
+        list_add_uniq(nd.names, e.n)
+        register_name(e.n, sha)
+      end
+    end
+  end
+
+  -- 2. Merge live working-memory Sea ring entries (deduplicated strictly by sha256)
+  for i = 1, #state.sea do
+    local e = state.sea[i]
+    if type(e) == "table" and is_hex64(e.sha256) then
+      local sha = e.sha256
+      local nm = tostring(e.name or ("c-" .. sha:sub(1, 10) .. ".spell"))
+      local bsrc = "blob:" .. origin_base .. "/blob/" .. sha
+      local nd = nodes[sha]
+      if not nd then
+        local st_arr = {}
+        if type(e.stack) == "table" then for j = 1, #e.stack do st_arr[j] = tostring(e.stack[j]) end end
+        nd = {
+          sha256 = sha,
+          names = { nm },
+          kind = "program",
+          bytes = tonumber(e.bytes) or 0,
+          stack = st_arr,
+          _raw_parents = {},
+          parents = {},
+          used_by = {},
+          pins = {},
+          summary = (type(e.title) == "string" and #e.title > 0)
+            and (e.title .. " (room:" .. tostring(e.room or "commons") .. ")")
+            or ("#! " .. table.concat(st_arr, " -> ")),
+          sources = { bsrc },
+        }
+        nodes[sha] = nd
+      else
+        list_add_uniq(nd.names, nm)
+        list_add_uniq(nd.sources, bsrc)
+      end
+      register_name(nm, sha)
+    end
+  end
+
+  -- 3. Resolve forward `parents` and compute reverse `used_by` DAG edges
+  for sha, nd in pairs(nodes) do
+    local refs = {}
+    for j = 1, #nd.stack do refs[#refs + 1] = nd.stack[j] end
+    for j = 1, #nd._raw_parents do refs[#refs + 1] = nd._raw_parents[j] end
+    for j = 1, #refs do
+      local ref = trim(tostring(refs[j] or ""))
+      if #ref > 0 then
+        local target = ref
+        if target:sub(1, 3) == "/c/" and is_hex64(target:sub(4)) then
+          target = target:sub(4)
+        elseif not is_hex64(target) then
+          local hit = name_to_sha[target] or name_to_sha[target .. ".spell"]
+          if hit then target = hit end
+        end
+        if target ~= sha and not list_contains(nd.parents, target) then
+          nd.parents[#nd.parents + 1] = target
+          if nodes[target] then
+            list_add_uniq(nodes[target].used_by, sha)
+          end
+        end
+      end
+    end
+    nd._raw_parents = nil
+  end
+
+  -- Finalize empty arrays so JSON encoder emits `[]` instead of `{}`
+  for _, nd in pairs(nodes) do
+    table.sort(nd.names)
+    table.sort(nd.used_by)
+    table.sort(nd.sources)
+    nd.names = to_json_arr(nd.names)
+    nd.stack = to_json_arr(nd.stack)
+    nd.parents = to_json_arr(nd.parents)
+    nd.used_by = to_json_arr(nd.used_by)
+    nd.pins = to_json_arr(nd.pins)
+    nd.sources = to_json_arr(nd.sources)
+  end
+
+  local packs = {}
+  if is_hex64(pack_hash) then
+    packs[1] = {
+      name = "magic",
+      ref = "/c/" .. pack_hash,
+      sha256 = pack_hash,
+      url = cas_origin .. "/c/" .. pack_hash,
+      count = #pack_idx,
+    }
+  end
+
+  return {
+    format = "spell-atlas/1",
+    packs = to_json_arr(packs),
+    mirrors = {
+      { kind = "ces", base = cas_origin },
+      { kind = "ces-service", base = origin_base },
+    },
+    nodes = nodes,
+  }, name_to_sha
+end
+
+local function resolve_atlas_node(atlas, ref, name_to_sha)
+  local raw = trim(tostring(ref or "")):sub(1, 256)
+  if #raw == 0 then return nil end
+  local clean = raw:gsub("^/c/", ""):gsub("^blob/", "")
+  local nodes = atlas.nodes
+  if is_hex64(clean) and nodes[clean] then return nodes[clean] end
+  if #clean >= 8 and #clean < 64 and clean:match("^[0-9a-f]+$") then
+    local hit, count = nil, 0
+    for h, nd in pairs(nodes) do
+      if h:sub(1, #clean) == clean then hit = nd; count = count + 1 end
+    end
+    if count == 1 then return hit end
+  end
+  local with_ext = (raw:sub(-6) == ".spell") and raw or (raw .. ".spell")
+  -- Deterministic pack-first lookup (prevents live room casts from hijacking canonical tongue names!)
+  if type(name_to_sha) == "table" then
+    local sha = name_to_sha[raw] or name_to_sha[with_ext]
+    if sha and nodes[sha] then return nodes[sha] end
+  end
+  for _, nd in pairs(nodes) do
+    if type(nd.names) == "table" and not nd.names._empty_array then
+      for i = 1, #nd.names do
+        local nm = nd.names[i]
+        if nm == raw or nm == with_ext or (nm:sub(-6) == ".spell" and nm:sub(1, #nm - 6) == raw) then
+          return nd
+        end
+      end
+    end
+  end
+  return nil
+end
+
+local function search_live_atlas(atlas, args, name_to_sha)
+  local q = trim(tostring(args.query or "")):sub(1, 256):lower()
+  local k_filt = trim(tostring(args.kind or "")):sub(1, 64):lower()
+  local p_filt = trim(tostring(args.parent or "")):sub(1, 128):lower()
+  local p_filt_bare = p_filt:gsub("%.spell$", "")
+  local pin_filt = trim(tostring(args.pin or "")):sub(1, 64):lower()
+  local lim = math.min(100, math.max(1, math.floor(tonumber(args.limit) or 30)))
+
+  local parent_sha = ""
+  if #p_filt > 0 then
+    local pn = resolve_atlas_node(atlas, p_filt, name_to_sha)
+    if pn then parent_sha = pn.sha256 end
+  end
+
+  local tokens = {}
+  if #q > 0 then
+    for tok in q:gmatch("%S+") do
+      tokens[#tokens + 1] = tok
+      if #tokens >= 16 then break end
+    end
+  end
+
+  local matches = {}
+  for sha, nd in pairs(atlas.nodes) do
+    local ok = true
+    if #k_filt > 0 and tostring(nd.kind or ""):lower() ~= k_filt then ok = false end
+    if ok and #pin_filt > 0 then
+      local found_pin = false
+      if not nd.pins._empty_array then
+        for i = 1, #nd.pins do
+          if tostring(nd.pins[i]):lower() == pin_filt then found_pin = true; break end
+        end
+      end
+      if not found_pin then ok = false end
+    end
+    if ok and #p_filt > 0 then
+      local hit_p = false
+      if not nd.parents._empty_array then
+        for i = 1, #nd.parents do
+          local pv = tostring(nd.parents[i]):lower()
+          if (parent_sha ~= "" and pv == parent_sha) or pv == p_filt then hit_p = true; break end
+        end
+      end
+      if not hit_p and not nd.stack._empty_array then
+        for i = 1, #nd.stack do
+          local sv = tostring(nd.stack[i]):lower()
+          if sv == p_filt or (sv .. ".spell") == p_filt or sv == p_filt_bare then
+            hit_p = true; break
+          end
+        end
+      end
+      if not hit_p then ok = false end
+    end
+
+    local score = 10
+    if ok and #tokens > 0 then
+      local parts = { sha, tostring(nd.kind or ""), tostring(nd.summary or "") }
+      if not nd.names._empty_array then for i = 1, #nd.names do parts[#parts + 1] = nd.names[i] end end
+      if not nd.stack._empty_array then for i = 1, #nd.stack do parts[#parts + 1] = nd.stack[i] end end
+      if not nd.pins._empty_array then for i = 1, #nd.pins do parts[#parts + 1] = nd.pins[i] end end
+      local hay = table.concat(parts, " "):lower()
+      for i = 1, #tokens do
+        if not hay:find(tokens[i], 1, true) then ok = false; break end
+      end
+      if ok then
+        if sha:sub(1, #q) == q then score = 100
+        elseif not nd.names._empty_array and (nd.names[1]:lower() == q or nd.names[1]:lower() == q .. ".spell") then score = 100
+        elseif not nd.names._empty_array and nd.names[1]:lower():find(q, 1, true) then score = 60
+        else score = 20 end
+      end
+    end
+
+    if ok then
+      local ucnt = nd.used_by._empty_array and 0 or #nd.used_by
+      matches[#matches + 1] = {
+        score = score,
+        name_key = (not nd.names._empty_array and nd.names[1]) or sha,
+        entry = {
+          sha256 = sha,
+          true_name = "/c/" .. sha,
+          names = nd.names,
+          kind = nd.kind,
+          bytes = nd.bytes,
+          stack = nd.stack,
+          pins = nd.pins,
+          used_by_count = ucnt,
+          summary = nd.summary,
+          sources = nd.sources,
+        },
+      }
+    end
+  end
+
+  table.sort(matches, function(a, b)
+    if a.score ~= b.score then return a.score > b.score end
+    return a.name_key < b.name_key
+  end)
+
+  local results = {}
+  for i = 1, math.min(#matches, lim) do results[i] = matches[i].entry end
+  return { ok = true, total = #matches, results = to_json_arr(results) }
+end
+
 -- ---- Streamable HTTP MCP (2025-03-26) Over `cesweb` -> Live Browser WS Room ----
 local MCP_PROTOCOL_VERSION = "2025-03-26"
 
@@ -874,7 +1189,40 @@ local MCP_TOOLS = {
   },
   {
     name = "list_tongues",
-    description = "List built-in SPELL/1 languages, 60 FPS WASM32 compilers (#! c-wasm, #! lua-wasm), multiplayer #! coral-room, and mounted pack hash.",
+    description = "List built-in SPELL/1 languages, 60 FPS WASM32 compilers (#! c-wasm, #! lua-wasm), multiplayer #! coral-room, and mounted pack URL.",
+    inputSchema = {
+      type = "object",
+      properties = {},
+    },
+  },
+  {
+    name = "atlas_search",
+    description = "Search the content-indexed spell-atlas/1 World Map (mounted pack + live room casts) by query, kind (tongue|layer|program), parent tongue, or OCap pin.",
+    inputSchema = {
+      type = "object",
+      properties = {
+        query = { type = "string", description = "Space-separated search tokens (name, hash prefix, summary, or tongue)" },
+        kind = { type = "string", description = "Optional filter: tongue, layer, or program" },
+        parent = { type = "string", description = "Optional parent tongue name or sha256 (e.g. c-wasm, coral-room)" },
+        pin = { type = "string", description = "Optional OCap pin filter (surface, compute, chan, cas, net, clock, proc)" },
+        limit = { type = "number", description = "Max results (1..100, default 30)" },
+      },
+    },
+  },
+  {
+    name = "atlas_inspect",
+    description = "Inspect a node in the spell-atlas/1 World Map by name or /c/<sha256>: returns metadata, #! parents, reverse used_by backlinks, sourcing URLs, and live source when in working memory.",
+    inputSchema = {
+      type = "object",
+      properties = {
+        ref = { type = "string", description = "Logical name (e.g. c-wasm), 64-hex sha256, /c/<sha256>, or >=8-char hex prefix" },
+      },
+      required = { "ref" },
+    },
+  },
+  {
+    name = "atlas_packs",
+    description = "List the mounted immutable /c/<sha256> runtime & spell-pack/1 URLs, live /atlas endpoint, and sourcing mirrors.",
     inputSchema = {
       type = "object",
       properties = {},
@@ -923,7 +1271,7 @@ local function mcp_error(id, code, msg)
   })
 end
 
-local function handle_mcp_request(req, default_room, origin_base)
+local function handle_mcp_request(req, default_room, origin_base, cas_origin)
   local ct = (req.headers["content-type"] or ""):lower()
   if not ct:find("application/json", 1, true) then
     return json_resp(415, { ok = false, err = "E_UNSUPPORTED_MEDIA: require Content-Type: application/json" })
@@ -1008,18 +1356,75 @@ local function handle_mcp_request(req, default_room, origin_base)
       end
       return mcp_tool_result(id, { ok = true, sha256 = sha, true_name = "/c/" .. sha, bytes = #raw, source = raw }, false)
     elseif tname == "list_tongues" then
+      local pack_h = tostring(state.assets.pack or "")
       return mcp_tool_result(id, {
         ok = true,
         spec = "SPELL/1 (1.0-rc.1)",
         room = default_room,
         room_url = origin_base .. "/r/" .. default_room,
         mcp_url = origin_base .. "/r/" .. default_room .. "/mcp",
+        atlas_url = origin_base .. "/atlas",
+        pack_url = (#pack_h == 64) and (cas_origin .. "/c/" .. pack_h) or "",
         fast_aot_tongues = { "c-wasm", "lua-wasm", "bf-wasm" },
         multiplayer_tongues = { "coral-room", "sea" },
         composable_layers = { "amber-crt", "profile", "wasm-jit", "interp", "alias", "sea" },
         pins = { "surface", "compute", "chan", "cas", "net", "clock", "proc" },
         c_wasm_hint = "Start with `#! c-wasm` and export `int render(int t)` writing 640x400 RGBA32 pixels to `fb[y*640+x] = (-16777216)|r|(g<<8)|(b<<16)`.",
         coral_room_hint = "Start with `#! coral-room` followed by `x y #rrggbb` lines (0..39, 0..19) for instant live multi-tab WebSocket pixel canvas.",
+      }, false)
+    elseif tname == "atlas_search" then
+      local atlas, name_to_sha = build_live_atlas(origin_base, cas_origin)
+      return mcp_tool_result(id, search_live_atlas(atlas, args, name_to_sha), false)
+    elseif tname == "atlas_inspect" then
+      local atlas, name_to_sha = build_live_atlas(origin_base, cas_origin)
+      local nd = resolve_atlas_node(atlas, args.ref, name_to_sha)
+      if not nd then
+        return mcp_tool_result(id, { ok = false, err = "E_NOT_FOUND: " .. tostring(args.ref or "") }, true)
+      end
+      local function sum_list(arr)
+        local out = {}
+        if type(arr) == "table" and not arr._empty_array then
+          for i = 1, #arr do
+            local tid = arr[i]
+            local tn = atlas.nodes[tid]
+            if tn then
+              out[#out + 1] = { sha256 = tn.sha256, true_name = "/c/" .. tn.sha256, names = tn.names, kind = tn.kind, summary = tn.summary }
+            else
+              out[#out + 1] = { ref = tid, unresolved = true }
+            end
+          end
+        end
+        return to_json_arr(out)
+      end
+      local pack_h = tostring(state.assets.pack or "")
+      local out = {
+        ok = true,
+        node = nd,
+        true_name = "/c/" .. nd.sha256,
+        parent_nodes = sum_list(nd.parents),
+        used_by_nodes = sum_list(nd.used_by),
+        pack_url = (#pack_h == 64) and (cas_origin .. "/c/" .. pack_h) or "",
+      }
+      local raw = kv and kv:get("b:" .. nd.sha256) or nil
+      if type(raw) == "string" then out.source = raw end
+      return mcp_tool_result(id, out, false)
+    elseif tname == "atlas_packs" then
+      local pack_idx = get_pack_index()
+      return mcp_tool_result(id, {
+        ok = true,
+        format = "spell-atlas/1",
+        atlas_url = origin_base .. "/atlas",
+        assets = {
+          wasm = is_hex64(state.assets.wasm) and (cas_origin .. "/c/" .. state.assets.wasm) or "",
+          host = is_hex64(state.assets.host) and (cas_origin .. "/c/" .. state.assets.host) or "",
+          pack = is_hex64(state.assets.pack) and (cas_origin .. "/c/" .. state.assets.pack) or "",
+        },
+        pack_entries = #pack_idx,
+        live_sea_entries = #state.sea,
+        mirrors = {
+          { kind = "ces", base = cas_origin },
+          { kind = "ces-service", base = origin_base },
+        },
       }, false)
     end
     return mcp_error(id, -32601, "Unknown tool: " .. tname)
@@ -1035,7 +1440,8 @@ local function handle_http_request(req)
   local prefix = sanitize_prefix(req.headers["x-forwarded-prefix"] or "")
   local host = req.headers["x-forwarded-host"] or req.headers["host"] or "ces.pubcom.org"
   local proto = (req.headers["x-forwarded-proto"] == "http") and "http" or "https"
-  local origin_base = proto .. "://" .. host .. prefix
+  local cas_origin = proto .. "://" .. host
+  local origin_base = cas_origin .. prefix
 
   if (method == "GET" or method == "HEAD") and (path == "/" or path == "/index.html") then
     return make_resp(200, "text/html; charset=utf-8", render_glass_shell(prefix, "commons", origin_base), {
@@ -1045,7 +1451,7 @@ local function handle_http_request(req)
   end
 
   if path == "/mcp" then
-    if method == "POST" then return handle_mcp_request(req, "commons", origin_base) end
+    if method == "POST" then return handle_mcp_request(req, "commons", origin_base, cas_origin) end
     return make_resp(405, "text/plain; charset=utf-8", "Method Not Allowed: POST JSON-RPC 2.0 to /mcp", { ["Allow"] = "POST" })
   end
 
@@ -1058,7 +1464,7 @@ local function handle_http_request(req)
       return json_resp(400, { ok = false, err = "E_BAD_ROOM: invalid room name" })
     end
     if tail == "/mcp" then
-      if method == "POST" then return handle_mcp_request(req, room, origin_base) end
+      if method == "POST" then return handle_mcp_request(req, room, origin_base, cas_origin) end
       return make_resp(405, "text/plain; charset=utf-8", "Method Not Allowed: POST JSON-RPC 2.0 to /r/" .. room .. "/mcp", { ["Allow"] = "POST" })
     end
     if (method == "GET" or method == "HEAD") then
@@ -1084,6 +1490,7 @@ local function handle_http_request(req)
   end
 
   if (method == "GET" or method == "HEAD") and path == "/agent.json" then
+    local pack_h = tostring(state.assets.pack or "")
     return json_resp(200, {
       name = "spell",
       spec = "SPELL/1 (1.0-rc.1)",
@@ -1095,14 +1502,21 @@ local function handle_http_request(req)
       room_cast = "POST " .. origin_base .. "/r/<room>/cast",
       room_ws = (proto == "https" and "wss://" or "ws://") .. host .. prefix .. "/ws?room=<room>",
       sea_url = origin_base .. "/sea",
+      atlas_url = origin_base .. "/atlas",
+      pack_url = (#pack_h == 64) and (cas_origin .. "/c/" .. pack_h) or "",
       blob_prefix = origin_base .. "/blob/",
-      cas_prefix = proto .. "://" .. host .. "/c/",
+      cas_prefix = cas_origin .. "/c/",
       public_casting = not state.public_paused,
       max_spell_bytes = MAX_SPELL_BYTES,
       active_rooms = ws_room_count,
       sea_entries = #state.sea,
-      honest_scope = "Zero-VPS client-side 60 FPS WASM32 SPELL/1 worlds + live WebSocket rooms + remote Streamable HTTP MCP + CES-bankrolled public Sea ring (ephemeral rent-funded storage, not a custodial database).",
+      honest_scope = "Zero-VPS client-side 60 FPS WASM32 SPELL/1 worlds + live WebSocket rooms + remote Streamable HTTP MCP + content-indexed spell-atlas/1 + CES-bankrolled public Sea ring (ephemeral rent-funded storage, not a custodial database).",
     }, { ["Cache-Control"] = "no-store" })
+  end
+
+  if (method == "GET" or method == "HEAD") and path == "/atlas" then
+    local atlas = build_live_atlas(origin_base, cas_origin)
+    return json_resp(200, atlas, { ["Cache-Control"] = "no-store" })
   end
 
   if (method == "GET" or method == "HEAD") and path == "/sea" then

@@ -22,22 +22,17 @@ import {
   locateShimuAssets,
   sha256Hex,
 } from '../host/build_lib.mjs';
+import {
+  MAGIC_PACK_ALLOWLIST,
+  buildAtlas,
+  buildPack,
+  exportCompactIndex,
+} from '../host/atlas.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.dirname(__dirname);
 const DIST_DIR = path.join(__dirname, 'dist');
 const ASSETS_DIR = path.join(DIST_DIR, 'assets');
-
-const MAGIC_ALLOWLIST = new Set([
-  'alias.spell', 'amber-crt.spell', 'arcade.spell', 'basic.spell',
-  'bf.spell', 'bf-wasm.spell', 'cloud-monitor.spell', 'coral-room.spell',
-  'crt-rt.spell', 'crt.spell', 'csv-sheet.spell', 'c-wasm.spell',
-  'forms.spell', 'forth.spell', 'interp.spell', 'logo.spell',
-  'lua-wasm.spell', 'magic-home.spell', 'magic-room.spell', 'md.spell',
-  'mini-lua-aot.spell', 'mini-lua.spell', 'multi-board.spell', 'profile.spell',
-  'scheme-aot.spell', 'scheme.spell', 'scheme-spell0.spell', 'sea.spell',
-  'spell0.spell', 'tiny-c.spell', 'tracker.spell', 'wasm-jit.spell', 'xray.spell',
-]);
 
 function parseArgs(argv) {
   const opts = {
@@ -141,13 +136,13 @@ function preflightCes(shimuBin, opts) {
 
 function buildBundle(opts) {
   const shimuAssets = locateShimuAssets(ROOT, { allowScratch: opts.allowScratch });
-  const payload = loadSpellPayload(ROOT, { filter: (f) => MAGIC_ALLOWLIST.has(f) });
+  const payload = loadSpellPayload(ROOT, { filter: (f) => MAGIC_PACK_ALLOWLIST.has(f) });
 
   const wasmBuf = Buffer.from(shimuAssets.wasmDeflateB64.trim(), 'base64');
 
   // Strictly separate the pure browser host (ZERO .spell files, ZERO 01_engine.js dead weight, ZERO UI chrome)
-  // from the content-addressed `spell-pack/1` bundle of .spell files!
-  const { spells, hashes: spellHashes, ...kernelOnly } = payload;
+  // from the deterministic content-addressed `spell-pack/1` bundle of .spell files!
+  const { spells, hashes: _spellHashes, ...kernelOnly } = payload;
   const hostObj = {
     wasm_host: shimuAssets.wasmHostJs,
     sha256: fs.readFileSync(path.join(ROOT, 'host', 'sha256.js'), 'utf8'),
@@ -157,14 +152,16 @@ function buildBundle(opts) {
     app_css: fs.readFileSync(path.join(ROOT, 'magic', 'app.css'), 'utf8'),
     app_js: fs.readFileSync(path.join(ROOT, 'magic', 'app.js'), 'utf8'),
   };
-  const hostGzBuf = zlib.gzipSync(Buffer.from(JSON.stringify(hostObj), 'utf8'), { level: 9 });
+  const hostGzBuf = zlib.gzipSync(Buffer.from(JSON.stringify(hostObj), 'utf8'), { level: 9, mtime: 0 });
 
-  const packObj = {
-    format: 'spell-pack/1',
-    files: spells,
-    hashes: spellHashes,
-  };
-  const packGzBuf = zlib.gzipSync(Buffer.from(JSON.stringify(packObj), 'utf8'), { level: 9 });
+  // Deterministic `spell-pack/1` matching `web/build.mjs --pages` byte-for-byte!
+  const magicPack = buildPack(spells);
+  const packGzBuf = magicPack.gzBuf;
+  const compactIndex = exportCompactIndex(buildAtlas({ spells }));
+  const compactIndexJson = JSON.stringify(compactIndex);
+  if (compactIndexJson.includes(']===]')) {
+    throw new Error('compact pack index contains Lua long-bracket terminator');
+  }
 
   const rawAssets = {
     wasm: wasmBuf,
@@ -185,7 +182,7 @@ function buildBundle(opts) {
     fs.writeFileSync(path.join(ASSETS_DIR, h), buf);
   }
 
-  // Stamp exact 3-file /c/<sha256> hashes + monotonic rev into ces/dist/spell_service.lua
+  // Stamp exact 3-file /c/<sha256> hashes + monotonic rev + compact pack atlas index into ces/dist/spell_service.lua
   const rev = Date.now();
   const srcLua = fs.readFileSync(path.join(__dirname, 'spell_service.lua'), 'utf8');
   const luaTable = [
@@ -198,12 +195,25 @@ function buildBundle(opts) {
     '}',
     '--SPELL_DEFAULT_ASSETS_END--',
   ].join('\n');
-  const stampedLua = srcLua.replace(
+  let stampedLua = srcLua.replace(
     /--SPELL_DEFAULT_ASSETS_BEGIN--[\s\S]*?--SPELL_DEFAULT_ASSETS_END--/,
-    luaTable,
+    () => luaTable,
   );
   if (stampedLua === srcLua) {
     throw new Error('Failed to stamp DEFAULT_ASSETS marker in ces/spell_service.lua');
+  }
+  const luaPackIdx = [
+    '--SPELL_DEFAULT_PACK_INDEX_BEGIN--',
+    `local DEFAULT_PACK_INDEX_JSON = [===[${compactIndexJson}]===]`,
+    '--SPELL_DEFAULT_PACK_INDEX_END--',
+  ].join('\n');
+  const beforeIdx = stampedLua;
+  stampedLua = stampedLua.replace(
+    /--SPELL_DEFAULT_PACK_INDEX_BEGIN--[\s\S]*?--SPELL_DEFAULT_PACK_INDEX_END--/,
+    () => luaPackIdx,
+  );
+  if (stampedLua === beforeIdx) {
+    throw new Error('Failed to stamp DEFAULT_PACK_INDEX marker in ces/spell_service.lua');
   }
 
   const outLuaPath = path.join(DIST_DIR, 'spell_service.lua');
@@ -215,6 +225,8 @@ function buildBundle(opts) {
     built_at: new Date(rev).toISOString(),
     total_asset_bytes: totalBytes,
     service_lua_bytes: Buffer.byteLength(stampedLua, 'utf8'),
+    pack_index_entries: compactIndex.length,
+    pack_index_bytes: Buffer.byteLength(compactIndexJson, 'utf8'),
     assets: hashes,
     sizes,
   };

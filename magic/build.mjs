@@ -20,6 +20,7 @@ import {
   loadSpellPayload,
   locateShimuAssets,
 } from '../host/build_lib.mjs';
+import { MAGIC_PACK_ALLOWLIST } from '../host/atlas.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.dirname(__dirname);
@@ -27,43 +28,7 @@ const ROOT = path.dirname(__dirname);
 const allowScratch = process.argv.includes('--allow-scratch');
 const assets = locateShimuAssets(ROOT, { allowScratch });
 
-const MAGIC_ALLOWLIST = new Set([
-  'alias.spell',
-  'amber-crt.spell',
-  'arcade.spell',
-  'basic.spell',
-  'bf.spell',
-  'bf-wasm.spell',
-  'cloud-monitor.spell',
-  'coral-room.spell',
-  'crt-rt.spell',
-  'crt.spell',
-  'csv-sheet.spell',
-  'c-wasm.spell',
-  'forms.spell',
-  'forth.spell',
-  'interp.spell',
-  'logo.spell',
-  'lua-wasm.spell',
-  'magic-home.spell',
-  'magic-room.spell',
-  'md.spell',
-  'mini-lua-aot.spell',
-  'mini-lua.spell',
-  'multi-board.spell',
-  'profile.spell',
-  'scheme-aot.spell',
-  'scheme.spell',
-  'scheme-spell0.spell',
-  'sea.spell',
-  'spell0.spell',
-  'tiny-c.spell',
-  'tracker.spell',
-  'wasm-jit.spell',
-  'xray.spell',
-]);
-
-const payload = loadSpellPayload(ROOT, { filter: (f) => MAGIC_ALLOWLIST.has(f) });
+const payload = loadSpellPayload(ROOT, { filter: (f) => MAGIC_PACK_ALLOWLIST.has(f) });
 const hostTags = buildHostScriptTags(ROOT, assets);
 const appCss = fs.readFileSync(path.join(__dirname, 'app.css'), 'utf8');
 const appJs = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');

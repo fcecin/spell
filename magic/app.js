@@ -31,15 +31,59 @@
     ? (wsProto + location.host + roomBase + '/ws?room=' + encodeURIComponent(activeRoom) + (safeMode ? '&safe=1' : ''))
     : (isLocalHost ? ('ws://' + location.host + '/ws?room=' + encodeURIComponent(activeRoom) + (safeMode ? '&safe=1' : '')) : null);
 
-  // Content-addressed file index: files mounted from spell-pack/1 + individual /c/<sha256> fetches
-  const coreSpells = Object.freeze(Object.assign({}, PAYLOAD.spells || {}));
-  let castOverlay = Object.create(null);
+  // Content-addressed file index: strictly SHA-256 verified (NEVER trust unverified payload.hashes!)
+  const rawSpellsIn = (PAYLOAD && PAYLOAD.spells && typeof PAYLOAD.spells === 'object' && !Array.isArray(PAYLOAD.spells))
+    ? PAYLOAD.spells : {};
+  const verifiedCore = Object.create(null);
+  const pinnedCasKeys = new Set();
   const casMap = new Map();
   const hashToName = new Map();
-  for (const [fn, txt] of Object.entries(coreSpells)) {
-    const h = (PAYLOAD.hashes && PAYLOAD.hashes[fn]) || H.sha256Str(txt);
+  let dynamicCasBytes = 0;
+  const MAX_RAM_CAS_BYTES = 16 * 1024 * 1024;
+  const MAX_RAM_CAS_ENTRIES = 512;
+
+  for (const [fn, txt] of Object.entries(rawSpellsIn)) {
+    if (typeof txt !== 'string') throw new Error('E_BAD_PACK: non-string spell entry ' + fn);
+    const h = H.sha256Str(txt);
+    if (PAYLOAD.hashes && PAYLOAD.hashes[fn] && PAYLOAD.hashes[fn] !== h) {
+      throw new Error('E_INTEGRITY: digest mismatch for ' + fn);
+    }
+    verifiedCore[fn] = txt;
     casMap.set(h, txt);
+    pinnedCasKeys.add(h);
     hashToName.set(h, fn);
+  }
+  const coreSpells = Object.freeze(verifiedCore);
+  const packSpells = Object.create(null); // Persistent across casts (`?pack=` / `mountPackRef`)
+  let castOverlay = Object.create(null);
+
+  function putRamCas(h, txt, pin = false) {
+    if (!/^[0-9a-f]{64}$/.test(h) || typeof txt !== 'string') return;
+    if (pin) pinnedCasKeys.add(h);
+    if (casMap.has(h)) {
+      if (!pinnedCasKeys.has(h)) {
+        const prev = casMap.get(h);
+        casMap.delete(h);
+        casMap.set(h, prev);
+      }
+      return;
+    }
+    const sz = txt.length * 2;
+    if (!pinnedCasKeys.has(h)) {
+      dynamicCasBytes += sz;
+      while (dynamicCasBytes > MAX_RAM_CAS_BYTES || (casMap.size - pinnedCasKeys.size) >= MAX_RAM_CAS_ENTRIES) {
+        let evicted = false;
+        for (const [ek, ev] of casMap.entries()) {
+          if (pinnedCasKeys.has(ek)) continue;
+          casMap.delete(ek);
+          dynamicCasBytes = Math.max(0, dynamicCasBytes - (ev.length * 2));
+          evicted = true;
+          break;
+        }
+        if (!evicted) break;
+      }
+    }
+    casMap.set(h, txt);
   }
 
   let dirty = true;
@@ -55,6 +99,153 @@
   let lastCastKey = '';
   let onRoomMsgRef = null;
 
+  // ---- Tier-0 Persistent Browser IndexedDB CAS Cache (`spell-cas-v1`, 32 MiB LRU) ----
+  const IDB_NAME = 'spell-cas-v1';
+  const IDB_STORE = 'blobs';
+  const IDB_MAX_BYTES = 32 * 1024 * 1024;
+  const MAX_PACK_DECOMPRESS_BYTES = 16 * 1024 * 1024;
+  let idbPromise = null;
+  let idbEnabled = false;
+  let idbApproxBytes = 0;
+  let idbBytesSeeded = false;
+  let idbEvicting = false;
+  const enc = new TextEncoder();
+
+  function openCasDb() {
+    if (idbPromise) return idbPromise;
+    if (typeof indexedDB === 'undefined') {
+      idbPromise = Promise.resolve(null);
+      return idbPromise;
+    }
+    idbPromise = new Promise((resolve) => {
+      try {
+        const req = indexedDB.open(IDB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(IDB_STORE)) {
+            const st = db.createObjectStore(IDB_STORE, { keyPath: 'sha' });
+            st.createIndex('atime', 'atime', { unique: false });
+          }
+        };
+        req.onsuccess = () => { idbEnabled = true; resolve(req.result); };
+        req.onerror = () => resolve(null);
+      } catch (_) { resolve(null); }
+    });
+    return idbPromise;
+  }
+
+  async function idbGet(sha) {
+    const db = await openCasDb();
+    if (!db) return null;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE, 'readonly');
+        const req = tx.objectStore(IDB_STORE).get(sha);
+        req.onsuccess = () => resolve(req.result && typeof req.result.text === 'string' ? req.result.text : null);
+        req.onerror = () => resolve(null);
+      } catch (_) { resolve(null); }
+    });
+  }
+
+  async function idbDelete(sha) {
+    const db = await openCasDb();
+    if (!db) return;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).delete(sha);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch (_) { resolve(); }
+    });
+  }
+
+  async function idbEvictIfNeeded(db) {
+    if (idbEvicting) return;
+    idbEvicting = true;
+    try {
+      await new Promise((resolve) => {
+        try {
+          const tx = db.transaction(IDB_STORE, 'readwrite');
+          const st = tx.objectStore(IDB_STORE);
+          const req = st.getAll();
+          req.onsuccess = () => {
+            const rows = Array.isArray(req.result) ? req.result : [];
+            let total = 0;
+            for (const r of rows) total += Number(r.bytes) || 0;
+            if (total > IDB_MAX_BYTES) {
+              rows.sort((a, b) => (Number(a.atime) || 0) - (Number(b.atime) || 0));
+              for (const r of rows) {
+                if (total <= IDB_MAX_BYTES) break;
+                st.delete(r.sha);
+                total = Math.max(0, total - (Number(r.bytes) || 0));
+              }
+            }
+            idbApproxBytes = total;
+            idbBytesSeeded = true;
+          };
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        } catch (_) { resolve(); }
+      });
+    } finally {
+      idbEvicting = false;
+    }
+  }
+
+  async function idbPut(sha, text) {
+    const db = await openCasDb();
+    if (!db || !/^[0-9a-f]{64}$/.test(sha)) return false;
+    const bytes = enc.encode(text).byteLength;
+    if (bytes > 2 * 1024 * 1024) return false;
+    await new Promise((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        tx.objectStore(IDB_STORE).put({ sha, text, bytes, atime: Date.now() });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch (_) { resolve(); }
+    });
+    idbApproxBytes += bytes;
+    if (!idbBytesSeeded || idbApproxBytes > IDB_MAX_BYTES) {
+      await idbEvictIfNeeded(db);
+    }
+    return true;
+  }
+
+  async function idbStats() {
+    const db = await openCasDb();
+    if (!db) return { count: 0, bytes: 0 };
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE, 'readonly');
+        const req = tx.objectStore(IDB_STORE).getAll();
+        req.onsuccess = () => {
+          const rows = Array.isArray(req.result) ? req.result : [];
+          let bytes = 0;
+          for (const r of rows) bytes += Number(r.bytes) || 0;
+          idbApproxBytes = bytes;
+          idbBytesSeeded = true;
+          resolve({ count: rows.length, bytes });
+        };
+        req.onerror = () => resolve({ count: 0, bytes: 0 });
+      } catch (_) { resolve({ count: 0, bytes: 0 }); }
+    });
+  }
+
+  // Opt-in explicit CAS mirrors (from `?mirror=<https-url>` or loaded `?atlas=<https-url>` — zero stealth fallbacks!)
+  const casMirrors = []; // { base, kind }
+  let loadedAtlas = null;
+  function addMirror(baseUrl, kind = 'cas') {
+    const clean = String(baseUrl || '').trim().replace(/\/+$/, '');
+    const normKind = String(kind || 'cas');
+    if (!clean || casMirrors.some((m) => m.base === clean && m.kind === normKind)) return false;
+    if (!H.isAllowedNetUrl(clean + '/c/' + '0'.repeat(64))) return false;
+    casMirrors.push({ base: clean, kind: normKind });
+    return true;
+  }
+  for (const m of params.getAll('mirror')) addMirror(m, 'cas');
+
   const host = await H.createHost({
     payload: PAYLOAD,
     wasmDeflateB64: WASM_DEFLATE_B64,
@@ -66,7 +257,7 @@
     channelTopic: 'spell-magic-chan-v1',
     roomWsUrl,
     onRoomMessage(d) { if (onRoomMsgRef) onRoomMsgRef(d); },
-    onCasPut(hash, txt) { casMap.set(hash, txt); },
+    onCasPut(hash, txt) { putRamCas(hash, txt); idbPut(hash, txt).catch(() => {}); },
     onWasmMeta(meta) { lastWasmMeta = meta; },
     onDirty() { dirty = true; },
   });
@@ -76,7 +267,7 @@
     if (lastError) console.warn('[spell]', lastError);
   }
 
-  // ---- Content-Addressed File & Pack Fetcher (Same-Origin Only — Zero Hardcoded Fallback CDNs!) ----
+  // ---- Multi-Source Content-Addressed Fetcher (Tier-0 RAM/IDB -> Origin -> Explicit Mirrors) ----
   const ORIGIN_ROOT = location.protocol.startsWith('http') ? location.origin : null;
   const BLOB_BASE = (REMOTE || isLocalHost) ? (location.origin + roomBase + '/blob/') : null;
   const dec = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true });
@@ -87,54 +278,98 @@
            Object.prototype.hasOwnProperty.call(coreSpells, norm);
   }
 
-  // Mount a content-addressed `spell-pack/1` bundle (`/c/<sha256>`, plain or gzipped JSON) into an overlay.
+  // Mount a content-addressed `spell-pack/1` bundle (`/c/<sha256>`, plain or gzipped JSON) with 16 MiB cap.
   async function mountPackBytes(bytes, overlayMap) {
     let rawBytes = bytes;
     if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b && typeof DecompressionStream !== 'undefined') {
-      rawBytes = new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+      const ds = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+      rawBytes = await H.readStreamCapped(ds, MAX_PACK_DECOMPRESS_BYTES);
+    } else if (bytes.length > MAX_PACK_DECOMPRESS_BYTES) {
+      throw new Error('E_FUEL: spell-pack/1 exceeds 16 MiB limit');
     }
     const obj = JSON.parse(dec.decode(rawBytes));
-    if (!obj || obj.format !== 'spell-pack/1' || !obj.files || typeof obj.files !== 'object') {
+    if (!obj || obj.format !== 'spell-pack/1' || !obj.files || typeof obj.files !== 'object' || Array.isArray(obj.files)) {
       throw new Error('E_BAD_PACK: expected spell-pack/1');
     }
-    const ov = overlayMap || castOverlay;
     for (const [fn, txt] of Object.entries(obj.files)) {
-      if (typeof txt !== 'string') continue;
+      if (typeof txt !== 'string') throw new Error('E_BAD_PACK: non-string entry ' + fn);
       const fh = H.sha256Str(txt);
-      casMap.set(fh, txt);
+      if (obj.hashes && obj.hashes[fn] && obj.hashes[fn] !== fh) {
+        throw new Error('E_INTEGRITY: pack entry digest mismatch for ' + fn);
+      }
+      putRamCas(fh, txt, true);
       if (!hashToName.has(fh)) hashToName.set(fh, fn);
-      if (!isCoreSpellName(fn)) ov[fn] = txt;
+      if (!isCoreSpellName(fn)) {
+        packSpells[fn] = txt;
+        if (overlayMap) overlayMap[fn] = txt;
+      }
     }
     return obj;
+  }
+
+  function casSourceUrls(h) {
+    const urls = [];
+    if (BLOB_BASE) urls.push(BLOB_BASE + h);
+    if (ORIGIN_ROOT) {
+      urls.push(ORIGIN_ROOT + '/c/' + h);
+      urls.push(ORIGIN_ROOT + '/p/cas/' + h);
+    }
+    for (const m of casMirrors) {
+      urls.push(m.kind === 'ces-service' ? (m.base + '/blob/' + h) : (m.base + '/c/' + h));
+    }
+    return urls;
+  }
+
+  async function mountPackRef(ref, overlayMap) {
+    const clean = String(ref || '').trim().replace(/^\/c\//, '');
+    if (!/^[0-9a-f]{64}$/.test(clean)) throw new Error('E_BAD_HEADER: expected /c/<sha256> pack ref');
+    for (const url of casSourceUrls(clean)) {
+      try {
+        const r = await H.fetchCappedBytes(url, {}, 4 * 1024 * 1024, 10000);
+        if (!r.ok) continue;
+        const actual = H.sha256U8(r.bytes);
+        if (actual !== clean) throw new Error('E_INTEGRITY: pack digest mismatch for /c/' + clean);
+        return await mountPackBytes(r.bytes, overlayMap);
+      } catch (e) { if (String(e).includes('E_INTEGRITY')) throw e; }
+    }
+    throw new Error('E_NOT_FOUND: /c/' + clean);
   }
 
   async function fetchRef(ref, overlayMap) {
     const ov = overlayMap || castOverlay;
     const clean = String(ref || '').trim();
     if (Object.prototype.hasOwnProperty.call(coreSpells, clean)) return { name: clean, raw: coreSpells[clean] };
+    if (Object.prototype.hasOwnProperty.call(packSpells, clean)) return { name: clean, raw: packSpells[clean] };
     if (Object.prototype.hasOwnProperty.call(ov, clean)) return { name: clean, raw: ov[clean] };
     if (Object.prototype.hasOwnProperty.call(coreSpells, clean + '.spell')) return { name: clean + '.spell', raw: coreSpells[clean + '.spell'] };
+    if (Object.prototype.hasOwnProperty.call(packSpells, clean + '.spell')) return { name: clean + '.spell', raw: packSpells[clean + '.spell'] };
     if (Object.prototype.hasOwnProperty.call(ov, clean + '.spell')) return { name: clean + '.spell', raw: ov[clean + '.spell'] };
     if (/^(\/c\/|blob\/)[0-9a-f]{64}$/.test(clean)) {
       const h = clean.startsWith('blob/') ? clean.slice(5) : clean.slice(3);
       if (casMap.has(h)) return { name: hashToName.get(h) || ('c-' + h.slice(0, 10) + '.spell'), raw: casMap.get(h) };
-      const urls = [];
-      if (BLOB_BASE) urls.push(BLOB_BASE + h);
-      if (ORIGIN_ROOT) {
-        urls.push(ORIGIN_ROOT + '/c/' + h);
-        urls.push(ORIGIN_ROOT + '/p/cas/' + h);
+      // Tier-0b: Persistent IndexedDB CAS cache (re-verifies SHA-256 on every read!)
+      const cached = await idbGet(h);
+      if (cached !== null) {
+        if (H.sha256Str(cached) === h) {
+          const nm = hashToName.get(h) || ('c-' + h.slice(0, 10) + '.spell');
+          putRamCas(h, cached);
+          if (!isCoreSpellName(nm)) ov[nm] = cached;
+          return { name: nm, raw: cached };
+        }
+        await idbDelete(h);
       }
-      for (const url of urls) {
+      for (const url of casSourceUrls(h)) {
         try {
           const r = await H.fetchCappedBytes(url, {}, 1048576, 10000);
           if (!r.ok) continue;
           const actual = H.sha256U8(r.bytes);
           if (actual !== h) throw new Error('E_INTEGRITY: digest mismatch for /c/' + h);
           const raw = dec.decode(r.bytes);
-          const nm = 'c-' + h.slice(0, 10) + '.spell';
-          casMap.set(h, raw);
+          const nm = hashToName.get(h) || ('c-' + h.slice(0, 10) + '.spell');
+          putRamCas(h, raw);
           if (!hashToName.has(h)) hashToName.set(h, nm);
           if (!isCoreSpellName(nm)) ov[nm] = raw;
+          idbPut(h, raw).catch(() => {});
           return { name: nm, raw };
         } catch (e) { if (String(e).includes('E_INTEGRITY')) throw e; }
       }
@@ -147,12 +382,43 @@
       const raw = dec.decode(r.bytes);
       const h = H.sha256U8(r.bytes);
       const nm = clean.split('/').pop() || ('gh-' + h.slice(0, 8) + '.spell');
-      casMap.set(h, raw);
+      putRamCas(h, raw);
       if (!isCoreSpellName(nm)) ov[nm] = raw;
       ov[clean] = raw;
+      idbPut(h, raw).catch(() => {});
       return { name: nm, raw };
     }
     throw new Error('E_NOT_FOUND: ' + clean);
+  }
+
+  // Optional `?atlas=<url>` bootstrap (registers verified mirrors + hash->name hints)
+  const atlasParam = params.get('atlas');
+  if (atlasParam) {
+    try {
+      const resolvedUrlObj = new URL(atlasParam, location.href);
+      const isSameOrigin = location.protocol.startsWith('http') && resolvedUrlObj.origin === location.origin;
+      if (isSameOrigin || H.isAllowedNetUrl(resolvedUrlObj.href)) {
+        const r = await H.fetchCappedBytes(resolvedUrlObj.href, {}, 2 * 1024 * 1024, 10000);
+        if (r.ok) {
+          const parsed = JSON.parse(dec.decode(r.bytes));
+          if (parsed && parsed.format === 'spell-atlas/1' && parsed.nodes) {
+            loadedAtlas = parsed;
+            for (const m of (parsed.mirrors || [])) if (m && m.base) addMirror(m.base, m.kind || 'cas');
+            for (const [h, nd] of Object.entries(parsed.nodes)) {
+              if (/^[0-9a-f]{64}$/.test(h) && nd && Array.isArray(nd.names) && nd.names[0] && !hashToName.has(h)) {
+                hashToName.set(h, String(nd.names[0]));
+              }
+            }
+          }
+        }
+      }
+    } catch (e) { reportErr('atlas load failed: ' + String(e && e.message || e)); }
+  }
+
+  // Optional `?pack=/c/<sha256>` mount when not already mounted by CES remote shell
+  const qsPack = params.get('pack');
+  if (qsPack && !REMOTE) {
+    try { await mountPackRef(qsPack); } catch (e) { reportErr(e && e.message || e); }
   }
 
   async function warmChain(src, seen, neededCas, overlayMap) {
@@ -210,7 +476,7 @@
     let bootStarted = false;
     paused = true;
     lastWasmMeta = null;
-    const myOverlay = Object.create(null);
+    const myOverlay = Object.assign(Object.create(null), packSpells);
     const seq = Number(opts.seq) || 0;
     const t0 = performance.now();
     try {
@@ -220,6 +486,9 @@
       const caption = String(opts.caption || '');
       const extras = opts.extra_spells || {};
       const neededCas = Object.create(null);
+      for (const [pk, pv] of Object.entries(packSpells)) {
+        neededCas[H.sha256Str(pv)] = pv;
+      }
       for (const [ek, ev] of Object.entries(extras)) {
         let esrc = typeof ev === 'string' ? ev : String(ev && ev.source || '');
         if (!esrc && ev && typeof ev === 'object') {
@@ -232,13 +501,14 @@
         if (esrc && !isCoreSpellName(ek)) {
           myOverlay[ek] = esrc;
           const eh = H.sha256Str(esrc);
-          casMap.set(eh, esrc);
+          putRamCas(eh, esrc);
           neededCas[eh] = esrc;
         }
       }
       if (!isCoreSpellName(name)) myOverlay[name] = src;
       const h = H.sha256Str(src);
-      casMap.set(h, src);
+      putRamCas(h, src);
+      idbPut(h, src).catch(() => {});
       neededCas[h] = src;
       await warmChain(src, null, neededCas, myOverlay);
       if (myGen !== castGen) return false;
@@ -298,7 +568,13 @@
 
   function bootHomeSpell() {
     if (coreSpells['magic-home.spell']) {
-      return runSpell({ name: 'magic-home.spell', title: 'spell', source: coreSpells['magic-home.spell'] });
+      const mcpUrl = (REMOTE || isLocalHost)
+        ? (location.origin + roomBase + '/r/' + encodeURIComponent(activeRoom) + '/mcp')
+        : '';
+      const src = mcpUrl
+        ? (coreSpells['magic-home.spell'].trimEnd() + '\n' + mcpUrl + '\n')
+        : coreSpells['magic-home.spell'];
+      return runSpell({ name: 'magic-home.spell', title: 'spell', source: src });
     }
     return Promise.resolve(false);
   }
@@ -454,6 +730,14 @@
     runSpell,
     bootHomeSpell,
     mountPackBytes,
+    mountPackRef,
+    fetchRef,
+    addMirror,
+    getAtlas: () => loadedAtlas,
+    async casStats() {
+      const st = await idbStats();
+      return { ram_count: casMap.size, idb_enabled: idbEnabled, idb_count: st.count, idb_bytes: st.bytes, mirrors: [...casMirrors] };
+    },
     getWorld: () => curWorld,
     isSseConnected: () => sseConnected,
     isRoomConnected: () => host.roomConnected,

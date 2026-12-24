@@ -12,6 +12,7 @@
   `https://ces.pubcom.org/service/spell/r/<room>/mcp`
 - Or call plain HTTP directly:
   - `GET  https://ces.pubcom.org/service/spell/agent.json`
+  - `GET  https://ces.pubcom.org/service/spell/atlas` (content-indexed `spell-atlas/1` DAG of mounted pack + live room files)
   - `POST https://ces.pubcom.org/service/spell/r/<room>/cast` (`{"source":"#! ...","name":"app.spell"}`)
   - `GET  https://ces.pubcom.org/service/spell/r/<room>/state` (active file + connected browser peer count + real WASM32 Worker `last_ack`)
 
@@ -58,16 +59,21 @@ Every room HTML page embeds an invisible `<script type="application/json" id="ma
 
 ---
 
-## 2. MCP Tools
+## 2. MCP Tools & Content-Indexed Atlas
 
-Remote Streamable HTTP (`/r/<room>/mcp`) exposes:
+Remote Streamable HTTP (`/r/<room>/mcp`) exposes 8 tools:
 - `cast` — `{ source, name?, title?, caption?, room?, extra_spells? }`: validate Line 0 (`#!`), store in the room, and broadcast live over WebSocket to all connected Chrome tabs.
 - `peek` — `{ room? }`: read active room file, live peer count, real browser WASM32 Worker `last_ack` (`ok`, `err`, `runtime`, `isolated_worker`, `bloom_ms`, `lineage`, `pins`), and source.
 - `sea` — `{ limit? }`: list recent files in the service's bounded 64-entry index.
 - `fetch_blob` — `{ sha256 }`: read raw `.spell` text stored under a 64-hex SHA-256.
-- `list_tongues` — `{}`: list built-in compilers, multiplayer tongues, and mounted pack hash.
+- `list_tongues` — `{}`: list built-in compilers, multiplayer tongues, `/atlas` endpoint, and mounted `/c/<pack>` URL.
+- `atlas_search` — `{ query?, kind?, parent?, pin?, limit? }`: search the merged `spell-atlas/1` World Map (mounted `spell-pack/1` + live room casts) by name, hash prefix, kind (`tongue`/`layer`/`program`), parent tongue, or OCap pin.
+- `atlas_inspect` — `{ ref }`: inspect any node by name or `/c/<sha256>` (metadata, `#!` parents, reverse `used_by` backlinks, sourcing URLs, and live `source` when in working memory).
+- `atlas_packs` — `{}`: list mounted immutable `/c/<sha256>` URLs (`wasm`, `host`, `pack`), `/atlas` URL, and mirrors.
 
-Local stdio MCP (`magic/mcp.shimu`) adds `seal`, `publish_ces` (seals transitive `/c/` closure via `ces commons put`), `open_room` (`#! sea` / `shimu -x lichen room new`), and `reset`.
+Local CLI tools: `./dev.sh atlas [build|search|inspect|closure|verify|pack|merge]` builds, searches, merges, and verifies `spell-atlas/1` catalogs and deterministic `spell-pack/1` bundles offline. Local stdio MCP (`magic/mcp.shimu`) adds `seal`, `publish_ces` (seals transitive `/c/` closure via `ces commons put`), `open_room` (`#! sea` / `shimu -x lichen room new`), and `reset`.
+
+Optional browser URL parameters: `?pack=/c/<sha256>` swaps the mounted `spell-pack/1` bundle; `?atlas=<url>` and `?mirror=<https-origin>` add opt-in SHA-256-verified sourcing mirrors (cached persistently in browser `IndexedDB` `spell-cas-v1`).
 
 ---
 
