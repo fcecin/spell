@@ -48,7 +48,7 @@ function parseArgs(argv) {
     service: 'spell',
     ep: '',
     alias: '',
-    deposit: '20M',
+    deposit: '100M',
     ttl: '30d',
     idleSleep: '600',
   };
@@ -74,7 +74,7 @@ function parseArgs(argv) {
   --service <name>      CES service target name (default: spell)
   --ep <host:port>      Optional CES endpoint override (default: wallet home server)
   --alias <name>        Optional node-local service alias (e.g. --alias spell -> /service/spell/)
-  --deposit <amt>       Initial service wallet deposit on create (default: 20M = 0.20 cr)
+  --deposit <amt>       Initial service wallet deposit on create (default: 100M = 1.00 cr)
   --ttl <dur>           Lichen /c/ share TTL (default: 30d)
   --idle-sleep <secs>   Idle sleep timeout in seconds (default: 600)`);
       process.exit(0);
