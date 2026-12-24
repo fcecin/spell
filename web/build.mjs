@@ -183,7 +183,11 @@ if (pagesDir) {
   }
 
   const bodyOf = (k) => spells[k].slice(spells[k].indexOf('\n') + 1);
-  const hashOf = (k) => payload.hashes[k];
+  const hashOf = (k) => {
+    const h = payload.hashes[k];
+    if (!h) throw new Error('missing spell in payload.hashes: ' + k);
+    return h;
+  };
   const hCsv = hashOf('csv-sheet.spell');
   const hAmber = hashOf('amber-crt.spell');
   const hSpell0 = hashOf('spell0.spell');
