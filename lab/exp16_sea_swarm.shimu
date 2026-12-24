@@ -205,4 +205,4 @@
                 (check "W11: Fresh node matches converged cell count bit-for-bit!"   (len (keys g11)) (len (keys g8)))))))))))
 
 (println (str "exp16_sea_swarm.shimu: PASSED=" _P " FAILED=" _F " (11 headless SPELL/1 worlds, runtime=" (sys/runtime) ")"))
-(when (> _F 0) (exit 1))
+(when (> _F 0) (sys/exit 1))

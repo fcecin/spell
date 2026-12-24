@@ -1,0 +1,123 @@
+#!/usr/bin/env shimu
+; ============================================================================
+; lab/exp17_language_zoo.shimu — Language Zoo & Phenomenology Pressure Test!
+;
+; Proves 7 distinct languages booting on the exact same SPELL/1 bootloader &
+; 640x400 raw glass — including Scheme bootstrapped INSIDE `spell0` (`#! crt`),
+; Brainfuck, Logo, 1981 BASIC, Mini-Lua (Conway's Life), Tiny-C (Mandelbrot),
+; Chiptune Tracker, AND 5-layer curried `#! amber-crt` over `#! scheme` & `#! tiny-c`!
+; ============================================================================
+
+(def _ROOT
+  (let ((sp (try (sys/script-path) (catch _ "")))
+        (sd (try (sys/script-dir) (catch _ ""))))
+    (path/dirname
+      (cond
+        ((and (str? sp) (> (str/len sp) 0)) (path/dirname (try (fs/realpath sp) (catch _ sp))))
+        ((and (str? sd) (> (str/len sd) 0)) sd)
+        (else (path/join (sys/cwd) "lab"))))))
+
+(def _SDIR (path/join _ROOT "ext/spell/spells"))
+(load (path/join _ROOT "ext/spell/vmsdk.shimu"))
+(load (path/join _ROOT "ext/spell/machine.shimu"))
+(load (path/join _ROOT "ext/spell/boot.shimu"))
+
+(def _P 0)
+(def _F 0)
+(defn check (label got exp)
+  (if (= got exp) (set! _P (+ _P 1))
+    (do (set! _F (+ _F 1)) (eprintln (str "FAIL [" label "]: got=" (repr got) " exp=" (repr exp))))))
+(defn check-true (label v) (check label (if v true false) true))
+
+(defn mk-crt ()
+  (let ((hw (vmsdk/new (map "backend" "headless" "audio" false))))
+    (let ((r (map "get" (fn () hw) "set" (fn (nh) (set! hw nh) nh))))
+      (list r (vmsdk/pin r)))))
+
+; 1. Bootstrapped Scheme on spell0 (`fractal.scm.spell`)
+(let ((c (mk-crt)))
+  (let ((m (boot/load "fractal.scm" (map "crt" (nth c 1)) _SDIR)))
+    ((get m "hook!") "draw" (list))
+    (check "Scheme: 4-layer tower (spell0->crt->scheme->fractal.scm)" (len ((get m "lineage"))) 4)
+    (check "Scheme: evaluated 6 defs + (draw) = 7 forms" ((get m "reg") "scm_forms") 7)
+    (check "Scheme: initial depth=3" (get ((get m "reg") "scm_globals") "depth") 3)
+    ((get m "hook!") "key" (list "up" "down" ""))
+    ((get m "hook!") "draw" (list))
+    (check "Scheme: up key raised recursion depth -> 4 (81 triangles!)" (get ((get m "reg") "scm_globals") "depth") 4)
+    ((get m "hook!") "key" (list "down" "down" ""))
+    ((get m "hook!") "draw" (list))
+    (check "Scheme: down key lowered recursion depth -> 3" (get ((get m "reg") "scm_globals") "depth") 3)))
+
+; 2. Visual Brainfuck (`sierpinski.bf.spell`)
+(let ((c (mk-crt)))
+  (let ((m (boot/load "sierpinski.bf" (map "crt" (nth c 1)) _SDIR)))
+    ((get m "hook!") "draw" (list))
+    (check "BF: halted cleanly" ((get m "reg") "halted") true)
+    (check-true "BF: emitted Sierpinski triangle stars" (str/contains? ((get m "reg") "out") "* * * *"))))
+
+; 3. Interactive Logo Turtle (`spiro.logo.spell`)
+(let ((c (mk-crt)))
+  (let ((m (boot/load "spiro.logo" (map "crt" (nth c 1)) _SDIR)))
+    ((get m "hook!") "draw" (list))
+    (check "Logo: generated 222 neon turtle segments" ((get m "reg") "segments") 222)
+    ((get m "hook!") "key" (list "right" "down" ""))
+    (check "Logo: right key twisted angle -> 3deg" ((get m "reg") "twist") 3)))
+
+; 4. 1981 Line-Numbered BASIC (`bounce.bas.spell`)
+(let ((c (mk-crt)))
+  (let ((m (boot/load "bounce.bas" (map "crt" (nth c 1)) _SDIR)))
+    ((get m "hook!") "draw" (list))
+    (check "BASIC: Gauss sum 1..10 = 55" (get ((get m "reg") "vars") "SUM") 55)
+    (check "BASIC: emitted 62 graphic commands" ((get m "reg") "draws") 62)))
+
+; 5. Mini-Lua Conway's Game of Life (`life.lua.spell`)
+(let ((c (mk-crt)))
+  (let ((m (boot/load "life.lua" (map "crt" (nth c 1)) _SDIR)))
+    ((get m "hook!") "draw" (list))
+    (check "Mini-Lua Life: starts at gen 0" ((get m "reg") "gen") 0)
+    ((get m "hook!") "key" (list "s" "down" "s")) ; step 1 generation!
+    ((get m "hook!") "key" (list "s" "down" "s")) ; step 2nd generation!
+    ((get m "hook!") "draw" (list))
+    (check "Mini-Lua Life: stepped 2 generations cleanly" ((get m "reg") "gen") 2)))
+
+; 6. Tiny-C Fixed-Point Mandelbrot (`mandelbrot.c.spell`)
+(let ((c (mk-crt)))
+  (let ((m (boot/load "mandelbrot.c" (map "crt" (nth c 1)) _SDIR)))
+    ((get m "hook!") "draw" (list))
+    (check "Tiny-C Mandelbrot: initial zoom=28" ((get m "reg") "zoom") 28)
+    ((get m "hook!") "key" (list "up" "down" ""))
+    ((get m "hook!") "draw" (list))
+    (check "Tiny-C Mandelbrot: up key zoomed -> 24" ((get m "reg") "zoom") 24)))
+
+; 7. Plain-Text Chiptune Tracker (`heist.tracker.spell`)
+(let ((c (mk-crt)))
+  (let ((m (boot/load "heist.tracker" (map "crt" (nth c 1)) _SDIR)))
+    (check "Tracker: parsed BPM=144" ((get m "reg") "bpm") 144)
+    (check "Tracker: parsed 4 channels" ((get m "reg") "channels") 4)
+    (let ((i 0)) (while (< i 12) ((get m "hook!") "tick" (list)) (set! i (+ i 1))))
+    ((get m "hook!") "draw" (list))
+    (check-true "Tracker: playhead advanced across steps" (> ((get m "reg") "step") 0))
+    (check-true "Tracker: emitted live audio synth beeps" (> (get ((get (nth c 0) "get")) "beeps") 0))))
+
+; 8. 5-Layer Curried OCap Composability: `#! amber-crt` -> `#! scheme` -> `#! crt` -> `#! spell0`!
+(let ((c (mk-crt))
+      (amber-scm (str "#! amber-crt\n" (fs/read (path/join _SDIR "fractal.scm.spell")))))
+  (let ((m (boot/run amber-scm "amber-fractal.scm.spell" (map "crt" (nth c 1)) _SDIR)))
+    ((get m "hook!") "draw" (list))
+    (check "5-Layer Amber Scheme: lineage depth = 5" (len ((get m "lineage"))) 5)
+    (check "5-Layer Amber Scheme: outer layer is amber-crt" (nth ((get m "lineage")) 0) "amber-crt.spell")
+    (let ((px (gfx/get-pixel (get ((get (nth c 0) "get")) "mode_fb") 2 2)))
+      (let ((pr (% (/ px 16777216) 256)) (pg (% (/ px 65536) 256)) (pb (% (/ px 256) 256)))
+        (check-true (str "5-Layer Amber Scheme: framebuffer is P3 Amber (" (list pr pg pb) ")")
+                    (and (> pr pg) (> pg pb) (< pb 64)))))))
+
+; 9. Curried `#! amber-crt` -> `#! tiny-c` (Mandelbrot in 1982 Amber Phosphor!)
+(let ((c (mk-crt))
+      (amber-c (str "#! amber-crt\n" (fs/read (path/join _SDIR "mandelbrot.c.spell")))))
+  (let ((m (boot/run amber-c "amber-mandel.c.spell" (map "crt" (nth c 1)) _SDIR)))
+    ((get m "hook!") "draw" (list))
+    (check "Amber Tiny-C: outer layer is amber-crt" (nth ((get m "lineage")) 0) "amber-crt.spell")
+    (check "Amber Tiny-C: zoom=28" ((get m "reg") "zoom") 28)))
+
+(println (str "exp17_language_zoo.shimu: PASSED=" _P " FAILED=" _F " (7 new languages + 5-layer curried composition, runtime=" (sys/runtime) ")"))
+(when (> _F 0) (sys/exit 1))

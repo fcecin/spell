@@ -155,4 +155,4 @@
                    log-out (list "say:[ATTEN]hello-sea"))))))))
 
 (println (str "SPELL/1 conformance_test.shimu: PASSED=" _P " FAILED=" _F " (runtime=" (sys/runtime) ")"))
-(when (> _F 0) (exit 1))
+(when (> _F 0) (sys/exit 1))
