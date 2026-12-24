@@ -8,19 +8,21 @@
 ## Install or run
 
 ```sh
-# Install as a Shimu extension
-shimu -x ext add https://github.com/fcecin/spell.git spell
-shimu -x ext run spell --help
+# Install only ext/spell/ via Shimu 0.2.1+ sparse git install (or full repo on 0.2.0)
+shimu -x ext add https://github.com/fcecin/spell.git#ext/spell
+shimu -x ext run spell machine     # Live native window (Space Invaders / Forms Sheet / VGA X-Ray)
+shimu -x ext run spell test        # Headless deterministic VM-SDK test suite
 
-# Or hack & run the self-contained dev/demo environment directly from a clone
-./dev.sh showcase        # Launch Landmark #1 (4 live browser exhibits)
-./dev.sh spell --help    # Live-load ./ext/spell/ via SHIMU_EXT_PATH (zero touch to Shimu)
-./dev.sh bootstrap       # Optional: pull Shimu locally into .deps/shimu/
+# Or hack & run directly from a clone (zero touch to ~/shimu)
+./dev.sh machine                   # Landmark #2: zero-browser native self-rewriting UTF-8 machine
+./dev.sh showcase                  # Landmark #1: 4-exhibit live browser showcase
+./dev.sh test                      # Full headless VM-SDK + lab verification
 ```
 
 ## Everything else
 
-- **Start with Landmark #1:** [**First Fire — Four-Exhibit Live Showcase**](docs/landmarks/01-FIRST-FIRE-SHOWCASE.md) (`node lab/live_showcase.mjs` or `shimu -x ext run spell showcase`).
+- **Landmark #2:** [**The Self-Rewriting UTF-8 Machine (Zero-Browser Native VM-SDK)**](docs/landmarks/02-SELF-REWRITING-MACHINE.md)
+- **Landmark #1:** [**First Fire — Four-Exhibit Live Browser Showcase**](docs/landmarks/01-FIRST-FIRE-SHOWCASE.md)
 - All philosophy, vocabulary, architecture specs, cold audits, and live laboratory experiments live in [**`docs/`**](docs/INDEX.md) and [**`lab/`**](lab/).
 
 ## License

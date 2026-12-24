@@ -52,16 +52,25 @@ case "$cmd" in
     SHIMU=$(find_shimu) || { echo "shimu not found — run: ./dev.sh bootstrap" >&2; exit 1; }
     exec "$SHIMU" -x ext run spell "$@"
     ;;
+  machine)
+    SHIMU=$(find_shimu) || { echo "shimu not found — run: ./dev.sh bootstrap" >&2; exit 1; }
+    exec "$SHIMU" "$ROOT/ext/spell/runner.shimu" "$@"
+    ;;
   showcase)
     exec node "$ROOT/lab/live_showcase.mjs" "$@"
     ;;
   test)
     SHIMU=$(find_shimu) || { echo "shimu not found — run: ./dev.sh bootstrap" >&2; exit 1; }
     echo "=== Checking Shimu extension syntax & discovery ==="
+    "$SHIMU" --check "$ROOT/ext/spell/vmsdk.shimu"
+    "$SHIMU" --check "$ROOT/ext/spell/machine.shimu"
+    "$SHIMU" --check "$ROOT/ext/spell/runner.shimu"
     "$SHIMU" --check "$ROOT/ext/spell/ext.shimu"
     "$SHIMU" --check "$ROOT/ext.shimu"
     "$SHIMU" -x ext check spell
     "$SHIMU" -x ext run spell info >/dev/null
+    echo "=== Running Headless VM-SDK & Self-Rewriting Machine Suite ==="
+    "$SHIMU" "$ROOT/ext/spell/test_machine.shimu"
     echo "=== Checking JS syntax across lab/ ==="
     for f in "$ROOT"/lab/*.mjs "$ROOT"/lab/r0_ref/*.js "$ROOT"/lab/scratch_01_engine_v2.js; do
       node --check "$f"
@@ -79,11 +88,12 @@ case "$cmd" in
 spell self-contained dev & demo harness (./dev.sh)
 
 Usage:
+  ./dev.sh machine          Launch live native VM-SDK window (Invaders / Sheet / X-Ray / Mode40)
   ./dev.sh bootstrap        Clone/verify Shimu locally into .deps/shimu/ (zero touch to ~/shimu)
   ./dev.sh showcase         Launch Landmark #1 (4-exhibit interactive browser showcase)
   ./dev.sh spell [cmd...]   Run `shimu -x ext run spell ...` live from ./ext/spell/
   ./dev.sh shimu [args...]  Run Shimu with SHIMU_EXT_PATH="$PWD/ext"
-  ./dev.sh test             Verify extension syntax, discovery, and lab suites
+  ./dev.sh test             Verify extension, headless VM-SDK machine suite, and lab suites
 EOF
     ;;
   *)

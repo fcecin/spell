@@ -1,0 +1,85 @@
+; spells/xray.spell — 80x25 IBM VGA Text Mode Live Machine X-Ray!
+; Introspects the ACTUAL loaded UTF-8 machine (vertical #! lineage, dynamically
+; installed character reader macros, invented opcodes, live registers, & tape).
+
+hw.mode "text" 80 25
+hw.title "spell — Machine X-Ray (80x25 IBM VGA Text Mode)"
+
+reg page 0
+reg scroll 0
+
+on key (k act txt) {
+  if (!= act "down") { return nil }
+  if (= k "tab") {
+    set page (% (+ page 1) 2)
+    set scroll 0
+  }
+  if (= k "down") { set scroll (+ scroll 1) }
+  if (= k "up")   { set scroll (max 0 (- scroll 1)) }
+}
+
+on draw () {
+  hw.tclear "#d8e2ec" "#0a1020"
+  local rname (sys.root_name)
+  local lin (sys.lineage)
+  local lin_str (str (sjoin lin " -> ") " -> [Byte-0 Seed]")
+
+  ; Header bar
+  hw.tputs 0 0 " SPELL MACHINE X-RAY (80x25 IBM VGA)                                            " "#0a1020" "#5ce1e6"
+  hw.tputs 1 1 (str "Target: " rname "   |   Tab: Switch ISA / Raw Tape   |   F1/F2/F4: Return") "#ffe066" "#0a1020"
+  hw.tputs 1 2 (str "Lineage: " lin_str) "#7bf1a8" "#0a1020"
+
+  if (= page 0) {
+    ; Left column: Live Character Readers + Invented Opcodes
+    hw.tputs 1 4 "CHARACTER READER MACROS (live parser rewrites)" "#ff6b9d" "#0a1020"
+    local rds (sys.readers)
+    local rn (llen rds)
+    local i 0
+    if (= rn 0) {
+      hw.tputs 3 5 "(none installed — pure Byte-0 seed syntax)" "#7f8c9a" "#0a1020"
+    }
+    while (and (< i rn) (< i 4)) {
+      local rd (lget rds i (list))
+      hw.tputs 3 (+ 5 i) (str (lget rd 0 "") "  <- " (lget rd 1 "")) "#f7f3e3" "#0a1020"
+      set i (+ i 1)
+    }
+
+    hw.tputs 1 10 "INVENTED OPCODES (dynamically added to ISA)" "#5ce1e6" "#0a1020"
+    local ops (sys.user_ops)
+    local on (llen ops)
+    set i 0
+    while (and (< i on) (< i 13)) {
+      local op (lget ops i (list))
+      local row (+ 11 i)
+      hw.tputs 3 row (str (lget op 0 "") "  (" (lget op 1 "") ")") "#d8e2ec" "#0a1020"
+      set i (+ i 1)
+    }
+
+    ; Right column: Live Machine Registers
+    hw.tputs 44 4 "LIVE REGISTERS (current RAM)" "#7bf1a8" "#0a1020"
+    local rgs (sys.reg_list)
+    local gn (llen rgs)
+    set i 0
+    while (and (< i gn) (< i 18)) {
+      local rg (lget rgs i (list))
+      local vstr (to_str (lget rg 1 ""))
+      if (> (slen vstr) 18) { set vstr (str (sslice vstr 0 15) "...") }
+      hw.tputs 45 (+ 5 i) (str (lget rg 0 "") " = " vstr) "#f7f3e3" "#0a1020"
+      set i (+ i 1)
+    }
+  } else {
+    hw.tputs 1 4 "RAW UTF-8 SPELL TAPE (Up/Down to scroll)" "#ff6b9d" "#0a1020"
+    local lines (ssplit (sys.tape) "\n")
+    local ln_n (llen lines)
+    local r 0
+    while (and (< r 19) (< (+ scroll r) ln_n)) {
+      local idx (+ scroll r)
+      local txt (lget lines idx "")
+      if (> (slen txt) 72) { set txt (sslice txt 0 72) }
+      hw.tputs 1 (+ 5 r) (str (+ idx 1) ": " txt) "#e2e8f0" "#0a1020"
+      set r (+ r 1)
+    }
+  }
+
+  hw.tputs 0 24 " Mode: text 80x25 (IBM VGA 8x16) | Same single window, zero browser!            " "#0a1020" "#384b68"
+}

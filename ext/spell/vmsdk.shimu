@@ -1,0 +1,313 @@
+; ============================================================================
+; ext/spell/vmsdk.shimu — Shimu Virtual Machine Application SDK (v0.1)
+;
+; Strictly hardware silicon — ZERO game, widget, spreadsheet, or parser logic.
+; Provides one bounded 640x420 window (20px unhijackable Bezel + 640x400 CRT
+; glass) with polymorphic DOS-style hardware modes:
+;   - video 320 200  (Mode 13h pixel framebuffer, blitted 2x onto 640x400 CRT)
+;   - video 640 400  (Hi-Res VGA pixel framebuffer, 1:1 onto 640x400 CRT)
+;   - text  80  25   (80x25 UTF-8 cell grid, IBM VGA 8x16 font = exact 640x400)
+;   - text  40  25   (40x25 chunky cell grid, 8x8 @ 2x = exact 640x400)
+;
+; Runs identically on native Wayland/X11/Cocoa/Win32 AND deterministically
+; under `backend: "headless"` for zero-flake GitHub CI verification.
+; ============================================================================
+
+(def VMSDK_CRT_W 640)
+(def VMSDK_CRT_H 400)
+(def VMSDK_BEZEL_H 20)
+(def VMSDK_WIN_W 640)
+(def VMSDK_WIN_H 420)
+
+(defn vmsdk/new (& opts-arg)
+  (let ((o (if (and (> (len opts-arg) 0) (map? (nth opts-arg 0))) (nth opts-arg 0) (map)))
+        (backend (get o "backend" "auto"))
+        (title   (get o "title" "spell — Self-Rewriting UTF-8 Machine"))
+        (use-audio (get o "audio" true))
+        (win (gfx/open VMSDK_WIN_W VMSDK_WIN_H
+                       (map "title" title
+                            "backend" backend
+                            "titlebar_h" VMSDK_BEZEL_H
+                            "close_right_w" 24)))
+        (crt-fb (gfx/fb VMSDK_WIN_W VMSDK_WIN_H "#0b0d12"))
+        (mode-fb (gfx/fb 640 400 "#0b0d12"))
+        (aud (if (and use-audio (not (= backend "headless")))
+               (try (audio/open (map "rate" 22050 "channels" 1 "backend" "auto")) (catch _ nil))
+               nil)))
+    (map
+      "win" win
+      "backend" (get win "backend" backend)
+      "win_w" VMSDK_WIN_W
+      "win_h" VMSDK_WIN_H
+      "crt_fb" crt-fb
+      "mode" "video"
+      "vw" 640
+      "vh" 400
+      "scale" 1
+      "mode_fb" mode-fb
+      "tcols" 80
+      "trows" 25
+      "tchars" (list)
+      "tfg" (list)
+      "tbg" (list)
+      "tdirty" false
+      "tcur_c" -1
+      "tcur_r" -1
+      "sprites" (map)
+      "audio" aud
+      "beeps" 0
+      "ticks" 0
+      "closed" false
+      "active_tab" 1
+      "bezel_info" "")))
+
+(defn _vmsdk-init-text-cells! (hw cols rows fg bg)
+  (let ((n (* cols rows)))
+    (set! hw (assoc hw
+      "tcols" cols "trows" rows
+      "tchars" (list/repeat n " ")
+      "tfg"    (list/repeat n fg)
+      "tbg"    (list/repeat n bg)
+      "tdirty" true))
+    hw))
+
+(defn vmsdk/set-mode! (hw kind w h)
+  (let ((k (str/lower (to-str kind)))
+        (old-fb (get hw "mode_fb" nil)))
+    (cond
+      ((and (= k "video") (= w 320) (= h 200))
+       (when (not (nil? old-fb)) (try (gfx/fb-free old-fb) (catch _ nil)))
+       (assoc hw "mode" "video" "vw" 320 "vh" 200 "scale" 2
+                 "mode_fb" (gfx/fb 320 200 "#090c14") "tdirty" false))
+      ((and (= k "video") (= w 640) (= h 400))
+       (when (not (nil? old-fb)) (try (gfx/fb-free old-fb) (catch _ nil)))
+       (assoc hw "mode" "video" "vw" 640 "vh" 400 "scale" 1
+                 "mode_fb" (gfx/fb 640 400 "#181a20") "tdirty" false))
+      ((and (= k "text") (= w 80) (= h 25))
+       (when (not (nil? old-fb)) (try (gfx/fb-free old-fb) (catch _ nil)))
+       (let ((hw2 (assoc hw "mode" "text" "vw" 640 "vh" 400 "scale" 1
+                            "mode_fb" (gfx/fb 640 400 "#0a0e18"))))
+         (_vmsdk-init-text-cells! hw2 80 25 "#d8e2ec" "#0a0e18")))
+      ((and (= k "text") (= w 40) (= h 25))
+       (when (not (nil? old-fb)) (try (gfx/fb-free old-fb) (catch _ nil)))
+       (let ((hw2 (assoc hw "mode" "text" "vw" 320 "vh" 200 "scale" 2
+                            "mode_fb" (gfx/fb 320 200 "#120c1c"))))
+         (_vmsdk-init-text-cells! hw2 40 25 "#f6e7c1" "#120c1c")))
+      (else
+       (error (str "vmsdk: unsupported mode '" k " " w " " h "' (use video 320 200 | video 640 400 | text 80 25 | text 40 25)"))))))
+
+(defn vmsdk/clear! (hw color)
+  (gfx/clear (get hw "mode_fb") (to-str color))
+  hw)
+
+(defn vmsdk/pixel! (hw x y color)
+  (gfx/pixel (get hw "mode_fb") (to-int x) (to-int y) (to-str color))
+  hw)
+
+(defn vmsdk/rect! (hw x y w h color fill?)
+  (gfx/rect (get hw "mode_fb") (to-int x) (to-int y) (to-int w) (to-int h) (to-str color) fill?)
+  hw)
+
+(defn vmsdk/line! (hw x0 y0 x1 y1 color)
+  (gfx/line (get hw "mode_fb") (to-int x0) (to-int y0) (to-int x1) (to-int y1) (to-str color))
+  hw)
+
+(defn vmsdk/circle! (hw x y r color fill?)
+  (gfx/circle (get hw "mode_fb") (to-int x) (to-int y) (to-int r) (to-str color) fill?)
+  hw)
+
+(defn vmsdk/text! (hw x y txt color scale font)
+  (gfx/text (get hw "mode_fb") (to-int x) (to-int y) (to-str txt) (to-str color) (to-int scale) (to-str font))
+  hw)
+
+; ---- Hardware Sprite Table (pre-rendered offscreen framebuffers for 60 FPS blits!) ----
+(defn vmsdk/sprite-new! (hw name w h)
+  (let ((sp (get hw "sprites"))
+        (old (get sp name nil)))
+    (when (not (nil? old)) (try (gfx/fb-free old) (catch _ nil)))
+    (assoc hw "sprites" (assoc sp name (gfx/fb (to-int w) (to-int h) "#00000000")))))
+
+(defn vmsdk/sprite-px! (hw name x y color)
+  (let ((fb (get (get hw "sprites") name nil)))
+    (when (not (nil? fb))
+      (gfx/pixel fb (to-int x) (to-int y) (to-str color))))
+  hw)
+
+(defn vmsdk/sprite-draw! (hw name x y scale)
+  (let ((fb (get (get hw "sprites") name nil)))
+    (when (not (nil? fb))
+      (gfx/blit (get hw "mode_fb") fb (to-int x) (to-int y) (map "scale" (max 1 (to-int scale))))))
+  hw)
+
+(defn vmsdk/free-sprites! (hw)
+  (let ((sp (get hw "sprites")))
+    (for (k (keys sp))
+      (try (gfx/fb-free (get sp k)) (catch _ nil))))
+  (assoc hw "sprites" (map)))
+
+; ---- Polymorphic Text-Mode Cell Buffer (80x25 IBM VGA 8x16 or 40x25 8x8@2x) ----
+(defn vmsdk/tclear! (hw fg bg)
+  (_vmsdk-init-text-cells! hw (get hw "tcols") (get hw "trows") (to-str fg) (to-str bg)))
+
+(defn vmsdk/tcell! (hw col row ch fg bg)
+  (let ((cols (get hw "tcols"))
+        (rows (get hw "trows"))
+        (c (to-int col)) (r (to-int row)))
+    (if (and (>= c 0) (< c cols) (>= r 0) (< r rows))
+      (let ((idx (+ (* r cols) c))
+            (s (to-str ch)))
+        (let ((g (if (> (str/len s) 0) (str/slice s 0 1) " ")))
+          (assoc hw
+            "tchars" (list/set (get hw "tchars") idx g)
+            "tfg"    (list/set (get hw "tfg") idx (to-str fg))
+            "tbg"    (list/set (get hw "tbg") idx (to-str bg))
+            "tdirty" true)))
+      hw)))
+
+(defn vmsdk/tputs! (hw col row txt fg bg)
+  (let ((cols (get hw "tcols"))
+        (rows (get hw "trows"))
+        (c0 (to-int col)) (r (to-int row))
+        (s (to-str txt))
+        (fgs (to-str fg)) (bgs (to-str bg)))
+    (if (or (< r 0) (>= r rows))
+      hw
+      (let ((tchars (get hw "tchars"))
+            (tfg    (get hw "tfg"))
+            (tbg    (get hw "tbg"))
+            (n (str/len s)) (i 0))
+        (while (< i n)
+          (let ((c (+ c0 i)))
+            (when (and (>= c 0) (< c cols))
+              (let ((idx (+ (* r cols) c)))
+                (set! tchars (list/set tchars idx (str/slice s i (+ i 1))))
+                (set! tfg    (list/set tfg idx fgs))
+                (set! tbg    (list/set tbg idx bgs)))))
+          (set! i (+ i 1)))
+        (assoc hw "tchars" tchars "tfg" tfg "tbg" tbg "tdirty" true)))))
+
+(defn _vmsdk-flush-text! (hw)
+  (when (and (= (get hw "mode") "text") (get hw "tdirty" false))
+    (let ((fb   (get hw "mode_fb"))
+          (cols (get hw "tcols"))
+          (rows (get hw "trows"))
+          (cw 8)
+          (ch (if (= cols 80) 16 8))
+          (fnt (if (= cols 80) "8x16" "8x8"))
+          (tchars (get hw "tchars"))
+          (tfg    (get hw "tfg"))
+          (tbg    (get hw "tbg"))
+          (r 0))
+      (while (< r rows)
+        (let ((c 0) (py (* r ch)))
+          ; Batch contiguous runs of identical (fg, bg) per row for fast C rendering!
+          (while (< c cols)
+            (let ((idx (+ (* r cols) c))
+                  (bg0 (nth tbg idx))
+                  (fg0 (nth tfg idx))
+                  (run (nth tchars idx))
+                  (c2 (+ c 1)))
+              (while (and (< c2 cols)
+                          (= (nth tbg (+ (* r cols) c2)) bg0)
+                          (= (nth tfg (+ (* r cols) c2)) fg0))
+                (set! run (str run (nth tchars (+ (* r cols) c2))))
+                (set! c2 (+ c2 1)))
+              (let ((px (* c cw)) (rw (* (- c2 c) cw)))
+                (gfx/rect fb px py rw ch bg0 true)
+                (when (> (str/len (str/trim run)) 0)
+                  (gfx/text fb px py run fg0 1 fnt)))
+              (set! c c2))))
+        (set! r (+ r 1)))
+      (let ((cc (get hw "tcur_c" -1)) (cr (get hw "tcur_r" -1)))
+        (when (and (>= cc 0) (< cc cols) (>= cr 0) (< cr rows))
+          (gfx/rect fb (* cc cw) (+ (* cr ch) (- ch 2)) cw 2 "#ffd166" true)))))
+  (assoc hw "tdirty" false))
+
+; ---- Hardware Audio Synth (Square-Wave Bleeps) ----
+(defn vmsdk/beep! (hw freq-hz dur-ms)
+  (let ((aud (get hw "audio" nil))
+        (f (max 60 (min 4000 (to-int freq-hz))))
+        (ms (max 5 (min 250 (to-int dur-ms)))))
+    (when (not (nil? aud))
+      (let ((n (/ (* 22050 ms) 1000))
+            (half (max 1 (/ 22050 (* f 2))))
+            (samples (list)) (i 0))
+        (while (< i n)
+          (let ((amp (if (< (% i (* half 2)) half) 4500 -4500)))
+            (set! samples (push samples amp)))
+          (set! i (+ i 1)))
+        (try (audio/write aud samples) (catch _ nil))))
+    (assoc hw "beeps" (+ (get hw "beeps" 0) 1))))
+
+; ---- Unhijackable 20px Physical Bezel + CRT Blit + Present ----
+(defn _vmsdk-draw-bezel! (hw)
+  (let ((fb (get hw "crt_fb"))
+        (tab (get hw "active_tab" 1))
+        (info (get hw "bezel_info" "")))
+    (gfx/rect fb 0 0 VMSDK_WIN_W VMSDK_BEZEL_H "#14171f" true)
+    (gfx/line fb 0 (- VMSDK_BEZEL_H 1) (- VMSDK_WIN_W 1) (- VMSDK_BEZEL_H 1) "#333b4d")
+    (let ((tabs (list (list 1 4   108 "F1:Invaders")
+                      (list 2 116 94  "F2:Sheet")
+                      (list 3 214 94  "F3:X-Ray")
+                      (list 4 312 94  "F4:Mode40")))
+          (i 0))
+      (while (< i (len tabs))
+        (let ((t (nth tabs i)))
+          (let ((id (nth t 0)) (tx (nth t 1)) (tw (nth t 2)) (lbl (nth t 3)))
+            (let ((act (= id tab)))
+              (gfx/rect fb tx 2 tw 15 (if act "#c44922" "#232836") true)
+              (gfx/rect fb tx 2 tw 15 (if act "#f2a679" "#3a4254") false)
+              (gfx/text fb (+ tx 6) 6 lbl (if act "#ffffff" "#b8c2d0") 1 "8x8"))))
+        (set! i (+ i 1))))
+    ; Right status + unhijackable Close [X]
+    (when (> (str/len info) 0)
+      (gfx/text fb 414 6 info "#9fb3c8" 1 "5x7"))
+    (gfx/rect fb (- VMSDK_WIN_W 20) 2 16 15 "#7a2323" true)
+    (gfx/text fb (- VMSDK_WIN_W 16) 6 "X" "#ffffff" 1 "8x8")))
+
+(defn vmsdk/bezel-hit (x y)
+  ; Returns hardware bezel action if (x, y) is inside top 20px Bezel, else nil
+  (if (or (< y 0) (>= y VMSDK_BEZEL_H))
+    nil
+    (cond
+      ((>= x (- VMSDK_WIN_W 22)) "close")
+      ((and (>= x 4)   (< x 112)) "tab1")
+      ((and (>= x 116) (< x 210)) "tab2")
+      ((and (>= x 214) (< x 308)) "tab3")
+      ((and (>= x 312) (< x 406)) "tab4")
+      (else "bezel"))))
+
+(defn vmsdk/present! (hw)
+  (let ((hw2 (_vmsdk-flush-text! hw)))
+    (_vmsdk-draw-bezel! hw2)
+    (gfx/blit (get hw2 "crt_fb") (get hw2 "mode_fb") 0 VMSDK_BEZEL_H
+              (map "scale" (get hw2 "scale" 1)))
+    (gfx/present (get hw2 "win") (get hw2 "crt_fb"))
+    hw2))
+
+(defn vmsdk/translate-event (hw ev)
+  ; Translates window mouse coords into virtual CRT coordinates (subtracting 20px bezel & scaling)
+  (if (and (map? ev) (= (get ev "type" "") "mouse"))
+    (let ((wx (get ev "x" 0)) (wy (get ev "y" 0))
+          (sc (max 1 (get hw "scale" 1)))
+          (mode (get hw "mode" "video")))
+      (let ((vx (/ wx sc))
+            (vy (/ (- wy VMSDK_BEZEL_H) sc)))
+        (let ((base (assoc ev "wx" wx "wy" wy "vx" vx "vy" vy "in_crt" (>= wy VMSDK_BEZEL_H))))
+          (if (= mode "text")
+            (let ((cw 8) (ch (if (= (get hw "tcols" 80) 80) 16 8)))
+              (assoc base "col" (/ vx cw) "row" (/ vy ch)))
+            base))))
+    ev))
+
+(defn vmsdk/poll-event (hw timeout-ms)
+  (gfx/poll-event (get hw "win") timeout-ms))
+
+(defn vmsdk/close! (hw)
+  (let ((hw2 (vmsdk/free-sprites! hw)))
+    (when (not (nil? (get hw2 "audio" nil)))
+      (try (audio/close (get hw2 "audio")) (catch _ nil)))
+    (try (gfx/fb-free (get hw2 "mode_fb")) (catch _ nil))
+    (try (gfx/fb-free (get hw2 "crt_fb")) (catch _ nil))
+    (try (gfx/close (get hw2 "win")) (catch _ nil))
+    (assoc hw2 "closed" true)))

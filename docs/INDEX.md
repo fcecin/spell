@@ -4,6 +4,7 @@ Everything in this repository is tracked publicly in git as the idea evolves. St
 
 ## 1. Landmarks, Philosophy & Living Vocabulary
 
+- [**`landmarks/02-SELF-REWRITING-MACHINE.md`**](landmarks/02-SELF-REWRITING-MACHINE.md) — **Landmark #2 (Zero-Browser Self-Rewriting UTF-8 Machine).** One native Shimu window (`640×420`), polymorphic DOS-style modes (`320×200` Space Invaders ↔ `640×400` Forms Spreadsheet ↔ `80×25` IBM VGA Live X-Ray ↔ `40×25` `@` Reader Macro) at 3–8 ms/frame, plus honest PL findings.
 - [**`landmarks/01-FIRST-FIRE-SHOWCASE.md`**](landmarks/01-FIRST-FIRE-SHOWCASE.md) — **Landmark #1 ("First Fire").** Exact 1-command reproduction instructions (for humans & cold AIs) for the four-exhibit live browser showcase, plain-English guide to what each exhibit proves, and threads to pull.
 - [**`philosophy/00-GENESIS-SPELL.md`**](philosophy/00-GENESIS-SPELL.md) — **Start here for the soul.** How a blog post turned into the anatomy of magic, why the name is *spell*, vertical vs. horizontal links, glass vs. mud, painting with an alien brain, Spell + Lichen, and our founding UX lesson.
 - [**`philosophy/01-DECOUPLED-GROWTH-STRATEGY.md`**](philosophy/01-DECOUPLED-GROWTH-STRATEGY.md) — Why `spell` stays decoupled from Shimu Blog, builds directly on Shimu's programmable primitives (`websrv`/`webapp`/CES/Lichen), and keeps three future convergence horizons open (open web, Blog, and Lichen Text Nodes).

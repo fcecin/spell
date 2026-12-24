@@ -1,0 +1,308 @@
+#! forms
+; spells/sheet.spell — Interactive Forms Spreadsheet written 100% in UTF-8 `.spell`!
+; Click any cell or use Arrows, type a number or `=SUM(D1:D4)` / `=B1*C1`, press Enter!
+
+; Declare toolbar buttons using the `button` reader macro invented by forms.spell!
+button preset_lunch   12  32  96 22 Lunch
+button preset_budget 114  32 104 22 Budget
+button bump_qty      224  32 100 22 +1 Qty
+button clear_cell    330  32  92 22 Clear
+button recalc_now    428  32  92 22 Recalc
+
+reg cols (list "A" "B" "C" "D")
+reg col_w (list 180 96 116 144)
+reg col_x (list 44 224 320 436)
+reg nrows 6
+
+; Raw cell text (formulas or literals), keyed by "A1".."D6"
+reg raw (map)
+reg vals (map)
+
+reg sel_c 1
+reg sel_r 0
+reg editing false
+reg edit_buf ""
+reg status_msg "Click any cell or use Arrows. Type value/formula + Enter."
+
+opcode cell_key (c r) {
+  return (str (lget cols c "A") (+ r 1))
+}
+
+opcode eval_atom (tok) {
+  local t (strim (supper tok))
+  if (= t "") { return 0 }
+  if (is_int t) { return (to_int t) }
+  if (mhas vals t) { return (to_int (mget vals t 0)) }
+  return 0
+}
+
+opcode eval_range_sum (spec) {
+  ; Handles "D1:D4" -> sum of values in column D rows 1..4
+  local ps (ssplit (supper (strim spec)) ":")
+  if (< (llen ps) 2) { return (eval_atom spec) }
+  local a (lget ps 0 "A1")
+  local b (lget ps 1 "A1")
+  local col (sslice a 0 1)
+  local r1 (to_int (sslice a 1))
+  local r2 (to_int (sslice b 1))
+  local s 0
+  local r r1
+  while (<= r r2) {
+    local k (str col r)
+    set s (+ s (to_int (mget vals k 0)))
+    set r (+ r 1)
+  }
+  return s
+}
+
+opcode eval_formula (expr) {
+  local e (strim (supper expr))
+  if (sstarts e "SUM(") {
+    local inner (sslice e 4 (- (slen e) 1))
+    return (eval_range_sum inner)
+  }
+  if (sstarts e "AVG(") {
+    local inner (sslice e 4 (- (slen e) 1))
+    local ps (ssplit inner ":")
+    local r1 (to_int (sslice (lget ps 0 "A1") 1))
+    local r2 (to_int (sslice (lget ps 1 "A1") 1))
+    local cnt (max 1 (+ (- r2 r1) 1))
+    return (/ (eval_range_sum inner) cnt)
+  }
+  ; Binary operators: *, +, -
+  local im (sidx e "*")
+  if (> im 0) {
+    return (* (eval_atom (sslice e 0 im)) (eval_atom (sslice e (+ im 1))))
+  }
+  local ip (sidx e "+")
+  if (> ip 0) {
+    return (+ (eval_atom (sslice e 0 ip)) (eval_atom (sslice e (+ ip 1))))
+  }
+  local isub (sidx e "-")
+  if (> isub 0) {
+    return (- (eval_atom (sslice e 0 isub)) (eval_atom (sslice e (+ isub 1))))
+  }
+  return (eval_atom e)
+}
+
+opcode recalc () {
+  ; Two passes so dependent cells like D5 =SUM(D1:D4) see freshly computed D1..D4!
+  local pass 0
+  while (< pass 2) {
+    local r 0
+    while (< r nrows) {
+      local c 0
+      while (< c 4) {
+        local k (cell_key c r)
+        local txt (mget raw k "")
+        if (sstarts txt "=") {
+          set vals (mset vals k (eval_formula (sslice txt 1)))
+        } else if (is_int txt) {
+          set vals (mset vals k (to_int txt))
+        } else {
+          set vals (mset vals k txt)
+        }
+        set c (+ c 1)
+      }
+      set r (+ r 1)
+    }
+    set pass (+ pass 1)
+  }
+}
+
+opcode load_lunch () {
+  set raw (map
+    "A1" "Pizza"    "B1" "2" "C1" "2250" "D1" "=B1*C1"
+    "A2" "Juice"    "B2" "3" "C2" "400"  "D2" "=B2*C2"
+    "A3" "Salad"    "B3" "1" "C3" "900"  "D3" "=B3*C3"
+    "A4" "Espresso" "B4" "2" "C4" "350"  "D4" "=B4*C4"
+    "A5" "TOTAL"    "B5" "=SUM(B1:B4)" "C5" "=AVG(C1:C4)" "D5" "=SUM(D1:D4)"
+    "A6" "Split /3" "B6" "3" "C6" "cents" "D6" "=D5-0"
+  )
+  set sel_c 1
+  set sel_r 0
+  set editing false
+  recalc
+  set status_msg "Loaded Lunch Split. Try clicking +1 Qty or editing B1!"
+}
+
+opcode load_budget () {
+  set raw (map
+    "A1" "CES Rent"  "B1" "12" "C1" "150" "D1" "=B1*C1"
+    "A2" "Reef Fuel" "B2" "5"  "C2" "400" "D2" "=B2*C2"
+    "A3" "Gateway"   "B3" "1"  "C3" "900" "D3" "=B3*C3"
+    "A4" "Snacks"    "B4" "4"  "C4" "300" "D4" "=B4*C4"
+    "A5" "TOTAL"     "B5" "=SUM(B1:B4)" "C5" "=AVG(C1:C4)" "D5" "=SUM(D1:D4)"
+    "A6" "Reserve"   "B6" "1"  "C6" "500" "D6" "=D5+500"
+  )
+  set sel_c 1
+  set sel_r 0
+  set editing false
+  recalc
+  set status_msg "Loaded Budget sheet (recalculated via pure .spell formulas)."
+}
+
+opcode commit_edit () {
+  local k (cell_key sel_c sel_r)
+  set raw (mset raw k edit_buf)
+  set editing false
+  recalc
+  set status_msg (str "Updated " k " -> " (mget vals k ""))
+}
+
+opcode handle_button (bid) {
+  if (= bid "preset_lunch")  { load_lunch }
+  if (= bid "preset_budget") { load_budget }
+  if (= bid "recalc_now") {
+    recalc
+    set status_msg "Recalculated all formulas."
+  }
+  if (= bid "clear_cell") {
+    local k (cell_key sel_c sel_r)
+    set raw (mset raw k "")
+    set editing false
+    recalc
+    set status_msg (str "Cleared " k)
+  }
+  if (= bid "bump_qty") {
+    local k (cell_key 1 sel_r)
+    local cur (to_int (mget vals k 0))
+    set raw (mset raw k (to_str (+ cur 1)))
+    recalc
+    set status_msg (str "Bumped " k " to " (+ cur 1) " -> D5=" (mget vals "D5" 0))
+  }
+}
+
+load_lunch
+
+on mouse (act btn vx vy) {
+  if (= act "move") {
+    set _hover_id (btn_hit vx vy)
+  } else if (and (= act "down") (= btn 1)) {
+    local bid (btn_hit vx vy)
+    if (!= bid "") {
+      handle_button bid
+      hw.beep 640 16
+    } else if (and (>= vy 118) (< vy (+ 118 (* nrows 34)))) {
+      local r (/ (- vy 118) 34)
+      local c 0
+      while (< c 4) {
+        local cx (lget col_x c 44)
+        local cw (lget col_w c 100)
+        if (and (>= vx cx) (< vx (+ cx cw))) {
+          if editing { commit_edit }
+          set sel_c c
+          set sel_r r
+          set status_msg (str "Selected " (cell_key c r) " (raw: " (mget raw (cell_key c r) "") ")")
+        }
+        set c (+ c 1)
+      }
+    }
+  }
+}
+
+on key (k act txt) {
+  if (!= act "down") { return nil }
+  if editing {
+    if (= k "enter") {
+      commit_edit
+      hw.beep 720 14
+    } else if (= k "escape") {
+      set editing false
+      set status_msg "Edit cancelled."
+    } else if (= k "backspace") {
+      if (> (slen edit_buf) 0) { set edit_buf (sslice edit_buf 0 (- (slen edit_buf) 1)) }
+    } else if (> (slen txt) 0) {
+      set edit_buf (str edit_buf txt)
+    }
+  } else {
+    if (= k "left")  { set sel_c (max 0 (- sel_c 1)) }
+    else if (= k "right") { set sel_c (min 3 (+ sel_c 1)) }
+    else if (= k "up")    { set sel_r (max 0 (- sel_r 1)) }
+    else if (= k "down")  { set sel_r (min (- nrows 1) (+ sel_r 1)) }
+    else if (= k "tab")   { set sel_c (% (+ sel_c 1) 4) }
+    else if (= k "enter") {
+      set editing true
+      set edit_buf (mget raw (cell_key sel_c sel_r) "")
+      set status_msg (str "Editing " (cell_key sel_c sel_r) " — Enter to commit, Esc to cancel")
+    } else if (= k "backspace") {
+      set editing true
+      set edit_buf ""
+    } else if (> (slen txt) 0) {
+      set editing true
+      set edit_buf txt
+    }
+  }
+}
+
+on draw () {
+  ; Classic desktop gray background
+  hw.clear "#c0beb6"
+
+  ; Menu bar
+  panel_raised 0 0 640 26 "#d6d4cc"
+  hw.text 10 8 "SPELL SHEET v0.1   [Pure UTF-8 .spell on Forms Tongue — Zero HTML]" "#1b2845" 1 "8x8"
+
+  ; Toolbar buttons (invented by forms.spell)
+  btn_draw_all
+
+  ; Formula bar
+  local cur_k (cell_key sel_c sel_r)
+  panel_sunken 12 62 52 24 "#ffffff"
+  hw.text 22 70 cur_k "#16181d" 1 "8x8"
+  panel_sunken 70 62 558 24 "#ffffff"
+  local ftxt (mget raw cur_k "")
+  if editing { set ftxt (str edit_buf "_") }
+  hw.text 78 70 (str "fx: " ftxt) "#0b3d91" 1 "8x8"
+
+  ; Column headers
+  panel_raised 12 94 32 24 "#d6d4cc"
+  local c 0
+  while (< c 4) {
+    local cx (lget col_x c 44)
+    local cw (lget col_w c 100)
+    panel_raised cx 94 cw 24 "#d6d4cc"
+    local hdr (lget cols c "A")
+    if (= c 0) { set hdr "A: Item" }
+    if (= c 1) { set hdr "B: Qty" }
+    if (= c 2) { set hdr "C: Unit" }
+    if (= c 3) { set hdr "D: Total" }
+    hw.text (+ cx 8) 102 hdr "#16181d" 1 "8x8"
+    set c (+ c 1)
+  }
+
+  ; Spreadsheet grid rows
+  local r 0
+  while (< r nrows) {
+    local ry (+ 118 (* r 34))
+    panel_raised 12 ry 32 34 "#d6d4cc"
+    hw.text 22 (+ ry 12) (to_str (+ r 1)) "#16181d" 1 "8x8"
+    set c 0
+    while (< c 4) {
+      local cx (lget col_x c 44)
+      local cw (lget col_w c 100)
+      local k (cell_key c r)
+      local bg "#ffffff"
+      if (= r 4) { set bg "#eef5e6" }
+      if (and (= c sel_c) (= r sel_r)) {
+        if editing { set bg "#fff3b0" } else { set bg "#dbeafe" }
+      }
+      hw.rect cx ry cw 34 bg true
+      hw.rect cx ry cw 34 "#8f929b" false
+      if (and (= c sel_c) (= r sel_r)) {
+        hw.rect (+ cx 1) (+ ry 1) (- cw 2) 32 "#1d4ed8" false
+      }
+      local show (to_str (mget vals k ""))
+      if (and editing (= c sel_c) (= r sel_r)) { set show (str edit_buf "_") }
+      local fg "#16181d"
+      if (= r 4) { set fg "#14532d" }
+      hw.text (+ cx 8) (+ ry 12) show fg 1 "8x8"
+      set c (+ c 1)
+    }
+    set r (+ r 1)
+  }
+
+  ; Status bar
+  panel_sunken 12 368 616 24 "#e6e4dc"
+  hw.text 20 376 status_msg "#16181d" 1 "8x8"
+}

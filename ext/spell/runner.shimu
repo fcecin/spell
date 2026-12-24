@@ -1,0 +1,160 @@
+#!/usr/bin/env shimu
+; ============================================================================
+; ext/spell/runner.shimu — Native Window / Headless Host for the `spell` Machine
+;
+; Usage:
+;   shimu ext/spell/runner.shimu                    (live 4-cartridge native window)
+;   shimu ext/spell/runner.shimu --spell <file>     (run any single .spell file)
+;   shimu ext/spell/runner.shimu --backend headless --frames 10
+; ============================================================================
+
+(def _RUNNER_DIR
+  (let ((sp (try (sys/script-path) (catch _ "")))
+        (sd (try (sys/script-dir) (catch _ ""))))
+    (cond
+      ((and (str? sp) (> (str/len sp) 0)) (path/dirname (try (fs/realpath sp) (catch _ sp))))
+      ((and (str? sd) (> (str/len sd) 0)) sd)
+      (else (sys/cwd)))))
+
+(load (path/join _RUNNER_DIR "vmsdk.shimu"))
+(load (path/join _RUNNER_DIR "machine.shimu"))
+
+(defn spell-runner/start (opts)
+  (let ((o (if (map? opts) opts (map)))
+        (backend (get o "backend" "auto"))
+        (max-frames (get o "frames" -1))
+        (single-spell (get o "spell" ""))
+        (fps (get o "fps" 30))
+        (spells-dir (path/join _RUNNER_DIR "spells"))
+        (hw (vmsdk/new (map "backend" backend "audio" (get o "audio" true))))
+        (slots (map))
+        (slot-modes (map))
+        (active-id 1)
+        (last-app-id 1)
+        (running true)
+        (frame-n 0))
+
+    (defn cur-hw () hw)
+    (defn put-hw! (h) (set! hw h) h)
+    (def hw-ref (map "get" cur-hw "set" put-hw!))
+
+    (defn remember-mode! (id)
+      (let ((h (cur-hw)))
+        (if (= (get h "mode") "text")
+          (set! slot-modes (assoc slot-modes (to-str id) (list "text" (get h "tcols") (get h "trows"))))
+          (set! slot-modes (assoc slot-modes (to-str id) (list "video" (get h "vw") (get h "vh")))))))
+
+    (defn restore-mode! (id)
+      (let ((md (get slot-modes (to-str id) nil)))
+        (when (not (nil? md))
+          (put-hw! (vmsdk/set-mode! (cur-hw) (nth md 0) (nth md 1) (nth md 2))))))
+
+    (defn boot-slot! (id spell-ref)
+      (let ((m (spell-machine/new hw-ref spells-dir)))
+        ((get m "load!") spell-ref)
+        (set! slots (assoc slots (to-str id) m))
+        (remember-mode! id)
+        m))
+
+    (defn switch-tab! (id)
+      (let ((k (to-str id)))
+        (when (has? slots k)
+          (when (!= active-id 3) (set! last-app-id active-id))
+          (set! active-id id)
+          (restore-mode! id)
+          (when (= id 3)
+            (let ((xm (get slots "3"))
+                  (tm (get slots (to-str last-app-id))))
+              ((get xm "set-inspect!") tm)))
+          (let ((m (get slots k))
+                (h (cur-hw)))
+            (let ((md (if (= (get h "mode") "text")
+                        (str "TXT " (get h "tcols") "x" (get h "trows"))
+                        (str "VID " (get h "vw") "x" (get h "vh")))))
+              (put-hw! (assoc h "active_tab" id
+                              "bezel_info" (str md " | " ((get m "root_name"))))))))))
+
+    (try
+      (do
+        (if (> (str/len single-spell) 0)
+          (do
+            (boot-slot! 1 single-spell)
+            (boot-slot! 3 "xray")
+            (switch-tab! 1))
+          (do
+            (boot-slot! 4 "mode40")
+            (boot-slot! 3 "xray")
+            (boot-slot! 2 "sheet")
+            (boot-slot! 1 "invaders")
+            (switch-tab! 1)))
+
+        (let ((step-frame (fn (fidx)
+                (set! frame-n (+ frame-n 1))
+                ; Drain all queued OS events
+                (let ((ev (vmsdk/poll-event (cur-hw) 0)))
+                  (while (and (not (nil? ev)) running)
+                    (let ((et (get ev "type" "")))
+                      (cond
+                        ((= et "close") (set! running false))
+                        ((= et "key")
+                         (let ((k (get ev "key" ""))
+                               (act (get ev "action" "down"))
+                               (txt (get ev "text" "")))
+                           (cond
+                             ((and (= act "down") (= k "f1")) (switch-tab! 1))
+                             ((and (= act "down") (= k "f2")) (switch-tab! 2))
+                             ((and (= act "down") (= k "f3")) (switch-tab! 3))
+                             ((and (= act "down") (= k "f4")) (switch-tab! 4))
+                             ((and (= act "down") (= k "f12")) (set! running false))
+                             (else
+                              (let ((m (get slots (to-str active-id))))
+                                ((get m "hook!") "key" (list k act txt)))))))
+                        ((= et "mouse")
+                         (let ((act (get ev "action" "move"))
+                               (btn (get ev "button" 0))
+                               (wx  (get ev "x" 0))
+                               (wy  (get ev "y" 0)))
+                           (let ((bhit (if (and (= act "down") (= btn 1)) (vmsdk/bezel-hit wx wy) nil)))
+                             (cond
+                               ((= bhit "close") (set! running false))
+                               ((= bhit "tab1")  (switch-tab! 1))
+                               ((= bhit "tab2")  (switch-tab! 2))
+                               ((= bhit "tab3")  (switch-tab! 3))
+                               ((= bhit "tab4")  (switch-tab! 4))
+                               ((not (nil? bhit)) nil)
+                               (else
+                                (let ((tev (vmsdk/translate-event (cur-hw) ev)))
+                                  (when (get tev "in_crt" false)
+                                    (let ((m (get slots (to-str active-id))))
+                                      ((get m "hook!") "mouse" (list act btn (get tev "vx" 0) (get tev "vy" 0)))))))))))
+                        (else nil)))
+                    (when running (set! ev (vmsdk/poll-event (cur-hw) 0)))))
+                (when running
+                  (put-hw! (assoc (cur-hw) "ticks" (+ (get (cur-hw) "ticks" 0) 1)))
+                  (let ((m (get slots (to-str active-id))))
+                    ((get m "hook!") "tick" (list))
+                    ((get m "hook!") "draw" (list))
+                    (put-hw! (vmsdk/present! (cur-hw)))))
+                (and running (or (< max-frames 0) (< frame-n max-frames))))))
+          (gfx/loop (get (cur-hw) "win") fps step-frame))
+        (put-hw! (vmsdk/close! (cur-hw)))
+        (map "ok" true "frames" frame-n "backend" (get (cur-hw) "backend")))
+      (catch e
+        (try (put-hw! (vmsdk/close! (cur-hw))) (catch _ nil))
+        (error e)))))
+
+(when (not (try SPELL_RUNNER_LIB_ONLY (catch _ false)))
+  (let ((args (sys/args))
+        (backend "auto") (frames -1) (sp "") (fps 30) (audio true) (i 0))
+    (while (< i (len args))
+      (let ((a (nth args i)))
+        (cond
+          ((= a "--backend") (set! backend (nth args (+ i 1))) (set! i (+ i 2)))
+          ((= a "--frames")  (set! frames (to-int (nth args (+ i 1)))) (set! i (+ i 2)))
+          ((= a "--spell")   (set! sp (nth args (+ i 1))) (set! i (+ i 2)))
+          ((= a "--fps")     (set! fps (to-int (nth args (+ i 1)))) (set! i (+ i 2)))
+          ((= a "--no-audio") (set! audio false) (set! i (+ i 1)))
+          (else (set! sp a) (set! i (+ i 1))))))
+    (let ((r (spell-runner/start (map "backend" backend "frames" frames "spell" sp "fps" fps "audio" audio))))
+      (when (= backend "headless")
+        (println (json/encode r))))))

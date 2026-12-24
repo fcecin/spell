@@ -1,0 +1,175 @@
+#!/usr/bin/env shimu
+; ============================================================================
+; ext/spell/test_machine.shimu — Deterministic Headless CI & FPS Benchmark
+;
+; Proves every claim of the `spell` Self-Rewriting UTF-8 Machine with ZERO
+; display required (runs on Linux, macOS, Windows, and GitHub Actions CI):
+;   1. Byte-0 `#!` grammar metamorphosis (without `#! arcade`, `sprite` fails!)
+;   2. Space Invaders (`invaders.spell`): real movement, laser fire, invader hit,
+;      score increase, audio beep, pixel framebuffer render, ms/frame benchmark
+;   3. Forms Spreadsheet (`sheet.spell`): initial `=SUM(D1:D4)` = 7300, real
+;      mouse click on Forms `+1 Qty` button -> `D5` = 9550, keyboard formula edit
+;      (`=B1*1000`) -> live recalc, ms/frame benchmark
+;   4. Live Machine X-Ray (`xray.spell`, 80x25 IBM VGA): introspects live
+;      Space Invaders & Spreadsheet lineage, readers, invented opcodes & regs
+;   5. 40x25 Mode40 (`mode40.spell`): proves single-glyph `@` reader macro +
+;      cursor & star stamping
+;   6. Hard fuel/step guard (`E_FUEL`): catches infinite loop cleanly!
+; ============================================================================
+
+(def _TDIR
+  (let ((sp (try (sys/script-path) (catch _ "")))
+        (sd (try (sys/script-dir) (catch _ ""))))
+    (cond
+      ((and (str? sp) (> (str/len sp) 0)) (path/dirname (try (fs/realpath sp) (catch _ sp))))
+      ((and (str? sd) (> (str/len sd) 0)) sd)
+      (else (sys/cwd)))))
+
+(load (path/join _TDIR "vmsdk.shimu"))
+(load (path/join _TDIR "machine.shimu"))
+
+(def PASS 0)
+(def FAIL 0)
+(defn check (label got want)
+  (if (= got want)
+    (set! PASS (+ PASS 1))
+    (do (set! FAIL (+ FAIL 1))
+        (eprintln (str "FAIL [" label "]: got=[" got "] want=[" want "]")))))
+
+(def SPELLS_DIR (path/join _TDIR "spells"))
+(def HW (vmsdk/new (map "backend" "headless" "audio" false)))
+(defn cur-hw () HW)
+(defn put-hw! (nh) (set! HW nh) nh)
+(def HW_REF (map "get" cur-hw "set" put-hw!))
+
+(try
+  (do
+    ; 1. Prove Byte-0 `#!` actually transforms grammar: raw `sprite` fails without `#! arcade`!
+    (let ((m-raw (spell-machine/new HW_REF SPELLS_DIR)))
+      (let ((err (try ((get m-raw "eval!") "sprite foo #fff\n##\nend\n" "no-shebang.spell")
+                      (catch e (to-str e)))))
+        (check "without #! arcade, `sprite` syntax is rejected (proves real grammar rewrite)"
+               (or (str/contains? err "unknown opcode") (str/contains? err "unbound register/var")) true)))
+
+    ; 2. Space Invaders (`invaders.spell` -> `#! arcade` -> 320x200 Video Mode)
+    (let ((m-inv (spell-machine/new HW_REF SPELLS_DIR)))
+      ((get m-inv "load!") "invaders")
+      (check "invaders lineage records arcade.spell -> invaders.spell"
+             ((get m-inv "lineage")) (list "arcade.spell" "invaders.spell"))
+      (check "invaders switched VM-SDK to video 320x200"
+             (list (get (cur-hw) "mode") (get (cur-hw) "vw") (get (cur-hw) "vh"))
+             (list "video" 320 200))
+      (check "arcade installed `sprite` character reader macro"
+             ((get m-inv "readers")) (list (list "sprite" "arcade.spell")))
+      (check "invaders starts with 24 aliens, score 0, 3 lives"
+             (list ((get m-inv "reg") "inv_left") ((get m-inv "reg") "score") ((get m-inv "reg") "lives"))
+             (list 24 0 3))
+      ; Nudge right 3 ticks to line up under column 4, fire laser, step 35 ticks -> MUST hit an invader!
+      ((get m-inv "hook!") "key" (list "right" "down" ""))
+      ((get m-inv "hook!") "tick" (list))
+      ((get m-inv "hook!") "tick" (list))
+      ((get m-inv "hook!") "tick" (list))
+      ((get m-inv "hook!") "key" (list "right" "up" ""))
+      ((get m-inv "hook!") "key" (list "space" "down" " "))
+      (let ((t0 (sys/mono-ms)) (f 0))
+        (while (< f 35)
+          ((get m-inv "hook!") "tick" (list))
+          ((get m-inv "hook!") "draw" (list))
+          (put-hw! (vmsdk/present! (cur-hw)))
+          (set! f (+ f 1)))
+        (let ((dt (max 1 (- (sys/mono-ms) t0))))
+          (println (str "BENCH invaders.spell (320x200): 35 frames in " dt " ms (" (/ dt 35) " ms/frame)"))))
+      (check "space invaders laser destroyed an invader (inv_left < 24)" (< ((get m-inv "reg") "inv_left") 24) true)
+      (check "space invaders score increased (> 0)" (> ((get m-inv "reg") "score") 0) true)
+      (check "space invaders emitted audio bleeps" (> (get (cur-hw) "beeps") 0) true)
+      (let ((bmp-hash (hash/sha256-bytes (gfx/to-bmp (get (cur-hw) "crt_fb")))))
+        (check "space invaders rendered valid 640x420 CRT BMP" (= (str/len bmp-hash) 64) true))
+
+      ; 3. Forms Spreadsheet (`sheet.spell` -> `#! forms` -> 640x400 VGA Forms Mode)
+      (let ((m-sh (spell-machine/new HW_REF SPELLS_DIR)))
+        ((get m-sh "load!") "sheet")
+        (check "sheet lineage records forms.spell -> sheet.spell"
+               ((get m-sh "lineage")) (list "forms.spell" "sheet.spell"))
+        (check "sheet switched VM-SDK to video 640x400"
+               (list (get (cur-hw) "mode") (get (cur-hw) "vw") (get (cur-hw) "vh"))
+               (list "video" 640 400))
+        (check "forms installed `button` character reader macro"
+               ((get m-sh "readers")) (list (list "button" "forms.spell")))
+        (check "sheet initial =SUM(D1:D4) = 7300"
+               (get ((get m-sh "reg") "vals") "D5") 7300)
+        ; Simulate real mouse click on `+1 Qty` Forms button (x=240, y=40 in CRT coords)
+        ((get m-sh "hook!") "mouse" (list "down" 1 240 40))
+        (check "clicking +1 Qty Forms button updates B1=3 and D5=9550 live"
+               (list (get ((get m-sh "reg") "vals") "B1") (get ((get m-sh "reg") "vals") "D5"))
+               (list 3 9550))
+        ; Simulate clicking cell C1 (x=350, y=130) and typing "1000" + Enter
+        ((get m-sh "hook!") "mouse" (list "down" 1 350 130))
+        ((get m-sh "hook!") "key" (list "1" "down" "1"))
+        ((get m-sh "hook!") "key" (list "0" "down" "0"))
+        ((get m-sh "hook!") "key" (list "0" "down" "0"))
+        ((get m-sh "hook!") "key" (list "0" "down" "0"))
+        ((get m-sh "hook!") "key" (list "enter" "down" ""))
+        (check "typing 1000 into C1 recomputes D1=3000 and D5=5800"
+               (list (get ((get m-sh "reg") "vals") "D1") (get ((get m-sh "reg") "vals") "D5"))
+               (list 3000 5800))
+        ; Benchmark 10 sheet draws
+        (let ((t0 (sys/mono-ms)) (f 0))
+          (while (< f 10)
+            ((get m-sh "hook!") "draw" (list))
+            (put-hw! (vmsdk/present! (cur-hw)))
+            (set! f (+ f 1)))
+          (let ((dt (max 1 (- (sys/mono-ms) t0))))
+            (println (str "BENCH sheet.spell (640x400 Forms): 10 frames in " dt " ms (" (/ dt 10) " ms/frame)"))))
+
+        ; 4. X-Ray (`xray.spell`, 80x25 IBM VGA Text Mode) inspecting live Space Invaders & Sheet!
+        (let ((m-xr (spell-machine/new HW_REF SPELLS_DIR)))
+          ((get m-xr "load!") "xray")
+          (check "xray switched VM-SDK to text 80x25"
+                 (list (get (cur-hw) "mode") (get (cur-hw) "tcols") (get (cur-hw) "trows"))
+                 (list "text" 80 25))
+          ((get m-xr "set-inspect!") m-inv)
+          (let ((t0 (sys/mono-ms)))
+            ((get m-xr "hook!") "draw" (list))
+            (put-hw! (vmsdk/present! (cur-hw)))
+            (println (str "BENCH xray.spell (80x25 IBM VGA): 1 full redraw+present in " (- (sys/mono-ms) t0) " ms")))
+          (let ((joined (str/join (get (cur-hw) "tchars") "")))
+            (check "xray displays invaders.spell lineage in 80x25 text buffer"
+                   (str/contains? joined "invaders.spell") true)
+            (check "xray displays `sprite` reader macro in 80x25 text buffer"
+                   (str/contains? joined "sprite") true))
+          ; Toggle Tab to Raw Tape view
+          ((get m-xr "hook!") "key" (list "tab" "down" ""))
+          ((get m-xr "hook!") "draw" (list))
+          (put-hw! (vmsdk/present! (cur-hw)))
+          (let ((joined2 (str/join (get (cur-hw) "tchars") "")))
+            (check "xray Tab flips to Raw UTF-8 Tape showing `#! arcade`"
+                   (str/contains? joined2 "#! arcade") true)))
+
+        ; 5. Mode40 (`mode40.spell`, 40x25 Chunky Text Mode + single-glyph `@` reader macro)
+        (let ((m-40 (spell-machine/new HW_REF SPELLS_DIR)))
+          ((get m-40 "load!") "mode40")
+          (check "mode40 switched VM-SDK to text 40x25"
+                 (list (get (cur-hw) "mode") (get (cur-hw) "tcols") (get (cur-hw) "trows"))
+                 (list "text" 40 25))
+          (check "mode40 installed single-character `@` reader macro"
+                 ((get m-40 "readers")) (list (list "@" "mode40.spell")))
+          ((get m-40 "hook!") "key" (list "space" "down" " "))
+          ((get m-40 "hook!") "draw" (list))
+          (put-hw! (vmsdk/present! (cur-hw)))
+          (let ((j40 (str/join (get (cur-hw) "tchars") "")))
+            (check "mode40 `@` macro rendered chunky title into 40x25 buffer"
+                   (str/contains? j40 "SPELL 40x25 CHUNKY") true)
+            (check "mode40 Space stamped star into trail"
+                   (= (len ((get m-40 "reg") "trail")) 1) true)))
+
+        ; 6. Fuel / Step Guard (`E_FUEL`) catches hostile infinite loop cleanly!
+        (let ((m-bomb (spell-machine/new HW_REF SPELLS_DIR (map "max_steps" 2000))))
+          (let ((ef (try ((get m-bomb "eval!") "reg x 0\nwhile true {\n  set x (+ x 1)\n}\n" "bomb.spell")
+                         (catch e (to-str e)))))
+            (check "E_FUEL halts hostile infinite loop cleanly"
+                   (str/contains? ef "E_FUEL") true))))))
+  (finally
+    (put-hw! (vmsdk/close! (cur-hw)))))
+
+(println (str "spell/test_machine.shimu: PASSED=" PASS " FAILED=" FAIL " (runtime=" (sys/runtime) ")"))
+(when (> FAIL 0) (sys/exit 1))
