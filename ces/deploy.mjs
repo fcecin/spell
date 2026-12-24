@@ -49,6 +49,7 @@ function parseArgs(argv) {
     ep: '',
     alias: '',
     deposit: '100M',
+    fund: '',
     ttl: '30d',
     idleSleep: '600',
   };
@@ -63,18 +64,20 @@ function parseArgs(argv) {
     else if (a === '--ep' && i + 1 < argv.length) opts.ep = argv[++i];
     else if (a === '--alias' && i + 1 < argv.length) opts.alias = argv[++i];
     else if (a === '--deposit' && i + 1 < argv.length) opts.deposit = argv[++i];
+    else if (a === '--fund' && i + 1 < argv.length) opts.fund = argv[++i];
     else if (a === '--ttl' && i + 1 < argv.length) opts.ttl = argv[++i];
     else if (a === '--idle-sleep' && i + 1 < argv.length) opts.idleSleep = argv[++i];
     else if (a === '-h' || a === '--help') {
       console.log(`Usage: ./dev.sh deploy-ces [--build-only | --dry-run | --live] [options]
-  --build-only          Package 2 compressed /c/<sha256> blobs & stamped spell_service.lua (default, 0 spend)
+  --build-only          Package 3 immutable /c/ files (wasm, host, pack) & service Lua (default, 0 spend)
   --dry-run             Query live CES server for exact upload/rent cost estimate (0 spend)
-  --live                Publish /c/ blobs + create/upgrade CES service via shimu -x ces / lichen
-  --use-lichen          Publish runtime /c/ blobs via 'shimu -x lichen share --ttl <ttl>' (default: ces commons put)
+  --live                Auto-mine if needed, publish /c/ files & create/upgrade CES service
+  --use-lichen          Publish /c/ files via 'shimu -x lichen share --ttl <ttl>' (default: ces commons put)
   --service <name>      CES service target name (default: spell)
   --ep <host:port>      Optional CES endpoint override (default: wallet home server)
-  --alias <name>        Optional node-local service alias (e.g. --alias spell -> /service/spell/)
+  --alias <name>        Optional unique node-local alias (e.g. --alias my-spell -> /service/my-spell/)
   --deposit <amt>       Initial service wallet deposit on create (default: 100M = 1.00 cr)
+  --fund <amt>          Optional top-up deposit on existing service upgrade (e.g. --fund 100M)
   --ttl <dur>           Lichen /c/ share TTL (default: 30d)
   --idle-sleep <secs>   Idle sleep timeout in seconds (default: 600)`);
       process.exit(0);
@@ -97,12 +100,43 @@ function findShimu() {
   return 'shimu';
 }
 
-function runShimu(shimuBin, args, { allowFail = false } = {}) {
-  const r = spawnSync(shimuBin, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+function runShimu(shimuBin, args, { allowFail = false, streamStderr = false } = {}) {
+  const r = spawnSync(shimuBin, args, {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', streamStderr ? 'inherit' : 'pipe'],
+  });
   if (r.status !== 0 && !allowFail) {
     throw new Error(`Command failed (${r.status}): ${shimuBin} ${args.join(' ')}\n${r.stderr || r.stdout}`);
   }
   return r;
+}
+
+function preflightCes(shimuBin, opts) {
+  const doc = runShimu(shimuBin, ['-x', 'ces', 'doctor', '--json'], { allowFail: true });
+  let checks = [];
+  try {
+    const parsed = JSON.parse((doc.stdout || '{}').trim());
+    checks = Array.isArray(parsed.checks) ? parsed.checks : [];
+  } catch {}
+  const ceshChk = checks.find((c) => c.name === 'cesh');
+  if (ceshChk && ceshChk.status === 'FAIL') {
+    throw new Error('cesh binary not installed yet. Run:\n  ./dev.sh shimu -x ext install cesh');
+  }
+  const srvChk = checks.find((c) => c.name === 'servers');
+  if (!opts.ep && srvChk && (srvChk.status === 'FAIL' || String(srvChk.detail || '').startsWith('0/0'))) {
+    throw new Error('No CES server configured yet. Run:\n  ./dev.sh shimu -x ces server add ces.pubcom.org:53830');
+  }
+  if (opts.live) {
+    const st = runShimu(shimuBin, ['-x', 'ces', 'status', '--json'], { allowFail: true });
+    try {
+      const sj = JSON.parse((st.stdout || '{}').trim());
+      if (sj && sj.gear === 'off') {
+        console.warn("Warning: CES PoW mining gear is 'off'. If your wallet lacks credits, run: ./dev.sh shimu -x ces boost");
+      } else if (sj && sj.gear === 'idle') {
+        console.log("Note: CES PoW auto-mining is in 'idle' gear (1 thread). For faster first-time funding, run: ./dev.sh shimu -x ces boost");
+      }
+    } catch {}
+  }
 }
 
 function buildBundle(opts) {
@@ -200,6 +234,7 @@ const shimuBin = findShimu();
 const epArgs = opts.ep ? ['--ep', opts.ep] : [];
 
 if (opts.dryRun && !opts.live) {
+  preflightCes(shimuBin, opts);
   console.log('\nQuerying live CES upload cost (--dry-run, 0 spend)...');
   let estRaw = 0;
   for (const [k, h] of Object.entries(manifest.assets)) {
@@ -219,6 +254,8 @@ if (!opts.live) {
   console.log(`To deploy live onto CES (zero VPS):   ./dev.sh deploy-ces --live --service ${opts.service}${opts.ep ? ' --ep ' + opts.ep : ''}${opts.alias ? ' --alias ' + opts.alias : ''}`);
   process.exit(0);
 }
+
+preflightCes(shimuBin, opts);
 
 function sealViaCeshCli(ep, localPath, sha) {
   const home = process.env.HOME || '';
@@ -266,12 +303,13 @@ function sealViaCeshCli(ep, localPath, sha) {
 }
 
 console.log(`\nPublishing 3 immutable /c/<sha256> files (wasm, host, spell-pack/1) via ${opts.useLichen ? 'shimu -x lichen share' : 'shimu -x ces commons put'}...`);
+console.log('(If your wallet needs credits, shimu -x ces auto-mines RandomX PoW automatically; existing /c/ files deduplicate for 0 cr.)');
 for (const [k, h] of Object.entries(manifest.assets)) {
   const fp = path.join(ASSETS_DIR, h);
   const cmd = opts.useLichen
     ? ['-x', 'lichen', 'share', fp, '--ttl', opts.ttl, '--json']
     : ['-x', 'ces', 'commons', 'put', fp, ...epArgs];
-  const r = runShimu(shimuBin, cmd, { allowFail: !opts.useLichen });
+  const r = runShimu(shimuBin, cmd, { allowFail: !opts.useLichen, streamStderr: opts.useLichen });
   if (r.status !== 0) {
     const combined = `${r.stderr || ''}\n${r.stdout || ''}`;
     if (!opts.useLichen && combined.includes('does not support file_seal')) {
@@ -282,15 +320,20 @@ for (const [k, h] of Object.entries(manifest.assets)) {
     }
   } else {
     const out = (r.stdout || '').trim();
-    console.log(`  [${k}] /c/${h.slice(0, 12)}… (${(manifest.sizes[k] / 1024).toFixed(1)} KiB) -> ${out.split('\n')[0] || 'ok'}`);
+    const dedup = out.includes('"deduplicated": true') || out.includes('"deduplicated":true');
+    console.log(`  [${k}] /c/${h.slice(0, 12)}… (${(manifest.sizes[k] / 1024).toFixed(1)} KiB) -> ${dedup ? 'already sealed on server (0 cr deduplicated)' : 'sealed'}`);
   }
 }
 
 console.log(`\nDeploying CES Compute Service '${opts.service}'...`);
 const probe = runShimu(shimuBin, ['-x', 'ces', 'service', 'resolve', opts.service, ...epArgs], { allowFail: true });
 if (probe.status === 0) {
-  runShimu(shimuBin, ['-x', 'ces', 'service', 'upgrade', opts.service, '--code', outLuaPath, ...epArgs]);
+  runShimu(shimuBin, ['-x', 'ces', 'service', 'upgrade', opts.service, '--code', outLuaPath, ...epArgs], { streamStderr: true });
   console.log(`Upgraded existing CES service '${opts.service}' (wallet & ces.kv preserved).`);
+  if (opts.fund) {
+    runShimu(shimuBin, ['-x', 'ces', 'service', 'fund', opts.service, opts.fund, ...epArgs], { streamStderr: true });
+    console.log(`Funded existing CES service '${opts.service}' (+${opts.fund}).`);
+  }
 } else {
   runShimu(shimuBin, [
     '-x', 'ces', 'service', 'create', opts.service,
@@ -301,7 +344,7 @@ if (probe.status === 0) {
     '--tier', 'micro',
     '--start',
     ...epArgs,
-  ]);
+  ], { streamStderr: true });
   console.log(`Created & started micro-tier CES service '${opts.service}' (deposit=${opts.deposit}).`);
 }
 
