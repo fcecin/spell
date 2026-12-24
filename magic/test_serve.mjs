@@ -212,7 +212,86 @@ try {
   const rState = await rawReq({ port, reqPath: '/state', headers: { Host: validHost } });
   check('/state is empty after POST /reset', JSON.parse(rState.body).empty === true);
 
-  console.log(`magic/test_serve.mjs: PASSED=${pass} FAILED=0 (Host/Origin/413/Line-0/CAS/Ack/Anti-Replay/Reset)`);
+  // 8. Room WebSocket (`/ws?room=arcade`): CSWSH Origin check + cross-client `chan` fan-out + `/r/<room>/cast` + `/sea` + `/blob/`
+  const cswshStatus = await new Promise((resolve) => {
+    const req = http.request({
+      host: '127.0.0.1', port, path: '/ws?room=arcade', method: 'GET',
+      headers: {
+        Host: validHost,
+        Origin: 'https://evil.example',
+        Connection: 'Upgrade',
+        Upgrade: 'websocket',
+        'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+        'Sec-WebSocket-Version': '13',
+      },
+    });
+    req.on('response', (res) => { res.resume(); resolve(res.statusCode); });
+    req.on('upgrade', (_res, sock) => { sock.destroy(); resolve(101); });
+    req.on('error', () => resolve(0));
+    req.end();
+  });
+  check('CSWSH cross-origin /ws upgrade rejected with 403', cswshStatus === 403, String(cswshStatus));
+
+  const openWs = (url) => new Promise((resolve, reject) => {
+    const ws = new WebSocket(url);
+    const msgs = [];
+    ws.addEventListener('message', (ev) => {
+      try { msgs.push(JSON.parse(String(ev.data))); } catch {}
+    });
+    ws.addEventListener('open', () => resolve({ ws, msgs }));
+    ws.addEventListener('error', (e) => reject(e));
+  });
+  const waitForMsg = (msgs, pred, ms = 1500) => new Promise((resolve) => {
+    const t0 = Date.now();
+    const tick = () => {
+      const hit = msgs.find(pred);
+      if (hit) return resolve(hit);
+      if (Date.now() - t0 > ms) return resolve(null);
+      setTimeout(tick, 15);
+    };
+    tick();
+  });
+
+  const peerA = await openWs(`ws://127.0.0.1:${port}/ws?room=arcade`);
+  const peerB = await openWs(`ws://127.0.0.1:${port}/ws?room=arcade`);
+  const wA = await waitForMsg(peerA.msgs, (m) => m.type === 'welcome');
+  const wB = await waitForMsg(peerB.msgs, (m) => m.type === 'welcome');
+  check('WS peerA + peerB receive room welcome with peer count >= 2',
+    wA && wA.room === 'arcade' && wB && wB.peers >= 2, JSON.stringify({ wA, wB }));
+
+  // Cross-client `chan` broadcast with zero self-echo!
+  peerA.ws.send(JSON.stringify({ type: 'chan', topic: 'lobby', msg: 'stroke:3,4,#5ce1e6' }));
+  const gotChanB = await waitForMsg(peerB.msgs, (m) => m.type === 'chan' && m.msg === 'stroke:3,4,#5ce1e6');
+  await new Promise((r) => setTimeout(r, 60));
+  const selfEchoA = peerA.msgs.find((m) => m.type === 'chan' && m.msg === 'stroke:3,4,#5ce1e6');
+  check('WS cross-client chan fan-out delivers to peerB with ZERO self-echo on peerA',
+    Boolean(gotChanB && gotChanB.topic === 'lobby' && !selfEchoA), JSON.stringify({ gotChanB, selfEchoA }));
+
+  // Room cast -> broadcasts live to BOTH peers + populates /sea and /blob/<sha256>
+  const rRoomCast = await rawReq({
+    port, method: 'POST', reqPath: '/r/arcade/cast',
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ source: '#! md\n# Arcade Room Live\n', name: 'arcade.md.spell', title: 'Arcade Live' }),
+  });
+  check('POST /r/arcade/cast returns 200 with sha256 + blob ref', rRoomCast.status === 200);
+  const rcJson = JSON.parse(rRoomCast.body);
+  const castA = await waitForMsg(peerA.msgs, (m) => m.type === 'cast' && m.sha256 === rcJson.sha256);
+  const castB = await waitForMsg(peerB.msgs, (m) => m.type === 'cast' && m.sha256 === rcJson.sha256);
+  check('POST /r/arcade/cast broadcasts live cast event to both WS peers', Boolean(castA && castB));
+
+  const rSea = await rawReq({ port, reqPath: '/sea', headers: { Host: validHost } });
+  const seaJson = JSON.parse(rSea.body);
+  check('GET /sea lists recent room cast with sha256',
+    rSea.status === 200 && seaJson.entries.some((e) => e.sha256 === rcJson.sha256 && e.room === 'arcade'),
+    rSea.body);
+  const rBlob = await rawReq({ port, reqPath: '/blob/' + rcJson.sha256, headers: { Host: validHost } });
+  check('GET /blob/<sha256> serves exact spell text',
+    rBlob.status === 200 && rBlob.body === '#! md\n# Arcade Room Live\n', rBlob.body);
+
+  peerA.ws.close();
+  peerB.ws.close();
+
+  console.log(`magic/test_serve.mjs: PASSED=${pass} FAILED=0 (Host/Origin/413/Line-0/CAS/Ack/Anti-Replay/Reset/WS-Room)`);
 } finally {
   child.kill('SIGTERM');
   fs.rmSync(TMP_STATE, { recursive: true, force: true });

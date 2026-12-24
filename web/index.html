@@ -6655,6 +6655,9 @@
     const crtFrameEl = opts.crtFrameEl;
     const cloudStageEl = opts.cloudStageEl;
     const channelTopic = opts.channelTopic || 'spell-chan-v1';
+    const roomWsUrl = opts.roomWsUrl || null;
+    const onRoomMessage = opts.onRoomMessage || null;
+    const onRoomStatus = opts.onRoomStatus || null;
     const allowOrigins = opts.allowOrigins || DEFAULT_NET_ORIGINS;
     const bootTimeoutMs = opts.bootTimeoutMs || 3500;
     const stepTimeoutMs = opts.stepTimeoutMs || 450;
@@ -6667,8 +6670,15 @@
     const onDirty = opts.onDirty || (() => {});
 
     const cloudSurfaces = new Map();
-    const topicChans = new Map(); // topic -> BroadcastChannel (capped at 16 topics!)
+    const topicChans = new Map(); // topic -> BroadcastChannel (fallback when roomWsUrl is unset)
     const MAX_PENDING_BCAST = 256;
+    const MAX_WS_OUT_QUEUE = 32;
+    let roomWs = null;
+    let roomWsOpen = false;
+    let roomWsClosed = false;
+    let roomWsBackoffMs = 500;
+    let roomWsTimer = null;
+    const pendingWsOut = [];
     let rootRamp = null;
     let pendingSurfEvents = [];
     let pendingBcastMsgs = [];
@@ -6720,8 +6730,67 @@
       }
     }
 
-    // Default root BroadcastChannel (scoped per host page: web vs magic)
-    ensureTopicChannel('');
+    function sendRoomJson(obj) {
+      if (!roomWsUrl) return false;
+      let text;
+      try { text = JSON.stringify(obj); } catch (_) { return false; }
+      if (text.length > 16384) return false;
+      if (roomWs && roomWsOpen && roomWs.readyState === 1) {
+        try { roomWs.send(text); return true; } catch (_) { return false; }
+      }
+      if (pendingWsOut.length >= MAX_WS_OUT_QUEUE) pendingWsOut.shift();
+      pendingWsOut.push(text);
+      return false;
+    }
+
+    function connectRoomWs() {
+      if (!roomWsUrl || roomWsClosed || typeof WebSocket === 'undefined') return;
+      try {
+        const ws = new WebSocket(roomWsUrl);
+        roomWs = ws;
+        ws.onopen = () => {
+          if (roomWs !== ws) return;
+          roomWsOpen = true;
+          roomWsBackoffMs = 500;
+          if (onRoomStatus) onRoomStatus(true);
+          while (pendingWsOut.length > 0 && ws.readyState === 1) {
+            try { ws.send(pendingWsOut.shift()); } catch (_) { break; }
+          }
+        };
+        ws.onmessage = (ev) => {
+          if (roomWs !== ws || typeof ev.data !== 'string') return;
+          let d;
+          try { d = JSON.parse(ev.data); } catch (_) { return; }
+          if (!d || typeof d !== 'object') return;
+          if (d.type === 'chan' && typeof d.msg === 'string') {
+            pushBcastMsg(d.topic || '', d.msg);
+          } else if (onRoomMessage) {
+            onRoomMessage(d);
+          }
+        };
+        const onDrop = () => {
+          if (roomWs !== ws) return;
+          roomWs = null;
+          const wasOpen = roomWsOpen;
+          roomWsOpen = false;
+          if (wasOpen && onRoomStatus) onRoomStatus(false);
+          if (!roomWsClosed && !roomWsTimer) {
+            const wait = roomWsBackoffMs;
+            roomWsBackoffMs = Math.min(5000, roomWsBackoffMs * 2);
+            roomWsTimer = setTimeout(() => { roomWsTimer = null; connectRoomWs(); }, wait);
+          }
+        };
+        ws.onclose = onDrop;
+        ws.onerror = () => { try { ws.close(); } catch (_) {} };
+      } catch (_) {}
+    }
+
+    // Use WebSocket room transport when configured; otherwise fall back to same-browser BroadcastChannel
+    if (roomWsUrl) {
+      connectRoomWs();
+    } else {
+      ensureTopicChannel('');
+    }
 
     function syncCloudLayout() {
       if (!cloudStageEl || !crtFrameEl) return;
@@ -6879,12 +6948,16 @@
     async function handleAsyncEvent(ev, gen) {
       if (!ev || gen !== workerGen) return;
       if (ev.type === 'chan_join') {
-        ensureTopicChannel(ev.topic || '');
+        if (!roomWsUrl) ensureTopicChannel(ev.topic || '');
         return;
       }
       if (ev.type === 'chan_bcast') {
-        const ch = ensureTopicChannel(ev.topic || '');
-        if (ch) try { ch.postMessage(String(ev.msg)); } catch (_) {}
+        if (roomWsUrl) {
+          sendRoomJson({ type: 'chan', topic: String(ev.topic || ''), msg: String(ev.msg) });
+        } else {
+          const ch = ensureTopicChannel(ev.topic || '');
+          if (ch) try { ch.postMessage(String(ev.msg)); } catch (_) {}
+        }
         return;
       }
       if (ev.type === 'net_req') {
@@ -7094,9 +7167,11 @@
       get runtime() { return runtime; },
       get isolatedWorker() { return isolatedWorker; },
       get workerGen() { return workerGen; },
+      get roomConnected() { return roomWsOpen; },
       bootMs: initInfo.bootMs || 0,
       cloudSurfaces,
       audio,
+      sendRoomJson,
       async boot(source, name, extraSpells, casObj) {
         const myBoot = ++bootSeq;
         // If a previous boot is stuck in-flight, hard-reset the Worker cleanly first!

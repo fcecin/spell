@@ -15,7 +15,7 @@
    - Static GitHub Pages (`#play=...`, `#c=...`) is one-way: visitors can run a snapshot, and `BroadcastChannel` only talks to other tabs in the *same browser on the same machine*.
    - `magic/serve.mjs` (`127.0.0.1:4319` + stdio MCP) traps live casting inside a single developer's machine. Neither a friend nor a remote AI agent can cast into or play inside a live room without cloning the repo and running local processes.
 
-**The entire point of CES is zero-VPS public hosting:** you talk to your computer and a living, networked world appears at a real URL on the open internet — no VPS rental, no DNS/TLS/Docker setup, no accounts, no visitor wallet. **`cesweb` bankrolls anonymous web visitors** (HTTP + WebSockets, rate-limited by IP), while **`shimu -x lichen` (~86K LOC already in Shimu)** provides the zero-address `/c/<sha256>` swarm, collaborative archives, and P2P protocol layer for native peers.
+**The entire point of CES is zero-VPS public hosting:** you talk to your computer and a living, networked world appears at a real URL on the open internet — no VPS rental, no DNS/TLS/Docker setup, no accounts, no visitor wallet. Notice the browser security irony: a WASM page loaded from the internet is rightly forbidden from touching your local disk, yet freely allowed to talk HTTPS/WSS back to its origin — so when that origin is **CES (`cesweb`)**, **CES is the networked disk that the website economizes and pays for on the visitor's behalf.** Meanwhile, **`shimu -x lichen` (~86K LOC already in Shimu)** provides the zero-address `/c/<sha256>` swarm, collaborative archives, and P2P protocol layer for native peers.
 
 ---
 

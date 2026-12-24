@@ -3,6 +3,7 @@
   const H = window.SpellHost;
   const PAYLOAD = window.__SPELL_PAYLOAD__; delete window.__SPELL_PAYLOAD__;
   const WASM_DEFLATE_B64 = window.__SPELL_WASM_B64__; delete window.__SPELL_WASM_B64__;
+  const REMOTE = window.__SPELL_REMOTE__ || null; delete window.__SPELL_REMOTE__;
 
   const glassShell = document.getElementById('glass-shell');
   const cloudStage = document.getElementById('cloud-stage');
@@ -26,7 +27,24 @@
   const params = new URLSearchParams(location.search);
   const safeMode = params.has('safe');
   const forceJs = params.get('rt') === 'js';
-  const isLocalHost = (location.hostname === '127.0.0.1' || location.hostname === 'localhost') && location.protocol.startsWith('http');
+  const isLocalHost = !REMOTE && (location.hostname === '127.0.0.1' || location.hostname === 'localhost') && location.protocol.startsWith('http');
+
+  function parseActiveRoom() {
+    const valid = (s) => (/^[a-z0-9-]{1,32}$/.test(String(s || '')) ? String(s) : '');
+    if (REMOTE && valid(REMOTE.room)) return REMOTE.room;
+    const m = location.pathname.match(/\/r\/([a-z0-9-]{1,32})\/?$/);
+    if (m) return m[1];
+    if (valid(params.get('room'))) return params.get('room');
+    const h = location.hash || '';
+    if (h.startsWith('#room=') && valid(h.slice(6))) return h.slice(6);
+    return 'commons';
+  }
+  const activeRoom = parseActiveRoom();
+  const roomBase = REMOTE ? String(REMOTE.base || '').replace(/\/$/, '') : '';
+  const wsProto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  const roomWsUrl = REMOTE
+    ? (wsProto + location.host + roomBase + '/ws?room=' + encodeURIComponent(activeRoom) + (safeMode ? '&safe=1' : ''))
+    : (isLocalHost ? ('ws://' + location.host + '/ws?room=' + encodeURIComponent(activeRoom) + (safeMode ? '&safe=1' : '')) : null);
 
   const coreSpells = Object.freeze(Object.assign({}, PAYLOAD.spells));
   let castOverlay = Object.create(null);
@@ -48,6 +66,9 @@
   let veilSelected = null;
   let lastFpsText = '—';
   let sseConnected = false;
+  let bootedFromHash = false;
+  let lastCastKey = '';
+  let onRoomMsgRef = null;
 
   const host = await H.createHost({
     payload: PAYLOAD,
@@ -58,6 +79,8 @@
     crtFrameEl: glassShell,
     cloudStageEl: cloudStage,
     channelTopic: 'spell-magic-chan-v1',
+    roomWsUrl,
+    onRoomMessage(d) { if (onRoomMsgRef) onRoomMsgRef(d); },
     onCasPut(hash, txt) { casMap.set(hash, txt); },
     onWasmMeta(meta) { lastWasmMeta = meta; },
     onDirty() { dirty = true; },
@@ -81,6 +104,7 @@
     'https://fcecin.github.io/spell/',
     'https://ces.pubcom.org/',
   ];
+  const BLOB_BASE = (REMOTE || isLocalHost) ? (location.origin + roomBase + '/blob/') : null;
   const dec = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true });
 
   function isCoreSpellName(k) {
@@ -96,16 +120,18 @@
     if (Object.prototype.hasOwnProperty.call(ov, clean)) return { name: clean, raw: ov[clean] };
     if (Object.prototype.hasOwnProperty.call(coreSpells, clean + '.spell')) return { name: clean + '.spell', raw: coreSpells[clean + '.spell'] };
     if (Object.prototype.hasOwnProperty.call(ov, clean + '.spell')) return { name: clean + '.spell', raw: ov[clean + '.spell'] };
-    if (/^\/c\/[0-9a-f]{64}$/.test(clean)) {
-      const h = clean.slice(3);
+    if (/^(\/c\/|blob\/)[0-9a-f]{64}$/.test(clean)) {
+      const h = clean.startsWith('blob/') ? clean.slice(5) : clean.slice(3);
       if (casMap.has(h)) return { name: hashToName.get(h) || ('c-' + h.slice(0,10) + '.spell'), raw: casMap.get(h) };
-      for (const gw of CAS_GATEWAYS) {
+      const urls = [];
+      if (BLOB_BASE) urls.push(BLOB_BASE + h);
+      for (const gw of CAS_GATEWAYS) urls.push(gw.replace(/\/$/, '') + '/c/' + h);
+      for (const url of urls) {
         try {
-          const url = gw.replace(/\/$/, '') + '/c/' + h;
           const r = await H.fetchCappedBytes(url, {}, 1048576, 10000);
           if (!r.ok) continue;
           const actual = H.sha256U8(r.bytes);
-          if (actual !== h) throw new Error('E_INTEGRITY: digest mismatch for ' + clean);
+          if (actual !== h) throw new Error('E_INTEGRITY: digest mismatch for /c/' + h);
           const raw = dec.decode(r.bytes);
           const nm = 'c-' + h.slice(0, 10) + '.spell';
           casMap.set(h, raw);
@@ -385,6 +411,12 @@
   });
   btnShare.addEventListener('click', async () => {
     if (!curWorld) return;
+    if (REMOTE && !curWorld.publishedUrl) {
+      const roomUrl = location.origin + roomBase + '/r/' + encodeURIComponent(activeRoom);
+      navigator.clipboard?.writeText(roomUrl).catch(() => {});
+      flashToast('Room link copied');
+      return;
+    }
     let url = curWorld.publishedUrl;
     if (!url) {
       const tok = await H.compressSpell(curWorld.source);
@@ -455,8 +487,47 @@
   });
   canvas.addEventListener('pointermove', (e) => { if (!paused && !veilOpen && curWorld) pendingMove = H.canvasPoint(canvas, e); });
 
-  // ---- Boot from URL Hash OR Silent Phosphor Horizon (?safe skips SSE replay!) ----
-  let lastCastKey = '';
+  async function applyIncomingCast(data) {
+    if (!data || typeof data !== 'object') return;
+    const sha = String(data.sha256 || '').replace(/^\/c\//, '') ||
+                String(data.true_name || '').replace(/^\/c\//, '');
+    const key = String(data.seq || 0) + ':' + sha + ':' + String(data.published_url || '');
+    if (key === lastCastKey) return;
+    let source = data.source;
+    if (!source && /^[0-9a-f]{64}$/.test(sha)) {
+      const got = await fetchRef('/c/' + sha);
+      source = got.raw;
+    } else if (source && /^[0-9a-f]{64}$/.test(sha)) {
+      if (H.sha256Str(source) !== sha) {
+        showErr('E_INTEGRITY: cast payload digest mismatch');
+        return;
+      }
+    }
+    if (!source) return;
+    lastCastKey = key;
+    await manifestSpell(Object.assign({}, data, { source }));
+  }
+
+  onRoomMsgRef = async (d) => {
+    try {
+      if (d.type === 'welcome') {
+        if (!safeMode && !bootedFromHash && d.current) {
+          await applyIncomingCast(d.current);
+        }
+      } else if (d.type === 'cast') {
+        await applyIncomingCast(d);
+      } else if (d.type === 'last_failed') {
+        showErr('Skipped crashing cast #' + d.seq + ' (' + d.name + '): ' + d.err + ' — click to dismiss');
+      } else if (d.type === 'reset') {
+        lastCastKey = '';
+        await bootHomeSpell();
+      }
+    } catch (e) {
+      showErr(String(e && e.message || e));
+    }
+  };
+
+  // ---- Boot from URL Hash OR Silent Phosphor Horizon (?safe skips SSE/WS replay!) ----
   let bootedInitial = false;
   let initialErr = '';
   const hash = location.hash || '';
@@ -464,6 +535,7 @@
     try {
       const decSrc = await H.decompressSpell(hash.slice(6));
       bootedInitial = await manifestSpell({ name: 'shared.spell', title: 'Shared Spell', source: decSrc });
+      bootedFromHash = bootedInitial;
     } catch (e) { initialErr = String(e && e.message || e); }
   } else if (!safeMode && (hash.startsWith('#c=') || hash.startsWith('#gh='))) {
     try {
@@ -472,6 +544,7 @@
         : ('gh:' + decodeURIComponent(hash.slice(4)));
       const got = await fetchRef(ref);
       bootedInitial = await manifestSpell({ name: got.name, title: got.name, source: got.raw });
+      bootedFromHash = bootedInitial;
     } catch (e) { initialErr = String(e && e.message || e); }
   }
   if (!bootedInitial) {
@@ -479,20 +552,12 @@
     if (initialErr) showErr(initialErr);
   }
 
-  // Keep /events connected even in ?safe mode (?safe=1 skips ONLY initial replay
-  // of stale current.json so subsequent fresh casts still manifest live!)
+  // Keep /events connected on localhost (for local MCP closed-loop compatibility alongside WS)
   if (isLocalHost && typeof EventSource !== 'undefined') {
     const es = new EventSource(safeMode ? '/events?safe=1' : '/events');
     es.onopen = () => { sseConnected = true; };
     es.addEventListener('cast', async (ev) => {
-      try {
-        const data = JSON.parse(ev.data);
-        const key = String(data.seq) + ':' + String(data.true_name || '') + ':' + String(data.published_url || '');
-        if (data && data.source && key !== lastCastKey) {
-          lastCastKey = key;
-          await manifestSpell(data);
-        }
-      } catch (_) {}
+      try { await applyIncomingCast(JSON.parse(ev.data)); } catch (_) {}
     });
     es.addEventListener('last_failed', (ev) => {
       try {
@@ -535,11 +600,13 @@
   window.__MAGIC__ = {
     get runtime() { return host.runtime; },
     get isolatedWorker() { return host.isolatedWorker; },
+    get room() { return activeRoom; },
     manifestSpell,
     bootHomeSpell,
     setVeil,
     getWorld: () => curWorld,
     isSseConnected: () => sseConnected,
+    isRoomConnected: () => host.roomConnected,
     cloudSurfaces: host.cloudSurfaces,
     ready: true,
   };

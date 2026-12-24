@@ -30,7 +30,75 @@ const ACK_FILE = path.join(STATE_DIR, 'ack.json');
 const MAX_BODY_BYTES = 1024 * 1024;           // 1 MiB HTTP POST body limit
 const MAX_CAS_DIR_BYTES = 64 * 1024 * 1024;   // 64 MiB total CAS disk cap
 const MAX_SSE_BACKLOG = 512 * 1024;           // Drop wedged SSE clients > 512 KiB backlog
+const MAX_WS_CLIENTS = 64;
+const MAX_WS_FRAME = 16384;
+const MAX_SEA_RING = 64;
 const BOOT_H_MAX = 4096;
+const ROOM_RE = /^[a-z0-9-]{1,32}$/;
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
+const wsRooms = new Map();     // room -> Set<wsRec>
+const roomCasts = new Map();   // room -> last cast object
+const seaRing = [];            // newest-first bounded ring of casts (<= MAX_SEA_RING)
+let totalWsClients = 0;
+
+function wsEncodeFrame(opcode, payloadBuf) {
+  const len = payloadBuf.length;
+  let hdr;
+  if (len < 126) {
+    hdr = Buffer.allocUnsafe(2);
+    hdr[0] = 0x80 | (opcode & 0x0f);
+    hdr[1] = len;
+  } else if (len < 65536) {
+    hdr = Buffer.allocUnsafe(4);
+    hdr[0] = 0x80 | (opcode & 0x0f);
+    hdr[1] = 126;
+    hdr.writeUInt16BE(len, 2);
+  } else {
+    return null;
+  }
+  return Buffer.concat([hdr, payloadBuf]);
+}
+
+function wsSendJson(rec, obj) {
+  if (!rec || rec.closed || rec.socket.destroyed) return;
+  if (rec.socket.writableLength > MAX_SSE_BACKLOG) return;
+  const buf = Buffer.from(JSON.stringify(obj), 'utf8');
+  const frame = wsEncodeFrame(0x1, buf);
+  if (frame) {
+    try { rec.socket.write(frame); } catch { rec.close(); }
+  }
+}
+
+function broadcastRoomWs(room, obj, exceptRec = null) {
+  const set = wsRooms.get(room);
+  if (!set) return;
+  for (const rec of Array.from(set)) {
+    if (rec !== exceptRec) wsSendJson(rec, obj);
+  }
+}
+
+function totalRoomPeers(room) {
+  const set = wsRooms.get(room);
+  return set ? set.size : 0;
+}
+
+function recordSeaEntry(room, next) {
+  const sha = String(next.true_name || '').replace(/^\/c\//, '');
+  seaRing.unshift({
+    room,
+    seq: next.seq,
+    sha256: sha,
+    true_name: next.true_name,
+    ref: 'blob/' + sha,
+    name: next.name,
+    title: next.title,
+    bytes: next.bytes,
+    stack: next.stack,
+    updated_ms: next.updated_ms,
+  });
+  if (seaRing.length > MAX_SEA_RING) seaRing.length = MAX_SEA_RING;
+}
 
 fs.mkdirSync(CAS_DIR, { recursive: true });
 
@@ -243,7 +311,7 @@ function readJsonBody(req, res, onJson) {
   });
 }
 
-function commitCast(body, actualPort) {
+function commitCast(body, actualPort, room = 'commons') {
   const src = String(body.source || '');
   validateSpellLine0(src);
   const extraRaw = (body.extra_spells && typeof body.extra_spells === 'object') ? body.extra_spells : {};
@@ -256,7 +324,8 @@ function commitCast(body, actualPort) {
     extraSealed[ek] = { source: ev, true_name: writeCasBlob(ev) };
   }
   const tref = writeCasBlob(src);
-  const prev = readJsonFile(STATE_FILE);
+  const sha = tref.slice(3);
+  const prev = room === 'commons' ? readJsonFile(STATE_FILE) : roomCasts.get(room);
   const prevSeq = (prev && typeof prev.seq === 'number') ? prev.seq : 0;
   const lines = src.split('\n');
   const stack = [];
@@ -267,34 +336,58 @@ function commitCast(body, actualPort) {
     if (rest) stack.push(rest.split(/[ \t]+/)[0]);
   }
   const next = {
+    room,
     seq: prevSeq + 1,
     updated_ms: Date.now(),
     name: String(body.name || 'dream.spell'),
     title: String(body.title || body.name || 'dream'),
     caption: String(body.caption || ''),
     source: src,
+    sha256: sha,
     true_name: tref,
+    ref: 'blob/' + sha,
     bytes: Buffer.byteLength(src, 'utf8'),
     stack,
     extra_spells: extraSealed,
     published_url: String(body.published_url || ''),
   };
-  atomicWriteJson(STATE_FILE, next);
-  lastStateHash = crypto.createHash('sha256').update(JSON.stringify(next), 'utf8').digest('hex');
-  try {
-    const st = fs.statSync(STATE_FILE);
-    lastStatSig = `${st.mtimeMs}:${st.size}`;
-  } catch {}
-  if (clients.size > 0) deliveredAtBySeq.set(next.seq, Date.now());
-  broadcastEvent('cast', next);
+  roomCasts.set(room, next);
+  recordSeaEntry(room, next);
+  if (room === 'commons') {
+    atomicWriteJson(STATE_FILE, next);
+    lastStateHash = crypto.createHash('sha256').update(JSON.stringify(next), 'utf8').digest('hex');
+    try {
+      const st = fs.statSync(STATE_FILE);
+      lastStatSig = `${st.mtimeMs}:${st.size}`;
+    } catch {}
+    if (clients.size > 0 || totalRoomPeers(room) > 0) deliveredAtBySeq.set(next.seq, Date.now());
+    broadcastEvent('cast', next);
+  }
+  broadcastRoomWs(room, {
+    type: 'cast',
+    room,
+    seq: next.seq,
+    sha256: sha,
+    true_name: tref,
+    ref: 'blob/' + sha,
+    name: next.name,
+    title: next.title,
+    caption: next.caption,
+    source: src,
+    extra_spells: extraSealed,
+    published_url: next.published_url,
+  });
   return {
     ok: true,
+    room,
     seq: next.seq,
+    sha256: sha,
     true_name: next.true_name,
+    ref: 'blob/' + sha,
     bytes: next.bytes,
     stack: next.stack,
-    glass_clients: clients.size,
-    glass_url: `http://${HOST}:${actualPort}/`,
+    glass_clients: clients.size + totalRoomPeers(room),
+    glass_url: room === 'commons' ? `http://${HOST}:${actualPort}/` : `http://${HOST}:${actualPort}/r/${room}`,
   };
 }
 
@@ -315,7 +408,8 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  if (u.pathname === '/' || u.pathname === '/index.html') {
+  const roomPageMatch = u.pathname.match(/^\/r\/([a-z0-9-]{1,32})\/?$/);
+  if (u.pathname === '/' || u.pathname === '/index.html' || roomPageMatch) {
     if (!fs.existsSync(HTML_PATH)) {
       res.writeHead(500, { 'Content-Type': 'text/plain' });
       res.end('magic/index.html missing — run: node magic/build.mjs');
@@ -334,35 +428,57 @@ const server = http.createServer((req, res) => {
       glass_url: `http://${HOST}:${actualPort}/`,
       mcp_command: 'shimu --mcp magic/mcp.shimu',
       http_cast: `POST http://${HOST}:${actualPort}/cast`,
+      room_cast: `POST http://${HOST}:${actualPort}/r/<room>/cast`,
+      room_ws: `ws://${HOST}:${actualPort}/ws?room=<room>`,
+      sea_url: `http://${HOST}:${actualPort}/sea`,
       http_ack: `GET/POST http://${HOST}:${actualPort}/ack`,
       http_reset: `POST http://${HOST}:${actualPort}/reset`,
       events_sse: `http://${HOST}:${actualPort}/events`,
       state_url: `http://${HOST}:${actualPort}/state`,
       cas_prefix: `http://${HOST}:${actualPort}/c/`,
+      blob_prefix: `http://${HOST}:${actualPort}/blob/`,
       ai_manual: 'AI.md',
       tools: ['cast', 'list_tongues', 'peek', 'seal', 'publish_ces', 'open_room', 'reset'],
-      glass_clients: clients.size,
-      honest_scope: 'Client-side 60 FPS worlds, public /c/<sha256> CES commons, and same-browser cross-tab / Local Cloud channels. Not a custodial SaaS database.',
+      glass_clients: clients.size + totalWsClients,
+      honest_scope: 'Client-side 60 FPS worlds, public /c/<sha256> CES commons, and live WebSocket multiplayer rooms. Not a custodial SaaS database.',
     }, null, 2) + '\n');
     return;
   }
 
-  if (req.method === 'POST' && (u.pathname === '/cast' || u.pathname === '/ack' || u.pathname === '/reset')) {
+  const roomCastMatch = u.pathname.match(/^\/r\/([a-z0-9-]{1,32})\/cast$/);
+  const roomStateMatch = u.pathname.match(/^\/r\/([a-z0-9-]{1,32})\/state$/);
+
+  if (req.method === 'POST' && (u.pathname === '/cast' || u.pathname === '/ack' || u.pathname === '/reset' || roomCastMatch)) {
     if (!isAllowedOrigin(req.headers.origin, actualPort)) {
       sendJson(res, 403, { ok: false, err: `E_FORBIDDEN: cross-origin ${u.pathname} denied` });
       return;
     }
   }
 
-  if (u.pathname === '/cast' && req.method === 'POST') {
+  if ((u.pathname === '/cast' || roomCastMatch) && req.method === 'POST') {
+    const targetRoom = roomCastMatch ? roomCastMatch[1] : 'commons';
     readJsonBody(req, res, (body) => {
       try {
-        sendJson(res, 200, commitCast(body, actualPort));
+        sendJson(res, 200, commitCast(body, actualPort, targetRoom));
       } catch (e) {
         const status = (e && e.httpStatus) || 400;
         sendJson(res, status, { ok: false, err: String(e && e.message || e) });
       }
     });
+    return;
+  }
+
+  if (u.pathname === '/sea' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ ok: true, count: seaRing.length, entries: seaRing }));
+    return;
+  }
+
+  if (roomStateMatch && req.method === 'GET') {
+    const rm = roomStateMatch[1];
+    const st = rm === 'commons' ? readJsonFile(STATE_FILE) : roomCasts.get(rm);
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(st || { empty: true, room: rm }));
     return;
   }
 
@@ -398,10 +514,12 @@ const server = http.createServer((req, res) => {
   if (u.pathname === '/reset' && req.method === 'POST') {
     try { fs.unlinkSync(STATE_FILE); } catch {}
     try { fs.unlinkSync(ACK_FILE); } catch {}
+    roomCasts.delete('commons');
     lastStateHash = '';
     lastStatSig = '';
     deliveredAtBySeq.clear();
     broadcastEvent('reset', { ts_ms: Date.now() });
+    broadcastRoomWs('commons', { type: 'reset', ts_ms: Date.now() });
     sendJson(res, 200, { ok: true, reset: true });
     return;
   }
@@ -443,12 +561,12 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  if (/^\/c\/[0-9a-f]{64}$/.test(u.pathname)) {
-    const h = u.pathname.slice(3);
+  if (/^\/(c|blob)\/[0-9a-f]{64}$/.test(u.pathname)) {
+    const h = u.pathname.slice(u.pathname.lastIndexOf('/') + 1);
     const fp = path.join(CAS_DIR, h);
     if (fs.existsSync(fp)) {
       res.writeHead(200, {
-        'Content-Type': 'application/octet-stream',
+        'Content-Type': u.pathname.startsWith('/blob/') ? 'text/plain; charset=utf-8' : 'application/octet-stream',
         'Cache-Control': 'public, max-age=31536000, immutable',
         'X-Content-Type-Options': 'nosniff',
       });
@@ -462,6 +580,136 @@ const server = http.createServer((req, res) => {
 
   res.writeHead(404, { 'Content-Type': 'text/plain' });
   res.end('Not found');
+});
+
+// Pure-Node RFC 6455 WebSocket upgrade for `/ws?room=<room>` (exact parity with `ces/spell_service.lua`)
+server.on('upgrade', (req, socket) => {
+  const reject = (status, msg) => {
+    try { socket.write(`HTTP/1.1 ${status} ${msg}\r\nConnection: close\r\n\r\n`); } catch {}
+    socket.destroy();
+  };
+  if (!isAllowedHostHeader(req.headers.host, actualPort)) return reject(403, 'Forbidden');
+  if (!isAllowedOrigin(req.headers.origin, actualPort)) return reject(403, 'Forbidden');
+  if (totalWsClients >= MAX_WS_CLIENTS) return reject(503, 'Service Unavailable');
+
+  let u;
+  try { u = new URL(req.url || '/', `http://${HOST}:${actualPort}`); } catch { return reject(400, 'Bad Request'); }
+  if (u.pathname !== '/ws') return reject(404, 'Not Found');
+  const room = u.searchParams.get('room') || 'commons';
+  if (!ROOM_RE.test(room)) return reject(400, 'Bad Room');
+  const wsKey = String(req.headers['sec-websocket-key'] || '').trim();
+  if (!wsKey || wsKey.length > 64) return reject(400, 'Bad WebSocket Key');
+
+  const accept = crypto.createHash('sha1').update(wsKey + WS_GUID).digest('base64');
+  socket.write(
+    'HTTP/1.1 101 Switching Protocols\r\n' +
+    'Upgrade: websocket\r\n' +
+    'Connection: Upgrade\r\n' +
+    `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+  );
+
+  let set = wsRooms.get(room);
+  if (!set) { set = new Set(); wsRooms.set(room, set); }
+  const rec = {
+    room,
+    socket,
+    closed: false,
+    close() {
+      if (this.closed) return;
+      this.closed = true;
+      totalWsClients = Math.max(0, totalWsClients - 1);
+      set.delete(this);
+      if (set.size === 0) wsRooms.delete(room);
+      try { socket.destroy(); } catch {}
+    },
+  };
+  set.add(rec);
+  totalWsClients += 1;
+
+  // Send initial welcome (with anti-replay for commons, matching /events)
+  const skipReplay = u.searchParams.get('safe') === '1';
+  let welcomeCurrent = null;
+  let failedNotice = null;
+  if (!skipReplay) {
+    const cur = room === 'commons' ? readJsonFile(STATE_FILE) : roomCasts.get(room);
+    if (cur && cur.source) {
+      if (room === 'commons') {
+        const ack = readJsonFile(ACK_FILE);
+        const firstDeliv = deliveredAtBySeq.get(cur.seq) || 0;
+        const hungUnacked = firstDeliv > 0 && (!ack || ack.seq !== cur.seq) && (Date.now() - firstDeliv) > 6000;
+        if ((ack && ack.seq === cur.seq && ack.ok === false) || hungUnacked) {
+          failedNotice = {
+            type: 'last_failed',
+            seq: cur.seq,
+            name: cur.name,
+            err: (ack && ack.err) ? ack.err : 'previous cast hung without /ack',
+          };
+        } else {
+          if (!firstDeliv) deliveredAtBySeq.set(cur.seq, Date.now());
+          welcomeCurrent = cur;
+        }
+      } else {
+        welcomeCurrent = cur;
+      }
+    }
+  }
+  wsSendJson(rec, { type: 'welcome', room, peers: set.size, current: welcomeCurrent });
+  if (failedNotice) wsSendJson(rec, failedNotice);
+
+  let rxBuf = Buffer.alloc(0);
+  socket.on('data', (chunk) => {
+    if (rec.closed) return;
+    rxBuf = Buffer.concat([rxBuf, chunk]);
+    if (rxBuf.length > MAX_WS_FRAME + 64) { rec.close(); return; }
+    while (rxBuf.length >= 2) {
+      const b0 = rxBuf[0];
+      const b1 = rxBuf[1];
+      const opcode = b0 & 0x0f;
+      const masked = (b1 & 0x80) !== 0;
+      let len = b1 & 0x7f;
+      let off = 2;
+      if (len === 126) {
+        if (rxBuf.length < 4) return;
+        len = rxBuf.readUInt16BE(2);
+        off = 4;
+      } else if (len === 127) {
+        rec.close();
+        return;
+      }
+      if (len > MAX_WS_FRAME) { rec.close(); return; }
+      const need = off + (masked ? 4 : 0) + len;
+      if (rxBuf.length < need) return;
+      let payload;
+      if (masked) {
+        const mask = rxBuf.subarray(off, off + 4);
+        payload = Buffer.allocUnsafe(len);
+        for (let i = 0; i < len; i++) payload[i] = rxBuf[off + 4 + i] ^ mask[i & 3];
+      } else {
+        payload = rxBuf.subarray(off, off + len);
+      }
+      rxBuf = rxBuf.subarray(need);
+
+      if (opcode === 0x8) { rec.close(); return; } // Close
+      if (opcode === 0x9) { // Ping -> Pong
+        const pong = wsEncodeFrame(0xA, payload);
+        if (pong) try { socket.write(pong); } catch { rec.close(); }
+        continue;
+      }
+      if (opcode === 0x1) { // Text JSON
+        let msg;
+        try { msg = JSON.parse(payload.toString('utf8')); } catch { continue; }
+        if (msg && msg.type === 'chan' && typeof msg.msg === 'string') {
+          broadcastRoomWs(room, {
+            type: 'chan',
+            topic: String(msg.topic || '').slice(0, 64),
+            msg: msg.msg.slice(0, MAX_WS_FRAME - 128),
+          }, rec);
+        }
+      }
+    }
+  });
+  socket.on('close', () => rec.close());
+  socket.on('error', () => rec.close());
 });
 
 server.on('error', (err) => {
