@@ -52,9 +52,9 @@ Count the layers of madness — and keep every single one decoupled so each laye
 We do **not** need to touch or commit to `~/shimu` at all while evolving `spell`:
 
 - **Clean installable extension subdirectory (`ext/spell/`):** Separate the small, clean extension payload users actually install from the giant growing laboratory (`docs/`, `audits/`, `lab/`, dev harnesses).
-  - *Ground truth in Shimu v0.2.0 (`ext/lib.shimu`):*
-    - `$SHIMU_EXT_PATH` **already** loads `ext/spell/ext.shimu` directly with zero copy (`SHIMU_EXT_PATH="$PWD/ext"`).
-    - Local `shimu -x ext add ~/spell/ext/spell spell` **already** installs only that subdirectory.
-    - Remote `shimu -x ext add <git-url>` currently clones the repo root (`ext.shimu`) and does not yet support git `#subdir` / sparse-checkout; keeping a tiny forwarding `ext.shimu` at root bridges unmodified Shimu v0.2.0 until Shimu later adds subdirectory git installs.
+  - *Ground truth in Shimu:*
+    - `$SHIMU_EXT_PATH` loads `ext/spell/ext.shimu` directly with zero copy (`SHIMU_EXT_PATH="$PWD/ext"`).
+    - Local `shimu -x ext add ~/spell/ext/spell spell` installs only that subdirectory.
+    - Shimu `0.2.1` (local) adds true sparse/blobless git subdirectory installs (`shimu -x ext add https://github.com/fcecin/spell.git#ext/spell` or `--subdir ext/spell`), downloading ONLY `ext/spell/` (~12 KiB, zero `docs/`/`lab/`/`.git/`). Keeping a tiny root `ext.shimu` shim preserves compatibility with Shimu `0.2.0`.
 - **Shimu as a dev/build dependency of `spell`:** Inside a full clone of `~/spell`, a lightweight dev bootstrap (`.deps/shimu/`, gitignored) can pull, build, and run Shimu directly from inside `spell` — giving `spell` a 100% self-contained "use, learn, and develop" sandbox without ever modifying `~/shimu`.
 
