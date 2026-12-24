@@ -288,10 +288,47 @@ try {
   check('GET /blob/<sha256> serves exact spell text',
     rBlob.status === 200 && rBlob.body === '#! md\n# Arcade Room Live\n', rBlob.body);
 
+  // 9. Streamable HTTP MCP (`/r/arcade/mcp`): Origin check, initialize, 202 notify, cast, WS ack -> peek!
+  const rMcpOrigin = await rawReq({
+    port, method: 'POST', reqPath: '/r/arcade/mcp',
+    headers: { Host: validHost, Origin: 'https://evil.example', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+  });
+  check('Cross-origin POST /r/arcade/mcp rejected with 403', rMcpOrigin.status === 403, String(rMcpOrigin.status));
+
+  const rMcpInit = await rawReq({
+    port, method: 'POST', reqPath: '/r/arcade/mcp',
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+  });
+  check('POST /r/arcade/mcp initialize returns 200 + protocolVersion 2025-03-26',
+    rMcpInit.status === 200 && JSON.parse(rMcpInit.body).result?.protocolVersion === '2025-03-26', rMcpInit.body);
+
+  const rMcpNotif = await rawReq({
+    port, method: 'POST', reqPath: '/r/arcade/mcp',
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+  });
+  check('POST /r/arcade/mcp notification returns 202', rMcpNotif.status === 202, String(rMcpNotif.status));
+
+  peerA.ws.send(JSON.stringify({
+    type: 'ack', seq: rcJson.seq, ok: true, bloom_ms: 9.5, runtime: 'wasm32', isolated_worker: true,
+  }));
+  await new Promise((r) => setTimeout(r, 40));
+  const rMcpPeek = await rawReq({
+    port, method: 'POST', reqPath: '/r/arcade/mcp',
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'peek', arguments: {} } }),
+  });
+  const peekTxt = JSON.parse(JSON.parse(rMcpPeek.body).result.content[0].text);
+  check('POST /r/arcade/mcp peek returns WS browser ack telemetry + source',
+    peekTxt.ok === true && peekTxt.last_ack?.ok === true && peekTxt.last_ack?.runtime === 'wasm32' && peekTxt.source.includes('Arcade Room Live'),
+    rMcpPeek.body);
+
   peerA.ws.close();
   peerB.ws.close();
 
-  console.log(`magic/test_serve.mjs: PASSED=${pass} FAILED=0 (Host/Origin/413/Line-0/CAS/Ack/Anti-Replay/Reset/WS-Room)`);
+  console.log(`magic/test_serve.mjs: PASSED=${pass} FAILED=0 (Host/Origin/413/Line-0/CAS/Ack/Anti-Replay/Reset/WS-Room/MCP-HTTP)`);
 } finally {
   child.kill('SIGTERM');
   fs.rmSync(TMP_STATE, { recursive: true, force: true });

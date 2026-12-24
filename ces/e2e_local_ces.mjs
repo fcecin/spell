@@ -271,19 +271,42 @@ try {
     infoB.rt === 'wasm32' && infoB.worker && infoB.room === 'arcade',
     JSON.stringify({ infoA, infoB, errA: tabA.consoleErrors, errB: tabB.consoleErrors }));
 
-  // 6. Anonymous HTTP POST (ZERO wallet, ZERO cesh!) casts a real live multiplayer `#! coral-room` spell into room `arcade`!
+  // 6. ZERO-INSTALL Remote MCP Client (`POST /@demo/spell/r/arcade/mcp`) over real cesweb!
+  //    Speaks standard MCP Streamable HTTP (2025-03-26) directly through cesweb -> spell_service.lua -> Chrome!
+  const mcpUrl = `${baseUrl}/r/arcade/mcp`;
+  const mcpRpc = async (payload) => {
+    const r = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const text = await r.text();
+    return { status: r.status, proto: r.headers.get('mcp-protocol-version'), json: text ? JSON.parse(text) : null };
+  };
+
+  const mInit = await mcpRpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+  const mNotif = await mcpRpc({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  const mList = await mcpRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+  check('Zero-install Remote MCP Streamable HTTP (initialize + 202 notify + tools/list) works live through cesweb',
+    mInit.status === 200 && mInit.json?.result?.protocolVersion === '2025-03-26' &&
+    mNotif.status === 202 &&
+    mList.json?.result?.tools?.some((t) => t.name === 'cast') &&
+    mList.json?.result?.tools?.some((t) => t.name === 'peek'),
+    JSON.stringify({ mInit, mNotif, tools: mList.json?.result?.tools?.map((t) => t.name) }));
+
+  // Remote MCP `tools/call cast` casts a live multiplayer `#! coral-room` spell straight into BOTH Chrome tabs!
   const mpSpell = `#! coral-room
-; Real zero-VPS multiplayer pixel canvas over CES + cesweb progws!
+; Real zero-VPS multiplayer pixel canvas over CES + cesweb progws + Remote MCP!
 0 0 #ff6b9d
 `;
-  const castResp = await fetch(`${baseUrl}/r/arcade/cast`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ source: mpSpell, name: 'mp-coral.spell', title: 'CES Multiplayer Coral' }),
+  const mCast = await mcpRpc({
+    jsonrpc: '2.0', id: 3, method: 'tools/call',
+    params: { name: 'cast', arguments: { source: mpSpell, name: 'mp-coral.spell', title: 'CES MCP Coral' } },
   });
-  const castJson = await castResp.json();
-  check('Anonymous zero-wallet POST /@demo/spell/r/arcade/cast accepted and notified >= 2 WS tabs',
-    castResp.status === 200 && castJson.ok === true && castJson.notified_peers >= 2, JSON.stringify(castJson));
+  const castJson = JSON.parse(mCast.json.result.content[0].text);
+  check('Remote MCP tools/call cast accepted through cesweb and notified >= 2 live Chrome tabs',
+    mCast.status === 200 && mCast.json.result.isError === false && castJson.ok === true && castJson.notified_peers >= 2,
+    JSON.stringify(castJson));
 
   // Wait for BOTH Chrome tabs to hot-swap live to `mp-coral.spell`!
   const waitWorld = (tab, name) => waitFor(async () => {
@@ -293,7 +316,17 @@ try {
   }, 15000, 150);
   await waitWorld(tabA, 'mp-coral.spell');
   await waitWorld(tabB, 'mp-coral.spell');
-  check('BOTH Chrome tabs hot-swapped live to mp-coral.spell via cesweb progws WebSocket', true);
+  check('BOTH Chrome tabs hot-swapped live to mp-coral.spell via Remote MCP -> cesweb -> progws WS', true);
+
+  // Prove closed-loop browser WS `ack` telemetry flows BACK to the remote MCP client via `tools/call peek`!
+  const peekOk = await waitFor(async () => {
+    const r = await mcpRpc({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'peek', arguments: {} } });
+    const d = JSON.parse(r.json.result.content[0].text);
+    return (d.last_ack && d.last_ack.seq === castJson.seq && d.last_ack.ok === true) ? d : null;
+  }, 10000, 150);
+  check('Remote MCP tools/call peek received REAL Chrome WASM32 Worker ack telemetry back over cesweb WS!',
+    Boolean(peekOk && peekOk.last_ack.runtime === 'wasm32' && peekOk.last_ack.isolated_worker === true && peekOk.peers >= 2 && peekOk.source === mpSpell),
+    JSON.stringify(peekOk && { peers: peekOk.peers, last_ack: peekOk.last_ack }));
 
   // 7. Click cell (5, 5) inside Tab A -> WASM32 Worker sends `chan` "px 5 5 #5ce1e6" ->
   //    cesweb progws -> cesluaworkerd -> cesweb progws -> Tab B WASM32 Worker paints #5ce1e6 at (117, 141)!
@@ -322,6 +355,21 @@ try {
     Array.isArray(afterB) && beforeB[1] < 60 && afterB[1] === 225,
     `beforeB=${JSON.stringify(beforeB)} afterB=${JSON.stringify(afterB)}`);
 
+  // 8. Prove closed-loop ERROR feedback: remote MCP casts broken tongue -> Chrome sends ok:false ack -> MCP peek reads exact error!
+  const mBad = await mcpRpc({
+    jsonrpc: '2.0', id: 5, method: 'tools/call',
+    params: { name: 'cast', arguments: { source: '#! nonexistent-tongue-xyz\nhello\n', name: 'bad.spell' } },
+  });
+  const badCastJson = JSON.parse(mBad.json.result.content[0].text);
+  const peekErr = await waitFor(async () => {
+    const r = await mcpRpc({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'peek', arguments: {} } });
+    const d = JSON.parse(r.json.result.content[0].text);
+    return (d.last_ack && d.last_ack.seq === badCastJson.seq && d.last_ack.ok === false) ? d : null;
+  }, 10000, 150);
+  check('Remote MCP closed-loop error feedback: broken spell -> Chrome WS ack ok=false -> MCP peek returns real browser error!',
+    Boolean(peekErr && peekErr.last_ack.err.includes('E_NOT_FOUND')),
+    JSON.stringify(peekErr && peekErr.last_ack));
+
   // Verify zero console/CSP errors in either tab!
   check('ZERO console or CSP errors across both Chrome tabs on real cesweb',
     tabA.consoleErrors.length === 0 && tabB.consoleErrors.length === 0,
@@ -331,7 +379,7 @@ try {
   const seaR = await (await fetch(`${baseUrl}/sea`)).json();
   const blobTxt = await (await fetch(`${baseUrl}/blob/${castJson.sha256}`)).text();
   check('GET /sea and GET /blob/<sha256> persisted in real CES ces.kv',
-    seaR.ok === true && seaR.entries[0]?.sha256 === castJson.sha256 && blobTxt === mpSpell);
+    seaR.ok === true && seaR.entries.some((e) => e.sha256 === castJson.sha256) && blobTxt === mpSpell);
 
   tabA.close();
   tabB.close();

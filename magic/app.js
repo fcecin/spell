@@ -190,7 +190,12 @@
   }
 
   async function postAck(ackObj) {
-    if (!isLocalHost || !ackObj.seq) return;
+    if (!ackObj.seq) return;
+    // Send live boot/error/FPS telemetry over the active room WebSocket (works on remote CES + localhost!)
+    if (roomWsUrl && host && typeof host.sendRoomJson === 'function') {
+      host.sendRoomJson(Object.assign({ type: 'ack' }, ackObj));
+    }
+    if (!isLocalHost) return;
     try {
       await fetch('/ack', {
         method: 'POST',

@@ -783,6 +783,213 @@ local function parse_query(qs)
   return out
 end
 
+-- ---- Streamable HTTP MCP (2025-03-26) Over `cesweb` -> Live Browser WS Room ----
+local MCP_PROTOCOL_VERSION = "2025-03-26"
+
+local MCP_TOOLS = {
+  {
+    name = "cast",
+    description = "Validate a SPELL/1 document (#! <tongue>), store it in the CES Sea ring, and broadcast it live over WebSocket to every open browser window watching this room.",
+    inputSchema = {
+      type = "object",
+      properties = {
+        source = { type = "string", description = "Full plain-text .spell source starting with #! <tongue> (max 64 KiB)" },
+        name = { type = "string", description = "Short filename, e.g. wave.c.spell or board.spell" },
+        title = { type = "string", description = "Short title shown inside the read-only Veil" },
+        caption = { type = "string", description = "Optional 1-line note shown in the Veil" },
+        room = { type = "string", description = "Optional room slug ^[a-z0-9-]{1,32}$ (defaults to this MCP URL's room)" },
+        extra_spells = { type = "object", description = "Optional map of helper tongue filename -> source text (max 8)" },
+      },
+      required = { "source" },
+    },
+  },
+  {
+    name = "peek",
+    description = "Inspect the room's currently manifested spell, connected browser peer count, real browser WASM32 Worker boot/error/FPS ack telemetry, and full source.",
+    inputSchema = {
+      type = "object",
+      properties = {
+        room = { type = "string", description = "Optional room slug ^[a-z0-9-]{1,32}$ (defaults to this MCP URL's room)" },
+      },
+    },
+  },
+  {
+    name = "sea",
+    description = "List recent public spells cast into this CES service's bounded Sea ring.",
+    inputSchema = {
+      type = "object",
+      properties = {
+        limit = { type = "number", description = "Maximum entries to return (1..64, default 20)" },
+      },
+    },
+  },
+  {
+    name = "fetch_blob",
+    description = "Fetch the raw .spell source of a blob stored in this CES service by its 64-hex SHA-256.",
+    inputSchema = {
+      type = "object",
+      properties = {
+        sha256 = { type = "string", description = "64-hex lowercase SHA-256 (or /c/<sha256>)" },
+      },
+      required = { "sha256" },
+    },
+  },
+  {
+    name = "list_tongues",
+    description = "List built-in SPELL/1 tongues, 60 FPS WASM32 AOT compilers (#! c-wasm, #! lua-wasm), multiplayer #! coral-room, composable layers, and authoring recipes.",
+    inputSchema = {
+      type = "object",
+      properties = {},
+    },
+  },
+}
+
+local function sanitize_str_list(v, max_items, max_len)
+  local out = {}
+  if type(v) ~= "table" then return { _empty_array = true } end
+  local n = 0
+  for i = 1, #v do
+    if n >= max_items then break end
+    if type(v[i]) == "string" then
+      n = n + 1
+      out[n] = v[i]:sub(1, max_len)
+    end
+  end
+  if n == 0 then return { _empty_array = true } end
+  return out
+end
+
+local function mcp_json_resp(status, tbl)
+  return json_resp(status, tbl, {
+    ["Cache-Control"] = "no-store",
+    ["Mcp-Protocol-Version"] = MCP_PROTOCOL_VERSION,
+  })
+end
+
+local function mcp_tool_result(id, payload, is_err)
+  return mcp_json_resp(200, {
+    jsonrpc = "2.0",
+    id = id,
+    result = {
+      content = { { type = "text", text = json_encode(payload) } },
+      isError = is_err == true,
+    },
+  })
+end
+
+local function mcp_error(id, code, msg)
+  return mcp_json_resp(200, {
+    jsonrpc = "2.0",
+    id = id,
+    error = { code = code, message = tostring(msg) },
+  })
+end
+
+local function handle_mcp_request(req, default_room, origin_base)
+  local ct = (req.headers["content-type"] or ""):lower()
+  if not ct:find("application/json", 1, true) then
+    return json_resp(415, { ok = false, err = "E_UNSUPPORTED_MEDIA: require Content-Type: application/json" })
+  end
+  local rpc, perr = json_decode(req.body or "")
+  if type(rpc) ~= "table" or type(rpc.method) ~= "string" then
+    return mcp_error(nil, -32700, "Parse error: " .. tostring(perr or "expected JSON-RPC object"))
+  end
+  local id = rpc.id
+  local m = rpc.method
+  local params = type(rpc.params) == "table" and rpc.params or {}
+
+  -- JSON-RPC notifications (no id, e.g. notifications/initialized) return 202 Accepted per MCP spec.
+  if id == nil then
+    return make_resp(202, "text/plain; charset=utf-8", "", {
+      ["Cache-Control"] = "no-store",
+      ["Mcp-Protocol-Version"] = MCP_PROTOCOL_VERSION,
+    })
+  end
+
+  if m == "initialize" then
+    return mcp_json_resp(200, {
+      jsonrpc = "2.0",
+      id = id,
+      result = {
+        protocolVersion = MCP_PROTOCOL_VERSION,
+        capabilities = { tools = { listChanged = false } },
+        serverInfo = { name = "spell", version = "0.2.0" },
+        instructions = "Zero-VPS SPELL/1 Magic Glass room '" .. default_room .. "'. Call list_tongues for recipes, cast to live-update all open browser windows at " .. origin_base .. "/r/" .. default_room .. ", and peek to read real browser WASM32 Worker boot/error/FPS telemetry.",
+      },
+    })
+  elseif m == "ping" then
+    return mcp_json_resp(200, { jsonrpc = "2.0", id = id, result = {} })
+  elseif m == "tools/list" then
+    return mcp_json_resp(200, { jsonrpc = "2.0", id = id, result = { tools = MCP_TOOLS } })
+  elseif m == "tools/call" then
+    local tname = tostring(params.name or "")
+    local args = type(params.arguments) == "table" and params.arguments or {}
+    if tname == "cast" then
+      local rm_name = (type(args.room) == "string" and #args.room > 0) and args.room or default_room
+      local res, _, cerr = perform_cast(rm_name, args, false)
+      if not res then return mcp_tool_result(id, { ok = false, err = cerr }, true) end
+      res.room_url = origin_base .. "/r/" .. rm_name
+      return mcp_tool_result(id, res, false)
+    elseif tname == "peek" then
+      local rm_name = (type(args.room) == "string" and #args.room > 0) and args.room or default_room
+      if not is_valid_room(rm_name) then
+        return mcp_tool_result(id, { ok = false, err = "E_BAD_ROOM: invalid room name" }, true)
+      end
+      local rm = load_room_meta(rm_name)
+      local peers = ws_rooms[rm_name] and count_table(ws_rooms[rm_name]) or 0
+      if not rm or not rm.current then
+        return mcp_tool_result(id, {
+          ok = true, empty = true, room = rm_name, peers = peers,
+          room_url = origin_base .. "/r/" .. rm_name,
+        }, false)
+      end
+      local out = {}
+      for k, v in pairs(rm.current) do out[k] = v end
+      out.ok = true
+      out.empty = false
+      out.peers = peers
+      out.room_url = origin_base .. "/r/" .. rm_name
+      if rm.last_ack then out.last_ack = rm.last_ack end
+      local raw = kv and kv:get("b:" .. rm.current.sha256) or nil
+      if type(raw) == "string" then out.source = raw end
+      return mcp_tool_result(id, out, false)
+    elseif tname == "sea" then
+      local lim = math.min(MAX_SEA_RING, math.max(1, math.floor(tonumber(args.limit) or 20)))
+      local entries = {}
+      for i = 1, math.min(#state.sea, lim) do entries[i] = state.sea[i] end
+      if #entries == 0 then entries = { _empty_array = true } end
+      return mcp_tool_result(id, { ok = true, count = #state.sea, entries = entries }, false)
+    elseif tname == "fetch_blob" then
+      local sha = tostring(args.sha256 or ""):gsub("^/c/", "")
+      if not is_hex64(sha) then
+        return mcp_tool_result(id, { ok = false, err = "E_BAD_HEADER: expected 64-hex sha256" }, true)
+      end
+      local raw = kv and kv:get("b:" .. sha) or nil
+      if type(raw) ~= "string" then
+        return mcp_tool_result(id, { ok = false, err = "E_NOT_FOUND" }, true)
+      end
+      return mcp_tool_result(id, { ok = true, sha256 = sha, true_name = "/c/" .. sha, bytes = #raw, source = raw }, false)
+    elseif tname == "list_tongues" then
+      return mcp_tool_result(id, {
+        ok = true,
+        spec = "SPELL/1 (1.0-rc.1)",
+        room = default_room,
+        room_url = origin_base .. "/r/" .. default_room,
+        mcp_url = origin_base .. "/r/" .. default_room .. "/mcp",
+        fast_aot_tongues = { "c-wasm", "lua-wasm", "bf-wasm" },
+        multiplayer_tongues = { "coral-room", "sea" },
+        composable_layers = { "amber-crt", "profile", "wasm-jit", "interp", "alias", "sea" },
+        pins = { "surface", "compute", "chan", "cas", "net", "clock", "proc" },
+        c_wasm_hint = "Start with `#! c-wasm` and export `int render(int t)` writing 640x400 RGBA32 pixels to `fb[y*640+x] = (-16777216)|r|(g<<8)|(b<<16)`.",
+        coral_room_hint = "Start with `#! coral-room` followed by `x y #rrggbb` lines (0..39, 0..19) for instant live multi-tab WebSocket pixel canvas.",
+      }, false)
+    end
+    return mcp_error(id, -32601, "Unknown tool: " .. tname)
+  end
+
+  return mcp_error(id, -32601, "Method not found: " .. m)
+end
+
 local function handle_http_request(req)
   state.stats.http = state.stats.http + 1
   local method = req.method
@@ -799,7 +1006,12 @@ local function handle_http_request(req)
     })
   end
 
-  if (method == "GET" or method == "HEAD") and path:sub(1, 3) == "/r/" then
+  if path == "/mcp" then
+    if method == "POST" then return handle_mcp_request(req, "commons", origin_base) end
+    return make_resp(405, "text/plain; charset=utf-8", "Method Not Allowed: POST JSON-RPC 2.0 to /mcp", { ["Allow"] = "POST" })
+  end
+
+  if path:sub(1, 3) == "/r/" then
     local rest = path:sub(4)
     local slash = rest:find("/", 1, true)
     local room = slash and rest:sub(1, slash - 1) or rest
@@ -807,22 +1019,29 @@ local function handle_http_request(req)
     if not is_valid_room(room) then
       return json_resp(400, { ok = false, err = "E_BAD_ROOM: invalid room name" })
     end
-    if tail == "" or tail == "/" then
-      return make_resp(200, "text/html; charset=utf-8", render_glass_shell(prefix, room), {
-        ["Content-Security-Policy"] = GLASS_CSP,
-        ["Cache-Control"] = "no-store",
-      })
-    elseif tail == "/state" then
-      local rm = load_room_meta(room)
-      local peers = ws_rooms[room] and count_table(ws_rooms[room]) or 0
-      if not rm or not rm.current then
-        return json_resp(200, { ok = true, empty = true, room = room, peers = peers }, { ["Cache-Control"] = "no-store" })
+    if tail == "/mcp" then
+      if method == "POST" then return handle_mcp_request(req, room, origin_base) end
+      return make_resp(405, "text/plain; charset=utf-8", "Method Not Allowed: POST JSON-RPC 2.0 to /r/" .. room .. "/mcp", { ["Allow"] = "POST" })
+    end
+    if (method == "GET" or method == "HEAD") then
+      if tail == "" or tail == "/" then
+        return make_resp(200, "text/html; charset=utf-8", render_glass_shell(prefix, room), {
+          ["Content-Security-Policy"] = GLASS_CSP,
+          ["Cache-Control"] = "no-store",
+        })
+      elseif tail == "/state" then
+        local rm = load_room_meta(room)
+        local peers = ws_rooms[room] and count_table(ws_rooms[room]) or 0
+        if not rm or not rm.current then
+          return json_resp(200, { ok = true, empty = true, room = room, peers = peers }, { ["Cache-Control"] = "no-store" })
+        end
+        local out = {}
+        for k, v in pairs(rm.current) do out[k] = v end
+        out.ok = true
+        out.peers = peers
+        if rm.last_ack then out.last_ack = rm.last_ack end
+        return json_resp(200, out, { ["Cache-Control"] = "no-store" })
       end
-      local out = {}
-      for k, v in pairs(rm.current) do out[k] = v end
-      out.ok = true
-      out.peers = peers
-      return json_resp(200, out, { ["Cache-Control"] = "no-store" })
     end
   end
 
@@ -832,6 +1051,9 @@ local function handle_http_request(req)
       spec = "SPELL/1 (1.0-rc.1)",
       service_url = origin_base .. "/",
       room_url_template = origin_base .. "/r/<room>",
+      mcp_url = origin_base .. "/mcp",
+      room_mcp_template = origin_base .. "/r/<room>/mcp",
+      mcp_transport = "streamable-http",
       room_cast = "POST " .. origin_base .. "/r/<room>/cast",
       room_ws = (proto == "https" and "wss://" or "ws://") .. host .. prefix .. "/ws?room=<room>",
       sea_url = origin_base .. "/sea",
@@ -841,7 +1063,7 @@ local function handle_http_request(req)
       max_spell_bytes = MAX_SPELL_BYTES,
       active_rooms = ws_room_count,
       sea_entries = #state.sea,
-      honest_scope = "Zero-VPS client-side 60 FPS WASM32 SPELL/1 worlds + live WebSocket rooms + CES-bankrolled public Sea ring (ephemeral rent-funded storage, not a custodial database).",
+      honest_scope = "Zero-VPS client-side 60 FPS WASM32 SPELL/1 worlds + live WebSocket rooms + remote Streamable HTTP MCP + CES-bankrolled public Sea ring (ephemeral rent-funded storage, not a custodial database).",
     }, { ["Cache-Control"] = "no-store" })
   end
 
@@ -956,6 +1178,25 @@ local function handle_ws_open(ws)
         topic = topic,
         msg = msg.msg:sub(1, MAX_WS_FRAME - 128),
       }, ws.id)
+    elseif msg.type == "ack" then
+      local rm = load_room_meta(room)
+      local seq = math.floor(tonumber(msg.seq) or 0)
+      if rm and rm.current and seq > 0 and seq == rm.seq then
+        rm.last_ack = {
+          seq = seq,
+          ok = msg.ok == true,
+          err = type(msg.err) == "string" and msg.err:sub(1, 512) or "",
+          bloom_ms = tonumber(msg.bloom_ms) or 0,
+          tick_ms = tonumber(msg.tick_ms) or 0,
+          fps = type(msg.fps) == "string" and msg.fps:sub(1, 96) or "",
+          runtime = type(msg.runtime) == "string" and msg.runtime:sub(1, 32) or "",
+          isolated_worker = msg.isolated_worker == true,
+          wasm_bytes = math.floor(tonumber(msg.wasm_bytes) or 0),
+          lineage = sanitize_str_list(msg.lineage, 16, 64),
+          pins = sanitize_str_list(msg.pins, 16, 32),
+          ts_ms = now_ms(),
+        }
+      end
     end
   end
 
@@ -973,10 +1214,10 @@ end
 
 -- ---- Minimal `ces.conn` HTTP/1.1 + `progws` Multiplexer ----
 local REASON = {
-  [200] = "OK", [304] = "Not Modified", [400] = "Bad Request",
-  [403] = "Forbidden", [404] = "Not Found", [413] = "Payload Too Large",
-  [415] = "Unsupported Media Type", [429] = "Too Many Requests",
-  [500] = "Internal Server Error", [503] = "Service Unavailable",
+  [200] = "OK", [202] = "Accepted", [304] = "Not Modified", [400] = "Bad Request",
+  [403] = "Forbidden", [404] = "Not Found", [405] = "Method Not Allowed",
+  [413] = "Payload Too Large", [415] = "Unsupported Media Type",
+  [429] = "Too Many Requests", [500] = "Internal Server Error", [503] = "Service Unavailable",
 }
 
 local function parse_http_head(head)

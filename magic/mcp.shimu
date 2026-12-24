@@ -124,6 +124,17 @@
           (map "reachable" true "body" (map "ok" false "err" emsg))
           (map "reachable" false "body" nil))))))
 
+(defn _poll-room-ack (room target-seq max-ms)
+  (let ((deadline (+ (sys/mono-ms) max-ms))
+        (found nil))
+    (while (and (nil? found) (< (sys/mono-ms) deadline))
+      (let ((st (_http-get-json (str _BASE_HTTP "/r/" room "/state"))))
+        (let ((a (if (map? st) (get st "last_ack" nil) nil)))
+          (if (and (map? a) (= (get a "seq" -1) target-seq))
+            (set! found a)
+            (try (sys/sleep-ms 60) (catch _ (set! deadline 0)))))))
+    found))
+
 (defn _poll-ack (target-seq max-ms)
   (let ((deadline (+ (sys/mono-ms) max-ms))
         (found nil))
@@ -225,11 +236,17 @@
               (if (get http-resp "ok" false)
                 (let ((seq (get http-resp "seq" 0))
                       (tref (get http-resp "true_name" ""))
+                      (eff-room (if (> (str/len raw-rm) 0) raw-rm "commons"))
                       (clients (get http-resp "glass_clients" (get http-resp "notified_peers" 0))))
-                  (let ((ack (if (and (not _IS_REMOTE) (= raw-rm "") (> clients 0)) (_poll-ack seq 4500) nil)))
+                  (let ((ack (if (> clients 0)
+                               (if (or _IS_REMOTE (> (str/len raw-rm) 0))
+                                 (_poll-room-ack eff-room seq 4500)
+                                 (_poll-ack seq 4500))
+                               nil)))
                     (let ((ack-map (if (map? ack) ack (map))))
                       (map "ok" true
                            "seq" seq
+                           "room" eff-room
                            "name" name
                            "title" disp-title
                            "true_name" tref
@@ -238,8 +255,8 @@
                            "glass_url" view-url
                            "glass_online" (> clients 0)
                            "isolated_worker" (get ack-map "isolated_worker" false)
-                           "manifested" (if _IS_REMOTE true (get ack-map "ok" false))
-                           "boot_err" (if _IS_REMOTE "" (if (map? ack) (get ack "err" "") (if (= clients 0) "no glass browser tab connected" "ack timeout")))
+                           "manifested" (get ack-map "ok" false)
+                           "boot_err" (if (map? ack) (get ack "err" "") (if (= clients 0) "no glass browser tab connected" "ack timeout"))
                            "bloom_ms" (get ack-map "bloom_ms" 0)
                            "tick_ms" (get ack-map "tick_ms" 0)
                            "lineage" (get ack-map "lineage" (list))
@@ -275,24 +292,49 @@
                      "manifested" false
                      "boot_err" "local glass server offline (wrote current.json)")))))))))
 
-; ---- Tool 4: `peek` (State + Real Last Glass Ack!) ----
-(defn tool-peek (_args)
-  (let ((st  (_read-json _STATE_FILE))
-        (ack (or (_http-get-json (str _BASE_HTTP "/ack")) (_read-json _ACK_FILE))))
-    (if (= (len (keys st)) 0)
-      (map "ok" true "empty" true "last_ack" ack)
-      (map "ok" true
-           "empty" false
-           "seq" (get st "seq" 0)
-           "name" (get st "name" "")
-           "title" (get st "title" "")
-           "caption" (get st "caption" "")
-           "true_name" (get st "true_name" "")
-           "bytes" (get st "bytes" 0)
-           "stack" (get st "stack" (list))
-           "published_url" (get st "published_url" "")
-           "last_ack" ack
-           "source" (get st "source" "")))))
+; ---- Tool 4: `peek` (Local OR Remote Room State + Real Last Glass Ack!) ----
+(defn tool-peek (args)
+  (let ((raw-rm (str/trim (to-str (get (if (map? args) args (map)) "room" "")))))
+    (when (and (> (str/len raw-rm) 0) (not (_valid-topic? raw-rm)))
+      (error "E_BAD_ROOM: room must match ^[a-z0-9-]{1,32}$"))
+    (if (or _IS_REMOTE (> (str/len raw-rm) 0))
+      (let ((rm (if (> (str/len raw-rm) 0) raw-rm "commons")))
+        (let ((st (_http-get-json (str _BASE_HTTP "/r/" rm "/state"))))
+          (if (or (not (map? st)) (get st "empty" false))
+            (map "ok" true "empty" true "room" rm "peers" (if (map? st) (get st "peers" 0) 0))
+            (let ((sha (get st "sha256" ""))
+                  (src (get st "source" "")))
+              (when (and (= (str/len (to-str src)) 0) (= (str/len (to-str sha)) 64))
+                (set! src (try (to-str (http/get (str _BASE_HTTP "/blob/" sha))) (catch _ ""))))
+              (map "ok" true
+                   "empty" false
+                   "room" rm
+                   "peers" (get st "peers" 0)
+                   "seq" (get st "seq" 0)
+                   "name" (get st "name" "")
+                   "title" (get st "title" "")
+                   "caption" (get st "caption" "")
+                   "true_name" (get st "true_name" "")
+                   "bytes" (get st "bytes" 0)
+                   "stack" (get st "stack" (list))
+                   "last_ack" (get st "last_ack" (map))
+                   "source" src)))))
+      (let ((st  (_read-json _STATE_FILE))
+            (ack (or (_http-get-json (str _BASE_HTTP "/ack")) (_read-json _ACK_FILE))))
+        (if (= (len (keys st)) 0)
+          (map "ok" true "empty" true "last_ack" ack)
+          (map "ok" true
+               "empty" false
+               "seq" (get st "seq" 0)
+               "name" (get st "name" "")
+               "title" (get st "title" "")
+               "caption" (get st "caption" "")
+               "true_name" (get st "true_name" "")
+               "bytes" (get st "bytes" 0)
+               "stack" (get st "stack" (list))
+               "published_url" (get st "published_url" "")
+               "last_ack" ack
+               "source" (get st "source" "")))))))
 
 ; Walk ALL nested `#!` headers (e.g. `#! amber-crt\n#! sea\n...`) and seal/check `#! sea` window targets!
 (defn _extract-win-target (ln)
@@ -477,8 +519,10 @@
 
     "peek"
     (map
-      "description" "Inspect the currently manifested spell on the Magic Glass (True Name, #! layer stack, last Glass ack telemetry, and source)."
-      "schema" (map "type" "object" "properties" (map))
+      "description" "Inspect the currently manifested spell on the Magic Glass or remote room (True Name, #! layer stack, live peer count, real browser ack telemetry, and source)."
+      "schema" (map "type" "object"
+                    "properties" (map
+                      "room" (map "type" "string" "description" "Optional room slug ^[a-z0-9-]{1,32}$ (fetches remote /r/<room>/state)")))
       "handler" tool-peek)
 
     "seal"

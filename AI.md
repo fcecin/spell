@@ -19,9 +19,12 @@ The human does **not** edit code. They speak or type ideas to you (using their e
 # 1. Start the human's zero-chrome Glass server (foreground process on http://127.0.0.1:4319/ — open in browser)
 ./dev.sh magic
 
-# 2. Connect your MCP client to the native Shimu JSON-RPC 2.0 server:
+# 2. Connect your MCP client (choose zero-install Remote Streamable HTTP OR local stdio):
+#    a) ZERO-INSTALL Remote MCP (works straight into any remote CES browser tab at /r/<room>):
+#       Point any Streamable HTTP MCP client at: https://ces.pubcom.org/@<user>/spell/r/<room>/mcp
+#       (or locally: http://127.0.0.1:4319/r/<room>/mcp)
+#    b) Local stdio MCP via Shimu:
 ./dev.sh shimu --mcp magic/mcp.shimu   # Localhost default (http://127.0.0.1:4319)
-# Or target a live zero-VPS CES social room (zero download/wallet for visitors):
 MAGIC_URL=https://ces.pubcom.org/@user/spell ./dev.sh shimu --mcp magic/mcp.shimu
 
 # (Or cast directly over HTTP without MCP config — local or remote CES room:)

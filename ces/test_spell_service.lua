@@ -266,8 +266,54 @@ svc.on_l2call("reset arcade", { payer = OWNER_PK })
 local fA_after = decode_ws_frames(wsA)
 check("owner reset broadcasts reset frame to WS peers", fA_after[#fA_after].type == "reset")
 
--- 10. Rate-limit returns 429 after burst exhausted
+-- 9.5 Streamable HTTP MCP (`POST /r/arcade/mcp`) + live WS browser `ack` telemetry!
 svc.on_l2call("pause 0", { payer = OWNER_PK })
+local st_get_mcp = http_req("GET", "/r/arcade/mcp")
+check("GET /r/arcade/mcp returns 405 Method Not Allowed", st_get_mcp == 405)
+
+local st_init, hd_init, bd_init = http_req("POST", "/r/arcade/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 1, method = "initialize", params = {} }),
+  { ["Content-Type"] = "application/json" })
+local j_init = svc.json_decode(bd_init)
+check("POST /r/arcade/mcp initialize returns 200 + MCP 2025-03-26",
+  st_init == 200 and hd_init:find("2025-03-26", 1, true) ~= nil and j_init.result.protocolVersion == "2025-03-26", bd_init)
+
+local st_notif = http_req("POST", "/r/arcade/mcp",
+  svc.json_encode({ jsonrpc = "2.0", method = "notifications/initialized" }),
+  { ["Content-Type"] = "application/json" })
+check("MCP notifications/initialized returns 202 Accepted", st_notif == 202)
+
+local _, _, bd_list = http_req("POST", "/r/arcade/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 2, method = "tools/list", params = {} }),
+  { ["Content-Type"] = "application/json" })
+local j_list = svc.json_decode(bd_list)
+check("MCP tools/list exposes 5 tools (cast, peek, sea, fetch_blob, list_tongues)",
+  j_list.result and #j_list.result.tools == 5 and j_list.result.tools[1].name == "cast", bd_list)
+
+local mcp_src = "#! coral-room\n5 5 #5ce1e6\n"
+local _, _, bd_mcast = http_req("POST", "/r/arcade/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 3, method = "tools/call",
+    params = { name = "cast", arguments = { source = mcp_src, name = "mcp-coral.spell" } } }),
+  { ["Content-Type"] = "application/json" })
+local j_mcast = svc.json_decode(bd_mcast)
+local mcast_inner = svc.json_decode(j_mcast.result.content[1].text)
+check("MCP tools/call cast broadcasts to WS peers and returns room_url",
+  j_mcast.result.isError == false and mcast_inner.ok == true and mcast_inner.notified_peers >= 2 and mcast_inner.room_url:find("/r/arcade", 1, true) ~= nil, bd_mcast)
+
+-- Simulate browser WS sending real boot `ack` back up the socket -> MCP `peek` reads it!
+local ack_wire = svc.json_encode({
+  type = "ack", seq = mcast_inner.seq, ok = true, err = "", bloom_ms = 14.2,
+  runtime = "wasm32", isolated_worker = true, lineage = { "coral-room.spell", "mcp-coral.spell" }, pins = { "crt", "chan" },
+})
+active_listener.on_data(wsA, svc.u32be(#ack_wire) .. ack_wire)
+local _, _, bd_peek = http_req("POST", "/r/arcade/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 4, method = "tools/call", params = { name = "peek", arguments = {} } }),
+  { ["Content-Type"] = "application/json" })
+local peek_inner = svc.json_decode(svc.json_decode(bd_peek).result.content[1].text)
+check("MCP tools/call peek returns real WS browser ack telemetry + source",
+  peek_inner.ok == true and peek_inner.last_ack and peek_inner.last_ack.ok == true and peek_inner.last_ack.runtime == "wasm32" and peek_inner.source == mcp_src, bd_peek)
+
+-- 10. Rate-limit returns 429 after burst exhausted
 local got_429 = false
 for i = 1, 20 do
   local r = http_req("POST", "/r/rl/cast", svc.json_encode({ source = "#! md\n# RL " .. i .. "\n" }), { ["Content-Type"] = "application/json" })
