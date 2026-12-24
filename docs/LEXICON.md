@@ -24,6 +24,8 @@ Software engineering's inherited vocabulary ("dependencies", "frameworks", "micr
 | **VM-SDK** | Virtual Machine Application SDK | Shimu's bounded native hardware substrate (one window, pixels, fonts, audio, raw input, polymorphic modes) substituting for physical silicon so `spell` borrows nothing from a web browser. |
 | **mode** | DOS VGA `INT 10h` (`80×25`, `320×200`) | The hardware personality currently mounted inside the single VM-SDK window — e.g. 80-col Text Mode, Pixel Video Mode, or Forms/Widget Mode. |
 | **UTF-8 machine** | Turing tape of human characters | A virtual machine whose opcodes and registers are plain UTF-8 words that a spell can dynamically redefine mid-stream, turning the exact same machine from an arcade console into a spreadsheet. |
+| **wire** | patch cable / synth modular jack | An explicit, bezel-visible capability plugged into the VM-SDK (`Silicon`, `Grammar`, `CES/Lichen`, `Conjure`). Infrastructure is just building clean wires; the AI plays the instrument. |
+| **conjure** | speaking something into being | Talking or typing plain English to an AI wired into the machine so it emits a live `.spell` cartridge straight into the CRT and URL. |
 
 ---
 
