@@ -82,37 +82,10 @@ ${appCss}</style>
 <body>
 <div class="stage">
   <div class="glass-shell" id="glass-shell">
-    <canvas id="crt-canvas" width="640" height="400" tabindex="0" aria-label="Magic Glass" style="touch-action:none"></canvas>
+    <canvas id="crt-canvas" width="640" height="400" tabindex="0" aria-label="spell" style="touch-action:none"></canvas>
   </div>
   <div class="cloud-stage" id="cloud-stage"></div>
 </div>
-
-<div class="dock" id="dock">
-  <span class="dock-toast" id="dock-toast"></span>
-  <button class="dock-btn" id="btn-veil" title="Inspect source (Alt+V)">source</button>
-  <button class="dock-btn" id="btn-mcp" title="Copy room MCP URL">mcp</button>
-  <button class="dock-btn" id="btn-share" title="Copy shareable URL">link</button>
-  <button class="dock-btn" id="btn-sound" title="Toggle audio">audio</button>
-</div>
-
-<div class="veil-backdrop" id="veil-backdrop">
-  <div class="veil-card" id="veil-card">
-    <div class="veil-head">
-      <div class="veil-title" id="veil-title">magic</div>
-      <span class="veil-badge ok" id="veil-perf">—</span>
-      <span class="veil-badge hash" id="veil-hash" title="Click to copy #! /c/<sha256>">sha256: …</span>
-      <div class="veil-spacer"></div>
-      <button class="veil-close" id="btn-veil-close">Close</button>
-      <div class="veil-caption" id="veil-caption"></div>
-    </div>
-    <div class="veil-spine" id="veil-spine"></div>
-    <pre class="veil-parchment" id="veil-parchment"></pre>
-    <div class="veil-foot" id="veil-foot"></div>
-  </div>
-</div>
-
-<div class="err-pill" id="err-pill" title="Click to dismiss"></div>
-
 <script type="application/json" id="magic-agent-manifest">{
   "name": "magic",
   "spec": "SPELL/1 (1.0-rc.1)",

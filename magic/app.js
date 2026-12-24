@@ -8,22 +8,6 @@
   const glassShell = document.getElementById('glass-shell');
   const cloudStage = document.getElementById('cloud-stage');
   const canvas = document.getElementById('crt-canvas');
-  const dock = document.getElementById('dock');
-  const dockToast = document.getElementById('dock-toast');
-  const btnVeil = document.getElementById('btn-veil');
-  const btnMcp = document.getElementById('btn-mcp');
-  const btnShare = document.getElementById('btn-share');
-  const btnSound = document.getElementById('btn-sound');
-  const veilBackdrop = document.getElementById('veil-backdrop');
-  const veilTitle = document.getElementById('veil-title');
-  const veilCaption = document.getElementById('veil-caption');
-  const veilPerf = document.getElementById('veil-perf');
-  const veilHash = document.getElementById('veil-hash');
-  const veilSpine = document.getElementById('veil-spine');
-  const veilParchment = document.getElementById('veil-parchment');
-  const veilFoot = document.getElementById('veil-foot');
-  const errPill = document.getElementById('err-pill');
-  errPill.addEventListener('click', () => showErr(''));
 
   const params = new URLSearchParams(location.search);
   const safeMode = params.has('safe');
@@ -47,12 +31,13 @@
     ? (wsProto + location.host + roomBase + '/ws?room=' + encodeURIComponent(activeRoom) + (safeMode ? '&safe=1' : ''))
     : (isLocalHost ? ('ws://' + location.host + '/ws?room=' + encodeURIComponent(activeRoom) + (safeMode ? '&safe=1' : '')) : null);
 
-  const coreSpells = Object.freeze(Object.assign({}, PAYLOAD.spells));
+  // Content-addressed file index: files mounted from spell-pack/1 + individual /c/<sha256> fetches
+  const coreSpells = Object.freeze(Object.assign({}, PAYLOAD.spells || {}));
   let castOverlay = Object.create(null);
   const casMap = new Map();
   const hashToName = new Map();
   for (const [fn, txt] of Object.entries(coreSpells)) {
-    const h = PAYLOAD.hashes[fn] || H.sha256Str(txt);
+    const h = (PAYLOAD.hashes && PAYLOAD.hashes[fn]) || H.sha256Str(txt);
     casMap.set(h, txt);
     hashToName.set(h, fn);
   }
@@ -63,9 +48,8 @@
   let pendingMove = null;
   let curWorld = null;
   let lastWasmMeta = null;
-  let veilOpen = false;
-  let veilSelected = null;
-  let lastFpsText = '—';
+  let lastFpsText = '';
+  let lastError = '';
   let sseConnected = false;
   let bootedFromHash = false;
   let lastCastKey = '';
@@ -87,24 +71,13 @@
     onDirty() { dirty = true; },
   });
 
-  function getSpellText(name) {
-    if (Object.prototype.hasOwnProperty.call(coreSpells, name)) return coreSpells[name];
-    if (Object.prototype.hasOwnProperty.call(castOverlay, name)) return castOverlay[name];
-    return undefined;
+  function reportErr(msg) {
+    lastError = String(msg || '');
+    if (lastError) console.warn('[spell]', lastError);
   }
 
-  function showErr(msg) {
-    if (!msg) { errPill.style.display = 'none'; errPill.textContent = ''; return; }
-    errPill.style.display = 'block';
-    errPill.textContent = msg;
-  }
-
-  // ---- Binary-Safe CAS / Sea Prefetch ----
-  const CAS_GATEWAYS = [
-    ...(location.protocol.startsWith('http') ? [location.origin + '/'] : []),
-    'https://fcecin.github.io/spell/',
-    'https://ces.pubcom.org/',
-  ];
+  // ---- Content-Addressed File & Pack Fetcher (Same-Origin Only — Zero Hardcoded Fallback CDNs!) ----
+  const ORIGIN_ROOT = location.protocol.startsWith('http') ? location.origin : null;
   const BLOB_BASE = (REMOTE || isLocalHost) ? (location.origin + roomBase + '/blob/') : null;
   const dec = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true });
 
@@ -112,6 +85,27 @@
     const norm = k.endsWith('.spell') ? k : (k + '.spell');
     return Object.prototype.hasOwnProperty.call(coreSpells, k) ||
            Object.prototype.hasOwnProperty.call(coreSpells, norm);
+  }
+
+  // Mount a content-addressed `spell-pack/1` bundle (`/c/<sha256>`, plain or gzipped JSON) into an overlay.
+  async function mountPackBytes(bytes, overlayMap) {
+    let rawBytes = bytes;
+    if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b && typeof DecompressionStream !== 'undefined') {
+      rawBytes = new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+    }
+    const obj = JSON.parse(dec.decode(rawBytes));
+    if (!obj || obj.format !== 'spell-pack/1' || !obj.files || typeof obj.files !== 'object') {
+      throw new Error('E_BAD_PACK: expected spell-pack/1');
+    }
+    const ov = overlayMap || castOverlay;
+    for (const [fn, txt] of Object.entries(obj.files)) {
+      if (typeof txt !== 'string') continue;
+      const fh = H.sha256Str(txt);
+      casMap.set(fh, txt);
+      if (!hashToName.has(fh)) hashToName.set(fh, fn);
+      if (!isCoreSpellName(fn)) ov[fn] = txt;
+    }
+    return obj;
   }
 
   async function fetchRef(ref, overlayMap) {
@@ -123,10 +117,13 @@
     if (Object.prototype.hasOwnProperty.call(ov, clean + '.spell')) return { name: clean + '.spell', raw: ov[clean + '.spell'] };
     if (/^(\/c\/|blob\/)[0-9a-f]{64}$/.test(clean)) {
       const h = clean.startsWith('blob/') ? clean.slice(5) : clean.slice(3);
-      if (casMap.has(h)) return { name: hashToName.get(h) || ('c-' + h.slice(0,10) + '.spell'), raw: casMap.get(h) };
+      if (casMap.has(h)) return { name: hashToName.get(h) || ('c-' + h.slice(0, 10) + '.spell'), raw: casMap.get(h) };
       const urls = [];
       if (BLOB_BASE) urls.push(BLOB_BASE + h);
-      for (const gw of CAS_GATEWAYS) urls.push(gw.replace(/\/$/, '') + '/c/' + h);
+      if (ORIGIN_ROOT) {
+        urls.push(ORIGIN_ROOT + '/c/' + h);
+        urls.push(ORIGIN_ROOT + '/p/cas/' + h);
+      }
       for (const url of urls) {
         try {
           const r = await H.fetchCappedBytes(url, {}, 1048576, 10000);
@@ -149,7 +146,7 @@
       if (!r.ok) throw new Error('E_NOT_FOUND: ' + clean);
       const raw = dec.decode(r.bytes);
       const h = H.sha256U8(r.bytes);
-      const nm = clean.split('/').pop() || ('gh-' + h.slice(0,8) + '.spell');
+      const nm = clean.split('/').pop() || ('gh-' + h.slice(0, 8) + '.spell');
       casMap.set(h, raw);
       if (!isCoreSpellName(nm)) ov[nm] = raw;
       ov[clean] = raw;
@@ -162,7 +159,6 @@
     const s = seen || new Set();
     let cur = src;
     for (let i = 0; i < 16; i++) {
-      // Also prefetch #! sea window ... "title" -> /c/<64-hex>|gh:... child targets!
       for (const ln of String(cur).split('\n')) {
         const t = ln.trim();
         if (!t.startsWith('window ')) continue;
@@ -192,7 +188,6 @@
 
   async function postAck(ackObj) {
     if (!ackObj.seq) return;
-    // Send live boot/error/FPS telemetry over the active room WebSocket (works on remote CES + localhost!)
     if (roomWsUrl && host && typeof host.sendRoomJson === 'function') {
       host.sendRoomJson(Object.assign({ type: 'ack' }, ackObj));
     }
@@ -208,9 +203,9 @@
 
   let castGen = 0;
 
-  async function manifestSpell(opts) {
+  async function runSpell(opts) {
     const myGen = ++castGen;
-    showErr('');
+    lastError = '';
     const wasRunning = Boolean(curWorld) && !paused;
     let bootStarted = false;
     paused = true;
@@ -220,7 +215,7 @@
     const t0 = performance.now();
     try {
       const src = String(opts.source || '');
-      const name = String(opts.name || 'dream.spell');
+      const name = String(opts.name || 'program.spell');
       const title = String(opts.title || name.replace(/\.spell$/, ''));
       const caption = String(opts.caption || '');
       const extras = opts.extra_spells || {};
@@ -249,41 +244,32 @@
       if (myGen !== castGen) return false;
       castOverlay = myOverlay;
 
-      // Pass ONLY THIS cast's resolved CAS closure (never prior casts from earlier sessions!)
       bootStarted = true;
       const res = await host.boot(src, name, myOverlay, neededCas);
       if (myGen !== castGen) return false;
       const meta = res.meta || {};
       const bootErrors = Array.isArray(meta.errors) ? meta.errors.filter(Boolean) : [];
-      if (bootErrors.length > 0) {
-        throw new Error('E_BOOT_ERRORS: ' + bootErrors.join('; '));
-      }
+      if (bootErrors.length > 0) throw new Error('E_BOOT_ERRORS: ' + bootErrors.join('; '));
       hasTickLoop = Boolean(meta.tick);
       let tickMs = 0;
-      // Verify first tick succeeds BEFORE acknowledging ok:true to MCP (catches tick hangs!)
       if (hasTickLoop) {
         const tt0 = performance.now();
         await host.step(true);
         tickMs = Math.round((performance.now() - tt0) * 10) / 10;
         if (myGen !== castGen) return false;
       }
-      const bloomMs = Math.round((performance.now() - t0) * 10) / 10;
+      const bootMs = Math.round((performance.now() - t0) * 10) / 10;
       curWorld = { seq, name, title, caption, source: src, trueName: h, publishedUrl: opts.published_url || '', meta };
       paused = false;
       lastFpsText = hasTickLoop
-        ? ('measured ' + tickMs.toFixed(1) + ' ms/tick · bloom ' + bloomMs.toFixed(1) + ' ms')
-        : ((meta.clocks || 'event-driven') + ' · bloom ' + bloomMs.toFixed(1) + ' ms');
-      if (opts.pulse !== false) {
-        glassShell.classList.add('bloom');
-        setTimeout(() => glassShell.classList.remove('bloom'), 380);
-      }
-      if (veilOpen) renderVeil();
+        ? (tickMs.toFixed(1) + ' ms/tick · boot ' + bootMs.toFixed(1) + ' ms')
+        : ((meta.clocks || 'event-driven') + ' · boot ' + bootMs.toFixed(1) + ' ms');
       canvas.focus();
       await postAck({
         seq,
         ok: true,
         err: '',
-        bloom_ms: bloomMs,
+        bloom_ms: bootMs,
         tick_ms: tickMs,
         fps: lastFpsText,
         lineage: meta.lineage || [],
@@ -295,10 +281,9 @@
       return true;
     } catch (e) {
       if (myGen !== castGen) return false;
-      // If pre-boot fetch/validation failed, keep the previous living world running!
       if (!bootStarted && wasRunning) paused = false;
       const emsg = String(e && e.message || e);
-      showErr(emsg);
+      reportErr(emsg);
       await postAck({
         seq,
         ok: false,
@@ -311,170 +296,9 @@
     }
   }
 
-  // ---- Safe Read-Only Veil (Tokenizes BEFORE Escaping — Zero Apostrophe Corruption M8!) ----
-  function colorizeReadOnly(src) {
-    return String(src).split('\n').map((ln, idx) => {
-      if (idx < 4 && ln.startsWith('#!')) return '<span class="t-sh">' + H.escHtml(ln) + '</span>';
-      if (ln.trim().startsWith(';') || ln.trim().startsWith('//')) return '<span class="t-com">' + H.escHtml(ln) + '</span>';
-      let out = '';
-      const re = /"(?:\\.|[^"\\])*"|-?\b\d+\b|[^"\d-]+|./g;
-      let m;
-      while ((m = re.exec(ln)) !== null) {
-        const tok = m[0];
-        if (tok[0] === '"') out += '<span class="t-str">' + H.escHtml(tok) + '</span>';
-        else if (/^-?\d+$/.test(tok)) out += '<span class="t-num">' + H.escHtml(tok) + '</span>';
-        else out += H.escHtml(tok);
-      }
-      return out;
-    }).join('\n');
-  }
-
-  function localLayerName(ref, allowCas) {
-    if (!ref) return null;
-    if (getSpellText(ref) !== undefined) return ref;
-    if (getSpellText(ref + '.spell') !== undefined) return ref + '.spell';
-    if (allowCas && ref.startsWith('/c/')) return hashToName.get(ref.slice(3)) || null;
-    return null;
-  }
-
-  function perfText() {
-    return lastWasmMeta
-      ? (lastFpsText + ' · ' + (lastWasmMeta.bytes / 1024).toFixed(1) + ' KiB .wasm')
-      : lastFpsText;
-  }
-
-  function buildLayerStack(topName) {
-    const chain = [];
-    const seen = new Set();
-    let cur = topName;
-    while (cur && !seen.has(cur) && getSpellText(cur) !== undefined) {
-      seen.add(cur);
-      chain.unshift(cur);
-      const src = getSpellText(cur);
-      const nl = src.indexOf('\n');
-      if (nl >= 0) {
-        const t2 = localLayerName(H.extractShebangRef(src.slice(nl + 1)), false);
-        if (t2 && !seen.has(t2)) { seen.add(t2); chain.unshift(t2); }
-      }
-      cur = localLayerName(H.extractShebangRef(src), true);
-    }
-    return chain;
-  }
-
-  function renderVeil() {
-    if (!curWorld) return;
-    veilTitle.textContent = curWorld.title;
-    veilCaption.textContent = curWorld.caption || '';
-    veilHash.textContent = 'sha256: ' + curWorld.trueName.slice(0, 12) + '…';
-    veilPerf.textContent = perfText();
-
-    const stack = buildLayerStack(curWorld.name);
-    if (!veilSelected || !stack.includes(veilSelected)) veilSelected = curWorld.name;
-
-    veilSpine.textContent = '';
-    const fl = document.createElement('span');
-    fl.className = 'spine-node floor';
-    fl.textContent = '[' + host.runtime + (host.isolatedWorker ? ' worker' : ' floor') + ']';
-    veilSpine.appendChild(fl);
-    for (const f of stack) {
-      const sep = document.createElement('span');
-      sep.className = 'spine-sep';
-      sep.textContent = '›';
-      veilSpine.appendChild(sep);
-      const node = document.createElement('span');
-      node.className = 'spine-node' + (f === veilSelected ? ' active' : '');
-      node.dataset.layer = f;
-      node.textContent = f;
-      node.addEventListener('click', () => { veilSelected = f; renderVeil(); });
-      veilSpine.appendChild(node);
-    }
-
-    const viewSrc = getSpellText(veilSelected) || curWorld.source;
-    veilParchment.innerHTML = colorizeReadOnly(viewSrc);
-    const pins = (curWorld.meta && curWorld.meta.pins) ? curWorld.meta.pins.join(', ') : 'sealed';
-    const mcpHint = (REMOTE || isLocalHost)
-      ? (' · MCP: ' + location.origin + roomBase + '/r/' + encodeURIComponent(activeRoom) + '/mcp')
-      : '';
-    veilFoot.textContent = 'Viewing ' + veilSelected + ' (' + viewSrc.length + ' B) · Pins: [' + pins + ']' + mcpHint + ' · Esc to close';
-  }
-
-  function setVeil(open) {
-    if (open && !curWorld) return;
-    veilOpen = open;
-    veilBackdrop.classList.toggle('open', open);
-    glassShell.classList.toggle('veil-dim', open);
-    cloudStage.classList.toggle('veil-dim', open);
-    btnVeil.classList.toggle('on', open);
-    dock.classList.toggle('lit', open);
-    if (open) { veilSelected = curWorld.name; renderVeil(); }
-    else canvas.focus();
-  }
-
-  function flashToast(msg) {
-    dockToast.textContent = msg;
-    dockToast.classList.add('show');
-    dock.classList.add('lit');
-    setTimeout(() => { dockToast.classList.remove('show'); if (!veilOpen) dock.classList.remove('lit'); }, 1800);
-  }
-
-  btnVeil.addEventListener('click', () => setVeil(!veilOpen));
-  if (btnMcp) {
-    btnMcp.addEventListener('click', () => {
-      if (REMOTE || isLocalHost) {
-        const mcpUrl = location.origin + roomBase + '/r/' + encodeURIComponent(activeRoom) + '/mcp';
-        navigator.clipboard?.writeText(mcpUrl).catch(() => {});
-        flashToast('MCP URL copied');
-      } else {
-        flashToast('Static page — host on CES or ./dev.sh magic for MCP');
-      }
-    });
-  }
-  document.getElementById('btn-veil-close').addEventListener('click', () => setVeil(false));
-  veilBackdrop.addEventListener('click', (e) => { if (e.target === veilBackdrop) setVeil(false); });
-  veilHash.addEventListener('click', () => {
-    if (!curWorld) return;
-    navigator.clipboard?.writeText('#! /c/' + curWorld.trueName).catch(() => {});
-    flashToast('Copied #! /c/' + curWorld.trueName.slice(0, 8) + '…');
-  });
-  btnShare.addEventListener('click', async () => {
-    if (!curWorld) return;
-    if (REMOTE && !curWorld.publishedUrl) {
-      const roomUrl = location.origin + roomBase + '/r/' + encodeURIComponent(activeRoom);
-      navigator.clipboard?.writeText(roomUrl).catch(() => {});
-      flashToast('Room link copied');
-      return;
-    }
-    let url = curWorld.publishedUrl;
-    if (!url) {
-      const tok = await H.compressSpell(curWorld.source);
-      const base = isLocalHost
-        ? 'https://fcecin.github.io/spell/magic/'
-        : (location.origin + location.pathname);
-      url = base + '#play=' + tok;
-      if (!isLocalHost) history.replaceState(null, '', '#play=' + tok);
-      navigator.clipboard?.writeText(url).catch(() => {});
-      const hasExtras = Object.keys(castOverlay).some((k) => k !== curWorld.name);
-      flashToast((hasExtras ? 'Link copied (root only, ' : 'Link copied (') + ('#play=' + tok).length + ' B)');
-    } else {
-      navigator.clipboard?.writeText(url).catch(() => {});
-      flashToast('Public CES link copied');
-    }
-  });
-  btnSound.addEventListener('click', () => {
-    const on = host.audio.setEnabled(!host.audio.isEnabled());
-    btnSound.textContent = on ? 'audio' : 'muted';
-    flashToast(on ? 'Audio on' : 'Muted');
-  });
-
   function bootHomeSpell() {
     if (coreSpells['magic-home.spell']) {
-      return manifestSpell({
-        name: 'magic-home.spell',
-        title: 'magic',
-        caption: '',
-        source: coreSpells['magic-home.spell'],
-        pulse: false,
-      });
+      return runSpell({ name: 'magic-home.spell', title: 'spell', source: coreSpells['magic-home.spell'] });
     }
     return Promise.resolve(false);
   }
@@ -482,39 +306,43 @@
   function handleRuntimeError(e) {
     paused = true;
     const emsg = String(e && e.message || e);
-    showErr(emsg);
+    reportErr(emsg);
     if (curWorld && curWorld.seq) {
       postAck({ seq: curWorld.seq, ok: false, err: emsg, runtime: host.runtime, isolated_worker: host.isolatedWorker });
     }
   }
 
-  // ---- Input Routing (Gated on !paused and Wired to handleRuntimeError) ----
-  window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && veilOpen) { e.preventDefault(); setVeil(false); }
-    else if (e.altKey && (e.key === 'v' || e.key === 'V')) { e.preventDefault(); setVeil(!veilOpen); }
-  });
+  // ---- Direct Canvas Input Routing (Zero Host UI Interception!) ----
+  let audioUnlocked = false;
+  function unlockAudio() {
+    if (audioUnlocked) return;
+    audioUnlocked = true;
+    try { host.audio.setEnabled(true); } catch (_) {}
+  }
   function sendKey(act, e) {
-    if (paused || veilOpen || !curWorld) return;
+    if (paused || !curWorld) return;
+    unlockAudio();
     const k = H.normKey(e);
-    if (['space','left','right','up','down','tab','backspace','home'].includes(k)) e.preventDefault();
+    if (['space', 'left', 'right', 'up', 'down', 'tab', 'backspace', 'home'].includes(k)) e.preventDefault();
     host.sendKey(k, act, H.keyText(e)).then(() => { dirty = true; }).catch(handleRuntimeError);
   }
   canvas.addEventListener('keydown', (e) => sendKey('down', e));
   canvas.addEventListener('keyup', (e) => sendKey('up', e));
   canvas.addEventListener('pointerdown', (e) => {
-    if (paused || veilOpen || !curWorld) return;
+    if (paused || !curWorld) return;
+    unlockAudio();
     canvas.focus();
     const [x, y] = H.canvasPoint(canvas, e);
     host.sendMouse('down', H.mouseButton(e), x, y).then(() => { dirty = true; }).catch(handleRuntimeError);
   });
   canvas.addEventListener('pointerup', (e) => {
-    if (paused || veilOpen || !curWorld) return;
+    if (paused || !curWorld) return;
     const [x, y] = H.canvasPoint(canvas, e);
     host.sendMouse('up', H.mouseButton(e), x, y).then(() => { dirty = true; }).catch(handleRuntimeError);
   });
-  canvas.addEventListener('pointermove', (e) => { if (!paused && !veilOpen && curWorld) pendingMove = H.canvasPoint(canvas, e); });
+  canvas.addEventListener('pointermove', (e) => { if (!paused && curWorld) pendingMove = H.canvasPoint(canvas, e); });
 
-  async function applyIncomingCast(data) {
+  async function applyIncomingRun(data) {
     if (!data || typeof data !== 'object') return;
     const sha = String(data.sha256 || '').replace(/^\/c\//, '') ||
                 String(data.true_name || '').replace(/^\/c\//, '');
@@ -526,42 +354,40 @@
       source = got.raw;
     } else if (source && /^[0-9a-f]{64}$/.test(sha)) {
       if (H.sha256Str(source) !== sha) {
-        showErr('E_INTEGRITY: cast payload digest mismatch');
+        reportErr('E_INTEGRITY: payload digest mismatch');
         return;
       }
     }
     if (!source) return;
     lastCastKey = key;
-    await manifestSpell(Object.assign({}, data, { source }));
+    await runSpell(Object.assign({}, data, { source }));
   }
 
   onRoomMsgRef = async (d) => {
     try {
       if (d.type === 'welcome') {
-        if (!safeMode && !bootedFromHash && d.current) {
-          await applyIncomingCast(d.current);
-        }
+        if (!safeMode && !bootedFromHash && d.current) await applyIncomingRun(d.current);
       } else if (d.type === 'cast') {
-        await applyIncomingCast(d);
+        await applyIncomingRun(d);
       } else if (d.type === 'last_failed') {
-        showErr('Skipped crashing cast #' + d.seq + ' (' + d.name + '): ' + d.err + ' — click to dismiss');
+        reportErr('Skipped crashed run #' + d.seq + ' (' + d.name + '): ' + d.err);
       } else if (d.type === 'reset') {
         lastCastKey = '';
         await bootHomeSpell();
       }
     } catch (e) {
-      showErr(String(e && e.message || e));
+      reportErr(e && e.message || e);
     }
   };
 
-  // ---- Boot from URL Hash OR Silent Phosphor Horizon (?safe skips SSE/WS replay!) ----
+  // ---- Boot from URL Hash OR Default Pack Entry (`?safe` skips room replay) ----
   let bootedInitial = false;
   let initialErr = '';
   const hash = location.hash || '';
   if (!safeMode && hash.startsWith('#play=')) {
     try {
       const decSrc = await H.decompressSpell(hash.slice(6));
-      bootedInitial = await manifestSpell({ name: 'shared.spell', title: 'Shared Spell', source: decSrc });
+      bootedInitial = await runSpell({ name: 'shared.spell', title: 'shared', source: decSrc });
       bootedFromHash = bootedInitial;
     } catch (e) { initialErr = String(e && e.message || e); }
   } else if (!safeMode && (hash.startsWith('#c=') || hash.startsWith('#gh='))) {
@@ -570,26 +396,26 @@
         ? ('/c/' + decodeURIComponent(hash.slice(3)).replace(/^\/c\//, ''))
         : ('gh:' + decodeURIComponent(hash.slice(4)));
       const got = await fetchRef(ref);
-      bootedInitial = await manifestSpell({ name: got.name, title: got.name, source: got.raw });
+      bootedInitial = await runSpell({ name: got.name, title: got.name, source: got.raw });
       bootedFromHash = bootedInitial;
     } catch (e) { initialErr = String(e && e.message || e); }
   }
   if (!bootedInitial) {
     await bootHomeSpell();
-    if (initialErr) showErr(initialErr);
+    if (initialErr) reportErr(initialErr);
   }
 
-  // Keep /events connected on localhost (for local MCP closed-loop compatibility alongside WS)
+  // Keep /events connected on localhost (for local stdio MCP closed-loop parity alongside WS)
   if (isLocalHost && typeof EventSource !== 'undefined') {
     const es = new EventSource(safeMode ? '/events?safe=1' : '/events');
     es.onopen = () => { sseConnected = true; };
     es.addEventListener('cast', async (ev) => {
-      try { await applyIncomingCast(JSON.parse(ev.data)); } catch (_) {}
+      try { await applyIncomingRun(JSON.parse(ev.data)); } catch (_) {}
     });
     es.addEventListener('last_failed', (ev) => {
       try {
         const d = JSON.parse(ev.data);
-        showErr('Skipped crashing cast #' + d.seq + ' (' + d.name + '): ' + d.err + ' — click to dismiss');
+        reportErr('Skipped crashed run #' + d.seq + ' (' + d.name + '): ' + d.err);
       } catch (_) {}
     });
     es.addEventListener('reset', async () => {
@@ -599,7 +425,7 @@
     es.onerror = () => { sseConnected = false; };
   }
 
-  // ---- Fixed-Timestep 60 Hz Loop (Watchdog-Protected!) ----
+  // ---- Fixed-Timestep 60 Hz Loop (Watchdog-Protected) ----
   H.createFixedLoop({
     fps: 60,
     isActive: () => !paused && Boolean(curWorld),
@@ -614,13 +440,8 @@
       dirty = false;
       await host.step(doTick);
     },
-    onFps(fps, avgMs) {
-      lastFpsText = fps + ' FPS · ' + avgMs.toFixed(1) + ' ms';
-      if (veilOpen) veilPerf.textContent = perfText();
-    },
-    onIdleStep(dt) {
-      if (curWorld) lastFpsText = (curWorld.meta.clocks || 'live') + ' · ' + dt.toFixed(1) + ' ms';
-    },
+    onFps(fps, avgMs) { lastFpsText = fps + ' FPS · ' + avgMs.toFixed(1) + ' ms'; },
+    onIdleStep(dt) { if (curWorld) lastFpsText = (curWorld.meta.clocks || 'live') + ' · ' + dt.toFixed(1) + ' ms'; },
     onError: handleRuntimeError,
   });
 
@@ -628,9 +449,11 @@
     get runtime() { return host.runtime; },
     get isolatedWorker() { return host.isolatedWorker; },
     get room() { return activeRoom; },
-    manifestSpell,
+    get lastError() { return lastError; },
+    manifestSpell: runSpell,
+    runSpell,
     bootHomeSpell,
-    setVeil,
+    mountPackBytes,
     getWorld: () => curWorld,
     isSseConnected: () => sseConnected,
     isRoomConnected: () => host.roomConnected,

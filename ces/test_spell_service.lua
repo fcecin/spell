@@ -180,14 +180,14 @@ local non_owner_pin = svc.json_decode(svc.on_l2call("pin-assets " .. svc.json_en
 check("non-owner pin-assets rejected with E_FORBIDDEN", non_owner_pin.ok == false and non_owner_pin.err:find("E_FORBIDDEN", 1, true) ~= nil)
 
 local owner_pin = svc.json_decode(svc.on_l2call("pin-assets " .. svc.json_encode({
-  wasm_deflate = fake_h, bundle_gz = fake_h,
+  wasm = fake_h, host = fake_h, pack = fake_h,
 }), { payer = OWNER_PK }))
-check("owner pin-assets persists 2-blob manifest + rev to ces.kv", owner_pin.ok == true and kv_store["sys:assets"] ~= nil and owner_pin.rev > 0)
+check("owner pin-assets persists 3-file (wasm/host/pack) manifest + rev to ces.kv", owner_pin.ok == true and kv_store["sys:assets"] ~= nil and owner_pin.rev > 0)
 
--- 2. GET / and GET /r/arcade serve tiny HTML boot shell with X-Forwarded-Prefix, CSP & invisible agent manifest
+-- 2. GET / and GET /r/arcade serve tiny zero-chrome HTML shell (< 4.5 KiB, 0 buttons!) with X-Forwarded-Prefix & CSP
 local st1, hd1, bd1 = http_req("GET", "/r/arcade")
-check("GET /r/arcade returns 200 HTML shell < 6 KiB with CSP, prefix, and magic-agent-manifest",
-  st1 == 200 and #bd1 < 6144 and hd1:find("wasm-unsafe-eval", 1, true) ~= nil and bd1:find("/@demo/spell", 1, true) ~= nil and bd1:find('"room":"arcade"', 1, true) ~= nil and bd1:find("magic-agent-manifest", 1, true) ~= nil,
+check("GET /r/arcade returns 200 zero-chrome HTML shell < 4.5 KiB (0 buttons, 0 dock, 0 Veil)",
+  st1 == 200 and #bd1 < 4608 and hd1:find("wasm-unsafe-eval", 1, true) ~= nil and bd1:find("/@demo/spell", 1, true) ~= nil and bd1:find('"room":"arcade"', 1, true) ~= nil and bd1:find("magic-agent-manifest", 1, true) ~= nil and bd1:find("<button", 1, true) == nil,
   "status=" .. st1 .. " len=" .. #bd1)
 
 local st_ag, _, bd_ag = http_req("GET", "/agent.json")

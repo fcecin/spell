@@ -202,7 +202,7 @@ try {
     const sealOut = runSync(CESH, [...ceshBase, 'file', 'seal', stageName]);
     if (sealOut.includes('/p/cas/')) casZone = '/p/cas/';
   }
-  check(`sealed 2 compressed runtime blobs (wasm_deflate + bundle_gz) to real CES ${casZone}<sha256>`, true);
+  check(`sealed 3 immutable files (wasm + host + spell-pack/1) to real CES ${casZone}<sha256>`, true);
 
   runSync(CESH, [...ceshBase, 'file', 'put', distLua, 'spell_service.lua', '--deposit', '20000000']);
   runSync(CESH, [...ceshBase, 'compute', 'service', 'create', 'spell@demo', '--code', `/h/${pub}/spell_service.lua`, '--deposit', '100000000']);
@@ -231,11 +231,11 @@ try {
   const agJson = await agResp.json();
   check('GET /@demo/spell/agent.json served live through cesweb', agResp.status === 200 && agJson.name === 'spell', JSON.stringify(agJson));
 
-  // Verify sealed compressed CAS blob served directly from cesweb file_cache.js
-  const cResp = await fetch(`http://127.0.0.1:${WEB_PORT}${casZone}${manifest.assets.bundle_gz}`);
-  const cDetail = `url=${casZone}${manifest.assets.bundle_gz} status=${cResp.status} acao=${cResp.headers.get('access-control-allow-origin')} len=${(await cResp.arrayBuffer()).byteLength}`;
+  // Verify sealed spell-pack/1 blob served directly from cesweb file_cache.js
+  const cResp = await fetch(`http://127.0.0.1:${WEB_PORT}${casZone}${manifest.assets.pack}`);
+  const cDetail = `url=${casZone}${manifest.assets.pack} status=${cResp.status} acao=${cResp.headers.get('access-control-allow-origin')} len=${(await cResp.arrayBuffer()).byteLength}`;
   const acaoOk = casZone === '/c/' ? cResp.headers.get('access-control-allow-origin') === '*' : true;
-  check(`GET ${casZone}<bundle_gz> served directly from cesweb file_cache.js`,
+  check(`GET ${casZone}<pack> (spell-pack/1) served directly from cesweb file_cache.js`,
     cResp.status === 200 && acaoOk, cDetail);
 
   // 5. Boot headless Chrome and open TWO REAL TABS to `/@demo/spell/r/arcade`!
@@ -264,11 +264,11 @@ try {
   await waitTabReady(tabA);
   await waitTabReady(tabB);
 
-  const infoA = await tabA.evalJs('({ rt: __MAGIC__.runtime, worker: __MAGIC__.isolatedWorker, room: __MAGIC__.room, world: __MAGIC__.getWorld()?.name })');
-  const infoB = await tabB.evalJs('({ rt: __MAGIC__.runtime, worker: __MAGIC__.isolatedWorker, room: __MAGIC__.room, world: __MAGIC__.getWorld()?.name })');
-  check('Tab A & Tab B loaded 2 compressed /c/ blobs (489 KiB), inflated in browser, booted isolated WASM32 Workers, and connected real cesweb progws WebSockets',
-    infoA.rt === 'wasm32' && infoA.worker && infoA.room === 'arcade' &&
-    infoB.rt === 'wasm32' && infoB.worker && infoB.room === 'arcade',
+  const infoA = await tabA.evalJs('({ rt: __MAGIC__.runtime, worker: __MAGIC__.isolatedWorker, room: __MAGIC__.room, world: __MAGIC__.getWorld()?.name, buttons: document.querySelectorAll("button").length })');
+  const infoB = await tabB.evalJs('({ rt: __MAGIC__.runtime, worker: __MAGIC__.isolatedWorker, room: __MAGIC__.room, world: __MAGIC__.getWorld()?.name, buttons: document.querySelectorAll("button").length })');
+  check('Tab A & Tab B loaded 3 /c/ files (wasm + host + spell-pack/1), zero buttons/chrome, booted WASM32 Workers + real cesweb WS',
+    infoA.rt === 'wasm32' && infoA.worker && infoA.room === 'arcade' && infoA.buttons === 0 &&
+    infoB.rt === 'wasm32' && infoB.worker && infoB.room === 'arcade' && infoB.buttons === 0,
     JSON.stringify({ infoA, infoB, errA: tabA.consoleErrors, errB: tabB.consoleErrors }));
 
   // 6. ZERO-INSTALL Remote MCP Client (`POST /@demo/spell/r/arcade/mcp`) over real cesweb!
@@ -310,8 +310,8 @@ try {
 
   // Wait for BOTH Chrome tabs to hot-swap live to `mp-coral.spell`!
   const waitWorld = (tab, name) => waitFor(async () => {
-    const st = await tab.evalJs('({ w: __MAGIC__.getWorld()?.name, err: document.getElementById("err-pill")?.textContent || "" })');
-    if (st.err) throw new Error('Tab err-pill: ' + st.err);
+    const st = await tab.evalJs('({ w: __MAGIC__.getWorld()?.name, err: __MAGIC__.lastError || "" })');
+    if (st.err) throw new Error('Tab lastError: ' + st.err);
     return st.w === name;
   }, 15000, 150);
   await waitWorld(tabA, 'mp-coral.spell');

@@ -109,22 +109,33 @@ function buildBundle(opts) {
   const shimuAssets = locateShimuAssets(ROOT, { allowScratch: opts.allowScratch });
   const payload = loadSpellPayload(ROOT, { filter: (f) => MAGIC_ALLOWLIST.has(f) });
 
-  const wasmDeflateBuf = Buffer.from(shimuAssets.wasmDeflateB64.trim(), 'base64');
-  const bundleObj = {
-    engine: shimuAssets.engineJs,
+  const wasmBuf = Buffer.from(shimuAssets.wasmDeflateB64.trim(), 'base64');
+
+  // Strictly separate the pure browser host (ZERO .spell files, ZERO 01_engine.js dead weight, ZERO UI chrome)
+  // from the content-addressed `spell-pack/1` bundle of .spell files!
+  const { spells, hashes: spellHashes, ...kernelOnly } = payload;
+  const hostObj = {
     wasm_host: shimuAssets.wasmHostJs,
     sha256: fs.readFileSync(path.join(ROOT, 'host', 'sha256.js'), 'utf8'),
     worker: fs.readFileSync(path.join(ROOT, 'host', 'worker_src.js'), 'utf8'),
     runtime: fs.readFileSync(path.join(ROOT, 'host', 'runtime_src.js'), 'utf8'),
-    payload,
+    kernel: kernelOnly,
     app_css: fs.readFileSync(path.join(ROOT, 'magic', 'app.css'), 'utf8'),
     app_js: fs.readFileSync(path.join(ROOT, 'magic', 'app.js'), 'utf8'),
   };
-  const bundleGzBuf = zlib.gzipSync(Buffer.from(JSON.stringify(bundleObj), 'utf8'), { level: 9 });
+  const hostGzBuf = zlib.gzipSync(Buffer.from(JSON.stringify(hostObj), 'utf8'), { level: 9 });
+
+  const packObj = {
+    format: 'spell-pack/1',
+    files: spells,
+    hashes: spellHashes,
+  };
+  const packGzBuf = zlib.gzipSync(Buffer.from(JSON.stringify(packObj), 'utf8'), { level: 9 });
 
   const rawAssets = {
-    wasm_deflate: wasmDeflateBuf,
-    bundle_gz: bundleGzBuf,
+    wasm: wasmBuf,
+    host: hostGzBuf,
+    pack: packGzBuf,
   };
 
   fs.mkdirSync(ASSETS_DIR, { recursive: true });
@@ -140,15 +151,16 @@ function buildBundle(opts) {
     fs.writeFileSync(path.join(ASSETS_DIR, h), buf);
   }
 
-  // Stamp exact 2-blob /c/<sha256> hashes + monotonic rev into ces/dist/spell_service.lua
+  // Stamp exact 3-file /c/<sha256> hashes + monotonic rev into ces/dist/spell_service.lua
   const rev = Date.now();
   const srcLua = fs.readFileSync(path.join(__dirname, 'spell_service.lua'), 'utf8');
   const luaTable = [
     '--SPELL_DEFAULT_ASSETS_BEGIN--',
     `local DEFAULT_ASSETS_REV = ${rev}`,
     'local DEFAULT_ASSETS = {',
-    `  wasm_deflate = ${JSON.stringify(hashes.wasm_deflate)},`,
-    `  bundle_gz    = ${JSON.stringify(hashes.bundle_gz)},`,
+    `  wasm = ${JSON.stringify(hashes.wasm)},`,
+    `  host = ${JSON.stringify(hashes.host)},`,
+    `  pack = ${JSON.stringify(hashes.pack)},`,
     '}',
     '--SPELL_DEFAULT_ASSETS_END--',
   ].join('\n');
@@ -181,7 +193,7 @@ const { manifest, outLuaPath, outManifestPath } = buildBundle(opts);
 
 console.log(`Built CES zero-VPS bundle in ${DIST_DIR}:`);
 console.log(`  Service Lua : ${outLuaPath} (${(manifest.service_lua_bytes / 1024).toFixed(1)} KiB — micro-tier 8 MiB safe)`);
-console.log(`  /c/ Blobs   : 2 compressed blobs (${(manifest.total_asset_bytes / 1024).toFixed(1)} KiB total: wasm_deflate ${(manifest.sizes.wasm_deflate / 1024).toFixed(1)} KiB + bundle_gz ${(manifest.sizes.bundle_gz / 1024).toFixed(1)} KiB)`);
+console.log(`  /c/ Files   : 3 immutable files (${(manifest.total_asset_bytes / 1024).toFixed(1)} KiB total: wasm ${(manifest.sizes.wasm / 1024).toFixed(1)} KiB + host ${(manifest.sizes.host / 1024).toFixed(1)} KiB + pack ${(manifest.sizes.pack / 1024).toFixed(1)} KiB)`);
 console.log(`  Manifest    : ${outManifestPath}`);
 
 const shimuBin = findShimu();
@@ -253,7 +265,7 @@ function sealViaCeshCli(ep, localPath, sha) {
   return (seal.stdout || '').trim();
 }
 
-console.log(`\nPublishing 2 immutable /c/<sha256> runtime blobs via ${opts.useLichen ? 'shimu -x lichen share' : 'shimu -x ces commons put'}...`);
+console.log(`\nPublishing 3 immutable /c/<sha256> files (wasm, host, spell-pack/1) via ${opts.useLichen ? 'shimu -x lichen share' : 'shimu -x ces commons put'}...`);
 for (const [k, h] of Object.entries(manifest.assets)) {
   const fp = path.join(ASSETS_DIR, h);
   const cmd = opts.useLichen

@@ -2,8 +2,8 @@
 
 **Words are spelled (`spell`). What manifests on the glass without ever seeing the code is `magic`.**
 
-- **For humans:** Open one quiet piece of glass, tell your local AI (via your normal chat or voice workflow) what you dream of, and watch it bloom at 60 FPS. Hover the bottom-right corner and tap **`source`** (or press **`Alt+V`**) whenever you want to peek beneath the painting and inspect the layers — read-only, zero IDE clutter.
-- **For AIs:** Read [**`../AI.md`**](../AI.md) (single-page operational manual, zero philosophy).
+- **For humans:** Pure full-bleed `640×400` canvas — zero buttons, zero hover docks, zero HTML overlays. Every pixel on screen belongs to the running `.spell` program.
+- **For AIs:** Read [**`../AI.md`**](../AI.md) (or connect directly via Streamable HTTP MCP at `/r/<room>/mcp`).
 
 ## Quick Start
 

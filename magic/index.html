@@ -7,28 +7,15 @@
 <title>magic</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2305070b'/%3E%3Ctext x='7' y='23' font-family='system-ui,sans-serif' font-size='19' fill='%237bf1a8'%3E%E2%9C%A6%3C/text%3E%3C/svg%3E">
 <style>
-  :root {
-    --line: rgba(255, 255, 255, 0.09);
-    --text: #eef3fb;
-    --muted: #7f8da6;
-    --cyan: #67e8f9;
-    --ok: #7bf1a8;
-    --gold: #fde047;
-    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", system-ui, sans-serif;
-  }
   * { box-sizing: border-box; }
   html, body {
     margin: 0;
     width: 100%;
     height: 100%;
     background: #050504;
-    color: var(--text);
-    font-family: var(--sans);
     overflow: hidden;
     user-select: none;
   }
-
   .stage {
     position: relative;
     width: 100vw;
@@ -36,26 +23,15 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 0;
   }
-
   .glass-shell {
     position: relative;
     width: min(100vw, calc(100vh * 1.6));
     height: min(100vh, calc(100vw / 1.6));
     background: #050504;
-    border: 0;
-    border-radius: 0;
-    box-shadow: none;
     overflow: hidden;
-    transition: filter 0.3s ease;
   }
-  .glass-shell.bloom {
-    filter: brightness(1.12);
-  }
-  .glass-shell.veil-dim { filter: brightness(0.42) saturate(0.85); }
   .glass-shell.hidden-for-cloud { display: none; }
-
   #crt-canvas {
     display: block;
     width: 100%;
@@ -64,23 +40,18 @@
     outline: none;
     cursor: default;
   }
-
   .cloud-stage {
     display: none;
     width: min(940px, calc(100vw - 40px));
     max-height: calc(100vh - 32px);
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px;
-    transition: filter 0.3s ease;
   }
   .cloud-stage.active { display: grid; }
-  .cloud-stage.veil-dim { filter: brightness(0.45) saturate(0.85); }
   .cloud-tile {
     background: #070a11;
     border: 1px solid rgba(255, 255, 255, 0.11);
-    border-radius: 14px;
     overflow: hidden;
-    box-shadow: 0 20px 55px rgba(0, 0, 0, 0.65);
     display: flex;
     flex-direction: column;
   }
@@ -89,19 +60,15 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 6px 11px;
-    background: rgba(14, 19, 30, 0.94);
+    padding: 5px 10px;
+    background: #0e131e;
     border-bottom: 1px solid rgba(255, 255, 255, 0.07);
-    font: 500 11px var(--mono);
-    color: rgba(238, 243, 251, 0.88);
+    font: 500 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: #eef3fb;
   }
   .cloud-tile-bar .tile-pins {
     margin-left: auto;
-    padding: 2px 7px;
-    border-radius: 999px;
-    background: rgba(123, 241, 168, 0.1);
-    border: 1px solid rgba(123, 241, 168, 0.3);
-    color: var(--ok);
+    color: #7bf1a8;
     font-size: 10px;
   }
   .cloud-tile canvas {
@@ -113,199 +80,15 @@
     outline: none;
     cursor: crosshair;
   }
-
-  .dock {
-    position: fixed;
-    right: 0;
-    bottom: 0;
-    z-index: 20;
-    display: flex;
-    align-items: center;
-    gap: 2px;
-    padding: 14px 16px 12px 24px;
-    opacity: 0;
-    transition: opacity 0.2s ease;
-  }
-  .dock:hover, .dock:focus-within, .dock.lit { opacity: 1; }
-  .dock-btn {
-    border: 1px solid rgba(223, 210, 181, 0.14);
-    background: rgba(8, 8, 7, 0.86);
-    color: rgba(223, 210, 181, 0.85);
-    font: 500 11px/1 var(--mono);
-    padding: 5px 9px;
-    border-radius: 3px;
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    transition: background 0.15s, color 0.15s, border-color 0.15s;
-  }
-  .dock-btn:hover { background: rgba(28, 24, 18, 0.94); border-color: rgba(223, 210, 181, 0.35); color: #fff; }
-  .dock-btn.on { background: rgba(216, 164, 92, 0.2); border-color: rgba(216, 164, 92, 0.5); color: #f6e7c8; }
-  .dock-toast { font: 11px var(--mono); color: #e0b878; padding: 0 8px; display: none; }
-  .dock-toast.show { display: inline; }
-
-  .veil-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: 30;
-    display: none;
-    align-items: center;
-    justify-content: center;
-    padding: 24px;
-    background: rgba(4, 6, 10, 0.56);
-    backdrop-filter: blur(14px);
-  }
-  .veil-backdrop.open { display: flex; }
-
-  .veil-card {
-    width: min(860px, 100%);
-    max-height: min(82vh, 720px);
-    background: rgba(12, 16, 25, 0.92);
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 20px;
-    box-shadow: 0 32px 100px rgba(0, 0, 0, 0.8);
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-    user-select: text;
-  }
-  .veil-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 10px;
-    padding: 16px 20px 12px;
-    border-bottom: 1px solid var(--line);
-  }
-  .veil-title { font-size: 17px; font-weight: 500; color: #fff; letter-spacing: 0.01em; }
-  .veil-caption { width: 100%; font-size: 12.5px; color: var(--muted); margin-top: -4px; }
-  .veil-badge {
-    font: 11px var(--mono);
-    padding: 3px 9px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.05);
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    color: var(--cyan);
-  }
-  .veil-badge.ok { color: var(--ok); border-color: rgba(123, 241, 168, 0.3); background: rgba(123, 241, 168, 0.08); }
-  .veil-badge.hash { color: var(--gold); border-color: rgba(253, 224, 71, 0.25); background: rgba(253, 224, 71, 0.06); cursor: pointer; }
-  .veil-spacer { flex: 1; }
-  .veil-close {
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    background: rgba(255, 255, 255, 0.05);
-    color: var(--text);
-    border-radius: 999px;
-    padding: 5px 12px;
-    font: 500 12px var(--sans);
-    cursor: pointer;
-  }
-  .veil-close:hover { background: rgba(255, 255, 255, 0.14); }
-
-  .veil-spine {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 7px;
-    padding: 12px 20px;
-    background: rgba(8, 11, 18, 0.65);
-    border-bottom: 1px solid var(--line);
-    font: 11.5px var(--mono);
-  }
-  .spine-node {
-    padding: 4px 10px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.05);
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    color: #c7d5ea;
-    cursor: pointer;
-    transition: border-color 0.15s, background 0.15s, color 0.15s;
-  }
-  .spine-node:hover { border-color: var(--cyan); color: #fff; }
-  .spine-node.active { background: rgba(103, 232, 249, 0.16); border-color: var(--cyan); color: #fff; }
-  .spine-node.floor { background: rgba(123, 241, 168, 0.1); border-color: rgba(123, 241, 168, 0.28); color: var(--ok); cursor: default; }
-  .spine-sep { color: rgba(255, 255, 255, 0.24); }
-
-  .veil-parchment {
-    flex: 1;
-    margin: 0;
-    padding: 16px 20px;
-    overflow: auto;
-    font: 12.5px/1.6 var(--mono);
-    color: #dbe5f5;
-    background: rgba(5, 7, 11, 0.72);
-    white-space: pre;
-    tab-size: 2;
-  }
-  .t-sh  { color: var(--cyan); font-weight: 700; }
-  .t-com { color: #64748b; font-style: italic; }
-  .t-str { color: #f6c478; }
-  .t-num { color: #c4b5fd; }
-
-  .veil-foot {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 10px;
-    padding: 10px 20px;
-    border-top: 1px solid var(--line);
-    font: 11px var(--mono);
-    color: var(--muted);
-  }
-
-  .err-pill {
-    position: fixed;
-    left: 50%;
-    bottom: 20px;
-    transform: translateX(-50%);
-    z-index: 25;
-    display: none;
-    max-width: min(680px, calc(100vw - 40px));
-    padding: 8px 14px;
-    border-radius: 10px;
-    background: rgba(48, 16, 22, 0.94);
-    border: 1px solid rgba(244, 63, 94, 0.55);
-    color: #ffd0d8;
-    font: 11.5px var(--mono);
-    white-space: pre-wrap;
-    cursor: pointer;
-  }
 </style>
 </head>
 <body>
 <div class="stage">
   <div class="glass-shell" id="glass-shell">
-    <canvas id="crt-canvas" width="640" height="400" tabindex="0" aria-label="Magic Glass" style="touch-action:none"></canvas>
+    <canvas id="crt-canvas" width="640" height="400" tabindex="0" aria-label="spell" style="touch-action:none"></canvas>
   </div>
   <div class="cloud-stage" id="cloud-stage"></div>
 </div>
-
-<div class="dock" id="dock">
-  <span class="dock-toast" id="dock-toast"></span>
-  <button class="dock-btn" id="btn-veil" title="Inspect source (Alt+V)">source</button>
-  <button class="dock-btn" id="btn-mcp" title="Copy room MCP URL">mcp</button>
-  <button class="dock-btn" id="btn-share" title="Copy shareable URL">link</button>
-  <button class="dock-btn" id="btn-sound" title="Toggle audio">audio</button>
-</div>
-
-<div class="veil-backdrop" id="veil-backdrop">
-  <div class="veil-card" id="veil-card">
-    <div class="veil-head">
-      <div class="veil-title" id="veil-title">magic</div>
-      <span class="veil-badge ok" id="veil-perf">—</span>
-      <span class="veil-badge hash" id="veil-hash" title="Click to copy #! /c/<sha256>">sha256: …</span>
-      <div class="veil-spacer"></div>
-      <button class="veil-close" id="btn-veil-close">Close</button>
-      <div class="veil-caption" id="veil-caption"></div>
-    </div>
-    <div class="veil-spine" id="veil-spine"></div>
-    <pre class="veil-parchment" id="veil-parchment"></pre>
-    <div class="veil-foot" id="veil-foot"></div>
-  </div>
-</div>
-
-<div class="err-pill" id="err-pill" title="Click to dismiss"></div>
-
 <script type="application/json" id="magic-agent-manifest">{
   "name": "magic",
   "spec": "SPELL/1 (1.0-rc.1)",
@@ -7120,22 +6903,6 @@ window.__SPELL_WASM_B64__ = "5L0NmGVXVSC6/87PvefeqlPVnaSqKz/7HqJWhvw0o1TzIpjeNdP
   const glassShell = document.getElementById('glass-shell');
   const cloudStage = document.getElementById('cloud-stage');
   const canvas = document.getElementById('crt-canvas');
-  const dock = document.getElementById('dock');
-  const dockToast = document.getElementById('dock-toast');
-  const btnVeil = document.getElementById('btn-veil');
-  const btnMcp = document.getElementById('btn-mcp');
-  const btnShare = document.getElementById('btn-share');
-  const btnSound = document.getElementById('btn-sound');
-  const veilBackdrop = document.getElementById('veil-backdrop');
-  const veilTitle = document.getElementById('veil-title');
-  const veilCaption = document.getElementById('veil-caption');
-  const veilPerf = document.getElementById('veil-perf');
-  const veilHash = document.getElementById('veil-hash');
-  const veilSpine = document.getElementById('veil-spine');
-  const veilParchment = document.getElementById('veil-parchment');
-  const veilFoot = document.getElementById('veil-foot');
-  const errPill = document.getElementById('err-pill');
-  errPill.addEventListener('click', () => showErr(''));
 
   const params = new URLSearchParams(location.search);
   const safeMode = params.has('safe');
@@ -7159,12 +6926,13 @@ window.__SPELL_WASM_B64__ = "5L0NmGVXVSC6/87PvefeqlPVnaSqKz/7HqJWhvw0o1TzIpjeNdP
     ? (wsProto + location.host + roomBase + '/ws?room=' + encodeURIComponent(activeRoom) + (safeMode ? '&safe=1' : ''))
     : (isLocalHost ? ('ws://' + location.host + '/ws?room=' + encodeURIComponent(activeRoom) + (safeMode ? '&safe=1' : '')) : null);
 
-  const coreSpells = Object.freeze(Object.assign({}, PAYLOAD.spells));
+  // Content-addressed file index: files mounted from spell-pack/1 + individual /c/<sha256> fetches
+  const coreSpells = Object.freeze(Object.assign({}, PAYLOAD.spells || {}));
   let castOverlay = Object.create(null);
   const casMap = new Map();
   const hashToName = new Map();
   for (const [fn, txt] of Object.entries(coreSpells)) {
-    const h = PAYLOAD.hashes[fn] || H.sha256Str(txt);
+    const h = (PAYLOAD.hashes && PAYLOAD.hashes[fn]) || H.sha256Str(txt);
     casMap.set(h, txt);
     hashToName.set(h, fn);
   }
@@ -7175,9 +6943,8 @@ window.__SPELL_WASM_B64__ = "5L0NmGVXVSC6/87PvefeqlPVnaSqKz/7HqJWhvw0o1TzIpjeNdP
   let pendingMove = null;
   let curWorld = null;
   let lastWasmMeta = null;
-  let veilOpen = false;
-  let veilSelected = null;
-  let lastFpsText = '—';
+  let lastFpsText = '';
+  let lastError = '';
   let sseConnected = false;
   let bootedFromHash = false;
   let lastCastKey = '';
@@ -7199,24 +6966,13 @@ window.__SPELL_WASM_B64__ = "5L0NmGVXVSC6/87PvefeqlPVnaSqKz/7HqJWhvw0o1TzIpjeNdP
     onDirty() { dirty = true; },
   });
 
-  function getSpellText(name) {
-    if (Object.prototype.hasOwnProperty.call(coreSpells, name)) return coreSpells[name];
-    if (Object.prototype.hasOwnProperty.call(castOverlay, name)) return castOverlay[name];
-    return undefined;
+  function reportErr(msg) {
+    lastError = String(msg || '');
+    if (lastError) console.warn('[spell]', lastError);
   }
 
-  function showErr(msg) {
-    if (!msg) { errPill.style.display = 'none'; errPill.textContent = ''; return; }
-    errPill.style.display = 'block';
-    errPill.textContent = msg;
-  }
-
-  // ---- Binary-Safe CAS / Sea Prefetch ----
-  const CAS_GATEWAYS = [
-    ...(location.protocol.startsWith('http') ? [location.origin + '/'] : []),
-    'https://fcecin.github.io/spell/',
-    'https://ces.pubcom.org/',
-  ];
+  // ---- Content-Addressed File & Pack Fetcher (Same-Origin Only — Zero Hardcoded Fallback CDNs!) ----
+  const ORIGIN_ROOT = location.protocol.startsWith('http') ? location.origin : null;
   const BLOB_BASE = (REMOTE || isLocalHost) ? (location.origin + roomBase + '/blob/') : null;
   const dec = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true });
 
@@ -7224,6 +6980,27 @@ window.__SPELL_WASM_B64__ = "5L0NmGVXVSC6/87PvefeqlPVnaSqKz/7HqJWhvw0o1TzIpjeNdP
     const norm = k.endsWith('.spell') ? k : (k + '.spell');
     return Object.prototype.hasOwnProperty.call(coreSpells, k) ||
            Object.prototype.hasOwnProperty.call(coreSpells, norm);
+  }
+
+  // Mount a content-addressed `spell-pack/1` bundle (`/c/<sha256>`, plain or gzipped JSON) into an overlay.
+  async function mountPackBytes(bytes, overlayMap) {
+    let rawBytes = bytes;
+    if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b && typeof DecompressionStream !== 'undefined') {
+      rawBytes = new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+    }
+    const obj = JSON.parse(dec.decode(rawBytes));
+    if (!obj || obj.format !== 'spell-pack/1' || !obj.files || typeof obj.files !== 'object') {
+      throw new Error('E_BAD_PACK: expected spell-pack/1');
+    }
+    const ov = overlayMap || castOverlay;
+    for (const [fn, txt] of Object.entries(obj.files)) {
+      if (typeof txt !== 'string') continue;
+      const fh = H.sha256Str(txt);
+      casMap.set(fh, txt);
+      if (!hashToName.has(fh)) hashToName.set(fh, fn);
+      if (!isCoreSpellName(fn)) ov[fn] = txt;
+    }
+    return obj;
   }
 
   async function fetchRef(ref, overlayMap) {
@@ -7235,10 +7012,13 @@ window.__SPELL_WASM_B64__ = "5L0NmGVXVSC6/87PvefeqlPVnaSqKz/7HqJWhvw0o1TzIpjeNdP
     if (Object.prototype.hasOwnProperty.call(ov, clean + '.spell')) return { name: clean + '.spell', raw: ov[clean + '.spell'] };
     if (/^(\/c\/|blob\/)[0-9a-f]{64}$/.test(clean)) {
       const h = clean.startsWith('blob/') ? clean.slice(5) : clean.slice(3);
-      if (casMap.has(h)) return { name: hashToName.get(h) || ('c-' + h.slice(0,10) + '.spell'), raw: casMap.get(h) };
+      if (casMap.has(h)) return { name: hashToName.get(h) || ('c-' + h.slice(0, 10) + '.spell'), raw: casMap.get(h) };
       const urls = [];
       if (BLOB_BASE) urls.push(BLOB_BASE + h);
-      for (const gw of CAS_GATEWAYS) urls.push(gw.replace(/\/$/, '') + '/c/' + h);
+      if (ORIGIN_ROOT) {
+        urls.push(ORIGIN_ROOT + '/c/' + h);
+        urls.push(ORIGIN_ROOT + '/p/cas/' + h);
+      }
       for (const url of urls) {
         try {
           const r = await H.fetchCappedBytes(url, {}, 1048576, 10000);
@@ -7261,7 +7041,7 @@ window.__SPELL_WASM_B64__ = "5L0NmGVXVSC6/87PvefeqlPVnaSqKz/7HqJWhvw0o1TzIpjeNdP
       if (!r.ok) throw new Error('E_NOT_FOUND: ' + clean);
       const raw = dec.decode(r.bytes);
       const h = H.sha256U8(r.bytes);
-      const nm = clean.split('/').pop() || ('gh-' + h.slice(0,8) + '.spell');
+      const nm = clean.split('/').pop() || ('gh-' + h.slice(0, 8) + '.spell');
       casMap.set(h, raw);
       if (!isCoreSpellName(nm)) ov[nm] = raw;
       ov[clean] = raw;
@@ -7274,7 +7054,6 @@ window.__SPELL_WASM_B64__ = "5L0NmGVXVSC6/87PvefeqlPVnaSqKz/7HqJWhvw0o1TzIpjeNdP
     const s = seen || new Set();
     let cur = src;
     for (let i = 0; i < 16; i++) {
-      // Also prefetch #! sea window ... "title" -> /c/<64-hex>|gh:... child targets!
       for (const ln of String(cur).split('\n')) {
         const t = ln.trim();
         if (!t.startsWith('window ')) continue;
@@ -7304,7 +7083,6 @@ window.__SPELL_WASM_B64__ = "5L0NmGVXVSC6/87PvefeqlPVnaSqKz/7HqJWhvw0o1TzIpjeNdP
 
   async function postAck(ackObj) {
     if (!ackObj.seq) return;
-    // Send live boot/error/FPS telemetry over the active room WebSocket (works on remote CES + localhost!)
     if (roomWsUrl && host && typeof host.sendRoomJson === 'function') {
       host.sendRoomJson(Object.assign({ type: 'ack' }, ackObj));
     }
@@ -7320,9 +7098,9 @@ window.__SPELL_WASM_B64__ = "5L0NmGVXVSC6/87PvefeqlPVnaSqKz/7HqJWhvw0o1TzIpjeNdP
 
   let castGen = 0;
 
-  async function manifestSpell(opts) {
+  async function runSpell(opts) {
     const myGen = ++castGen;
-    showErr('');
+    lastError = '';
     const wasRunning = Boolean(curWorld) && !paused;
     let bootStarted = false;
     paused = true;
@@ -7332,7 +7110,7 @@ window.__SPELL_WASM_B64__ = "5L0NmGVXVSC6/87PvefeqlPVnaSqKz/7HqJWhvw0o1TzIpjeNdP
     const t0 = performance.now();
     try {
       const src = String(opts.source || '');
-      const name = String(opts.name || 'dream.spell');
+      const name = String(opts.name || 'program.spell');
       const title = String(opts.title || name.replace(/\.spell$/, ''));
       const caption = String(opts.caption || '');
       const extras = opts.extra_spells || {};
@@ -7361,41 +7139,32 @@ window.__SPELL_WASM_B64__ = "5L0NmGVXVSC6/87PvefeqlPVnaSqKz/7HqJWhvw0o1TzIpjeNdP
       if (myGen !== castGen) return false;
       castOverlay = myOverlay;
 
-      // Pass ONLY THIS cast's resolved CAS closure (never prior casts from earlier sessions!)
       bootStarted = true;
       const res = await host.boot(src, name, myOverlay, neededCas);
       if (myGen !== castGen) return false;
       const meta = res.meta || {};
       const bootErrors = Array.isArray(meta.errors) ? meta.errors.filter(Boolean) : [];
-      if (bootErrors.length > 0) {
-        throw new Error('E_BOOT_ERRORS: ' + bootErrors.join('; '));
-      }
+      if (bootErrors.length > 0) throw new Error('E_BOOT_ERRORS: ' + bootErrors.join('; '));
       hasTickLoop = Boolean(meta.tick);
       let tickMs = 0;
-      // Verify first tick succeeds BEFORE acknowledging ok:true to MCP (catches tick hangs!)
       if (hasTickLoop) {
         const tt0 = performance.now();
         await host.step(true);
         tickMs = Math.round((performance.now() - tt0) * 10) / 10;
         if (myGen !== castGen) return false;
       }
-      const bloomMs = Math.round((performance.now() - t0) * 10) / 10;
+      const bootMs = Math.round((performance.now() - t0) * 10) / 10;
       curWorld = { seq, name, title, caption, source: src, trueName: h, publishedUrl: opts.published_url || '', meta };
       paused = false;
       lastFpsText = hasTickLoop
-        ? ('measured ' + tickMs.toFixed(1) + ' ms/tick · bloom ' + bloomMs.toFixed(1) + ' ms')
-        : ((meta.clocks || 'event-driven') + ' · bloom ' + bloomMs.toFixed(1) + ' ms');
-      if (opts.pulse !== false) {
-        glassShell.classList.add('bloom');
-        setTimeout(() => glassShell.classList.remove('bloom'), 380);
-      }
-      if (veilOpen) renderVeil();
+        ? (tickMs.toFixed(1) + ' ms/tick · boot ' + bootMs.toFixed(1) + ' ms')
+        : ((meta.clocks || 'event-driven') + ' · boot ' + bootMs.toFixed(1) + ' ms');
       canvas.focus();
       await postAck({
         seq,
         ok: true,
         err: '',
-        bloom_ms: bloomMs,
+        bloom_ms: bootMs,
         tick_ms: tickMs,
         fps: lastFpsText,
         lineage: meta.lineage || [],
@@ -7407,10 +7176,9 @@ window.__SPELL_WASM_B64__ = "5L0NmGVXVSC6/87PvefeqlPVnaSqKz/7HqJWhvw0o1TzIpjeNdP
       return true;
     } catch (e) {
       if (myGen !== castGen) return false;
-      // If pre-boot fetch/validation failed, keep the previous living world running!
       if (!bootStarted && wasRunning) paused = false;
       const emsg = String(e && e.message || e);
-      showErr(emsg);
+      reportErr(emsg);
       await postAck({
         seq,
         ok: false,
@@ -7423,170 +7191,9 @@ window.__SPELL_WASM_B64__ = "5L0NmGVXVSC6/87PvefeqlPVnaSqKz/7HqJWhvw0o1TzIpjeNdP
     }
   }
 
-  // ---- Safe Read-Only Veil (Tokenizes BEFORE Escaping — Zero Apostrophe Corruption M8!) ----
-  function colorizeReadOnly(src) {
-    return String(src).split('\n').map((ln, idx) => {
-      if (idx < 4 && ln.startsWith('#!')) return '<span class="t-sh">' + H.escHtml(ln) + '</span>';
-      if (ln.trim().startsWith(';') || ln.trim().startsWith('//')) return '<span class="t-com">' + H.escHtml(ln) + '</span>';
-      let out = '';
-      const re = /"(?:\\.|[^"\\])*"|-?\b\d+\b|[^"\d-]+|./g;
-      let m;
-      while ((m = re.exec(ln)) !== null) {
-        const tok = m[0];
-        if (tok[0] === '"') out += '<span class="t-str">' + H.escHtml(tok) + '</span>';
-        else if (/^-?\d+$/.test(tok)) out += '<span class="t-num">' + H.escHtml(tok) + '</span>';
-        else out += H.escHtml(tok);
-      }
-      return out;
-    }).join('\n');
-  }
-
-  function localLayerName(ref, allowCas) {
-    if (!ref) return null;
-    if (getSpellText(ref) !== undefined) return ref;
-    if (getSpellText(ref + '.spell') !== undefined) return ref + '.spell';
-    if (allowCas && ref.startsWith('/c/')) return hashToName.get(ref.slice(3)) || null;
-    return null;
-  }
-
-  function perfText() {
-    return lastWasmMeta
-      ? (lastFpsText + ' · ' + (lastWasmMeta.bytes / 1024).toFixed(1) + ' KiB .wasm')
-      : lastFpsText;
-  }
-
-  function buildLayerStack(topName) {
-    const chain = [];
-    const seen = new Set();
-    let cur = topName;
-    while (cur && !seen.has(cur) && getSpellText(cur) !== undefined) {
-      seen.add(cur);
-      chain.unshift(cur);
-      const src = getSpellText(cur);
-      const nl = src.indexOf('\n');
-      if (nl >= 0) {
-        const t2 = localLayerName(H.extractShebangRef(src.slice(nl + 1)), false);
-        if (t2 && !seen.has(t2)) { seen.add(t2); chain.unshift(t2); }
-      }
-      cur = localLayerName(H.extractShebangRef(src), true);
-    }
-    return chain;
-  }
-
-  function renderVeil() {
-    if (!curWorld) return;
-    veilTitle.textContent = curWorld.title;
-    veilCaption.textContent = curWorld.caption || '';
-    veilHash.textContent = 'sha256: ' + curWorld.trueName.slice(0, 12) + '…';
-    veilPerf.textContent = perfText();
-
-    const stack = buildLayerStack(curWorld.name);
-    if (!veilSelected || !stack.includes(veilSelected)) veilSelected = curWorld.name;
-
-    veilSpine.textContent = '';
-    const fl = document.createElement('span');
-    fl.className = 'spine-node floor';
-    fl.textContent = '[' + host.runtime + (host.isolatedWorker ? ' worker' : ' floor') + ']';
-    veilSpine.appendChild(fl);
-    for (const f of stack) {
-      const sep = document.createElement('span');
-      sep.className = 'spine-sep';
-      sep.textContent = '›';
-      veilSpine.appendChild(sep);
-      const node = document.createElement('span');
-      node.className = 'spine-node' + (f === veilSelected ? ' active' : '');
-      node.dataset.layer = f;
-      node.textContent = f;
-      node.addEventListener('click', () => { veilSelected = f; renderVeil(); });
-      veilSpine.appendChild(node);
-    }
-
-    const viewSrc = getSpellText(veilSelected) || curWorld.source;
-    veilParchment.innerHTML = colorizeReadOnly(viewSrc);
-    const pins = (curWorld.meta && curWorld.meta.pins) ? curWorld.meta.pins.join(', ') : 'sealed';
-    const mcpHint = (REMOTE || isLocalHost)
-      ? (' · MCP: ' + location.origin + roomBase + '/r/' + encodeURIComponent(activeRoom) + '/mcp')
-      : '';
-    veilFoot.textContent = 'Viewing ' + veilSelected + ' (' + viewSrc.length + ' B) · Pins: [' + pins + ']' + mcpHint + ' · Esc to close';
-  }
-
-  function setVeil(open) {
-    if (open && !curWorld) return;
-    veilOpen = open;
-    veilBackdrop.classList.toggle('open', open);
-    glassShell.classList.toggle('veil-dim', open);
-    cloudStage.classList.toggle('veil-dim', open);
-    btnVeil.classList.toggle('on', open);
-    dock.classList.toggle('lit', open);
-    if (open) { veilSelected = curWorld.name; renderVeil(); }
-    else canvas.focus();
-  }
-
-  function flashToast(msg) {
-    dockToast.textContent = msg;
-    dockToast.classList.add('show');
-    dock.classList.add('lit');
-    setTimeout(() => { dockToast.classList.remove('show'); if (!veilOpen) dock.classList.remove('lit'); }, 1800);
-  }
-
-  btnVeil.addEventListener('click', () => setVeil(!veilOpen));
-  if (btnMcp) {
-    btnMcp.addEventListener('click', () => {
-      if (REMOTE || isLocalHost) {
-        const mcpUrl = location.origin + roomBase + '/r/' + encodeURIComponent(activeRoom) + '/mcp';
-        navigator.clipboard?.writeText(mcpUrl).catch(() => {});
-        flashToast('MCP URL copied');
-      } else {
-        flashToast('Static page — host on CES or ./dev.sh magic for MCP');
-      }
-    });
-  }
-  document.getElementById('btn-veil-close').addEventListener('click', () => setVeil(false));
-  veilBackdrop.addEventListener('click', (e) => { if (e.target === veilBackdrop) setVeil(false); });
-  veilHash.addEventListener('click', () => {
-    if (!curWorld) return;
-    navigator.clipboard?.writeText('#! /c/' + curWorld.trueName).catch(() => {});
-    flashToast('Copied #! /c/' + curWorld.trueName.slice(0, 8) + '…');
-  });
-  btnShare.addEventListener('click', async () => {
-    if (!curWorld) return;
-    if (REMOTE && !curWorld.publishedUrl) {
-      const roomUrl = location.origin + roomBase + '/r/' + encodeURIComponent(activeRoom);
-      navigator.clipboard?.writeText(roomUrl).catch(() => {});
-      flashToast('Room link copied');
-      return;
-    }
-    let url = curWorld.publishedUrl;
-    if (!url) {
-      const tok = await H.compressSpell(curWorld.source);
-      const base = isLocalHost
-        ? 'https://fcecin.github.io/spell/magic/'
-        : (location.origin + location.pathname);
-      url = base + '#play=' + tok;
-      if (!isLocalHost) history.replaceState(null, '', '#play=' + tok);
-      navigator.clipboard?.writeText(url).catch(() => {});
-      const hasExtras = Object.keys(castOverlay).some((k) => k !== curWorld.name);
-      flashToast((hasExtras ? 'Link copied (root only, ' : 'Link copied (') + ('#play=' + tok).length + ' B)');
-    } else {
-      navigator.clipboard?.writeText(url).catch(() => {});
-      flashToast('Public CES link copied');
-    }
-  });
-  btnSound.addEventListener('click', () => {
-    const on = host.audio.setEnabled(!host.audio.isEnabled());
-    btnSound.textContent = on ? 'audio' : 'muted';
-    flashToast(on ? 'Audio on' : 'Muted');
-  });
-
   function bootHomeSpell() {
     if (coreSpells['magic-home.spell']) {
-      return manifestSpell({
-        name: 'magic-home.spell',
-        title: 'magic',
-        caption: '',
-        source: coreSpells['magic-home.spell'],
-        pulse: false,
-      });
+      return runSpell({ name: 'magic-home.spell', title: 'spell', source: coreSpells['magic-home.spell'] });
     }
     return Promise.resolve(false);
   }
@@ -7594,39 +7201,43 @@ window.__SPELL_WASM_B64__ = "5L0NmGVXVSC6/87PvefeqlPVnaSqKz/7HqJWhvw0o1TzIpjeNdP
   function handleRuntimeError(e) {
     paused = true;
     const emsg = String(e && e.message || e);
-    showErr(emsg);
+    reportErr(emsg);
     if (curWorld && curWorld.seq) {
       postAck({ seq: curWorld.seq, ok: false, err: emsg, runtime: host.runtime, isolated_worker: host.isolatedWorker });
     }
   }
 
-  // ---- Input Routing (Gated on !paused and Wired to handleRuntimeError) ----
-  window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && veilOpen) { e.preventDefault(); setVeil(false); }
-    else if (e.altKey && (e.key === 'v' || e.key === 'V')) { e.preventDefault(); setVeil(!veilOpen); }
-  });
+  // ---- Direct Canvas Input Routing (Zero Host UI Interception!) ----
+  let audioUnlocked = false;
+  function unlockAudio() {
+    if (audioUnlocked) return;
+    audioUnlocked = true;
+    try { host.audio.setEnabled(true); } catch (_) {}
+  }
   function sendKey(act, e) {
-    if (paused || veilOpen || !curWorld) return;
+    if (paused || !curWorld) return;
+    unlockAudio();
     const k = H.normKey(e);
-    if (['space','left','right','up','down','tab','backspace','home'].includes(k)) e.preventDefault();
+    if (['space', 'left', 'right', 'up', 'down', 'tab', 'backspace', 'home'].includes(k)) e.preventDefault();
     host.sendKey(k, act, H.keyText(e)).then(() => { dirty = true; }).catch(handleRuntimeError);
   }
   canvas.addEventListener('keydown', (e) => sendKey('down', e));
   canvas.addEventListener('keyup', (e) => sendKey('up', e));
   canvas.addEventListener('pointerdown', (e) => {
-    if (paused || veilOpen || !curWorld) return;
+    if (paused || !curWorld) return;
+    unlockAudio();
     canvas.focus();
     const [x, y] = H.canvasPoint(canvas, e);
     host.sendMouse('down', H.mouseButton(e), x, y).then(() => { dirty = true; }).catch(handleRuntimeError);
   });
   canvas.addEventListener('pointerup', (e) => {
-    if (paused || veilOpen || !curWorld) return;
+    if (paused || !curWorld) return;
     const [x, y] = H.canvasPoint(canvas, e);
     host.sendMouse('up', H.mouseButton(e), x, y).then(() => { dirty = true; }).catch(handleRuntimeError);
   });
-  canvas.addEventListener('pointermove', (e) => { if (!paused && !veilOpen && curWorld) pendingMove = H.canvasPoint(canvas, e); });
+  canvas.addEventListener('pointermove', (e) => { if (!paused && curWorld) pendingMove = H.canvasPoint(canvas, e); });
 
-  async function applyIncomingCast(data) {
+  async function applyIncomingRun(data) {
     if (!data || typeof data !== 'object') return;
     const sha = String(data.sha256 || '').replace(/^\/c\//, '') ||
                 String(data.true_name || '').replace(/^\/c\//, '');
@@ -7638,42 +7249,40 @@ window.__SPELL_WASM_B64__ = "5L0NmGVXVSC6/87PvefeqlPVnaSqKz/7HqJWhvw0o1TzIpjeNdP
       source = got.raw;
     } else if (source && /^[0-9a-f]{64}$/.test(sha)) {
       if (H.sha256Str(source) !== sha) {
-        showErr('E_INTEGRITY: cast payload digest mismatch');
+        reportErr('E_INTEGRITY: payload digest mismatch');
         return;
       }
     }
     if (!source) return;
     lastCastKey = key;
-    await manifestSpell(Object.assign({}, data, { source }));
+    await runSpell(Object.assign({}, data, { source }));
   }
 
   onRoomMsgRef = async (d) => {
     try {
       if (d.type === 'welcome') {
-        if (!safeMode && !bootedFromHash && d.current) {
-          await applyIncomingCast(d.current);
-        }
+        if (!safeMode && !bootedFromHash && d.current) await applyIncomingRun(d.current);
       } else if (d.type === 'cast') {
-        await applyIncomingCast(d);
+        await applyIncomingRun(d);
       } else if (d.type === 'last_failed') {
-        showErr('Skipped crashing cast #' + d.seq + ' (' + d.name + '): ' + d.err + ' — click to dismiss');
+        reportErr('Skipped crashed run #' + d.seq + ' (' + d.name + '): ' + d.err);
       } else if (d.type === 'reset') {
         lastCastKey = '';
         await bootHomeSpell();
       }
     } catch (e) {
-      showErr(String(e && e.message || e));
+      reportErr(e && e.message || e);
     }
   };
 
-  // ---- Boot from URL Hash OR Silent Phosphor Horizon (?safe skips SSE/WS replay!) ----
+  // ---- Boot from URL Hash OR Default Pack Entry (`?safe` skips room replay) ----
   let bootedInitial = false;
   let initialErr = '';
   const hash = location.hash || '';
   if (!safeMode && hash.startsWith('#play=')) {
     try {
       const decSrc = await H.decompressSpell(hash.slice(6));
-      bootedInitial = await manifestSpell({ name: 'shared.spell', title: 'Shared Spell', source: decSrc });
+      bootedInitial = await runSpell({ name: 'shared.spell', title: 'shared', source: decSrc });
       bootedFromHash = bootedInitial;
     } catch (e) { initialErr = String(e && e.message || e); }
   } else if (!safeMode && (hash.startsWith('#c=') || hash.startsWith('#gh='))) {
@@ -7682,26 +7291,26 @@ window.__SPELL_WASM_B64__ = "5L0NmGVXVSC6/87PvefeqlPVnaSqKz/7HqJWhvw0o1TzIpjeNdP
         ? ('/c/' + decodeURIComponent(hash.slice(3)).replace(/^\/c\//, ''))
         : ('gh:' + decodeURIComponent(hash.slice(4)));
       const got = await fetchRef(ref);
-      bootedInitial = await manifestSpell({ name: got.name, title: got.name, source: got.raw });
+      bootedInitial = await runSpell({ name: got.name, title: got.name, source: got.raw });
       bootedFromHash = bootedInitial;
     } catch (e) { initialErr = String(e && e.message || e); }
   }
   if (!bootedInitial) {
     await bootHomeSpell();
-    if (initialErr) showErr(initialErr);
+    if (initialErr) reportErr(initialErr);
   }
 
-  // Keep /events connected on localhost (for local MCP closed-loop compatibility alongside WS)
+  // Keep /events connected on localhost (for local stdio MCP closed-loop parity alongside WS)
   if (isLocalHost && typeof EventSource !== 'undefined') {
     const es = new EventSource(safeMode ? '/events?safe=1' : '/events');
     es.onopen = () => { sseConnected = true; };
     es.addEventListener('cast', async (ev) => {
-      try { await applyIncomingCast(JSON.parse(ev.data)); } catch (_) {}
+      try { await applyIncomingRun(JSON.parse(ev.data)); } catch (_) {}
     });
     es.addEventListener('last_failed', (ev) => {
       try {
         const d = JSON.parse(ev.data);
-        showErr('Skipped crashing cast #' + d.seq + ' (' + d.name + '): ' + d.err + ' — click to dismiss');
+        reportErr('Skipped crashed run #' + d.seq + ' (' + d.name + '): ' + d.err);
       } catch (_) {}
     });
     es.addEventListener('reset', async () => {
@@ -7711,7 +7320,7 @@ window.__SPELL_WASM_B64__ = "5L0NmGVXVSC6/87PvefeqlPVnaSqKz/7HqJWhvw0o1TzIpjeNdP
     es.onerror = () => { sseConnected = false; };
   }
 
-  // ---- Fixed-Timestep 60 Hz Loop (Watchdog-Protected!) ----
+  // ---- Fixed-Timestep 60 Hz Loop (Watchdog-Protected) ----
   H.createFixedLoop({
     fps: 60,
     isActive: () => !paused && Boolean(curWorld),
@@ -7726,13 +7335,8 @@ window.__SPELL_WASM_B64__ = "5L0NmGVXVSC6/87PvefeqlPVnaSqKz/7HqJWhvw0o1TzIpjeNdP
       dirty = false;
       await host.step(doTick);
     },
-    onFps(fps, avgMs) {
-      lastFpsText = fps + ' FPS · ' + avgMs.toFixed(1) + ' ms';
-      if (veilOpen) veilPerf.textContent = perfText();
-    },
-    onIdleStep(dt) {
-      if (curWorld) lastFpsText = (curWorld.meta.clocks || 'live') + ' · ' + dt.toFixed(1) + ' ms';
-    },
+    onFps(fps, avgMs) { lastFpsText = fps + ' FPS · ' + avgMs.toFixed(1) + ' ms'; },
+    onIdleStep(dt) { if (curWorld) lastFpsText = (curWorld.meta.clocks || 'live') + ' · ' + dt.toFixed(1) + ' ms'; },
     onError: handleRuntimeError,
   });
 
@@ -7740,9 +7344,11 @@ window.__SPELL_WASM_B64__ = "5L0NmGVXVSC6/87PvefeqlPVnaSqKz/7HqJWhvw0o1TzIpjeNdP
     get runtime() { return host.runtime; },
     get isolatedWorker() { return host.isolatedWorker; },
     get room() { return activeRoom; },
-    manifestSpell,
+    get lastError() { return lastError; },
+    manifestSpell: runSpell,
+    runSpell,
     bootHomeSpell,
-    setVeil,
+    mountPackBytes,
     getWorld: () => curWorld,
     isSseConnected: () => sseConnected,
     isRoomConnected: () => host.roomConnected,

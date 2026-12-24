@@ -4,20 +4,19 @@
 -- Deployable directly via: `shimu -x ces service create spell --code ces/spell_service.lua`
 --
 -- Architecture (Micro-Tier 8 MiB RAM / 50 ms CPU slice safe):
---   - Immutable browser runtime assets live in CES `/c/<sha256>` as TWO
---     compressed blobs (`wasm_deflate` ~316 KiB + `bundle_gz` ~174 KiB = ~490 KiB
---     total, served by `cesweb` `file_cache.js` at price 0). This service stores
---     only the 2-hash manifest (`sys:assets` in `ces.kv`) and serves a ~3 KiB
---     Magic Glass boot shell with SHA-256 verification + native gzip inflate.
+--   - Three strictly separated immutable `/c/<sha256>` files (`pricePerKb = 0`):
+--       1. `wasm` (~316 KiB): raw-deflated `shimu.wasm` (C99/WASM32 floor)
+--       2. `host` (~32 KiB gz): pure browser Worker host + 5 kernel `.shimu`
+--          files (zero `.spell` programs, zero JS fallback engine, zero UI chrome)
+--       3. `pack` (~95 KiB gz): first-class `spell-pack/1` content-addressed
+--          bundle of `.spell` files (overridable via `?pack=/c/<sha256>`)
+--   - This service stores only the 3-hash manifest and serves a ~2.2 KiB
+--     zero-chrome HTML canvas shell (`0` buttons, `0` dock, `0` inspector).
 --   - Demultiplexes `cesweb` HTTP/1.1 (`service_proxy.js`) AND `[u32 BE len]`
 --     WebSocket frames (`progws.js`, first byte == 0x00) on one `ces.conn` listener.
---   - Bankrolls public `#!` spell casts (`POST /r/<room>/cast` and Streamable
---     HTTP MCP `POST /r/<room>/mcp`), strictly O(1) bounded (`<= 64` blobs +
---     `<= 64` rooms in `ces.kv`, one key per cast for per-key moderation),
---     serves `/blob/<sha256>`, `/sea`, `/agent.json`, and fans out live `chan`
---     multiplayer frames + live `cast` events + browser `ack` telemetry over WS.
---   - Native Shimu / Lichen / owner plane via `on_l2call` (`ping`, `stat`, `sea`,
---     `room`, plus owner-signed `pin-assets`, `cast`, `reset`, `purge`, `pause`).
+--   - Stores room files in bounded O(1) `ces.kv` rings (`<= 64` blobs, `<= 64`
+--     rooms), serves `/blob/<sha256>`, `/sea`, `/agent.json`, Streamable HTTP
+--     MCP (`POST /r/<room>/mcp`), and live WS `chan` + room updates + browser `ack`.
 
 local bit = bit
 
@@ -25,7 +24,7 @@ local bit = bit
 local MAX_CONNS           = 128
 local MAX_TOTAL_BUF       = 2 * 1024 * 1024
 local MAX_HEAD_BYTES      = 16384
-local MAX_BODY_BYTES      = 131072      -- 128 KiB max HTTP cast body
+local MAX_BODY_BYTES      = 131072      -- 128 KiB max HTTP body
 local MAX_SPELL_BYTES     = 65536       -- 64 KiB max single spell source
 local MAX_EXTRA_SPELLS    = 8
 local MAX_WS_FRAME        = 16384       -- 16 KiB max WS message
@@ -41,12 +40,13 @@ local CAST_BURST          = 12
 local WS_MSG_PER_SEC      = 30
 local BOOT_H_MAX          = 4096
 
--- Default 2-blob compressed asset manifest (stamped on build/deploy OR updated live via `pin-assets`)
+-- Default 3-file /c/<sha256> manifest (stamped on deploy OR updated live via `pin-assets`)
 --SPELL_DEFAULT_ASSETS_BEGIN--
 local DEFAULT_ASSETS_REV = 0
 local DEFAULT_ASSETS = {
-  wasm_deflate = "",
-  bundle_gz    = "",
+  wasm = "",
+  host = "",
+  pack = "",
 }
 --SPELL_DEFAULT_ASSETS_END--
 
@@ -445,9 +445,10 @@ local function load_state()
   if type(a) == "table" then
     local kv_rev = tonumber(a._rev) or 0
     -- Newer deployed code (DEFAULT_ASSETS_REV) wins over stale KV manifest until pin-assets updates it.
-    if kv_rev >= DEFAULT_ASSETS_REV and is_hex64(a.wasm_deflate) and is_hex64(a.bundle_gz) then
-      state.assets.wasm_deflate = a.wasm_deflate
-      state.assets.bundle_gz = a.bundle_gz
+    if kv_rev >= DEFAULT_ASSETS_REV and is_hex64(a.wasm) and is_hex64(a.host) and is_hex64(a.pack) then
+      state.assets.wasm = a.wasm
+      state.assets.host = a.host
+      state.assets.pack = a.pack
       state.assets_rev = kv_rev
     end
   end
@@ -716,6 +717,7 @@ local function render_glass_shell(prefix, room, origin_base)
     cast_url = origin_base .. "/r/" .. room .. "/cast",
     state_url = origin_base .. "/r/" .. room .. "/state",
     agent_url = origin_base .. "/agent.json",
+    pack = "/c/" .. tostring(state.assets.pack or ""),
   }):gsub("<", "\\u003c")
 
   return [[<!doctype html>
@@ -724,50 +726,24 @@ local function render_glass_shell(prefix, room, origin_base)
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="]] .. GLASS_CSP .. [[">
-<title>magic</title>
-<style>html,body{margin:0;width:100%;height:100%;background:#05070b;overflow:hidden}</style>
+<title>spell</title>
+<style>html,body{margin:0;width:100%;height:100%;background:#050504;overflow:hidden}</style>
 </head>
 <body>
 <script type="application/json" id="magic-agent-manifest">]] .. agent_json .. [[</script>
 <div class="stage">
   <div class="glass-shell" id="glass-shell">
-    <canvas id="crt-canvas" width="640" height="400" tabindex="0" aria-label="Magic Glass" style="touch-action:none"></canvas>
+    <canvas id="crt-canvas" width="640" height="400" tabindex="0" aria-label="spell" style="touch-action:none"></canvas>
   </div>
   <div class="cloud-stage" id="cloud-stage"></div>
 </div>
-<div class="dock" id="dock">
-  <span class="dock-toast" id="dock-toast"></span>
-  <button class="dock-btn" id="btn-veil" title="Inspect source (Alt+V)">source</button>
-  <button class="dock-btn" id="btn-mcp" title="Copy room MCP URL">mcp</button>
-  <button class="dock-btn" id="btn-share" title="Copy room link">link</button>
-  <button class="dock-btn" id="btn-sound" title="Toggle audio">audio</button>
-</div>
-<div class="veil-backdrop" id="veil-backdrop">
-  <div class="veil-card" id="veil-card">
-    <div class="veil-head">
-      <div class="veil-title" id="veil-title">magic</div>
-      <span class="veil-badge ok" id="veil-perf">—</span>
-      <span class="veil-badge hash" id="veil-hash" title="Click to copy #! /c/<sha256>">sha256: …</span>
-      <div class="veil-spacer"></div>
-      <button class="veil-close" id="btn-veil-close">Close</button>
-      <div class="veil-caption" id="veil-caption"></div>
-    </div>
-    <div class="veil-spine" id="veil-spine"></div>
-    <pre class="veil-parchment" id="veil-parchment"></pre>
-    <div class="veil-foot" id="veil-foot"></div>
-  </div>
-</div>
-<div class="err-pill" id="err-pill" title="Click to dismiss"></div>
 <script>
 (async function(){
   const CFG = ]] .. cfg_json .. [[;
   const A = CFG.assets || {};
-  const errEl = document.getElementById('err-pill');
-  const fail = (m) => { errEl.style.display='block'; errEl.textContent=m; };
-  if (!A.wasm_deflate || !A.bundle_gz) {
-    fail('E_ASSETS: runtime /c/ hashes not pinned yet (run deploy-ces)');
-    return;
-  }
+  const qsPack = (new URLSearchParams(location.search).get('pack') || '').replace(/^\/c\//, '');
+  const packHash = /^[0-9a-f]{64}$/.test(qsPack) ? qsPack : A.pack;
+  if (!A.wasm || !A.host || !packHash) { console.error('E_ASSETS: missing /c/ hashes'); return; }
   const hex = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2,'0')).join('');
   const u8ToB64 = (u8) => {
     let s = '';
@@ -785,23 +761,24 @@ local function render_glass_shell(prefix, room, origin_base)
     }
     return buf;
   }
+  const gunzipJson = (buf) => new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'))).json();
   try {
-    const [wasmBuf, bundleBuf] = await Promise.all([getCasBuf(A.wasm_deflate), getCasBuf(A.bundle_gz)]);
-    const B = await new Response(new Blob([bundleBuf]).stream().pipeThrough(new DecompressionStream('gzip'))).json();
-    const st = document.createElement('style'); st.textContent = B.app_css; document.head.appendChild(st);
+    const [wasmBuf, hostBuf, packBuf] = await Promise.all([getCasBuf(A.wasm), getCasBuf(A.host), getCasBuf(packHash)]);
+    const [H, P] = await Promise.all([gunzipJson(hostBuf), gunzipJson(packBuf)]);
+    if (!P || P.format !== 'spell-pack/1' || !P.files) throw new Error('E_BAD_PACK: expected spell-pack/1');
+    const st = document.createElement('style'); st.textContent = H.app_css; document.head.appendChild(st);
     const addTxt = (id, txt) => { const s = document.createElement('script'); s.type='text/plain'; s.id=id; s.textContent=txt; document.body.appendChild(s); };
     const runJs = (txt) => { const s = document.createElement('script'); s.textContent = txt; document.body.appendChild(s); };
-    addTxt('shimu-engine-src', B.engine);
-    if (B.wasm_host) addTxt('shimu-wasm-host-src', B.wasm_host);
-    addTxt('spell-sha256-src', B.sha256);
-    addTxt('spell-worker-src', B.worker);
-    runJs(B.sha256);
-    runJs(B.runtime);
-    window.__SPELL_REMOTE__ = { base: CFG.base, room: CFG.room };
-    window.__SPELL_PAYLOAD__ = typeof B.payload === 'string' ? JSON.parse(B.payload) : B.payload;
+    if (H.wasm_host) addTxt('shimu-wasm-host-src', H.wasm_host);
+    addTxt('spell-sha256-src', H.sha256);
+    addTxt('spell-worker-src', H.worker);
+    runJs(H.sha256);
+    runJs(H.runtime);
+    window.__SPELL_REMOTE__ = { base: CFG.base, room: CFG.room, pack: '/c/' + packHash };
+    window.__SPELL_PAYLOAD__ = Object.assign({}, H.kernel, { spells: P.files, hashes: P.hashes || {} });
     window.__SPELL_WASM_B64__ = u8ToB64(new Uint8Array(wasmBuf));
-    runJs(B.app_js);
-  } catch (e) { fail(String(e && e.message || e)); }
+    runJs(H.app_js);
+  } catch (e) { console.error('[spell boot]', String(e && e.message || e)); }
 })();
 </script>
 </body>
@@ -850,23 +827,23 @@ local MCP_PROTOCOL_VERSION = "2025-03-26"
 local MCP_TOOLS = {
   {
     name = "cast",
-    description = "Validate a SPELL/1 document (#! <tongue>), store it in the CES Sea ring, and broadcast it live over WebSocket to every open browser window watching this room.",
+    description = "Validate a SPELL/1 file (#! <tongue>), store it in the room, and broadcast it live over WebSocket to every open browser tab watching this room.",
     inputSchema = {
       type = "object",
       properties = {
-        source = { type = "string", description = "Full plain-text .spell source starting with #! <tongue> (max 64 KiB)" },
-        name = { type = "string", description = "Short filename, e.g. wave.c.spell or board.spell" },
-        title = { type = "string", description = "Short title shown inside the read-only Veil" },
-        caption = { type = "string", description = "Optional 1-line note shown in the Veil" },
+        source = { type = "string", description = "Plain-text .spell file starting with #! <tongue> (max 64 KiB)" },
+        name = { type = "string", description = "Short filename, e.g. wave.c.spell" },
+        title = { type = "string", description = "Short label for this file" },
+        caption = { type = "string", description = "Optional 1-line note" },
         room = { type = "string", description = "Optional room slug ^[a-z0-9-]{1,32}$ (defaults to this MCP URL's room)" },
-        extra_spells = { type = "object", description = "Optional map of helper tongue filename -> source text (max 8)" },
+        extra_spells = { type = "object", description = "Optional map of helper filename -> source text (max 8)" },
       },
       required = { "source" },
     },
   },
   {
     name = "peek",
-    description = "Inspect the room's currently manifested spell, connected browser peer count, real browser WASM32 Worker boot/error/FPS ack telemetry, and full source.",
+    description = "Read the active room file, connected browser peer count, real browser WASM32 Worker boot/error ack status, and source.",
     inputSchema = {
       type = "object",
       properties = {
@@ -876,7 +853,7 @@ local MCP_TOOLS = {
   },
   {
     name = "sea",
-    description = "List recent public spells cast into this CES service's bounded Sea ring.",
+    description = "List recent files written to this service's bounded room index.",
     inputSchema = {
       type = "object",
       properties = {
@@ -886,7 +863,7 @@ local MCP_TOOLS = {
   },
   {
     name = "fetch_blob",
-    description = "Fetch the raw .spell source of a blob stored in this CES service by its 64-hex SHA-256.",
+    description = "Read the raw .spell source stored under a 64-hex SHA-256.",
     inputSchema = {
       type = "object",
       properties = {
@@ -897,7 +874,7 @@ local MCP_TOOLS = {
   },
   {
     name = "list_tongues",
-    description = "List built-in SPELL/1 tongues, 60 FPS WASM32 AOT compilers (#! c-wasm, #! lua-wasm), multiplayer #! coral-room, composable layers, and authoring recipes.",
+    description = "List built-in SPELL/1 languages, 60 FPS WASM32 compilers (#! c-wasm, #! lua-wasm), multiplayer #! coral-room, and mounted pack hash.",
     inputSchema = {
       type = "object",
       properties = {},
@@ -1491,7 +1468,8 @@ local function handle_l2call(memo, info)
       persisted_rooms = #state.room_order,
       conns = conn_count,
       sea_entries = #state.sea,
-      assets_pinned = (is_hex64(state.assets.wasm_deflate) and is_hex64(state.assets.bundle_gz)),
+      assets_pinned = (is_hex64(state.assets.wasm) and is_hex64(state.assets.host) and is_hex64(state.assets.pack)),
+      assets = state.assets,
       stats = state.stats,
     })
   elseif cmd == "sea" then
@@ -1512,12 +1490,14 @@ local function handle_l2call(memo, info)
   if cmd == "pin-assets" then
     local tbl, err = json_decode(rest)
     if type(tbl) ~= "table" then return json_encode({ ok = false, err = "E_BAD_JSON: " .. tostring(err) }) end
-    if is_hex64(tbl.wasm_deflate) then state.assets.wasm_deflate = tbl.wasm_deflate end
-    if is_hex64(tbl.bundle_gz) then state.assets.bundle_gz = tbl.bundle_gz end
+    if is_hex64(tbl.wasm) then state.assets.wasm = tbl.wasm end
+    if is_hex64(tbl.host) then state.assets.host = tbl.host end
+    if is_hex64(tbl.pack) then state.assets.pack = tbl.pack end
     state.assets_rev = math.max(state.assets_rev + 1, now_ms())
     local save_tbl = {
-      wasm_deflate = state.assets.wasm_deflate,
-      bundle_gz = state.assets.bundle_gz,
+      wasm = state.assets.wasm,
+      host = state.assets.host,
+      pack = state.assets.pack,
       _rev = state.assets_rev,
     }
     kv_put_safe("sys:assets", json_encode(save_tbl), KEY_DEPOSIT_RAW * 2)

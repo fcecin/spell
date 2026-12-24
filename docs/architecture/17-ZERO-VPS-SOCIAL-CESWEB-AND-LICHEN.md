@@ -61,12 +61,12 @@ To stay comfortably inside the `8 MiB` micro-tier limit and avoid shoving `1.2 M
   shimu -x ces call spell ...   ───────────► on_l2call (signed owner/citizen cast & stat)
 ```
 
-### 3.1 Immutable `/c/<sha256>` Runtime Assets (2 Compressed Blobs, ~488 KiB Total)
-Published once per runtime build via `shimu -x ces commons put` (or `shimu -x lichen share`, `price_per_kb = 0`):
-- `wasm_deflate` (~316 KiB): raw-deflated `shimu.wasm` (rarely changes; deduplicated for `0 cr` on upgrades).
-- `bundle_gz` (~172 KiB): level-9 gzipped JSON bundling `engine`, `wasm_host`, `sha256`, `worker`, `runtime`, 33-tongue core `payload`, `app.css`, and `app.js`.
-- `spell_service.lua` embeds only those 2 hashes (+ monotonic `DEFAULT_ASSETS_REV`) and serves a ~3 KiB HTML boot shell (with invisible `#magic-agent-manifest`) that fetches both `/c/<sha256>` blobs, cryptographically verifies SHA-256 via `crypto.subtle.digest`, inflates `bundle_gz` via native `DecompressionStream('gzip')`, and boots the isolated Web Worker.
-- Memory footprint inside `cesluaworkerd` stays tiny (< 2 MiB active), cuts CES write fees + monthly rent by ~2.4×, and cuts cold browser boot fetches from 9 → 2.
+### 3.1 Immutable `/c/<sha256>` Runtime & Pack Separation (3 Files, ~435 KiB Total)
+Published via `shimu -x ces commons put` (or `shimu -x lichen share`, `price_per_kb = 0`):
+- `wasm` (~316 KiB): raw-deflated `shimu.wasm` (C99/WASM32 floor; deduplicated for `0 cr` on upgrades).
+- `host` (~59 KiB gz): pure browser Worker host + 5 kernel `.shimu` files (`vmsdk`, `boot`, `sea`, `cloud`, `harness`) — **zero `.spell` programs, zero `01_engine.js` fallback dead weight, zero HTML UI chrome, zero external fallback CDNs**.
+- `pack` (~60 KiB gz): first-class content-addressed `spell-pack/1` bundle (`{ format: "spell-pack/1", files, hashes }`) of `.spell` programs — addressed, fetched, and SHA-256 verified identically to single `/c/<sha256>` files, and overridable per URL via `?pack=/c/<sha256>`.
+- `spell_service.lua` embeds only those 3 hashes (+ monotonic `DEFAULT_ASSETS_REV`) and serves a ~4 KiB zero-chrome HTML canvas shell (`0` buttons, `0` dock, `0` modal overlays) with invisible `#magic-agent-manifest`.
 
 ### 3.2 HTTP & WebSocket Routes
 1. **`GET /` and `GET /r/<room>`**
