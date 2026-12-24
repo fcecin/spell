@@ -55,7 +55,7 @@ int build_palette(int mode) {
 int init(void) {
   pan_x = -776000;
   pan_y = 124000;
-  step_q = 4400;
+  step_q = 8800;
   auto_dive = 1;
   pal_mode = 0;
   max_iter = 40;
@@ -64,36 +64,36 @@ int init(void) {
   return 0;
 }
 
-int frame_w(void) { return 640; }
-int frame_h(void) { return 400; }
+int frame_w(void) { return 320; }
+int frame_h(void) { return 200; }
 
 int tick(void) {
   if (auto_dive) {
     step_q = (step_q * 98) / 100;
-    if (step_q < 4) {
-      step_q = 4400;
+    if (step_q < 8) {
+      step_q = 8800;
       pan_x = -776000;
       pan_y = 124000;
     }
-    zoom_pct = (int)(440000 / (step_q + 1));
+    zoom_pct = (int)(880000 / (step_q + 1));
   }
   return zoom_pct;
 }
 
 int render(int t) {
   int y = 0;
-  long half_w = 320;
-  long half_h = 200;
+  long half_w = 160;
+  long half_h = 100;
   long st = step_q;
   int lim = max_iter;
   int shift = (t / 2) & 63;
 
-  while (y < 400) {
+  while (y < 200) {
     long cy = pan_y + ((long)y - half_h) * st;
     long cy2 = (cy * cy) >> 20;
-    int row = y * 640;
+    int row = y * 320;
     int x = 0;
-    while (x < 640) {
+    while (x < 320) {
       long cx = pan_x + ((long)x - half_w) * st;
       // Fast O(1) main cardioid & period-2 bulb reject!
       long xm = cx - 262144;
@@ -160,18 +160,18 @@ int on_key(int code) {
   } else if (code == 6) {
     init();
   }
-  zoom_pct = (int)(440000 / (step_q + 1));
+  zoom_pct = (int)(880000 / (step_q + 1));
   return zoom_pct;
 }
 
 int on_mouse(int act, int vx, int vy) {
   if (act == 1) {
     auto_dive = 0;
-    pan_x = pan_x + ((long)vx - 320) * step_q;
-    pan_y = pan_y + ((long)vy - 200) * step_q;
+    pan_x = pan_x + ((long)(vx / 2) - 160) * step_q;
+    pan_y = pan_y + ((long)(vy / 2) - 100) * step_q;
     step_q = (step_q * 70) / 100;
-    if (step_q < 4) step_q = 4;
-    zoom_pct = (int)(440000 / (step_q + 1));
+    if (step_q < 8) step_q = 8;
+    zoom_pct = (int)(880000 / (step_q + 1));
   }
   return zoom_pct;
 }

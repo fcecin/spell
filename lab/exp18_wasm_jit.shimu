@@ -82,5 +82,27 @@
 (let ((err (try (boot/run "#! c-wasm\nint render(int t){return 0;}" "no_crt.c" (map) SPELLS) (catch e e))))
   (check "c-wasm fails closed with E_NO_PIN when pin crt is absent" (str/contains? (to-str err) "E_NO_PIN")))
 
+; 7. Curried `#! wasm-jit` injected over ALL 4 unmodified Zoo cartridges!
+(for (f (list "mandelbrot.c.spell" "fractal.scm.spell" "life.lua.spell" "sierpinski.bf.spell"))
+  (let ((src (str "#! wasm-jit\n" (fs/read (path/join SPELLS f))))
+        (m (boot/run src (str "jit-" f) PINS SPELLS))
+        (bs ((get m "reg") "wasm_bytes")))
+    (check (str "curried #! wasm-jit compiles unmodified " f " to valid \\x00asm") (valid-wasm? bs))))
+
+; 8. 3-layer `#! profile -> #! wasm-jit -> #! scheme` (`jit-fractal.scm.spell`)
+(let ((m (boot/load "jit-fractal.scm.spell" PINS SPELLS)))
+  ((get m "hook!") "draw" (list))
+  (check "3-layer #! profile -> #! wasm-jit -> #! scheme boots and compiles" (valid-wasm? ((get m "reg") "wasm_bytes")))
+  (check "profile layer records frame count >= 1" (>= ((get m "reg") "prof_frames") 1)))
+
+; 9. 4-layer `#! profile -> #! amber-crt -> #! wasm-jit -> #! tiny-c` (`amber-jit-mandelbrot.c.spell`)
+(let ((m (boot/load "amber-jit-mandelbrot.c.spell" PINS SPELLS)))
+  ((get m "hook!") "draw" (list))
+  (check "4-layer #! profile -> #! amber-crt -> #! wasm-jit -> #! tiny-c boots and compiles" (valid-wasm? ((get m "reg") "wasm_bytes")))
+  (check "4-layer cascade preserves full lineage"
+    (and (str/contains? (to-str ((get m "lineage"))) "profile.spell")
+         (str/contains? (to-str ((get m "lineage"))) "amber-crt.spell")
+         (str/contains? (to-str ((get m "lineage"))) "wasm-jit.spell"))))
+
 (println (str "exp18_wasm_jit.shimu: PASSED=" PASS " FAILED=" FAIL " (Spell->Shimu->C99->WASM32, runtime=" (sys/runtime) ")"))
 (when (> FAIL 0) (sys/exit 1))

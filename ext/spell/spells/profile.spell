@@ -1,0 +1,117 @@
+; ============================================================================
+; profile.spell — Injectable Curried `#! profile` Live Profiler Layer!
+;
+; Put `#! profile` on Line 1 of ANY spell (interpreted, `#! wasm-jit`,
+; `#! amber-crt`, `#! arcade`, `#! csv-sheet`, ANYTHING!) — wraps `boot`,
+; `pin "crt"`, `pin "wasm"`, and `hook!` to measure exact boot/tick/draw
+; latency, CRT op counts, WASM binary size & calls, and draws a live
+; microsecond telemetry panel + 48-frame sparkline right on the CRT!
+; ============================================================================
+
+(fn (ctx)
+  (let ((pins (get ctx "pins"))
+        (orig-crt  (get pins "crt" nil))
+        (orig-wasm (get pins "wasm" nil))
+        (body (get ctx "body"))
+        (name (get ctx "name"))
+        (sub-boot (get ctx "boot"))
+        (crt-ops 0)
+        (wasm-calls 0)
+        (wasm-bytes 0)
+        (last-tick-ms 0)
+        (last-draw-ms 0)
+        (max-ms 0)
+        (sum-ms 0)
+        (frame-n 0)
+        (hist (list))
+        (used-wasm-blit false))
+    (when (nil? orig-crt) (error "E_NO_PIN: profile.spell requires pin 'crt'"))
+
+    (let ((prof-crt (fn (cmd args)
+                      (set! crt-ops (+ crt-ops 1))
+                      (orig-crt cmd args)))
+          (prof-wasm (if (nil? orig-wasm)
+                       nil
+                       (fn (cmd args)
+                         (cond
+                           ((= cmd "compile")
+                            (let ((r (orig-wasm cmd args)))
+                              (when (map? r) (set! wasm-bytes (get r "bytes" 0)))
+                              r))
+                           ((= cmd "call")
+                            (set! wasm-calls (+ wasm-calls 1))
+                            (orig-wasm cmd args))
+                           ((= cmd "blit")
+                            (set! used-wasm-blit true)
+                            (orig-wasm cmd args))
+                           (else (orig-wasm cmd args))))))
+          (next-pins (if (nil? prof-wasm)
+                       (assoc pins "crt" prof-crt)
+                       (assoc (assoc pins "crt" prof-crt) "wasm" prof-wasm)))
+          (tb0 (sys/mono-ms))
+          (inst (sub-boot body name next-pins))
+          (boot-ms (max 0 (- (sys/mono-ms) tb0))))
+
+      (if (not (map? inst))
+        inst
+        (let ((orig-hook (get inst "hook!" (fn (h a) nil)))
+              (orig-lin  (get inst "lineage" (fn () (list name))))
+              (orig-reg  (get inst "reg" (fn (k) nil))))
+
+          (defn push-hist! (ms)
+            (set! frame-n (+ frame-n 1))
+            (set! sum-ms (+ sum-ms ms))
+            (when (> ms max-ms) (set! max-ms ms))
+            (set! hist (push hist ms))
+            (when (> (len hist) 40)
+              (set! hist (list/slice hist (- (len hist) 40) (len hist)))))
+
+          (defn draw-overlay! ()
+            (let ((tot (+ last-tick-ms last-draw-ms))
+                  (avg (/ sum-ms (max 1 frame-n)))
+                  (l1 (str "PROF | boot:" boot-ms "ms | f:" tot "ms (avg:" avg " max:" max-ms ")"))
+                  (l2 (if (> wasm-bytes 0)
+                        (str "WASM:" wasm-bytes "B (" wasm-calls " calls) | CRT:" crt-ops " ops")
+                        (str "INTERP | CRT:" crt-ops " ops | frames:" frame-n))))
+              (if (and used-wasm-blit (not (nil? orig-wasm)))
+                (orig-wasm "overlay" (list l1 l2 hist))
+                (do
+                  (orig-crt "rect" (list 348 28 284 54 "#0b101d" true))
+                  (orig-crt "rect" (list 348 28 284 54 "#7bf1a8" false))
+                  (orig-crt "text" (list 354 33 l1 "#7bf1a8" 1 "5x7"))
+                  (orig-crt "text" (list 354 44 l2 "#ffe066" 1 "5x7"))
+                  ; 40-bar sparkline
+                  (let ((nh (len hist)) (i 0))
+                    (while (< i nh)
+                      (let ((v (nth hist i))
+                            (bh (max 2 (min 22 (/ (* v 22) (max 20 max-ms)))))
+                            (col (cond ((<= v 8) "#7bf1a8") ((<= v 16) "#ffe066") (else "#ff6b9d"))))
+                        (orig-crt "rect" (list (+ 356 (* i 6)) (- 78 bh) 4 bh col true)))
+                      (set! i (+ i 1))))))))
+
+          (assoc inst
+            "clocks" (str (get inst "clocks" "event-driven") " [prof]")
+            "lineage" (fn () (concat (list "profile.spell") (orig-lin)))
+            "hook!" (fn (h args)
+              (cond
+                ((= h "tick")
+                 (let ((t0 (sys/mono-ms)))
+                   (orig-hook h args)
+                   (set! last-tick-ms (max 0 (- (sys/mono-ms) t0)))))
+                ((= h "draw")
+                 (set! crt-ops 0)
+                 (set! wasm-calls 0)
+                 (set! used-wasm-blit false)
+                 (let ((t0 (sys/mono-ms)))
+                   (orig-hook h args)
+                   (set! last-draw-ms (max 0 (- (sys/mono-ms) t0))))
+                 (push-hist! (+ last-tick-ms last-draw-ms))
+                 (draw-overlay!))
+                (else (orig-hook h args))))
+            "reg" (fn (k)
+              (cond ((= k "prof_boot_ms") boot-ms)
+                    ((= k "prof_draw_ms") last-draw-ms)
+                    ((= k "prof_frames")  frame-n)
+                    ((= k "prof_wasm_bytes") wasm-bytes)
+                    ((= k "prof_crt_ops") crt-ops)
+                    (else (orig-reg k))))))))))

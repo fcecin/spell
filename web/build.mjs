@@ -691,6 +691,9 @@ const html = `<!doctype html>
         <button id="btn-cast" class="primary">Cast / Reboot (Ctrl+Enter)</button>
         <button id="btn-graph-toggle" class="conjure" title="Visualize the live spiderweb of #! languages & True Names you are standing on">✦ Sea Graph</button>
         <button id="btn-xray-cur">80×25 X-Ray</button>
+        <button class="tiny inj-btn" data-inj="wasm-jit" title="Inject or remove #! wasm-jit on Line 1 of the current spell">+ #! wasm-jit</button>
+        <button class="tiny inj-btn" data-inj="profile" title="Inject or remove #! profile live profiler layer on Line 1">+ #! profile</button>
+        <button class="tiny inj-btn" data-inj="amber-crt" title="Inject or remove #! amber-crt P3 phosphor layer on Line 1">+ #! amber-crt</button>
         <button id="btn-nav-back" class="tiny" title="Navigate Back">←</button>
         <button id="btn-nav-fwd" class="tiny" title="Navigate Forward">→</button>
         <span id="cast-status" style="color:var(--ok);font:11.5px var(--mono)"></span>
@@ -720,6 +723,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
   const WASM_DEFLATE_B64 = ${JSON.stringify(wasmDeflateB64)};
 
   const MACHINE_FILES = new Set([
+    'wasm-jit.spell', 'profile.spell',
     'c-wasm.spell', 'lua-wasm.spell', 'bf-wasm.spell',
     'spell0.spell', 'crt.spell', 'arcade.spell', 'forms.spell',
     'scheme.spell', 'mini-lua.spell', 'tiny-c.spell', 'logo.spell',
@@ -728,7 +732,8 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     'amber-crt.spell', 'coral-room.spell', 'alias.spell', 'xray.spell'
   ]);
   const WASM_ZOO_ORDER = [
-    'mandelbrot_hd.c.spell', 'life_hd.lua.spell', 'sierpinski_jit.bf.spell'
+    'mandelbrot_hd.c.spell', 'life_hd.lua.spell', 'sierpinski_jit.bf.spell',
+    'jit-fractal.scm.spell', 'amber-jit-mandelbrot.c.spell'
   ];
   const ZOO_ORDER = [
     'fractal.scm.spell', 'life.lua.spell', 'mandelbrot.c.spell',
@@ -741,6 +746,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     'invaders.spell', 'sheet.spell', 'mode40.spell'
   ];
   const MACHINE_ORDER = [
+    'wasm-jit.spell', 'profile.spell',
     'c-wasm.spell', 'lua-wasm.spell', 'bf-wasm.spell',
     'scheme.spell', 'mini-lua.spell', 'tiny-c.spell', 'logo.spell',
     'tracker.spell', 'bf.spell', 'basic.spell', 'forth.spell',
@@ -928,6 +934,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
   let lastWasmMeta = null;
   let wasmOffCanvas = null;
   let wasmOffCtx = null;
+  let wasmAmberBuf = null;
 
   function decodeWasmBytes(src) {
     if (typeof src === 'string') {
@@ -1061,12 +1068,24 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
         const w = Number(args[2]) | 0;
         const h = Number(args[3]) | 0;
         const hud = Array.isArray(args[4]) ? args[4] : [];
+        const filter = args[5] ? String(args[5]) : '';
         const byteLen = w * h * 4;
         const memBuf = rec.inst.exports.memory.buffer;
         if (ptr < 0 || ptr + byteLen > memBuf.byteLength) {
           throw new Error('E_WASM_OOB: blit range exceeds linear memory');
         }
-        const pixels = new Uint8ClampedArray(memBuf, ptr, byteLen);
+        let pixels = new Uint8ClampedArray(memBuf, ptr, byteLen);
+        if (filter === 'amber') {
+          if (!wasmAmberBuf || wasmAmberBuf.length !== byteLen) wasmAmberBuf = new Uint8ClampedArray(byteLen);
+          for (let i = 0; i < byteLen; i += 4) {
+            const lum = (pixels[i] * 30 + pixels[i + 1] * 59 + pixels[i + 2] * 11) / 100;
+            wasmAmberBuf[i] = Math.min(255, 12 + ((lum * 243) / 255) | 0);
+            wasmAmberBuf[i + 1] = Math.min(215, 5 + ((lum * 182) / 255) | 0);
+            wasmAmberBuf[i + 2] = Math.min(72, ((lum * 32) / 255) | 0);
+            wasmAmberBuf[i + 3] = 255;
+          }
+          pixels = wasmAmberBuf;
+        }
         if (w === 640 && h === 400) {
           ctx.putImageData(new ImageData(pixels, 640, 400), 0, 0);
         } else {
@@ -1102,6 +1121,43 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
         }
         wasmBlittedThisFrame = true;
         lastBlitWasWasm = true;
+        return true;
+      }
+      if (cmd === 'read-cstr' && args.length >= 2) {
+        const rec = wasmInstances.get(String(args[0]));
+        if (!rec || !rec.inst.exports.memory) return '';
+        const ptr = Number(args[1]) | 0;
+        const mem = new Uint8Array(rec.inst.exports.memory.buffer);
+        if (ptr < 0 || ptr >= mem.length) return '';
+        let end = ptr;
+        const maxEnd = Math.min(mem.length, ptr + 256);
+        while (end < maxEnd && mem[end] !== 0) end++;
+        return new TextDecoder('utf-8', { fatal: false }).decode(mem.subarray(ptr, end));
+      }
+      if (cmd === 'overlay' && args.length >= 2) {
+        const l1 = String(args[0] || '');
+        const l2 = String(args[1] || '');
+        const hist = Array.isArray(args[2]) ? args[2] : [];
+        ctx.save();
+        ctx.fillStyle = 'rgba(8, 12, 22, 0.86)';
+        ctx.fillRect(344, 28, 288, 56);
+        ctx.strokeStyle = '#7bf1a8';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(344.5, 28.5, 287, 55);
+        ctx.font = 'bold 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.textBaseline = 'top';
+        ctx.fillStyle = '#7bf1a8';
+        ctx.fillText(l1, 350, 33);
+        ctx.fillStyle = '#ffe066';
+        ctx.fillText(l2, 350, 46);
+        const mx = Math.max(20, ...hist.map((v) => Number(v) || 0));
+        for (let i = 0; i < hist.length && i < 44; i++) {
+          const v = Number(hist[i]) || 0;
+          const bh = Math.max(2, Math.min(20, Math.round((v * 20) / mx)));
+          ctx.fillStyle = v <= 8 ? '#7bf1a8' : (v <= 16 ? '#ffe066' : '#ff6b9d');
+          ctx.fillRect(352 + i * 6, 80 - bh, 4, bh);
+        }
+        ctx.restore();
         return true;
       }
       if (cmd === 'read-bytes' && args.length >= 3) {
@@ -1613,14 +1669,13 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     const src = spellFiles[fname];
     if (!src) return [];
     const out = [];
-    const r1 = extractShebangRef(src);
-    const t1 = r1 ? resolveRefName(r1) : null;
-    if (t1 && t1 !== fname) out.push(t1);
-    const nl = src.indexOf('\\n');
-    if (nl >= 0) {
-      const r2 = extractShebangRef(src.slice(nl + 1));
-      const t2 = r2 ? resolveRefName(r2) : null;
-      if (t2 && t2 !== fname && !out.includes(t2)) out.push(t2);
+    const lines = src.split('\\n');
+    for (let i = 0; i < lines.length && i < 8; i++) {
+      const ln = lines[i].trim();
+      if (!ln.startsWith('#!')) break;
+      const r = ln.slice(2).trim();
+      const t = r ? resolveRefName(r) : null;
+      if (t && t !== fname && !out.includes(t)) out.push(t);
     }
     return out;
   }
@@ -1885,6 +1940,58 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     }
   });
 
+  function syncInjBtns() {
+    const lines = (tapeEl.value || '').split('\\n');
+    const active = new Set();
+    for (let i = 0; i < lines.length && i < 8; i++) {
+      const ln = lines[i].trim();
+      if (!ln.startsWith('#!')) break;
+      active.add(ln.slice(2).trim().replace(/\\.spell$/, ''));
+    }
+    for (const btn of document.querySelectorAll('.inj-btn')) {
+      const tag = btn.dataset.inj;
+      const on = active.has(tag);
+      btn.classList.toggle('active', on);
+      btn.textContent = (on ? '✓ #! ' : '+ #! ') + tag;
+    }
+  }
+
+  for (const btn of document.querySelectorAll('.inj-btn')) {
+    btn.addEventListener('click', async () => {
+      const tag = btn.dataset.inj;
+      if (!viewingFile || MACHINE_FILES.has(viewingFile)) return;
+      const lines = (tapeEl.value || '').split('\\n');
+      let headEnd = 0;
+      let foundIdx = -1;
+      while (headEnd < lines.length && lines[headEnd].trim().startsWith('#!')) {
+        if (lines[headEnd].trim().slice(2).trim().replace(/\\.spell$/, '') === tag) {
+          foundIdx = headEnd;
+        }
+        headEnd++;
+      }
+      if (foundIdx >= 0) {
+        lines.splice(foundIdx, 1);
+      } else {
+        // Place profile above amber-crt above wasm-jit above target tongue!
+        const order = { 'profile': 0, 'amber-crt': 1, 'wasm-jit': 2 };
+        const wantPrio = order[tag] ?? 2;
+        let insAt = 0;
+        while (insAt < headEnd) {
+          const curTag = lines[insAt].trim().slice(2).trim().replace(/\\.spell$/, '');
+          const curPrio = order[curTag] ?? 99;
+          if (curPrio > wantPrio) break;
+          insAt++;
+        }
+        lines.splice(insAt, 0, '#! ' + tag);
+      }
+      const nextSrc = lines.join('\\n');
+      tapeEl.value = nextSrc;
+      saveToVfs(viewingFile, nextSrc);
+      await bootCartridge(viewingFile);
+      syncInjBtns();
+    });
+  }
+
   function syncXrayBtn(on) {
     xrayBtn.classList.toggle('active', Boolean(on));
     xrayBtn.textContent = on ? 'Exit X-Ray' : '80×25 X-Ray';
@@ -1944,6 +2051,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
       renderTowerAndShebang();
       renderProvenanceStrip();
       renderMirrorAndGutter();
+      syncInjBtns();
       updateTrueNameBadge(tapeEl.value, viewingFile);
       castStatus.textContent = 'Booted ' + fname + ' (' + src.length + ' B)';
       return true;
@@ -2273,7 +2381,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
         } catch (_) {}
       }
       if (hasTickLoop) {
-        const minStep = (liveMeta && liveMeta.fps >= 60) ? 14 : 32;
+        const minStep = (liveMeta && liveMeta.fps >= 60) ? 0 : 32;
         if (now - lastTick >= minStep) {
           lastTick = now;
           try {
@@ -2405,6 +2513,16 @@ if (pagesDir) {
   const hBfJitCas = sha256Hex(bfJitCas);
   fs.writeFileSync(path.join(pagesDir, 'c', hBfJitCas), bfJitCas, 'utf8');
 
+  const hWasmJit = sha256Hex(spells['wasm-jit.spell']);
+  const hProfile = sha256Hex(spells['profile.spell']);
+  const jitFractalCas = `#! /c/${hProfile}\n#! /c/${hWasmJit}\n#! scheme\n` + spells['fractal.scm.spell'].slice(spells['fractal.scm.spell'].indexOf('\n') + 1);
+  const hJitFractalCas = sha256Hex(jitFractalCas);
+  fs.writeFileSync(path.join(pagesDir, 'c', hJitFractalCas), jitFractalCas, 'utf8');
+
+  const amberJitMandelCas = `#! /c/${hProfile}\n#! /c/${hAmber}\n#! /c/${hWasmJit}\n#! tiny-c\n` + spells['mandelbrot.c.spell'].slice(spells['mandelbrot.c.spell'].indexOf('\n') + 1);
+  const hAmberJitMandelCas = sha256Hex(amberJitMandelCas);
+  fs.writeFileSync(path.join(pagesDir, 'c', hAmberJitMandelCas), amberJitMandelCas, 'utf8');
+
   manifest.cas_chains['budget_cas'] = '/c/' + hBudgetCas;
   manifest.cas_chains['amber_budget_cas'] = '/c/' + hAmberBudgetCas;
   manifest.cas_chains['fractal_scm_cas'] = '/c/' + hFractalCas;
@@ -2412,7 +2530,9 @@ if (pagesDir) {
   manifest.cas_chains['mandelbrot_hd_cas'] = '/c/' + hMandelHdCas;
   manifest.cas_chains['life_hd_cas'] = '/c/' + hLifeHdCas;
   manifest.cas_chains['sierpinski_jit_cas'] = '/c/' + hBfJitCas;
+  manifest.cas_chains['jit_fractal_cas'] = '/c/' + hJitFractalCas;
+  manifest.cas_chains['amber_jit_mandel_cas'] = '/c/' + hAmberJitMandelCas;
 
   fs.writeFileSync(path.join(pagesDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
-  console.log(`Exported GitHub Pages Sea mirror -> ${pagesDir} (${Object.keys(spells).length + 9} /c/ True Names)`);
+  console.log(`Exported GitHub Pages Sea mirror -> ${pagesDir} (${Object.keys(spells).length + 11} /c/ True Names)`);
 }
