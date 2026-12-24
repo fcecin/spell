@@ -48,3 +48,17 @@ Because `SPELL/1` leaves reference resolution (`R`) to the World (and lets layer
 - **Zero-Server Distributed Computing App:** Anyone can publish a `.spell` file in a public GitHub repo, a Gist, or a CES `/c/` cell — and any browser visiting the static page boots that entire custom language + interactive machine on the client's own silicon, inside an OCap chalk circle (`0-pin` or `crt`-only).
 
 The runtime is built **once** — flowing straight from Shimu + CES + Lichen — and every new language, document, tool, or game on top is just a tiny plain-text file.
+
+---
+
+## 4. The AI Multiplier: Pretraining Gravity Wells (Worse *and* Better)
+
+If syntax shapes human thinking, it hits **transformers 100× harder** — because an LLM is literally a conditional probability distribution over token shape:
+
+- **The Curse (Pretraining Gravity Wells):** The instant `import React`, `fn main()`, or `(defn ...)` enters the context window, billions of pretraining tokens pull the model straight into the deepest cargo-cult attractors on GitHub — bloated boilerplate, stale 2023 idioms, and reflexive framework theater. The shape of a mainstream language hijacks the AI's latent space before it even starts reasoning about your problem.
+- **The Escape Velocity ("Better"):** Hand that same AI a fresh, 30-line `#!` tongue that has **zero** bloated repos in its training corpus. The memorized cargo-cult attractors disappear; the entire machine definition fits verbatim in context; and the model is forced out of autopilot into clean, first-principles in-context reasoning.
+- **The Trap ("Worse" if the tongue is *mud*):** Stripping familiar syntax also strips helpful syntax priors. If a custom grammar is cryptic, irregular, or hides magic behavior, the AI loses its footing and hallucinates syntax.
+
+**Resulting Design Rule for Cyborg Tongues (*Glass* vs. *Mud*):**
+A great `#!` grammar for human + AI work is **small enough to read whole in one screen** (15–80 lines of crystal-clear rules), **structurally regular**, and **distinct enough in surface shape** to break both the human *and* the transformer out of inherited boilerplate gravity wells.
+
