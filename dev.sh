@@ -56,6 +56,10 @@ case "$cmd" in
     SHIMU=$(find_shimu) || { echo "shimu not found — run: ./dev.sh bootstrap" >&2; exit 1; }
     exec "$SHIMU" "$ROOT/ext/spell/runner.shimu" "$@"
     ;;
+  web)
+    node "$ROOT/web/build.mjs"
+    echo "Open: file://$ROOT/web/index.html"
+    ;;
   showcase)
     exec node "$ROOT/lab/live_showcase.mjs" "$@"
     ;;
@@ -89,6 +93,7 @@ spell self-contained dev & demo harness (./dev.sh)
 
 Usage:
   ./dev.sh machine          Launch live native VM-SDK window (Invaders / Sheet / X-Ray / Mode40)
+  ./dev.sh web              Rebuild zero-server web/index.html ("The URL Is the Machine")
   ./dev.sh bootstrap        Clone/verify Shimu locally into .deps/shimu/ (zero touch to ~/shimu)
   ./dev.sh showcase         Launch Landmark #1 (4-exhibit interactive browser showcase)
   ./dev.sh spell [cmd...]   Run `shimu -x ext run spell ...` live from ./ext/spell/

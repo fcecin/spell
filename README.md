@@ -15,6 +15,7 @@ shimu -x ext run spell test        # Headless deterministic VM-SDK test suite
 
 # Or hack & run directly from a clone (zero touch to ~/shimu)
 ./dev.sh machine                   # Landmark #2: zero-browser native self-rewriting UTF-8 machine
+./dev.sh web                       # Rebuild zero-server web/index.html ("The URL Is the Machine")
 ./dev.sh showcase                  # Landmark #1: 4-exhibit live browser showcase
 ./dev.sh test                      # Full headless VM-SDK + lab verification
 ```
