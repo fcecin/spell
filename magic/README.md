@@ -3,7 +3,7 @@
 **Words are spelled (`spell`). What manifests on the glass without ever seeing the code is `magic`.**
 
 - **For humans:** Open one quiet piece of glass, tell your local AI (via your normal chat or voice workflow) what you dream of, and watch it bloom at 60 FPS. Tap **`✦ Veil`** whenever you want to peek beneath the painting and collect the layers with your eyes — read-only, zero IDE clutter.
-- **For AIs:** Read [**`../AI.md`**](../AI.md) (65 lines, zero philosophy).
+- **For AIs:** Read [**`../AI.md`**](../AI.md) (single-page operational manual, zero philosophy).
 
 ## Quick Start
 

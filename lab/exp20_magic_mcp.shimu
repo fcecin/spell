@@ -84,6 +84,9 @@
         (let ((obj (nth r3 2)))
           (check "list_tongues succeeds (isError=false)" (not (nth r3 0)))
           (check "list_tongues reports SPELL/1 (1.0-rc.1)" (= (get obj "spec" "") "SPELL/1 (1.0-rc.1)"))
+          (check "list_tongues reports exact 7-pin set" (= (len (get obj "pins" (list))) 7))
+          (check "list_tongues reports true fast_aot_tongues (c-wasm, lua-wasm, bf-wasm)"
+                 (= (get obj "fast_aot_tongues" (list)) (list "c-wasm" "lua-wasm" "bf-wasm")))
           (check "list_tongues lists >= 15 tongues" (>= (len (get obj "tongues" (list))) 15))))
 
       ; 4. seal
@@ -119,11 +122,16 @@
         (check "cast fails closed on empty #! with isError=true and E_BAD_HEADER"
                (and (nth r7 0) (str/contains? (nth r7 1) "E_BAD_HEADER"))))
 
-      ; 8. open_room
+      ; 8. open_room (valid slug -> 7-pin chan: snippet + rejects injection!)
       (let ((r8 (call-tool! 8 "open_room" (map "topic" "jam-session"))))
         (let ((obj (nth r8 2)))
-          (check "open_room succeeds and returns #! sea chan snippet"
-                 (and (not (nth r8 0)) (str/contains? (get obj "sea_snippet" "") "chan jam-session"))))))
+          (check "open_room succeeds and returns #! sea chan snippet with [chan:jam-session]"
+                 (and (not (nth r8 0))
+                      (str/contains? (get obj "sea_snippet" "") "chan jam-session")
+                      (str/contains? (get obj "sea_snippet" "") "[chan:jam-session")))))
+      (let ((r9 (call-tool! 9 "open_room" (map "topic" "bad\nwindow evil"))))
+        (check "open_room rejects newline/directive injection in topic with E_BAD_TOPIC"
+               (and (nth r9 0) (str/contains? (nth r9 1) "E_BAD_TOPIC")))))
 
     (finally
       (try (proc/close-stdin h) (catch _ nil))

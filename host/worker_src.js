@@ -1,0 +1,881 @@
+/* host/worker_src.js — Shared 7-Pin SPELL/1 Worker Engine
+ *
+ * Runs Shimu (`shimu.wasm` Tier-1 or `01_engine.js` Tier-0) and compiled guest
+ * WASM32 modules off the main thread so a main-thread watchdog can hard-kill
+ * runaway loops (`while(1);`) via `worker.terminate()`.
+ *
+ * Also supports direct in-process instantiation (`globalThis.__SPELL_CREATE_CORE__`)
+ * ONLY as a transparent fallback when strict `file://` SOP blocks Blob Workers.
+ */
+(function (root) {
+  'use strict';
+
+  const _SHA_K = new Uint32Array([
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+  ]);
+
+  function sha256U8(bytes) {
+    const bitLen = bytes.length * 8;
+    const padLen = ((bytes.length + 9 + 63) & ~63);
+    const buf = new Uint8Array(padLen);
+    buf.set(bytes);
+    buf[bytes.length] = 0x80;
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000), false);
+    dv.setUint32(padLen - 4, bitLen >>> 0, false);
+    let h0=0x6a09e667,h1=0xbb67ae85,h2=0x3c6ef372,h3=0xa54ff53a,h4=0x510e527f,h5=0x9b05688c,h6=0x1f83d9ab,h7=0x5be0cd19;
+    const w = new Uint32Array(64);
+    for (let off = 0; off < padLen; off += 64) {
+      for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
+      for (let i = 16; i < 64; i++) {
+        const s0 = ((w[i-15]>>>7)|(w[i-15]<<25)) ^ ((w[i-15]>>>18)|(w[i-15]<<14)) ^ (w[i-15]>>>3);
+        const s1 = ((w[i-2]>>>17)|(w[i-2]<<15)) ^ ((w[i-2]>>>19)|(w[i-2]<<13)) ^ (w[i-2]>>>10);
+        w[i] = (w[i-16] + s0 + w[i-7] + s1) >>> 0;
+      }
+      let a=h0,b=h1,c=h2,d=h3,e=h4,f=h5,g=h6,h=h7;
+      for (let i = 0; i < 64; i++) {
+        const S1 = ((e>>>6)|(e<<26)) ^ ((e>>>11)|(e<<21)) ^ ((e>>>25)|(e<<7));
+        const ch = (e & f) ^ (~e & g);
+        const t1 = (h + S1 + ch + _SHA_K[i] + w[i]) >>> 0;
+        const S0 = ((a>>>2)|(a<<30)) ^ ((a>>>13)|(a<<19)) ^ ((a>>>22)|(a<<10));
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const t2 = (S0 + maj) >>> 0;
+        h=g; g=f; f=e; e=(d+t1)>>>0; d=c; c=b; b=a; a=(t1+t2)>>>0;
+      }
+      h0=(h0+a)>>>0; h1=(h1+b)>>>0; h2=(h2+c)>>>0; h3=(h3+d)>>>0;
+      h4=(h4+e)>>>0; h5=(h5+f)>>>0; h6=(h6+g)>>>0; h7=(h7+h)>>>0;
+    }
+    return [h0,h1,h2,h3,h4,h5,h6,h7].map((x) => x.toString(16).padStart(8, '0')).join('');
+  }
+  const enc = new TextEncoder();
+  const dec = new TextDecoder('utf-8', { fatal: false });
+  const sha256Str = (s) => sha256U8(enc.encode(String(s)));
+
+  function b64ToU8(s) {
+    let b = String(s).replace(/-/g, '+').replace(/_/g, '/');
+    while (b.length % 4) b += '=';
+    const bin = atob(b);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  async function inflateRawBytes(u8) {
+    const ds = new DecompressionStream('deflate-raw');
+    const w = ds.writable.getWriter();
+    w.write(u8);
+    w.close();
+    return new Uint8Array(await new Response(ds.readable).arrayBuffer());
+  }
+
+  // ---- Pre-Instantiation WASM Binary & Memory-Section Validator ----
+  const MAX_WASM_BIN_BYTES = 1048576;   // 1 MiB binary cap
+  const MAX_WASM_INIT_PAGES = 128;      // 8 MiB initial linear memory cap
+  const MAX_WASM_MAX_PAGES = 256;       // 16 MiB maximum linear memory cap
+  const MAX_WASM_LIVE_BYTES = MAX_WASM_MAX_PAGES * 65536;
+
+  function validateWasmBinary(u8) {
+    if (!(u8 instanceof Uint8Array) || u8.length < 8) {
+      throw new Error('E_BAD_WASM: binary too short');
+    }
+    if (u8.length > MAX_WASM_BIN_BYTES) {
+      throw new Error('E_FUEL: wasm binary exceeds 1 MiB limit');
+    }
+    if (u8[0] !== 0 || u8[1] !== 97 || u8[2] !== 115 || u8[3] !== 109 ||
+        u8[4] !== 1 || u8[5] !== 0  || u8[6] !== 0  || u8[7] !== 0) {
+      throw new Error('E_BAD_WASM: invalid \\x00asm\\x01\\x00\\x00\\x00 header');
+    }
+    let pos = 8;
+    function readU32() {
+      let res = 0, shift = 0;
+      for (let k = 0; k < 5; k++) {
+        if (pos >= u8.length) throw new Error('E_BAD_WASM: truncated LEB128');
+        const b = u8[pos++];
+        res |= (b & 0x7f) << shift;
+        if ((b & 0x80) === 0) return res >>> 0;
+        shift += 7;
+      }
+      throw new Error('E_BAD_WASM: LEB128 overflow');
+    }
+    function skipName() {
+      const n = readU32();
+      if (pos + n > u8.length) throw new Error('E_BAD_WASM: truncated name');
+      const s = dec.decode(u8.subarray(pos, pos + n));
+      pos += n;
+      return s;
+    }
+    while (pos < u8.length) {
+      const secId = u8[pos++];
+      const secSize = readU32();
+      const secEnd = pos + secSize;
+      if (secEnd > u8.length) throw new Error('E_BAD_WASM: truncated section');
+      if (secId === 2) {
+        // Import section: allow only wasi_snapshot_preview1 functions; forbid imported memory!
+        const cnt = readU32();
+        for (let i = 0; i < cnt; i++) {
+          const mod = skipName();
+          skipName();
+          const kind = u8[pos++];
+          if (kind === 2) throw new Error('E_WASM_MEM: imported memory is forbidden');
+          if (mod !== 'wasi_snapshot_preview1') {
+            throw new Error('E_BAD_WASM: forbidden import module ' + mod);
+          }
+          if (kind === 0) readU32();
+          else if (kind === 1) { pos++; const fl = u8[pos++]; readU32(); if (fl & 1) readU32(); }
+          else if (kind === 3) { pos += 2; }
+          else throw new Error('E_BAD_WASM: unknown import kind ' + kind);
+        }
+      } else if (secId === 5) {
+        // Memory section: strictly enforce page limits!
+        const cnt = readU32();
+        if (cnt > 1) throw new Error('E_WASM_MEM: multiple memories forbidden');
+        for (let i = 0; i < cnt; i++) {
+          const fl = u8[pos++];
+          const initP = readU32();
+          const maxP = (fl & 1) ? readU32() : null;
+          if (initP > MAX_WASM_INIT_PAGES) {
+            throw new Error('E_FUEL: wasm initial memory (' + initP + ' pages) exceeds cap (' + MAX_WASM_INIT_PAGES + ')');
+          }
+          if (maxP !== null && maxP > MAX_WASM_MAX_PAGES) {
+            throw new Error('E_FUEL: wasm maximum memory (' + maxP + ' pages) exceeds cap (' + MAX_WASM_MAX_PAGES + ')');
+          }
+        }
+      }
+      pos = secEnd;
+    }
+  }
+
+  function decodeWasmBytes(src) {
+    if (src instanceof Uint8Array) return src;
+    if (typeof src === 'string') return b64ToU8(src);
+    if (Array.isArray(src)) return new Uint8Array(src);
+    throw new Error('E_BAD_WASM: expected byte array or base64');
+  }
+
+  // ---- Build One Isolated Engine Core ----
+  function createCore(emitAsync) {
+    let payload = null;
+    let wasmBytesCache = null;
+    let forceJs = false;
+    let allowLayerOverride = false;
+    let activeRuntime = 'js';
+
+    const baseSpells = Object.create(null);
+    const vfsOverlays = Object.create(null);
+    const casStore = new Map();
+    const hashToName = new Map();
+
+    // Persistent AOT caches across fresh VM resets inside this Worker!
+    const CC_CACHE_MAX = 64;
+    const ccCache = new Map();       // sha256(cSrc) -> Uint8Array
+    const WASM_MOD_CACHE_MAX = 64;
+    const wasmModCache = new Map();  // sha256(wasmBytes) -> { mod, bytes, compileMs, hits }
+
+    // Per-VM runtime state (cleared cleanly on every fresh VM reset!)
+    let runJson = null;
+    let vfsSetFn = null;
+    let jsCanvasShim = null;
+    let wasmInstances = new Map();
+    let wasmNextId = 1;
+    let lastWasmMeta = null;
+    let surfaceRamps = new Map();
+    let surfaceEvents = new Map();
+    let roomInbox = [];
+
+    // Per-command collected outputs returned to main thread
+    let outOps = [];
+    let outFrames = [];
+    let outBeeps = [];
+    let rootBlittedThisStep = false;
+
+    function indexCasLocal(txt, prefName) {
+      const h = sha256Str(txt);
+      casStore.set(h, txt);
+      if (vfsSetFn) vfsSetFn('/spell/cas/' + h, txt);
+      if (prefName && !hashToName.has(h)) hashToName.set(h, prefName);
+      return h;
+    }
+
+    function applyLuminanceRamp(src, byteLen, ramp) {
+      const [r0, r1, g0, g1, b0, b1] = ramp.map(Number);
+      const out = new Uint8ClampedArray(byteLen);
+      for (let i = 0; i < byteLen; i += 4) {
+        const lum = (src[i] * 30 + src[i + 1] * 59 + src[i + 2] * 11) / 25500;
+        out[i]     = Math.max(0, Math.min(255, (r0 + lum * r1) | 0));
+        out[i + 1] = Math.max(0, Math.min(255, (g0 + lum * g1) | 0));
+        out[i + 2] = Math.max(0, Math.min(255, (b0 + lum * b1) | 0));
+        out[i + 3] = 255;
+      }
+      return out;
+    }
+
+    function copyBlitFrame(sid, rec, ptr, w, h, rampArg) {
+      if (!rec || !rec.inst.exports.memory) throw new Error('E_WASM_MEM: missing memory');
+      if (w <= 0 || h <= 0 || w > 1280 || h > 800) {
+        throw new Error('E_WASM_OOB: invalid blit dimensions ' + w + 'x' + h);
+      }
+      const byteLen = w * h * 4;
+      const memBuf = rec.inst.exports.memory.buffer;
+      if (ptr < 0 || ptr + byteLen > memBuf.byteLength) {
+        throw new Error('E_WASM_OOB: blit range exceeds linear memory');
+      }
+      const srcView = new Uint8ClampedArray(memBuf, ptr, byteLen);
+      const ramp = (Array.isArray(rampArg) && rampArg.length === 6)
+        ? rampArg
+        : (surfaceRamps.get(sid) || null);
+      const copy = ramp ? applyLuminanceRamp(srcView, byteLen, ramp) : new Uint8ClampedArray(srcView);
+      outFrames.push({ sid, w, h, buf: copy.buffer });
+      if (sid === 's0') rootBlittedThisStep = true;
+    }
+
+    // Minimal OffscreenCanvas shim for Tier-0 JS fallback inside Worker
+    function makeWorkerDocShim() {
+      const canvases = [];
+      const shim = {
+        canvases,
+        createElement(tag) {
+          if (String(tag).toLowerCase() === 'canvas') {
+            let cv;
+            if (typeof OffscreenCanvas !== 'undefined') {
+              cv = new OffscreenCanvas(640, 400);
+              cv.style = {};
+              cv.setAttribute = () => {};
+            } else {
+              cv = { width: 640, height: 400, style: {}, getContext: () => null };
+            }
+            canvases.push(cv);
+            return cv;
+          }
+          return { style: {}, appendChild() {}, remove() {}, querySelector: () => canvases[0] || null };
+        },
+      };
+      return shim;
+    }
+
+    const hostPorts = {
+      surface(cmd, arg) {
+        const args = Array.isArray(arg) ? arg : [];
+        if (cmd === 'open' && args.length >= 4) {
+          const sid = String(args[0]);
+          const w = Number(args[1]) || 640;
+          const h = Number(args[2]) || 400;
+          const title = String(args[3] || sid);
+          const badge = String(args[4] || '[surface]');
+          surfaceRamps.delete(sid);
+          surfaceEvents.set(sid, []);
+          outOps.push({ kind: 'surface_open', sid, w, h, title, badge });
+          return true;
+        }
+        if (cmd === 'title' && args.length >= 2) {
+          outOps.push({ kind: 'surface_title', sid: String(args[0]), title: String(args[1]) });
+          return true;
+        }
+        if (cmd === 'badge' && args.length >= 2) {
+          outOps.push({ kind: 'surface_badge', sid: String(args[0]), badge: String(args[1]) });
+          return true;
+        }
+        if (cmd === 'filter' && args.length >= 2) {
+          const sid = String(args[0]);
+          const ramp = (Array.isArray(args[1]) && args[1].length === 6) ? args[1].map(Number) : null;
+          if (ramp) surfaceRamps.set(sid, ramp);
+          else surfaceRamps.delete(sid);
+          outOps.push({ kind: 'surface_filter', sid, ramp });
+          return true;
+        }
+        if (cmd === 'draw' && args.length >= 2) {
+          const sid = String(args[0]);
+          if (Array.isArray(args[1]) && args[1].length > 0) {
+            outOps.push({ kind: 'surface_draw', sid, cmds: args[1] });
+          }
+          return true;
+        }
+        if (cmd === 'blit' && args.length >= 5) {
+          const sid = String(args[0]);
+          const rec = wasmInstances.get(String(args[1]));
+          copyBlitFrame(sid, rec, Number(args[2]) | 0, Number(args[3]) | 0, Number(args[4]) | 0, args[5]);
+          return true;
+        }
+        if (cmd === 'present') return true;
+        if (cmd === 'poll' && args.length >= 1) {
+          const q = surfaceEvents.get(String(args[0]));
+          return q ? q.splice(0, q.length) : [];
+        }
+        if (cmd === 'close' && args.length >= 1) {
+          const sid = String(args[0]);
+          surfaceRamps.delete(sid);
+          surfaceEvents.delete(sid);
+          outOps.push({ kind: 'surface_close', sid });
+          return true;
+        }
+        return null;
+      },
+
+      net(cmd, arg) {
+        const args = Array.isArray(arg) ? arg : [];
+        if (cmd === 'req' && args.length >= 6) {
+          const [rid, method, url, hdrs, body, replyCh] = args;
+          emitAsync({
+            type: 'net_req',
+            rid: String(rid),
+            method: String(method || 'GET'),
+            url: String(url || ''),
+            hdrs: hdrs || {},
+            body: body ? String(body) : '',
+            replyCh: String(replyCh),
+          });
+          return true;
+        }
+        return null;
+      },
+
+      chan(cmd, arg) {
+        const args = Array.isArray(arg) ? arg : [];
+        if (cmd === 'bcast_send' && args.length > 0) {
+          emitAsync({ type: 'chan_bcast', msg: String(args[0]) });
+          return true;
+        }
+        if (cmd === 'bcast_poll') {
+          return roomInbox.splice(0, roomInbox.length);
+        }
+        return null;
+      },
+
+      cas(cmd, arg) {
+        const args = Array.isArray(arg) ? arg : [];
+        if (cmd === 'put' && args.length > 0) {
+          const txt = String(args[0]);
+          const h = indexCasLocal(txt, null);
+          outOps.push({ kind: 'cas_put', hash: h, text: txt });
+          return '/c/' + h;
+        }
+        if (cmd === 'get' && args.length > 0) {
+          const r = String(args[0]).trim();
+          const h = r.startsWith('/c/') ? r.slice(3) : r;
+          return casStore.has(h) ? casStore.get(h) : null;
+        }
+        return null;
+      },
+
+      compute(cmd, arg) {
+        const args = Array.isArray(arg) ? arg : [];
+        if (cmd === 'cc_get' && args.length > 0) {
+          const h = sha256Str(String(args[0]));
+          const hit = ccCache.get(h);
+          if (!hit) return null;
+          ccCache.delete(h); ccCache.set(h, hit);
+          return Array.from(hit);
+        }
+        if (cmd === 'cc_put' && args.length >= 2) {
+          const h = sha256Str(String(args[0]));
+          const u8 = decodeWasmBytes(args[1]);
+          if (ccCache.size >= CC_CACHE_MAX) ccCache.delete(ccCache.keys().next().value);
+          ccCache.set(h, u8);
+          return true;
+        }
+        if (cmd === 'compile' && args.length > 0) {
+          const u8 = decodeWasmBytes(args[0]);
+          validateWasmBinary(u8);
+          const sha = sha256U8(u8);
+          let entry = wasmModCache.get(sha);
+          let cached = true;
+          let compileMs = 0;
+          if (!entry) {
+            cached = false;
+            const t0 = performance.now();
+            const mod = new WebAssembly.Module(u8);
+            compileMs = performance.now() - t0;
+            entry = { mod, bytes: u8, compileMs, hits: 0 };
+            if (wasmModCache.size >= WASM_MOD_CACHE_MAX) {
+              wasmModCache.delete(wasmModCache.keys().next().value);
+            }
+            wasmModCache.set(sha, entry);
+          } else {
+            entry.hits = (entry.hits || 0) + 1;
+            wasmModCache.delete(sha);
+            wasmModCache.set(sha, entry);
+          }
+          const inst = new WebAssembly.Instance(entry.mod, {
+            wasi_snapshot_preview1: {
+              fd_write() { return 0; },
+              fd_read() { return 0; },
+              fd_close() { return 0; },
+              fd_seek() { return 29; },
+              proc_exit() {},
+            },
+          });
+          if (inst.exports.memory && inst.exports.memory.buffer.byteLength > MAX_WASM_LIVE_BYTES) {
+            throw new Error('E_FUEL: wasm linear memory exceeds 16 MiB cap');
+          }
+          if (wasmInstances.size >= 32) {
+            wasmInstances.delete(wasmInstances.keys().next().value);
+          }
+          const id = 'w' + (wasmNextId++);
+          wasmInstances.set(id, { inst, bytes: u8, sha256: sha, compileMs, cached });
+          lastWasmMeta = {
+            id,
+            bytes: u8.length,
+            sha256: sha,
+            compile_ms: Math.round(compileMs * 100) / 100,
+            cached,
+            hits: entry.hits,
+            cache_size: wasmModCache.size,
+            exports: Object.keys(inst.exports),
+          };
+          return lastWasmMeta;
+        }
+        if (cmd === 'drop' && args.length >= 1) {
+          return wasmInstances.delete(String(args[0]));
+        }
+        if (cmd === 'call' && args.length >= 2) {
+          const rec = wasmInstances.get(String(args[0]));
+          if (!rec) throw new Error('E_WASM_HANDLE: unknown instance ' + args[0]);
+          const fn = rec.inst.exports[String(args[1])];
+          if (typeof fn !== 'function') throw new Error('E_WASM_EXPORT: missing fn ' + args[1]);
+          const callArgs = args.slice(2).map((v) => (Number(v) | 0));
+          const res = fn(...callArgs);
+          if (rec.inst.exports.memory && rec.inst.exports.memory.buffer.byteLength > MAX_WASM_LIVE_BYTES) {
+            throw new Error('E_FUEL: wasm memory growth exceeded 16 MiB cap');
+          }
+          return typeof res === 'bigint' ? Number(res) : (Number(res) || 0);
+        }
+        if (cmd === 'read' && args.length >= 3) {
+          const rec = wasmInstances.get(String(args[0]));
+          if (!rec || !rec.inst.exports.memory) return '';
+          const ptr = Number(args[1]) | 0;
+          const maxLen = Math.max(0, Math.min(1048576, Number(args[2]) | 0));
+          const mode = String(args[3] || 'bytes');
+          const mem = new Uint8Array(rec.inst.exports.memory.buffer);
+          if (ptr < 0 || ptr >= mem.length) return mode === 'bytes' ? [] : '';
+          if (mode === 'cstr') {
+            let end = ptr;
+            const lim = Math.min(mem.length, ptr + (maxLen || 256));
+            while (end < lim && mem[end] !== 0) end++;
+            return dec.decode(mem.subarray(ptr, end));
+          }
+          const safeLen = Math.min(maxLen, mem.length - ptr);
+          const slice = mem.subarray(ptr, ptr + safeLen);
+          if (mode === 'utf8') return dec.decode(slice);
+          return Array.from(slice);
+        }
+        if (cmd === 'write-i32' && args.length >= 3) {
+          const rec = wasmInstances.get(String(args[0]));
+          if (!rec || !rec.inst.exports.memory) return false;
+          const ptr = Number(args[1]) | 0;
+          const buf = rec.inst.exports.memory.buffer;
+          if (ptr < 0 || ptr + 4 > buf.byteLength) {
+            throw new Error('E_WASM_OOB: write-i32 out of bounds at ' + ptr);
+          }
+          new DataView(buf).setInt32(ptr, Number(args[2]) | 0, true);
+          return true;
+        }
+        return null;
+      },
+    };
+
+    const SHIMU_HARNESS_BOOT = `
+      (def _HOST_BEEPS (list))
+      (defn vmsdk/beep! (hw f d)
+        (set! _HOST_BEEPS (push _HOST_BEEPS (list (to-int f) (to-int d))))
+        (assoc hw "beeps" (+ (get hw "beeps" 0) 1)))
+      (defn host/drain-beeps! ()
+        (let ((o _HOST_BEEPS)) (set! _HOST_BEEPS (list)) o))
+
+      (def HW (vmsdk/new (map "backend" "browser" "audio" false)))
+      (def HW_REF (map "get" (fn () HW) "set" (fn (nh) (set! HW nh) nh)))
+      (def CRT_PIN (vmsdk/pin HW_REF))
+      (def CLOCK_PIN (fn (c _a)
+                       (cond ((= c "mono-ms") (sys/mono-ms))
+                             (else (error (str "clock pin: unknown command '" c "'"))))))
+      (def CUR_M nil)
+      (def CUR_MODE nil)
+      (def XRAY_M nil)
+      (def XRAY_ON false)
+
+      (defn host/resolve (ref)
+        (let ((clean (str/trim (to-str ref))))
+          (let ((cas-h (boot/cas-hex clean)))
+            (cond
+              ((not (nil? cas-h))
+               (if (fs/exists? (str "/spell/cas/" cas-h))
+                 (list (str "/c/" (str/slice cas-h 0 12)) (fs/read (str "/spell/cas/" cas-h)))
+                 (error (str "E_NOT_FOUND: '" clean "' not in Sea CAS"))))
+              ((or (= (str/len clean) 0) (str/starts-with? clean "/") (str/contains? clean ".."))
+               (error (str "E_NOT_FOUND: unconfined ref '" clean "'")))
+              ((fs/exists? (str "/spell/spells/" clean))
+               (list clean (fs/read (str "/spell/spells/" clean))))
+              ((fs/exists? (str "/spell/spells/" clean ".spell"))
+               (list (str clean ".spell") (fs/read (str "/spell/spells/" clean ".spell"))))
+              (else (error (str "E_NOT_FOUND: '" clean "' not resolved in Sea VFS")))))))
+
+      ; Strict 7-Pin Local Cloud Kernel: surface, compute, chan, cas, net, clock, proc
+      (def CLOUD_CAS_OBJ  (cloud/new-cas))
+      (def CLOUD_CHAN_OBJ (cloud/new-chan))
+      (def _RAW_CHAN_PIN  (get CLOUD_CHAN_OBJ "pin"))
+      (def CLOUD_CHAN_PIN
+        (fn (cmd av)
+          (cond
+            ((and (= cmd "send") (= (len av) 1)) (host/call "chan" "bcast_send" av))
+            ((= cmd "poll")                      (host/call "chan" "bcast_poll" (list)))
+            (else (_RAW_CHAN_PIN cmd av)))))
+
+      (def CLOUD_NET_OBJ  (cloud/new-net _RAW_CHAN_PIN (map "async_host" true)))
+      (def CLOUD_SURF_MGR (cloud/new-surface-manager (map "backend" "browser-host" "max_surfaces" 8)))
+      (def CLOUD_RESOLVE  ((get CLOUD_CAS_OBJ "resolver") host/resolve))
+      (def CLOUD_PROC_MGR (cloud/new-proc-manager (map "resolve" CLOUD_RESOLVE
+                                                       "cas" CLOUD_CAS_OBJ
+                                                       "surf_mgr" CLOUD_SURF_MGR
+                                                       "clock" CLOCK_PIN)))
+      (def CLOUD_ROOT_SURF ((get CLOUD_SURF_MGR "open!") (map "w" 640 "h" 400 "title" "Root" "root" true) true))
+      (def CLOUD_PROC_PIN  ((get CLOUD_PROC_MGR "make-pin") false))
+
+      (def CLOUD_CAS_PIN
+        (fn (cmd av)
+          (cond
+            ((and (= cmd "put") (> (len av) 0))
+             (let ((ref ((get CLOUD_CAS_OBJ "put!") (nth av 0))))
+               (try (host/call "cas" "put" (list (nth av 0))) (catch _ nil))
+               ref))
+            (else ((get CLOUD_CAS_OBJ "pin") cmd av)))))
+
+      (def COMPUTE_PIN
+        (if (defined? cc/compile)
+          (fn (cmd av)
+            (cond
+              ((= cmd "has-exec?") true)
+              ((and (= cmd "compile-c") (> (len av) 0))
+               (let ((csrc (to-str (nth av 0))))
+                 (let ((hit (host/call "compute" "cc_get" (list csrc))))
+                   (if (list? hit)
+                     hit
+                     (let ((bs (cc/compile csrc (map "target" "wasm32" "preamble" false))))
+                       (try (host/call "compute" "cc_put" (list csrc bs)) (catch _ nil))
+                       bs)))))
+              (else (host/call "compute" cmd av))))
+          nil))
+
+      (defn host/deliver-net! (reply-ch rid url status body err)
+        (_RAW_CHAN_PIN "send" (list reply-ch (map "id" rid "url" url "status" status "body" body "err" err))))
+
+      (def PINS
+        (let ((base (map "surface" CLOUD_ROOT_SURF
+                         "crt"     CRT_PIN
+                         "chan"    CLOUD_CHAN_PIN
+                         "cas"     CLOUD_CAS_PIN
+                         "net"     (get CLOUD_NET_OBJ "pin")
+                         "clock"   CLOCK_PIN
+                         "proc"    CLOUD_PROC_PIN)))
+          (if (fn? COMPUTE_PIN) (assoc base "compute" COMPUTE_PIN) base)))
+
+      (defn capture-mode ()
+        (if (= (get HW "mode") "text")
+          (list "text" (get HW "tcols") (get HW "trows"))
+          (list "video" (get HW "vw") (get HW "vh"))))
+
+      (defn apply-mode! (md)
+        (when (not (nil? md))
+          (set! HW (vmsdk/set-mode! HW (nth md 0) (nth md 1) (nth md 2)))))
+
+      (defn host/boot-spell! (src name)
+        (when (and (map? CUR_M) (fn? (get CUR_M "dispose!" nil)))
+          (try ((get CUR_M "dispose!")) (catch _ nil)))
+        ((get CLOUD_PROC_MGR "kill-all!"))
+        (let ((m (boot/run src name PINS "/spell/spells" (map "resolve" CLOUD_RESOLVE))))
+          (set! CUR_M m)
+          (set! CUR_MODE (capture-mode))
+          (set! XRAY_ON false)
+          (map "tick"    ((get m "has-hook?") "tick")
+               "fps"     (get m "fps" 30)
+               "clocks"  (get m "clocks" "event-driven")
+               "lineage" ((get m "lineage"))
+               "pins"    ((get m "pins"))
+               "readers" ((get m "readers"))
+               "ops"     ((get m "user_ops")))))
+
+      (defn host/toggle-xray! ()
+        (if XRAY_ON
+          (do
+            (set! XRAY_ON false)
+            (apply-mode! CUR_MODE)
+            (list false ((get CUR_M "has-hook?") "tick")))
+          (do
+            (when (nil? XRAY_M)
+              (set! XRAY_M (boot/load "xray" PINS "/spell/spells" (map "resolve" host/resolve))))
+            (set! HW (vmsdk/set-mode! HW "text" 80 25))
+            ((get XRAY_M "set-inspect!") CUR_M)
+            (set! XRAY_ON true)
+            (list true false))))
+
+      (defn active-machine () (if XRAY_ON XRAY_M CUR_M))
+
+      (defn host/key! (k act txt)
+        (let ((m (active-machine)))
+          (when (not (nil? m))
+            ((get m "hook!") "key" (list k act txt)))))
+
+      (defn host/mouse! (act btn wx wy)
+        (let ((m (active-machine)))
+          (when (not (nil? m))
+            (let ((tev (vmsdk/translate-event HW (map "type" "mouse" "action" act "button" btn "x" wx "y" wy))))
+              ((get m "hook!") "mouse" (list act btn (get tev "vx" 0) (get tev "vy" 0)))))))
+
+      (defn host/step! (do-tick)
+        (set! HW (assoc HW "ticks" (+ (get HW "ticks" 0) 1)))
+        (let ((m (active-machine)))
+          (when (not (nil? m))
+            (when do-tick ((get m "hook!") "tick" (list)))
+            ((get m "hook!") "draw" (list))
+            (set! HW (vmsdk/present! HW))))
+        (host/drain-beeps!))
+    `;
+
+    function buildVfsMap(castExtras) {
+      const vfs = new Map();
+      vfs.set('/spell/machine.shimu', payload.machine);
+      for (const [k, v] of Object.entries(baseSpells)) {
+        vfs.set('/spell/spells/' + k, v);
+      }
+      for (const [k, v] of Object.entries(vfsOverlays)) {
+        if (allowLayerOverride || !Object.prototype.hasOwnProperty.call(baseSpells, k)) {
+          vfs.set('/spell/spells/' + k, v);
+        }
+      }
+      if (castExtras && typeof castExtras === 'object') {
+        for (const [k, v] of Object.entries(castExtras)) {
+          if (typeof v !== 'string') continue;
+          if (!allowLayerOverride && Object.prototype.hasOwnProperty.call(baseSpells, k)) continue;
+          vfs.set('/spell/spells/' + k, v);
+        }
+      }
+      for (const [h, txt] of casStore.entries()) {
+        vfs.set('/spell/cas/' + h, txt);
+      }
+      return vfs;
+    }
+
+    async function resetVm(castExtras) {
+      wasmInstances = new Map();
+      surfaceRamps = new Map();
+      surfaceEvents = new Map();
+      lastWasmMeta = null;
+      const vfs = buildVfsMap(castExtras);
+
+      if (!forceJs && wasmBytesCache && root.ShimuWasm) {
+        const wvm = await root.ShimuWasm.createVM({
+          wasmBytes: wasmBytesCache,
+          vfs,
+          allow: ['core', 'fs-read', 'gui', 'audio', 'crypto-hash'],
+          ports: hostPorts,
+          maxMemoryMB: 64,
+          onPresent(rgbaView, w, h) {
+            if (rootBlittedThisStep) return;
+            const copy = new Uint8ClampedArray(rgbaView);
+            outFrames.push({ sid: 's0', w, h, buf: copy.buffer });
+          },
+        });
+        activeRuntime = 'wasm32';
+        runJson = (code) => wvm.run(code);
+        vfsSetFn = (p, txt) => wvm.vfsSet(p, txt);
+        jsCanvasShim = null;
+      } else {
+        if (typeof root.document === 'undefined') {
+          jsCanvasShim = makeWorkerDocShim();
+          root.document = jsCanvasShim;
+        } else {
+          jsCanvasShim = null;
+        }
+        const wrap = root.document.createElement('div');
+        const jvm = root.Shimu.createVM({
+          vfs,
+          allow: ['core', 'fs-read', 'gui', 'audio', 'crypto-hash'],
+          ports: hostPorts,
+          canvasContainer: wrap,
+        });
+        jvm.run('(when (not (try (fn? fs/file?) (catch _ false))) (defn fs/file? (p) (fs/exists? p)))');
+        jvm.run('(def _orig_str_join str/join) (defn str/join (a b) (if (list? a) (_orig_str_join b a) (_orig_str_join a b)))');
+        activeRuntime = 'js';
+        runJson = (code) => JSON.parse(root.Shimu.valToJson(jvm.run(code)));
+        vfsSetFn = (p, txt) => { vfs.set(p, txt); };
+        if (jsCanvasShim) jsCanvasShim.wrap = wrap;
+      }
+
+      runJson(payload.vmsdk);
+      runJson(payload.boot);
+      runJson(payload.cloud);
+      runJson(SHIMU_HARNESS_BOOT);
+    }
+
+    function captureJsCanvasFrame() {
+      if (activeRuntime !== 'js' || rootBlittedThisStep) return;
+      const cv = jsCanvasShim && jsCanvasShim.canvases[jsCanvasShim.canvases.length - 1];
+      if (!cv) return;
+      const c2 = cv.getContext && cv.getContext('2d');
+      if (!c2 || !c2.getImageData) return;
+      try {
+        const img = c2.getImageData(0, 0, cv.width, cv.height);
+        outFrames.push({ sid: 's0', w: cv.width, h: cv.height, buf: img.data.buffer });
+      } catch (_) {}
+    }
+
+    function drainOutput() {
+      const ops = outOps; outOps = [];
+      const frames = outFrames; outFrames = [];
+      const beeps = outBeeps; outBeeps = [];
+      const transfers = frames.map((f) => f.buf);
+      return { ops, frames, beeps, wasmMeta: lastWasmMeta, transfers };
+    }
+
+    async function handle(msg) {
+      outOps = [];
+      outFrames = [];
+      outBeeps = [];
+      rootBlittedThisStep = false;
+
+      if (msg.cmd === 'init') {
+        payload = msg.payload;
+        forceJs = Boolean(msg.forceJs);
+        allowLayerOverride = Boolean(msg.allowLayerOverride);
+        for (const [k, v] of Object.entries(payload.spells || {})) {
+          baseSpells[k] = v;
+          const h = (payload.hashes && payload.hashes[k]) || sha256Str(v);
+          casStore.set(h, v);
+          hashToName.set(h, k);
+        }
+        if (!forceJs && msg.wasmDeflateB64 && typeof WebAssembly !== 'undefined' && typeof DecompressionStream !== 'undefined' && root.ShimuWasm) {
+          try {
+            wasmBytesCache = await inflateRawBytes(b64ToU8(msg.wasmDeflateB64));
+          } catch (_) {
+            wasmBytesCache = null;
+          }
+        }
+        const t0 = performance.now();
+        await resetVm(null);
+        return {
+          runtime: activeRuntime,
+          bootMs: Math.round(performance.now() - t0),
+          ...drainOutput(),
+        };
+      }
+
+      if (msg.cmd === 'vfs_sync') {
+        if (msg.spells && typeof msg.spells === 'object') {
+          for (const [k, v] of Object.entries(msg.spells)) {
+            if (typeof v !== 'string') continue;
+            if (!allowLayerOverride && Object.prototype.hasOwnProperty.call(baseSpells, k)) continue;
+            vfsOverlays[k] = v;
+            if (vfsSetFn) vfsSetFn('/spell/spells/' + k, v);
+          }
+        }
+        if (msg.cas && typeof msg.cas === 'object') {
+          for (const [h, txt] of Object.entries(msg.cas)) {
+            if (typeof txt === 'string') {
+              casStore.set(h, txt);
+              if (vfsSetFn) vfsSetFn('/spell/cas/' + h, txt);
+            }
+          }
+        }
+        return { ok: true, ...drainOutput() };
+      }
+
+      if (msg.cmd === 'boot') {
+        const src = String(msg.source || '');
+        const name = String(msg.name || 'dream.spell');
+        const castExtras = Object.assign({}, msg.extraSpells || {});
+        if (allowLayerOverride || !Object.prototype.hasOwnProperty.call(baseSpells, name)) {
+          castExtras[name] = src;
+        }
+        if (msg.cas && typeof msg.cas === 'object') {
+          for (const [h, txt] of Object.entries(msg.cas)) {
+            if (typeof txt === 'string') casStore.set(h, txt);
+          }
+        }
+        indexCasLocal(src, name);
+        for (const [ek, ev] of Object.entries(castExtras)) {
+          if (typeof ev === 'string') indexCasLocal(ev, ek);
+        }
+        // Always boot inside a brand-new isolated VM instance (zero cross-cast poisoning!)
+        await resetVm(castExtras);
+        const meta = runJson(`(host/boot-spell! ${JSON.stringify(src)} ${JSON.stringify(name)})`);
+        const beeps = runJson('(host/step! false)') || [];
+        for (const b of beeps) outBeeps.push(b);
+        captureJsCanvasFrame();
+        return { meta, ...drainOutput() };
+      }
+
+      if (msg.cmd === 'step') {
+        const doTick = Boolean(msg.doTick);
+        if (Array.isArray(msg.bcastMsgs)) {
+          for (const m of msg.bcastMsgs) roomInbox.push(String(m));
+        }
+        if (Array.isArray(msg.surfEvents)) {
+          for (const se of msg.surfEvents) {
+            if (!surfaceEvents.has(se.sid)) surfaceEvents.set(se.sid, []);
+            surfaceEvents.get(se.sid).push(se.ev);
+          }
+        }
+        const beeps = runJson('(host/step! ' + (doTick ? 'true' : 'false') + ')') || [];
+        for (const b of beeps) outBeeps.push(b);
+        captureJsCanvasFrame();
+        return { ok: true, ...drainOutput() };
+      }
+
+      if (msg.cmd === 'key') {
+        runJson(`(host/key! ${JSON.stringify(String(msg.key || ''))} ${JSON.stringify(String(msg.action || 'down'))} ${JSON.stringify(String(msg.text || ''))})`);
+        return { ok: true, ...drainOutput() };
+      }
+
+      if (msg.cmd === 'mouse') {
+        runJson(`(host/mouse! ${JSON.stringify(String(msg.action || 'down'))} ${Number(msg.button) | 0} ${Number(msg.x) | 0} ${Number(msg.y) | 0})`);
+        return { ok: true, ...drainOutput() };
+      }
+
+      if (msg.cmd === 'toggle_xray') {
+        const res = runJson('(host/toggle-xray!)');
+        const beeps = runJson('(host/step! false)') || [];
+        for (const b of beeps) outBeeps.push(b);
+        captureJsCanvasFrame();
+        return { on: Boolean(res[0]), tick: Boolean(res[1]), ...drainOutput() };
+      }
+
+      if (msg.cmd === 'deliver_net') {
+        runJson(`(host/deliver-net! ${JSON.stringify(String(msg.replyCh))} ${JSON.stringify(String(msg.rid))} ${JSON.stringify(String(msg.url))} ${Number(msg.status) | 0} ${JSON.stringify(String(msg.body || ''))} ${msg.err === null || msg.err === undefined ? 'nil' : JSON.stringify(String(msg.err))})`);
+        return { ok: true, ...drainOutput() };
+      }
+
+      if (msg.cmd === 'eval_vm') {
+        const val = runJson(String(msg.code || 'nil'));
+        return { value: val, ...drainOutput() };
+      }
+
+      throw new Error('worker: unknown cmd ' + msg.cmd);
+    }
+
+    return { handle };
+  }
+
+  // Export factory for direct in-process fallback (when strict file:// blocks Blob Workers)
+  root.__SPELL_CREATE_CORE__ = createCore;
+
+  // When running inside a Web Worker, bind `self.onmessage` automatically!
+  if (typeof self !== 'undefined' && typeof self.postMessage === 'function' && typeof window === 'undefined') {
+    const core = createCore((ev) => self.postMessage(ev));
+    self.onmessage = async (e) => {
+      const msg = e.data;
+      if (!msg || typeof msg.id === 'undefined') return;
+      try {
+        const res = await core.handle(msg);
+        const transfers = res.transfers || [];
+        delete res.transfers;
+        self.postMessage({ id: msg.id, ok: true, result: res }, transfers);
+      } catch (err) {
+        self.postMessage({ id: msg.id, ok: false, error: String(err && err.message || err) });
+      }
+    };
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : self);

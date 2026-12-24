@@ -1,0 +1,765 @@
+/* host/runtime_src.js — Shared Main-Thread Browser Host for `web/` and `magic/`
+ *
+ * Unifies:
+ *   - Off-main-thread Blob Web Worker + hard `worker.terminate()` Watchdog
+ *   - Strict JS host-enforced `net` allowlist + RFC1918/IPv6 SSRF blocker
+ *   - Binary-safe `/c/<sha256>` verification (`arrayBuffer()` + FIPS 180-4 SHA-256)
+ *   - Streaming bounded `#play=`/`#s=` decompression (`512 KiB` zip-bomb cap)
+ *   - Safe 5-character `escHtml` (`& < > " '`)
+ *   - Fixed-timestep 60 Hz accumulator + multi-surface tile renderer + WebAudio
+ */
+(function (root) {
+  'use strict';
+
+  const enc = new TextEncoder();
+  const dec = new TextDecoder('utf-8', { fatal: false });
+
+  // ---- Safe 5-Char HTML Escaping (Kills Both Attribute & Text XSS!) ----
+  function escHtml(s) {
+    return String(s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  // ---- Pure JS FIPS 180-4 SHA-256 (Binary-Safe) ----
+  const _SHA_K = new Uint32Array([
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+  ]);
+
+  function sha256U8(bytes) {
+    const bitLen = bytes.length * 8;
+    const padLen = ((bytes.length + 9 + 63) & ~63);
+    const buf = new Uint8Array(padLen);
+    buf.set(bytes);
+    buf[bytes.length] = 0x80;
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000), false);
+    dv.setUint32(padLen - 4, bitLen >>> 0, false);
+    let h0=0x6a09e667,h1=0xbb67ae85,h2=0x3c6ef372,h3=0xa54ff53a,h4=0x510e527f,h5=0x9b05688c,h6=0x1f83d9ab,h7=0x5be0cd19;
+    const w = new Uint32Array(64);
+    for (let off = 0; off < padLen; off += 64) {
+      for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
+      for (let i = 16; i < 64; i++) {
+        const s0 = ((w[i-15]>>>7)|(w[i-15]<<25)) ^ ((w[i-15]>>>18)|(w[i-15]<<14)) ^ (w[i-15]>>>3);
+        const s1 = ((w[i-2]>>>17)|(w[i-2]<<15)) ^ ((w[i-2]>>>19)|(w[i-2]<<13)) ^ (w[i-2]>>>10);
+        w[i] = (w[i-16] + s0 + w[i-7] + s1) >>> 0;
+      }
+      let a=h0,b=h1,c=h2,d=h3,e=h4,f=h5,g=h6,h=h7;
+      for (let i = 0; i < 64; i++) {
+        const S1 = ((e>>>6)|(e<<26)) ^ ((e>>>11)|(e<<21)) ^ ((e>>>25)|(e<<7));
+        const ch = (e & f) ^ (~e & g);
+        const t1 = (h + S1 + ch + _SHA_K[i] + w[i]) >>> 0;
+        const S0 = ((a>>>2)|(a<<30)) ^ ((a>>>13)|(a<<19)) ^ ((a>>>22)|(a<<10));
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const t2 = (S0 + maj) >>> 0;
+        h=g; g=f; f=e; e=(d+t1)>>>0; d=c; c=b; b=a; a=(t1+t2)>>>0;
+      }
+      h0=(h0+a)>>>0; h1=(h1+b)>>>0; h2=(h2+c)>>>0; h3=(h3+d)>>>0;
+      h4=(h4+e)>>>0; h5=(h5+f)>>>0; h6=(h6+g)>>>0; h7=(h7+h)>>>0;
+    }
+    return [h0,h1,h2,h3,h4,h5,h6,h7].map((x) => x.toString(16).padStart(8, '0')).join('');
+  }
+  const sha256Str = (s) => sha256U8(enc.encode(String(s)));
+
+  // ---- Deflate-Raw + Base64URL Codec with Streaming Zip-Bomb Cap (512 KiB) ----
+  const MAX_DECOMPRESS_BYTES = 512 * 1024;
+
+  function u8ToB64Url(u8) {
+    let bin = '';
+    for (let i = 0; i < u8.length; i += 8192) bin += String.fromCharCode(...u8.subarray(i, i + 8192));
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  function b64ToU8(s) {
+    let b = String(s).replace(/-/g, '+').replace(/_/g, '/');
+    while (b.length % 4) b += '=';
+    const bin = atob(b);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  async function readStreamCapped(readable, maxBytes) {
+    const reader = readable.getReader();
+    const chunks = [];
+    let total = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch (_) {}
+          throw new Error('E_FUEL: payload exceeds ' + maxBytes + ' byte limit');
+        }
+        chunks.push(value);
+      }
+    }
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+    return out;
+  }
+
+  async function inflateRawCapped(u8, maxBytes = MAX_DECOMPRESS_BYTES) {
+    const ds = new DecompressionStream('deflate-raw');
+    const writer = ds.writable.getWriter();
+    const writePromise = writer.write(u8).then(() => writer.close()).catch(() => {});
+    const out = await readStreamCapped(ds.readable, maxBytes);
+    await writePromise;
+    return out;
+  }
+
+  async function compressSpell(text) {
+    const raw = enc.encode(String(text));
+    if (typeof CompressionStream !== 'undefined') {
+      try {
+        const cs = new CompressionStream('deflate-raw');
+        const w = cs.writable.getWriter();
+        w.write(raw); w.close();
+        const buf = new Uint8Array(await new Response(cs.readable).arrayBuffer());
+        return 'z.' + u8ToB64Url(buf);
+      } catch (_) {}
+    }
+    return 'u.' + u8ToB64Url(raw);
+  }
+
+  async function decompressSpell(tok, maxBytes = MAX_DECOMPRESS_BYTES) {
+    const s = String(tok || '');
+    if (s.length > maxBytes * 2) throw new Error('E_FUEL: encoded URL payload too large');
+    if (s.startsWith('u.')) {
+      const u8 = b64ToU8(s.slice(2));
+      if (u8.byteLength > maxBytes) throw new Error('E_FUEL: decoded payload exceeds cap');
+      return dec.decode(u8);
+    }
+    const payload = s.startsWith('z.') ? s.slice(2) : s;
+    const u8 = await inflateRawCapped(b64ToU8(payload), maxBytes);
+    return dec.decode(u8);
+  }
+
+  // ---- JS Host-Enforced Origin Allowlist & SSRF Blocker ----
+  const DEFAULT_NET_ORIGINS = [
+    'https://raw.githubusercontent.com',
+    'https://fcecin.github.io',
+    'https://ces.pubcom.org',
+  ];
+
+  function isPrivateOrBlockedHost(hostname) {
+    const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+    if (!h) return true;
+    if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local')) return true;
+    if (h.includes(':')) return true; // Block all raw IPv6 literals (::1, fe80::, fc00::, ::ffff:...)
+    // Block pure integer / hex / octal IP notations (e.g. 2130706433, 0x7f000001, 0177.0.0.1)
+    if (/^(0x[0-9a-f]+|0[0-7]+|\d+)$/i.test(h)) return true;
+    const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(h);
+    if (m) {
+      const [a, b] = [Number(m[1]), Number(m[2])];
+      if (a === 0 || a === 10 || a === 127) return true;
+      if (a === 169 && b === 254) return true;
+      if (a === 172 && b >= 16 && b <= 31) return true;
+      if (a === 192 && b === 168) return true;
+      if (a === 100 && b >= 64 && b <= 127) return true;
+    }
+    return false;
+  }
+
+  function isAllowedNetUrl(urlStr, opts = {}) {
+    let u;
+    try { u = new URL(String(urlStr)); } catch { return false; }
+    if (u.username || u.password) return false;
+    if (opts.allowAnyHttps && u.protocol === 'https:') {
+      return !isPrivateOrBlockedHost(u.hostname);
+    }
+    if (u.protocol !== 'https:') return false;
+    if (isPrivateOrBlockedHost(u.hostname)) return false;
+    const allow = opts.allowOrigins || DEFAULT_NET_ORIGINS;
+    return allow.includes(u.origin);
+  }
+
+  async function fetchCappedBytes(url, init = {}, maxBytes = 1048576, timeoutMs = 10000) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(new Error('E_NET_TIMEOUT')), timeoutMs);
+    try {
+      const resp = await fetch(url, Object.assign({}, init, { signal: ctrl.signal }));
+      const cl = Number(resp.headers.get('content-length') || 0);
+      if (cl > maxBytes) throw new Error('E_FUEL: HTTP body exceeds ' + maxBytes + ' byte limit');
+      const u8 = resp.body
+        ? await readStreamCapped(resp.body, maxBytes)
+        : new Uint8Array(await resp.arrayBuffer());
+      if (u8.byteLength > maxBytes) throw new Error('E_FUEL: HTTP body exceeds ' + maxBytes + ' byte limit');
+      return { status: resp.status, ok: resp.ok, bytes: u8 };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // ---- Shared WebAudio Square-Wave Synth ----
+  function createAudio() {
+    let audioCtx = null;
+    let enabled = true;
+    return {
+      isEnabled: () => enabled,
+      setEnabled(v) { enabled = Boolean(v); return enabled; },
+      play(freq, ms) {
+        if (!enabled) return;
+        try {
+          if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+          if (audioCtx.state === 'suspended') audioCtx.resume();
+          const osc = audioCtx.createOscillator();
+          const gain = audioCtx.createGain();
+          osc.type = 'square';
+          osc.frequency.value = Math.max(60, Math.min(4000, Number(freq) || 440));
+          gain.gain.value = 0.045;
+          osc.connect(gain); gain.connect(audioCtx.destination);
+          const now = audioCtx.currentTime;
+          osc.start(now);
+          osc.stop(now + Math.max(0.01, Math.min(0.25, (Number(ms) || 25) / 1000)));
+        } catch (_) {}
+      },
+    };
+  }
+
+  function normKey(e) {
+    const m = {
+      ' ': 'space', Enter: 'enter', Escape: 'escape', Backspace: 'backspace',
+      Tab: 'tab', ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down',
+      Home: 'home', F1: 'f1', F2: 'f2', F3: 'f3', F4: 'f4', F12: 'f12',
+    };
+    return m[e.key] || String(e.key || '').toLowerCase();
+  }
+
+  function extractShebangRef(src) {
+    if (!src || !src.startsWith('#!')) return null;
+    const nl = src.indexOf('\n');
+    const line = (nl < 0 ? src.slice(2) : src.slice(2, nl)).replace(/\r$/, '').trim();
+    if (!line) return null;
+    return line.split(/[ \t]+/)[0];
+  }
+
+  function ghRefToUrl(ref) {
+    if (!ref.startsWith('gh:')) return null;
+    const parts = ref.slice(3).split('/');
+    if (parts.length < 3) return null;
+    const owner = parts[0];
+    const repoAt = parts[1];
+    const rest = parts.slice(2).join('/');
+    const at = repoAt.indexOf('@');
+    const repo = at < 0 ? repoAt : repoAt.slice(0, at);
+    const branch = at < 0 ? 'main' : repoAt.slice(at + 1);
+    return 'https://raw.githubusercontent.com/' + owner + '/' + repo + '/' + branch + '/' + rest;
+  }
+
+  function applyCssRamp(col, ramp) {
+    if (!ramp || ramp.length !== 6 || typeof col !== 'string') return col;
+    const [r0, r1, g0, g1, b0, b1] = ramp.map(Number);
+    const mapRgb = (r, g, b) => {
+      const lum = (r * 30 + g * 59 + b * 11) / 25500;
+      return [
+        Math.max(0, Math.min(255, (r0 + lum * r1) | 0)),
+        Math.max(0, Math.min(255, (g0 + lum * g1) | 0)),
+        Math.max(0, Math.min(255, (b0 + lum * b1) | 0)),
+      ];
+    };
+    if (col[0] === '#' && col.length === 7) {
+      const [ar, ag, ab] = mapRgb(parseInt(col.slice(1,3),16), parseInt(col.slice(3,5),16), parseInt(col.slice(5,7),16));
+      return 'rgb(' + ar + ',' + ag + ',' + ab + ')';
+    }
+    if (col[0] === '#' && col.length === 4) {
+      const [ar, ag, ab] = mapRgb(parseInt(col[1],16)*17, parseInt(col[2],16)*17, parseInt(col[3],16)*17);
+      return 'rgb(' + ar + ',' + ag + ',' + ab + ')';
+    }
+    return col;
+  }
+
+  function draw2dCommands(ctx, w, h, cmds, ramp) {
+    ctx.save();
+    ctx.textBaseline = 'top';
+    for (const it of cmds) {
+      if (!Array.isArray(it) || it.length < 2) continue;
+      const op = it[0];
+      if (op === 'clear') {
+        ctx.fillStyle = applyCssRamp(String(it[1] || '#000'), ramp);
+        ctx.fillRect(0, 0, w, h);
+      } else if (op === 'rect' && it.length >= 6) {
+        const x = Number(it[1])||0, y = Number(it[2])||0, rw = Number(it[3])||0, rh = Number(it[4])||0;
+        const col = applyCssRamp(String(it[5]||'#fff'), ramp);
+        if (it.length >= 7 ? Boolean(it[6]) : true) { ctx.fillStyle = col; ctx.fillRect(x, y, rw, rh); }
+        else { ctx.strokeStyle = col; ctx.lineWidth = 1; ctx.strokeRect(x+0.5, y+0.5, Math.max(0,rw-1), Math.max(0,rh-1)); }
+      } else if (op === 'line' && it.length >= 6) {
+        ctx.strokeStyle = applyCssRamp(String(it[5]||'#fff'), ramp); ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(Number(it[1])+0.5, Number(it[2])+0.5); ctx.lineTo(Number(it[3])+0.5, Number(it[4])+0.5); ctx.stroke();
+      } else if (op === 'circle' && it.length >= 5) {
+        const col = applyCssRamp(String(it[4]||'#fff'), ramp);
+        ctx.beginPath(); ctx.arc(Number(it[1])||0, Number(it[2])||0, Math.max(0, Number(it[3])||0), 0, Math.PI*2);
+        if (it.length >= 6 ? Boolean(it[5]) : true) { ctx.fillStyle = col; ctx.fill(); } else { ctx.strokeStyle = col; ctx.stroke(); }
+      } else if (op === 'pixel' && it.length >= 4) {
+        ctx.fillStyle = applyCssRamp(String(it[3]||'#fff'), ramp);
+        ctx.fillRect(Number(it[1])|0, Number(it[2])|0, 1, 1);
+      } else if (op === 'text' && it.length >= 4) {
+        const sc = Math.max(1, Number(it[5])||1), fnt = String(it[6]||'8x8');
+        const px = (fnt === '5x7' ? 10 : (fnt === '8x16' ? 14 : 11)) * sc;
+        ctx.font = 'bold ' + px + 'px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.fillStyle = applyCssRamp(String(it[4]||'#fff'), ramp);
+        ctx.fillText(String(it[3]||''), Number(it[1])||0, Number(it[2])||0);
+      }
+    }
+    ctx.restore();
+  }
+
+  // ---- Main-Thread Worker Host with Hard `worker.terminate()` Watchdog ----
+  async function createHost(opts) {
+    const payload = opts.payload;
+    const wasmDeflateB64 = opts.wasmDeflateB64 || '';
+    const forceJs = Boolean(opts.forceJs);
+    const allowLayerOverride = Boolean(opts.allowLayerOverride);
+    const canvas = opts.canvas;
+    const rootCtx = canvas.getContext('2d');
+    const crtFrameEl = opts.crtFrameEl;
+    const cloudStageEl = opts.cloudStageEl;
+    const channelTopic = opts.channelTopic || 'spell-chan-v1';
+    const allowOrigins = opts.allowOrigins || DEFAULT_NET_ORIGINS;
+    const bootTimeoutMs = opts.bootTimeoutMs || 3500;
+    const stepTimeoutMs = opts.stepTimeoutMs || 450;
+    const audio = opts.audio || createAudio();
+    const onCasPut = opts.onCasPut || null;
+    const onWasmMeta = opts.onWasmMeta || null;
+    const onDirty = opts.onDirty || (() => {});
+
+    const cloudSurfaces = new Map();
+    let pendingSurfEvents = [];
+    let pendingBcastMsgs = [];
+    let offCanvas = null, offCtx = null;
+    let runtime = 'js';
+    let isolatedWorker = false;
+    let worker = null;
+    let workerUrl = null;
+    let fallbackCore = null;
+    let respawnPromise = null;
+    let nextReqId = 1;
+    let pendingRpcs = new Map();
+
+    // Scoped cross-tab BroadcastChannel (web vs magic isolated!)
+    let bcast = null;
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        bcast = new BroadcastChannel(channelTopic);
+        bcast.onmessage = (ev) => {
+          if (typeof ev.data === 'string') {
+            pendingBcastMsgs.push(ev.data);
+            onDirty();
+          }
+        };
+      }
+    } catch (_) {}
+
+    function syncCloudLayout() {
+      if (!cloudStageEl || !crtFrameEl) return;
+      const tiles = Array.from(cloudSurfaces.values());
+      const active = tiles.length > 0;
+      cloudStageEl.classList.toggle('active', active);
+      crtFrameEl.classList.toggle('hidden-for-cloud', active);
+      for (let i = 0; i < tiles.length; i++) {
+        tiles[i].el.classList.toggle('span2', tiles.length >= 3 && tiles.length % 2 === 1 && i === tiles.length - 1);
+      }
+    }
+
+    function clearCloudSurfaces() {
+      for (const s of cloudSurfaces.values()) s.el.remove();
+      cloudSurfaces.clear();
+      pendingSurfEvents = [];
+      syncCloudLayout();
+    }
+
+    function paintFrame(frame) {
+      const targetCtx = frame.sid === 's0' ? rootCtx : (cloudSurfaces.get(frame.sid) && cloudSurfaces.get(frame.sid).ctx);
+      const targetCanvas = frame.sid === 's0' ? canvas : (cloudSurfaces.get(frame.sid) && cloudSurfaces.get(frame.sid).canvas);
+      if (!targetCtx || !targetCanvas) return;
+      const rgba = new Uint8ClampedArray(frame.buf);
+      if (frame.w === targetCanvas.width && frame.h === targetCanvas.height) {
+        targetCtx.putImageData(new ImageData(rgba, frame.w, frame.h), 0, 0);
+      } else {
+        if (!offCanvas || offCanvas.width !== frame.w || offCanvas.height !== frame.h) {
+          offCanvas = document.createElement('canvas');
+          offCanvas.width = frame.w;
+          offCanvas.height = frame.h;
+          offCtx = offCanvas.getContext('2d');
+        }
+        offCtx.putImageData(new ImageData(rgba, frame.w, frame.h), 0, 0);
+        targetCtx.imageSmoothingEnabled = false;
+        targetCtx.drawImage(offCanvas, 0, 0, targetCanvas.width, targetCanvas.height);
+      }
+    }
+
+    function applyOutput(res) {
+      if (!res) return;
+      const drawOps = [];
+      if (Array.isArray(res.ops)) {
+        for (const op of res.ops) {
+          if (op.kind === 'surface_draw') {
+            drawOps.push(op);
+          } else if (op.kind === 'surface_open' && cloudStageEl) {
+            const tile = document.createElement('div');
+            tile.className = 'cloud-tile';
+            tile.dataset.sid = op.sid;
+            const bar = document.createElement('div');
+            bar.className = 'cloud-tile-bar';
+            const tSpan = document.createElement('span');
+            tSpan.className = 'tile-title';
+            tSpan.textContent = op.title;
+            const pSpan = document.createElement('span');
+            pSpan.className = 'tile-pins';
+            pSpan.title = 'Host-Computed Event Horizon Pin Badge';
+            pSpan.textContent = op.badge;
+            const xBtn = document.createElement('button');
+            xBtn.type = 'button';
+            xBtn.className = 'tile-close';
+            xBtn.title = 'Close sub-window';
+            xBtn.textContent = '×';
+            xBtn.style.cssText = 'border:0;background:transparent;color:inherit;cursor:pointer;padding:0 4px;font:inherit;opacity:0.7;';
+            xBtn.addEventListener('click', () => {
+              pendingSurfEvents.push({ sid: op.sid, ev: { type: 'close' } });
+              onDirty();
+            });
+            bar.appendChild(tSpan);
+            bar.appendChild(pSpan);
+            bar.appendChild(xBtn);
+            const cv = document.createElement('canvas');
+            cv.width = op.w; cv.height = op.h; cv.tabIndex = 0;
+            tile.appendChild(bar); tile.appendChild(cv);
+            cloudStageEl.appendChild(tile);
+            const rec = { el: tile, canvas: cv, ctx: cv.getContext('2d'), titleEl: tSpan, badgeEl: pSpan, w: op.w, h: op.h, ramp: null };
+            cv.addEventListener('mousedown', (e) => {
+              cv.focus();
+              const r = cv.getBoundingClientRect();
+              pendingSurfEvents.push({
+                sid: op.sid,
+                ev: {
+                  type: 'mouse', action: 'down', button: e.button===0?1:(e.button===1?2:3),
+                  x: Math.floor((e.clientX - r.left) * cv.width / r.width),
+                  y: Math.floor((e.clientY - r.top) * cv.height / r.height),
+                },
+              });
+              onDirty();
+            });
+            cv.addEventListener('keydown', (e) => {
+              const k = normKey(e);
+              if (['space','left','right','up','down','tab','backspace'].includes(k)) e.preventDefault();
+              pendingSurfEvents.push({
+                sid: op.sid,
+                ev: { type: 'key', key: k, action: 'down', text: (e.key.length===1 && !e.ctrlKey && !e.metaKey && !e.altKey) ? e.key : '' },
+              });
+              onDirty();
+            });
+            cloudSurfaces.set(op.sid, rec);
+            syncCloudLayout();
+          } else if (op.kind === 'surface_title') {
+            const s = cloudSurfaces.get(op.sid);
+            if (s) s.titleEl.textContent = op.title;
+          } else if (op.kind === 'surface_badge') {
+            const s = cloudSurfaces.get(op.sid);
+            if (s) s.badgeEl.textContent = op.badge;
+          } else if (op.kind === 'surface_filter') {
+            const s = cloudSurfaces.get(op.sid);
+            if (s) s.ramp = op.ramp;
+          } else if (op.kind === 'surface_close') {
+            const s = cloudSurfaces.get(op.sid);
+            if (s) { s.el.remove(); cloudSurfaces.delete(op.sid); syncCloudLayout(); }
+          } else if (op.kind === 'cas_put' && onCasPut) {
+            onCasPut(op.hash, op.text);
+          }
+        }
+      }
+      if (Array.isArray(res.frames)) {
+        for (const f of res.frames) paintFrame(f);
+      }
+      for (const op of drawOps) {
+        if (op.sid === 's0') draw2dCommands(rootCtx, canvas.width, canvas.height, op.cmds, null);
+        else {
+          const s = cloudSurfaces.get(op.sid);
+          if (s) draw2dCommands(s.ctx, s.w, s.h, op.cmds, s.ramp);
+        }
+      }
+      if (Array.isArray(res.beeps)) {
+        for (const b of res.beeps) audio.play(b[0], b[1]);
+      }
+      if (onWasmMeta && res.wasmMeta) onWasmMeta(res.wasmMeta);
+    }
+
+    // Handle async `net_req` & `chan_bcast` messages from Worker with JS-host enforcement!
+    async function handleAsyncEvent(ev) {
+      if (!ev) return;
+      if (ev.type === 'chan_bcast') {
+        if (bcast) try { bcast.postMessage(String(ev.msg)); } catch (_) {}
+        return;
+      }
+      if (ev.type === 'net_req') {
+        let status = 0, body = '', err = null;
+        if (!isAllowedNetUrl(ev.url, { allowOrigins })) {
+          err = 'E_NET_DENIED: JS host blocked disallowed or private URL ' + ev.url;
+        } else {
+          try {
+            const init = { method: String(ev.method || 'GET').toUpperCase() };
+            if (init.method !== 'GET' && init.method !== 'HEAD' && ev.body) init.body = String(ev.body);
+            const r = await fetchCappedBytes(ev.url, init, 1048576, 10000);
+            status = r.status;
+            body = dec.decode(r.bytes);
+          } catch (e) {
+            err = String(e && e.message || e);
+          }
+        }
+        try {
+          await callWorker({ cmd: 'deliver_net', replyCh: ev.replyCh, rid: ev.rid, url: ev.url, status, body, err }, 2000);
+          onDirty();
+        } catch (_) {}
+      }
+    }
+
+    function rejectAllPending(reason) {
+      for (const [, p] of pendingRpcs.entries()) {
+        clearTimeout(p.timer);
+        p.reject(new Error(reason));
+      }
+      pendingRpcs.clear();
+    }
+
+    function buildWorkerBlobUrl() {
+      const engEl = document.getElementById('shimu-engine-src');
+      const whEl = document.getElementById('shimu-wasm-host-src');
+      const wkEl = document.getElementById('spell-worker-src');
+      const parts = [
+        engEl ? engEl.textContent : '',
+        '\n',
+        whEl ? whEl.textContent : '',
+        '\n',
+        wkEl ? wkEl.textContent : '',
+      ];
+      return URL.createObjectURL(new Blob(parts, { type: 'application/javascript' }));
+    }
+
+    function terminateWorker() {
+      if (worker) {
+        try { worker.terminate(); } catch (_) {}
+        worker = null;
+      }
+      if (workerUrl) {
+        try { URL.revokeObjectURL(workerUrl); } catch (_) {}
+        workerUrl = null;
+      }
+    }
+
+    async function spawnWorker() {
+      terminateWorker();
+      clearCloudSurfaces();
+      fallbackCore = null;
+      isolatedWorker = false;
+      try {
+        if (typeof Worker !== 'undefined' && typeof Blob !== 'undefined') {
+          workerUrl = buildWorkerBlobUrl();
+          worker = new Worker(workerUrl);
+          worker.onmessage = (e) => {
+            const d = e.data;
+            if (!d) return;
+            if (d.type === 'net_req' || d.type === 'chan_bcast') {
+              handleAsyncEvent(d);
+              return;
+            }
+            const p = pendingRpcs.get(d.id);
+            if (!p) return;
+            clearTimeout(p.timer);
+            pendingRpcs.delete(d.id);
+            if (d.ok) p.resolve(d.result);
+            else p.reject(new Error(d.error || 'Worker error'));
+          };
+          worker.onerror = (e) => {
+            rejectAllPending('Worker crash: ' + (e && e.message || 'unknown'));
+          };
+          isolatedWorker = true;
+        }
+      } catch (_) {
+        terminateWorker();
+        isolatedWorker = false;
+      }
+
+      if (!isolatedWorker) {
+        // Strict `file://` fallback: load worker core in-process without eval()
+        if (!root.__SPELL_CREATE_CORE__) {
+          const wkEl = document.getElementById('spell-worker-src');
+          if (wkEl) {
+            const s = document.createElement('script');
+            s.textContent = wkEl.textContent;
+            document.head.appendChild(s);
+          }
+        }
+        fallbackCore = root.__SPELL_CREATE_CORE__(handleAsyncEvent);
+      }
+
+      const initRes = await callWorker({
+        cmd: 'init',
+        payload,
+        wasmDeflateB64,
+        forceJs,
+        allowLayerOverride,
+      }, 15000);
+      runtime = initRes.runtime || 'js';
+      return initRes;
+    }
+
+    function callWorker(msg, timeoutMs) {
+      if (!isolatedWorker && fallbackCore) {
+        return fallbackCore.handle(msg).then((res) => {
+          applyOutput(res);
+          return res;
+        });
+      }
+      if (!worker) return Promise.reject(new Error('Worker not initialized'));
+      return new Promise((resolve, reject) => {
+        const id = nextReqId++;
+        const timer = setTimeout(() => {
+          pendingRpcs.delete(id);
+          // HARD KILL runaway guest WASM/Shimu infinite loop!
+          terminateWorker();
+          rejectAllPending('E_FUEL: guest execution exceeded budget (' + timeoutMs + ' ms) — worker terminated');
+          reject(new Error('E_FUEL: guest execution exceeded budget (' + timeoutMs + ' ms) — worker terminated'));
+          // Respawn clean Worker automatically so next cast is instant!
+          respawnPromise = spawnWorker().catch(() => {}).finally(() => { respawnPromise = null; });
+        }, timeoutMs);
+        pendingRpcs.set(id, {
+          timer,
+          resolve(res) { applyOutput(res); resolve(res); },
+          reject,
+        });
+        worker.postMessage(Object.assign({ id }, msg));
+      });
+    }
+
+    const initInfo = await spawnWorker();
+
+    return {
+      get runtime() { return runtime; },
+      get isolatedWorker() { return isolatedWorker; },
+      bootMs: initInfo.bootMs || 0,
+      cloudSurfaces,
+      audio,
+      async resetWorker() {
+        rejectAllPending('Worker reset');
+        return spawnWorker();
+      },
+      syncVfs(spellsObj, casObj) {
+        return callWorker({ cmd: 'vfs_sync', spells: spellsObj, cas: casObj }, 3000);
+      },
+      async boot(source, name, extraSpells, casObj) {
+        if (respawnPromise) await respawnPromise;
+        if (!worker && isolatedWorker) await spawnWorker();
+        clearCloudSurfaces();
+        const res = await callWorker({
+          cmd: 'boot',
+          source,
+          name,
+          extraSpells: extraSpells || {},
+          cas: casObj || {},
+        }, bootTimeoutMs);
+        return res;
+      },
+      step(doTick) {
+        const bcastMsgs = pendingBcastMsgs.splice(0, pendingBcastMsgs.length);
+        const surfEvents = pendingSurfEvents.splice(0, pendingSurfEvents.length);
+        return callWorker({ cmd: 'step', doTick: Boolean(doTick), bcastMsgs, surfEvents }, stepTimeoutMs);
+      },
+      sendKey(key, action, text) {
+        return callWorker({ cmd: 'key', key, action, text }, stepTimeoutMs);
+      },
+      sendMouse(action, button, x, y) {
+        return callWorker({ cmd: 'mouse', action, button, x, y }, stepTimeoutMs);
+      },
+      toggleXray() {
+        return callWorker({ cmd: 'toggle_xray' }, bootTimeoutMs);
+      },
+      evalVm(code) {
+        return callWorker({ cmd: 'eval_vm', code }, bootTimeoutMs);
+      },
+      injectRoomMsg(msg) {
+        pendingBcastMsgs.push(String(msg));
+        onDirty();
+      },
+    };
+  }
+
+  // ---- Fixed-Timestep 60 Hz Loop (120/144 Hz Monitor Safe, Zero Overlapping Steps!) ----
+  function createFixedLoop(opts) {
+    const stepMs = 1000 / (opts.fps || 60);
+    let lastNow = 0;
+    let accum = 0;
+    let inFlight = false;
+    let frames = 0;
+    let dtSum = 0;
+    let fpsClock = performance.now();
+
+    function frame(now) {
+      if (!lastNow) lastNow = now;
+      const elapsed = Math.min(100, Math.max(0, now - lastNow));
+      lastNow = now;
+
+      if (!inFlight && opts.isActive()) {
+        const wantsTick = opts.hasTickLoop();
+        const targetStepMs = opts.getStepMs ? opts.getStepMs() : stepMs;
+        if (wantsTick) {
+          accum += elapsed;
+          if (accum >= targetStepMs) {
+            accum = Math.min(accum - targetStepMs, targetStepMs * 2);
+            inFlight = true;
+            const t0 = performance.now();
+            Promise.resolve(opts.onStep(true))
+              .then(() => {
+                dtSum += performance.now() - t0;
+                frames++;
+                if (now - fpsClock >= 1000) {
+                  if (opts.onFps) opts.onFps(frames, dtSum / Math.max(1, frames));
+                  frames = 0; dtSum = 0; fpsClock = now;
+                }
+              })
+              .catch((e) => { if (opts.onError) opts.onError(e); })
+              .finally(() => { inFlight = false; });
+          }
+        } else if (opts.isDirty()) {
+          inFlight = true;
+          const t0 = performance.now();
+          Promise.resolve(opts.onStep(false))
+            .then(() => {
+              if (opts.onIdleStep) opts.onIdleStep(performance.now() - t0);
+            })
+            .catch((e) => { if (opts.onError) opts.onError(e); })
+            .finally(() => { inFlight = false; });
+        }
+      }
+      requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+  }
+
+  root.SpellHost = {
+    escHtml,
+    sha256U8,
+    sha256Str,
+    compressSpell,
+    decompressSpell,
+    isAllowedNetUrl,
+    fetchCappedBytes,
+    createAudio,
+    normKey,
+    extractShebangRef,
+    ghRefToUrl,
+    createHost,
+    createFixedLoop,
+    DEFAULT_NET_ORIGINS,
+  };
+})(typeof globalThis !== 'undefined' ? globalThis : window);
