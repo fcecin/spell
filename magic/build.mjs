@@ -90,6 +90,7 @@ ${appCss}</style>
 <div class="dock" id="dock">
   <span class="dock-toast" id="dock-toast"></span>
   <button class="dock-btn" id="btn-veil" title="Inspect source (Alt+V)">source</button>
+  <button class="dock-btn" id="btn-mcp" title="Copy room MCP URL">mcp</button>
   <button class="dock-btn" id="btn-share" title="Copy shareable URL">link</button>
   <button class="dock-btn" id="btn-sound" title="Toggle audio">audio</button>
 </div>

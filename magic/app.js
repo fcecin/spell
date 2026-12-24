@@ -11,6 +11,7 @@
   const dock = document.getElementById('dock');
   const dockToast = document.getElementById('dock-toast');
   const btnVeil = document.getElementById('btn-veil');
+  const btnMcp = document.getElementById('btn-mcp');
   const btnShare = document.getElementById('btn-share');
   const btnSound = document.getElementById('btn-sound');
   const veilBackdrop = document.getElementById('veil-backdrop');
@@ -391,7 +392,10 @@
     const viewSrc = getSpellText(veilSelected) || curWorld.source;
     veilParchment.innerHTML = colorizeReadOnly(viewSrc);
     const pins = (curWorld.meta && curWorld.meta.pins) ? curWorld.meta.pins.join(', ') : 'sealed';
-    veilFoot.textContent = 'Viewing ' + veilSelected + ' (' + viewSrc.length + ' B) · Pins: [' + pins + '] · Esc to close';
+    const mcpHint = (REMOTE || isLocalHost)
+      ? (' · MCP: ' + location.origin + roomBase + '/r/' + encodeURIComponent(activeRoom) + '/mcp')
+      : '';
+    veilFoot.textContent = 'Viewing ' + veilSelected + ' (' + viewSrc.length + ' B) · Pins: [' + pins + ']' + mcpHint + ' · Esc to close';
   }
 
   function setVeil(open) {
@@ -414,6 +418,17 @@
   }
 
   btnVeil.addEventListener('click', () => setVeil(!veilOpen));
+  if (btnMcp) {
+    btnMcp.addEventListener('click', () => {
+      if (REMOTE || isLocalHost) {
+        const mcpUrl = location.origin + roomBase + '/r/' + encodeURIComponent(activeRoom) + '/mcp';
+        navigator.clipboard?.writeText(mcpUrl).catch(() => {});
+        flashToast('MCP URL copied');
+      } else {
+        flashToast('Static page — host on CES or ./dev.sh magic for MCP');
+      }
+    });
+  }
   document.getElementById('btn-veil-close').addEventListener('click', () => setVeil(false));
   veilBackdrop.addEventListener('click', (e) => { if (e.target === veilBackdrop) setVeil(false); });
   veilHash.addEventListener('click', () => {

@@ -202,7 +202,7 @@ try {
     const sealOut = runSync(CESH, [...ceshBase, 'file', 'seal', stageName]);
     if (sealOut.includes('/p/cas/')) casZone = '/p/cas/';
   }
-  check(`sealed all 9 immutable runtime blobs to real CES ${casZone}<sha256>`, true);
+  check(`sealed 2 compressed runtime blobs (wasm_deflate + bundle_gz) to real CES ${casZone}<sha256>`, true);
 
   runSync(CESH, [...ceshBase, 'file', 'put', distLua, 'spell_service.lua', '--deposit', '20000000']);
   runSync(CESH, [...ceshBase, 'compute', 'service', 'create', 'spell@demo', '--code', `/h/${pub}/spell_service.lua`, '--deposit', '100000000']);
@@ -231,11 +231,11 @@ try {
   const agJson = await agResp.json();
   check('GET /@demo/spell/agent.json served live through cesweb', agResp.status === 200 && agJson.name === 'spell', JSON.stringify(agJson));
 
-  // Verify sealed CAS blob served directly from cesweb file_cache.js
-  const cResp = await fetch(`http://127.0.0.1:${WEB_PORT}${casZone}${manifest.assets.sha256}`);
-  const cDetail = `url=${casZone}${manifest.assets.sha256} status=${cResp.status} acao=${cResp.headers.get('access-control-allow-origin')} body=${(await cResp.text()).slice(0, 120)}`;
+  // Verify sealed compressed CAS blob served directly from cesweb file_cache.js
+  const cResp = await fetch(`http://127.0.0.1:${WEB_PORT}${casZone}${manifest.assets.bundle_gz}`);
+  const cDetail = `url=${casZone}${manifest.assets.bundle_gz} status=${cResp.status} acao=${cResp.headers.get('access-control-allow-origin')} len=${(await cResp.arrayBuffer()).byteLength}`;
   const acaoOk = casZone === '/c/' ? cResp.headers.get('access-control-allow-origin') === '*' : true;
-  check(`GET ${casZone}<sha256> served directly from cesweb file_cache.js`,
+  check(`GET ${casZone}<bundle_gz> served directly from cesweb file_cache.js`,
     cResp.status === 200 && acaoOk, cDetail);
 
   // 5. Boot headless Chrome and open TWO REAL TABS to `/@demo/spell/r/arcade`!
@@ -266,7 +266,7 @@ try {
 
   const infoA = await tabA.evalJs('({ rt: __MAGIC__.runtime, worker: __MAGIC__.isolatedWorker, room: __MAGIC__.room, world: __MAGIC__.getWorld()?.name })');
   const infoB = await tabB.evalJs('({ rt: __MAGIC__.runtime, worker: __MAGIC__.isolatedWorker, room: __MAGIC__.room, world: __MAGIC__.getWorld()?.name })');
-  check('Tab A & Tab B loaded 9 /c/ blobs, booted isolated WASM32 Workers on magic-home.spell, and connected real cesweb progws WebSockets',
+  check('Tab A & Tab B loaded 2 compressed /c/ blobs (489 KiB), inflated in browser, booted isolated WASM32 Workers, and connected real cesweb progws WebSockets',
     infoA.rt === 'wasm32' && infoA.worker && infoA.room === 'arcade' &&
     infoB.rt === 'wasm32' && infoB.worker && infoB.room === 'arcade',
     JSON.stringify({ infoA, infoB, errA: tabA.consoleErrors, errB: tabB.consoleErrors }));

@@ -4,52 +4,49 @@
 -- Deployable directly via: `shimu -x ces service create spell --code ces/spell_service.lua`
 --
 -- Architecture (Micro-Tier 8 MiB RAM / 50 ms CPU slice safe):
---   - Immutable browser runtime assets (`shimu.wasm`, `host/*.js`, `magic/app.*`,
---     core DNA payload) live in CES `/c/<sha256>` (served cross-origin by `cesweb`
---     `file_cache.js` at price 0). This service stores ONLY the small asset hash
---     manifest (`sys:assets` in `ces.kv`) and serves a ~3 KiB Magic Glass boot shell.
+--   - Immutable browser runtime assets live in CES `/c/<sha256>` as TWO
+--     compressed blobs (`wasm_deflate` ~316 KiB + `bundle_gz` ~174 KiB = ~490 KiB
+--     total, served by `cesweb` `file_cache.js` at price 0). This service stores
+--     only the 2-hash manifest (`sys:assets` in `ces.kv`) and serves a ~3 KiB
+--     Magic Glass boot shell with SHA-256 verification + native gzip inflate.
 --   - Demultiplexes `cesweb` HTTP/1.1 (`service_proxy.js`) AND `[u32 BE len]`
 --     WebSocket frames (`progws.js`, first byte == 0x00) on one `ces.conn` listener.
---   - Bankrolls public `#!` spell casts (`POST /r/<room>/cast`, bounded ring of 64
---     blobs in `ces.kv`, one key per cast for per-key moderation & O(1) rent),
+--   - Bankrolls public `#!` spell casts (`POST /r/<room>/cast` and Streamable
+--     HTTP MCP `POST /r/<room>/mcp`), strictly O(1) bounded (`<= 64` blobs +
+--     `<= 64` rooms in `ces.kv`, one key per cast for per-key moderation),
 --     serves `/blob/<sha256>`, `/sea`, `/agent.json`, and fans out live `chan`
---     multiplayer frames + live `cast` events over `WSS /ws?room=<room>`.
+--     multiplayer frames + live `cast` events + browser `ack` telemetry over WS.
 --   - Native Shimu / Lichen / owner plane via `on_l2call` (`ping`, `stat`, `sea`,
 --     `room`, plus owner-signed `pin-assets`, `cast`, `reset`, `purge`, `pause`).
 
 local bit = bit
 
--- ---- Limits (Micro-Tier Safe) ----
-local MAX_CONNS          = 128
-local MAX_TOTAL_BUF      = 2 * 1024 * 1024
-local MAX_HEAD_BYTES     = 16384
-local MAX_BODY_BYTES     = 131072      -- 128 KiB max HTTP cast body
-local MAX_SPELL_BYTES    = 65536       -- 64 KiB max single spell source
-local MAX_EXTRA_SPELLS   = 8
-local MAX_WS_FRAME       = 16384       -- 16 KiB max WS message
-local MAX_ROOMS          = 32
-local MAX_PEERS_PER_ROOM = 32
-local MAX_SEA_RING       = 64          -- Bounded O(1) rent ring in ces.kv
-local HTTP_IDLE_US       = 30 * 1000000
-local WS_IDLE_US         = 180 * 1000000
-local KEY_DEPOSIT_RAW    = 2000000     -- 0.02 cr per new blob key (~days on lightly loaded store)
-local CAST_RATE_PER_MIN  = 24
-local CAST_BURST         = 12
-local WS_MSG_PER_SEC     = 30
-local BOOT_H_MAX         = 4096
+-- ---- Limits (Micro-Tier Safe, Strictly O(1) RAM & O(1) ces.kv Rent) ----
+local MAX_CONNS           = 128
+local MAX_TOTAL_BUF       = 2 * 1024 * 1024
+local MAX_HEAD_BYTES      = 16384
+local MAX_BODY_BYTES      = 131072      -- 128 KiB max HTTP cast body
+local MAX_SPELL_BYTES     = 65536       -- 64 KiB max single spell source
+local MAX_EXTRA_SPELLS    = 8
+local MAX_WS_FRAME        = 16384       -- 16 KiB max WS message
+local MAX_ROOMS           = 32          -- max concurrent live WS rooms
+local MAX_PERSISTED_ROOMS = 64          -- max persisted `r:<room>` keys in ces.kv
+local MAX_PEERS_PER_ROOM  = 32
+local MAX_SEA_RING        = 64          -- Bounded O(1) rent ring in ces.kv
+local HTTP_IDLE_US        = 30 * 1000000
+local WS_IDLE_US          = 180 * 1000000
+local KEY_DEPOSIT_RAW     = 100000      -- 0.001 cr (~100d @ 1 KiB, bp=1; falls back to 0-dep on low bal)
+local CAST_RATE_PER_MIN   = 24
+local CAST_BURST          = 12
+local WS_MSG_PER_SEC      = 30
+local BOOT_H_MAX          = 4096
 
--- Default asset manifest (populated on build/deploy OR updated live via `on_l2call pin-assets <json>`)
+-- Default 2-blob compressed asset manifest (stamped on build/deploy OR updated live via `pin-assets`)
 --SPELL_DEFAULT_ASSETS_BEGIN--
+local DEFAULT_ASSETS_REV = 0
 local DEFAULT_ASSETS = {
-  engine    = "",
-  wasm_host = "",
-  wasm_b64  = "",
-  sha256    = "",
-  worker    = "",
-  runtime   = "",
-  payload   = "",
-  app_css   = "",
-  app_js    = "",
+  wasm_deflate = "",
+  bundle_gz    = "",
 }
 --SPELL_DEFAULT_ASSETS_END--
 
@@ -400,8 +397,10 @@ end
 local kv = ces and ces.kv or nil
 local state = {
   assets        = {},
-  sea           = {},          -- newest-first array of Sea entry tables
-  rooms         = {},          -- room_name -> { seq, current = cast_meta }
+  assets_rev    = DEFAULT_ASSETS_REV,
+  sea           = {},          -- newest-first array of Sea entry tables (<= MAX_SEA_RING)
+  rooms         = {},          -- room_name -> { seq, current = cast_meta, last_ack? }
+  room_order    = {},          -- newest-first LRU array of persisted room names (<= MAX_PERSISTED_ROOMS)
   public_paused = false,
   cast_tokens   = CAST_BURST,
   cast_last_us  = now_us(),
@@ -430,6 +429,11 @@ local function kv_put_safe(key, val_str, deposit)
   local ok, err
   if dep > 0 then
     ok, err = kv:put(key, val_str, dep)
+    -- Per CES store.md: if wallet is near its 24h service reserve, retry with 0 deposit
+    -- (keeps key alive until next 09:00 UTC sweep rather than hard-failing valid casts).
+    if not ok then
+      ok, err = kv:put(key, val_str, 0)
+    end
   else
     ok, err = kv:put(key, val_str)
   end
@@ -439,8 +443,12 @@ end
 local function load_state()
   local a = kv_get_json("sys:assets")
   if type(a) == "table" then
-    for k, v in pairs(a) do
-      if type(v) == "string" then state.assets[k] = v end
+    local kv_rev = tonumber(a._rev) or 0
+    -- Newer deployed code (DEFAULT_ASSETS_REV) wins over stale KV manifest until pin-assets updates it.
+    if kv_rev >= DEFAULT_ASSETS_REV and is_hex64(a.wasm_deflate) and is_hex64(a.bundle_gz) then
+      state.assets.wasm_deflate = a.wasm_deflate
+      state.assets.bundle_gz = a.bundle_gz
+      state.assets_rev = kv_rev
     end
   end
   local cfg = kv_get_json("sys:cfg")
@@ -450,6 +458,10 @@ local function load_state()
   local idx = kv_get_json("sea:idx")
   if type(idx) == "table" then
     state.sea = idx
+  end
+  local ridx = kv_get_json("r:idx")
+  if type(ridx) == "table" then
+    state.room_order = ridx
   end
 end
 
@@ -474,8 +486,13 @@ local function is_sha_referenced(sha)
 end
 
 local function save_sea_index()
-  local ok, err = kv_put_safe("sea:idx", json_encode(state.sea), KEY_DEPOSIT_RAW)
-  return ok, err
+  local payload = (#state.sea > 0) and state.sea or { _empty_array = true }
+  return kv_put_safe("sea:idx", json_encode(payload), KEY_DEPOSIT_RAW)
+end
+
+local function save_room_index()
+  local payload = (#state.room_order > 0) and state.room_order or { _empty_array = true }
+  return kv_put_safe("r:idx", json_encode(payload), KEY_DEPOSIT_RAW)
 end
 
 local function consume_cast_token()
@@ -518,7 +535,35 @@ local function room_broadcast(room, obj, except_id)
   return sent
 end
 
--- ---- Core Cast Transaction (Shared by HTTP POST & Owner `on_l2call`) ----
+local function touch_persisted_room(room)
+  for i = #state.room_order, 1, -1 do
+    if state.room_order[i] == room then table.remove(state.room_order, i) end
+  end
+  table.insert(state.room_order, 1, room)
+  while #state.room_order > MAX_PERSISTED_ROOMS do
+    -- Evict oldest room that has zero live WS peers (keeps active rooms intact, O(1) KV rent!)
+    local evict_idx = nil
+    for i = #state.room_order, 2, -1 do
+      local cand = state.room_order[i]
+      if cand ~= "commons" and not ws_rooms[cand] then
+        evict_idx = i
+        break
+      end
+    end
+    if not evict_idx then break end
+    local old_name = table.remove(state.room_order, evict_idx)
+    local old_rm = state.rooms[old_name]
+    state.rooms[old_name] = nil
+    if kv then pcall(kv.erase, kv, "r:" .. old_name) end
+    local old_sha = old_rm and old_rm.current and old_rm.current.sha256 or nil
+    if old_sha and kv and not is_sha_referenced(old_sha) then
+      pcall(kv.erase, kv, "b:" .. old_sha)
+    end
+  end
+  save_room_index()
+end
+
+-- ---- Core Cast Transaction (Shared by HTTP POST, Streamable HTTP MCP & Owner `on_l2call`) ----
 local function perform_cast(room, body, is_owner_call)
   if not is_valid_room(room) then
     return nil, 400, "E_BAD_ROOM: room must match ^[a-z0-9-]{1,32}$"
@@ -588,6 +633,7 @@ local function perform_cast(room, body, is_owner_call)
   }
   state.rooms[room] = { seq = next_seq, current = meta }
   kv_put_safe("r:" .. room, json_encode(meta), KEY_DEPOSIT_RAW)
+  touch_persisted_room(room)
 
   -- Maintain bounded O(1)-rent Sea ring (evicting oldest unreferenced blobs)
   table.insert(state.sea, 1, {
@@ -654,11 +700,22 @@ local GLASS_CSP = table.concat({
   "form-action 'none'",
 }, "; ")
 
-local function render_glass_shell(prefix, room)
+local function render_glass_shell(prefix, room, origin_base)
   local cfg_json = json_encode({
     base = prefix,
     room = room,
     assets = state.assets,
+  }):gsub("<", "\\u003c")
+
+  local agent_json = json_encode({
+    spec = "SPELL/1 (1.0-rc.1)",
+    room = room,
+    room_url = origin_base .. "/r/" .. room,
+    mcp_url = origin_base .. "/r/" .. room .. "/mcp",
+    mcp_transport = "streamable-http",
+    cast_url = origin_base .. "/r/" .. room .. "/cast",
+    state_url = origin_base .. "/r/" .. room .. "/state",
+    agent_url = origin_base .. "/agent.json",
   }):gsub("<", "\\u003c")
 
   return [[<!doctype html>
@@ -671,6 +728,7 @@ local function render_glass_shell(prefix, room)
 <style>html,body{margin:0;width:100%;height:100%;background:#05070b;overflow:hidden}</style>
 </head>
 <body>
+<script type="application/json" id="magic-agent-manifest">]] .. agent_json .. [[</script>
 <div class="stage">
   <div class="glass-shell" id="glass-shell">
     <canvas id="crt-canvas" width="640" height="400" tabindex="0" aria-label="Magic Glass" style="touch-action:none"></canvas>
@@ -680,6 +738,7 @@ local function render_glass_shell(prefix, room)
 <div class="dock" id="dock">
   <span class="dock-toast" id="dock-toast"></span>
   <button class="dock-btn" id="btn-veil" title="Inspect source (Alt+V)">source</button>
+  <button class="dock-btn" id="btn-mcp" title="Copy room MCP URL">mcp</button>
   <button class="dock-btn" id="btn-share" title="Copy room link">link</button>
   <button class="dock-btn" id="btn-sound" title="Toggle audio">audio</button>
 </div>
@@ -705,13 +764,17 @@ local function render_glass_shell(prefix, room)
   const A = CFG.assets || {};
   const errEl = document.getElementById('err-pill');
   const fail = (m) => { errEl.style.display='block'; errEl.textContent=m; };
-  if (!A.sha256 || !A.worker || !A.runtime || !A.payload || !A.app_js) {
+  if (!A.wasm_deflate || !A.bundle_gz) {
     fail('E_ASSETS: runtime /c/ hashes not pinned yet (run deploy-ces)');
     return;
   }
   const hex = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2,'0')).join('');
-  async function getCas(h) {
-    if (!h) return '';
+  const u8ToB64 = (u8) => {
+    let s = '';
+    for (let i = 0; i < u8.length; i += 8192) s += String.fromCharCode.apply(null, u8.subarray(i, i + 8192));
+    return btoa(s);
+  };
+  async function getCasBuf(h) {
     let r = await fetch('/c/' + h);
     if (r.status === 400) r = await fetch('/p/cas/' + h);
     if (!r.ok) throw new Error('E_NOT_FOUND: /c/' + h + ' (' + r.status + ')');
@@ -720,26 +783,24 @@ local function render_glass_shell(prefix, room)
       const got = hex(await crypto.subtle.digest('SHA-256', buf));
       if (got !== h) throw new Error('E_INTEGRITY: /c/' + h);
     }
-    return new TextDecoder('utf-8').decode(buf);
+    return buf;
   }
   try {
-    const [engine, wasmHost, wasmB64, shaJs, workerJs, runtimeJs, payloadTxt, appCss, appJs] = await Promise.all([
-      getCas(A.engine), getCas(A.wasm_host), getCas(A.wasm_b64), getCas(A.sha256),
-      getCas(A.worker), getCas(A.runtime), getCas(A.payload), getCas(A.app_css), getCas(A.app_js),
-    ]);
-    const st = document.createElement('style'); st.textContent = appCss; document.head.appendChild(st);
+    const [wasmBuf, bundleBuf] = await Promise.all([getCasBuf(A.wasm_deflate), getCasBuf(A.bundle_gz)]);
+    const B = await new Response(new Blob([bundleBuf]).stream().pipeThrough(new DecompressionStream('gzip'))).json();
+    const st = document.createElement('style'); st.textContent = B.app_css; document.head.appendChild(st);
     const addTxt = (id, txt) => { const s = document.createElement('script'); s.type='text/plain'; s.id=id; s.textContent=txt; document.body.appendChild(s); };
     const runJs = (txt) => { const s = document.createElement('script'); s.textContent = txt; document.body.appendChild(s); };
-    addTxt('shimu-engine-src', engine);
-    if (wasmHost) addTxt('shimu-wasm-host-src', wasmHost);
-    addTxt('spell-sha256-src', shaJs);
-    addTxt('spell-worker-src', workerJs);
-    runJs(shaJs);
-    runJs(runtimeJs);
+    addTxt('shimu-engine-src', B.engine);
+    if (B.wasm_host) addTxt('shimu-wasm-host-src', B.wasm_host);
+    addTxt('spell-sha256-src', B.sha256);
+    addTxt('spell-worker-src', B.worker);
+    runJs(B.sha256);
+    runJs(B.runtime);
     window.__SPELL_REMOTE__ = { base: CFG.base, room: CFG.room };
-    window.__SPELL_PAYLOAD__ = JSON.parse(payloadTxt);
-    window.__SPELL_WASM_B64__ = wasmB64.trim();
-    runJs(appJs);
+    window.__SPELL_PAYLOAD__ = typeof B.payload === 'string' ? JSON.parse(B.payload) : B.payload;
+    window.__SPELL_WASM_B64__ = u8ToB64(new Uint8Array(wasmBuf));
+    runJs(B.app_js);
   } catch (e) { fail(String(e && e.message || e)); }
 })();
 </script>
@@ -1000,7 +1061,7 @@ local function handle_http_request(req)
   local origin_base = proto .. "://" .. host .. prefix
 
   if (method == "GET" or method == "HEAD") and (path == "/" or path == "/index.html") then
-    return make_resp(200, "text/html; charset=utf-8", render_glass_shell(prefix, "commons"), {
+    return make_resp(200, "text/html; charset=utf-8", render_glass_shell(prefix, "commons", origin_base), {
       ["Content-Security-Policy"] = GLASS_CSP,
       ["Cache-Control"] = "no-store",
     })
@@ -1025,7 +1086,7 @@ local function handle_http_request(req)
     end
     if (method == "GET" or method == "HEAD") then
       if tail == "" or tail == "/" then
-        return make_resp(200, "text/html; charset=utf-8", render_glass_shell(prefix, room), {
+        return make_resp(200, "text/html; charset=utf-8", render_glass_shell(prefix, room, origin_base), {
           ["Content-Security-Policy"] = GLASS_CSP,
           ["Cache-Control"] = "no-store",
         })
@@ -1427,9 +1488,10 @@ local function handle_l2call(memo, info)
       spec = "SPELL/1",
       public_paused = state.public_paused,
       active_rooms = ws_room_count,
+      persisted_rooms = #state.room_order,
       conns = conn_count,
       sea_entries = #state.sea,
-      assets_pinned = (#(state.assets.app_js or "") == 64),
+      assets_pinned = (is_hex64(state.assets.wasm_deflate) and is_hex64(state.assets.bundle_gz)),
       stats = state.stats,
     })
   elseif cmd == "sea" then
@@ -1450,13 +1512,16 @@ local function handle_l2call(memo, info)
   if cmd == "pin-assets" then
     local tbl, err = json_decode(rest)
     if type(tbl) ~= "table" then return json_encode({ ok = false, err = "E_BAD_JSON: " .. tostring(err) }) end
-    for k, v in pairs(tbl) do
-      if type(v) == "string" and (v == "" or is_hex64(v)) then
-        state.assets[k] = v
-      end
-    end
-    kv_put_safe("sys:assets", json_encode(state.assets), KEY_DEPOSIT_RAW * 2)
-    return json_encode({ ok = true, assets = state.assets })
+    if is_hex64(tbl.wasm_deflate) then state.assets.wasm_deflate = tbl.wasm_deflate end
+    if is_hex64(tbl.bundle_gz) then state.assets.bundle_gz = tbl.bundle_gz end
+    state.assets_rev = math.max(state.assets_rev + 1, now_ms())
+    local save_tbl = {
+      wasm_deflate = state.assets.wasm_deflate,
+      bundle_gz = state.assets.bundle_gz,
+      _rev = state.assets_rev,
+    }
+    kv_put_safe("sys:assets", json_encode(save_tbl), KEY_DEPOSIT_RAW * 2)
+    return json_encode({ ok = true, rev = state.assets_rev, assets = state.assets })
   elseif cmd == "cast" then
     local rm_name, payload_json = split_first(rest)
     local parsed, perr = json_decode(payload_json)
@@ -1491,10 +1556,10 @@ local function handle_l2call(memo, info)
   return json_encode({ ok = false, err = "unknown_cmd" })
 end
 
--- ---- Periodic Rent Upkeep (Keep Pinned Asset Manifest & Sea Index Alive) ----
+-- ---- Periodic + On-Wake Rent Upkeep (Per CES store.md: timers reset on 10m idle sleep!) ----
 local function keep_keys()
   if not kv then return end
-  local watch = { "sys:assets", "sys:cfg", "sea:idx" }
+  local watch = { "sys:assets", "sys:cfg", "sea:idx", "r:idx", "r:commons" }
   for i = 1, #watch do
     local st = kv:stat(watch[i])
     if st and st.exists and st.ttl_s and st.ttl_s < 5 * 86400 then
@@ -1505,6 +1570,7 @@ end
 
 -- ---- Bootstrap Service Listener ----
 load_state()
+if ces and ces.spawn then ces.spawn(keep_keys) end
 
 local listener = {
   on_open = function(conn)
@@ -1553,6 +1619,7 @@ end
 
 function on_sleep()
   save_sea_index()
+  save_room_index()
 end
 
 if _G._SPELL_TEST_MODE then

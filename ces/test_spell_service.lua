@@ -180,15 +180,14 @@ local non_owner_pin = svc.json_decode(svc.on_l2call("pin-assets " .. svc.json_en
 check("non-owner pin-assets rejected with E_FORBIDDEN", non_owner_pin.ok == false and non_owner_pin.err:find("E_FORBIDDEN", 1, true) ~= nil)
 
 local owner_pin = svc.json_decode(svc.on_l2call("pin-assets " .. svc.json_encode({
-  engine = fake_h, wasm_host = fake_h, wasm_b64 = fake_h, sha256 = fake_h,
-  worker = fake_h, runtime = fake_h, payload = fake_h, app_css = fake_h, app_js = fake_h,
+  wasm_deflate = fake_h, bundle_gz = fake_h,
 }), { payer = OWNER_PK }))
-check("owner pin-assets persists manifest to ces.kv", owner_pin.ok == true and kv_store["sys:assets"] ~= nil)
+check("owner pin-assets persists 2-blob manifest + rev to ces.kv", owner_pin.ok == true and kv_store["sys:assets"] ~= nil and owner_pin.rev > 0)
 
--- 2. GET / and GET /r/arcade serve tiny HTML boot shell with X-Forwarded-Prefix & CSP
+-- 2. GET / and GET /r/arcade serve tiny HTML boot shell with X-Forwarded-Prefix, CSP & invisible agent manifest
 local st1, hd1, bd1 = http_req("GET", "/r/arcade")
-check("GET /r/arcade returns 200 HTML shell < 6 KiB with CSP + prefix",
-  st1 == 200 and #bd1 < 6144 and hd1:find("wasm-unsafe-eval", 1, true) ~= nil and bd1:find("/@demo/spell", 1, true) ~= nil and bd1:find('"room":"arcade"', 1, true) ~= nil,
+check("GET /r/arcade returns 200 HTML shell < 6 KiB with CSP, prefix, and magic-agent-manifest",
+  st1 == 200 and #bd1 < 6144 and hd1:find("wasm-unsafe-eval", 1, true) ~= nil and bd1:find("/@demo/spell", 1, true) ~= nil and bd1:find('"room":"arcade"', 1, true) ~= nil and bd1:find("magic-agent-manifest", 1, true) ~= nil,
   "status=" .. st1 .. " len=" .. #bd1)
 
 local st_ag, _, bd_ag = http_req("GET", "/agent.json")
@@ -313,7 +312,16 @@ local peek_inner = svc.json_decode(svc.json_decode(bd_peek).result.content[1].te
 check("MCP tools/call peek returns real WS browser ack telemetry + source",
   peek_inner.ok == true and peek_inner.last_ack and peek_inner.last_ack.ok == true and peek_inner.last_ack.runtime == "wasm32" and peek_inner.source == mcp_src, bd_peek)
 
--- 10. Rate-limit returns 429 after burst exhausted
+-- 10. O(1) persisted room LRU eviction (70 random rooms -> <= 64 persisted in ces.kv, oldest evicted!)
+for i = 1, 70 do
+  svc.on_l2call("cast spam-" .. i .. " " .. svc.json_encode({ source = "#! md\n# Room " .. i .. "\n", name = "r" .. i .. ".spell" }), { payer = OWNER_PK })
+end
+local st_stat = svc.json_decode(svc.on_l2call("stat", { payer = OTHER_PK }))
+check("O(1) persisted room ring caps ces.kv at <= 64 rooms and erases oldest",
+  st_stat.persisted_rooms <= 64 and kv_store["r:spam-1"] == nil and kv_store["r:spam-70"] ~= nil,
+  "persisted=" .. tostring(st_stat.persisted_rooms))
+
+-- 11. Rate-limit returns 429 after burst exhausted
 local got_429 = false
 for i = 1, 20 do
   local r = http_req("POST", "/r/rl/cast", svc.json_encode({ source = "#! md\n# RL " .. i .. "\n" }), { ["Content-Type"] = "application/json" })

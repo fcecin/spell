@@ -47,6 +47,7 @@ To stay comfortably inside the `8 MiB` micro-tier limit and avoid shoving `1.2 M
   GET  /@<user>/spell/r/<room>  ──► cesweb ──► spell_service.lua (~2 KiB HTML shell)
   GET  /c/<runtime-sha256>      ──► cesweb ──► file_cache.js (shimu.wasm, host/*.js, app.*)
   WSS  /@<user>/spell/ws?room=X ──► progws ──► spell_service.lua (live chan + cast fan-out)
+  POST /@<user>/spell/r/X/mcp   ──► cesweb ──► spell_service.lua (Streamable HTTP MCP 2025-03-26)
   POST /@<user>/spell/r/X/cast  ──► cesweb ──► spell_service.lua (validate #!, store ces.kv,
                                                                    fan-out cast to room X)
   GET  /@<user>/spell/agent.json ─► cesweb ──► spell_service.lua (AI discovery + live state)
@@ -60,11 +61,12 @@ To stay comfortably inside the `8 MiB` micro-tier limit and avoid shoving `1.2 M
   shimu -x ces call spell ...   ───────────► on_l2call (signed owner/citizen cast & stat)
 ```
 
-### 3.1 Immutable `/c/<sha256>` Runtime Assets
-Published once per runtime build via `shimu -x lichen share` (or `shimu -x ces publish --commons`, `price_per_kb = 0`):
-- `shimu.wasm` (deflated), `host/sha256.js`, `host/worker_src.js`, `host/runtime_src.js`, `host/harness.shimu`, `magic/app.css`, `magic/app.js`, and core kernel/tongue bundle JSON.
-- `spell_service.lua` embeds only their `/c/<sha256>` manifest and serves a ~2 KiB HTML boot shell that fetches those same-origin immutable `/c/<sha256>` blobs and verifies hashes before spawning the isolated Web Worker.
-- Memory footprint inside `cesluaworkerd` stays tiny (< 2 MiB active), and repeat browser visits hit browser + `cesweb` cache directly.
+### 3.1 Immutable `/c/<sha256>` Runtime Assets (2 Compressed Blobs, ~488 KiB Total)
+Published once per runtime build via `shimu -x ces commons put` (or `shimu -x lichen share`, `price_per_kb = 0`):
+- `wasm_deflate` (~316 KiB): raw-deflated `shimu.wasm` (rarely changes; deduplicated for `0 cr` on upgrades).
+- `bundle_gz` (~172 KiB): level-9 gzipped JSON bundling `engine`, `wasm_host`, `sha256`, `worker`, `runtime`, 33-tongue core `payload`, `app.css`, and `app.js`.
+- `spell_service.lua` embeds only those 2 hashes (+ monotonic `DEFAULT_ASSETS_REV`) and serves a ~3 KiB HTML boot shell (with invisible `#magic-agent-manifest`) that fetches both `/c/<sha256>` blobs, cryptographically verifies SHA-256 via `crypto.subtle.digest`, inflates `bundle_gz` via native `DecompressionStream('gzip')`, and boots the isolated Web Worker.
+- Memory footprint inside `cesluaworkerd` stays tiny (< 2 MiB active), cuts CES write fees + monthly rent by ~2.4×, and cuts cold browser boot fetches from 9 → 2.
 
 ### 3.2 HTTP & WebSocket Routes
 1. **`GET /` and `GET /r/<room>`**
@@ -80,7 +82,10 @@ Published once per runtime build via `shimu -x lichen share` (or `shimu -x ces p
    - Accepts `application/json`: `{ source, name?, title?, caption?, extra_spells? }`.
    - Enforces `#!` line-0 validation, UTF-8 non-NUL check, `<= 64 KiB` source cap (max 8 `extra_spells`), global + per-room token bucket, and a **service wallet balance floor** (refuses anonymous writes with `503` before threatening 24h service rent).
    - Computes `sha = hex(ces.sha256(source))`, stores `b:<sha>` in `ces.kv` (one key per blob so CES content moderation can erase a single bad key without touching the rest of the store), updates `room:<room>` + bounded Sea ring (`sea:idx`, evicting oldest blobs beyond the ring cap to bound daily rent to O(1)), and broadcasts `{ type: "cast", room, seq, sha256, name, title, ref: "blob/" + sha }` to every WebSocket connected to `<room>`.
-6. **`WSS /ws?room=<room>`** (Live Multiplayer `chan` + Live Cast Fan-Out)
+6. **`POST /mcp` & `POST /r/<room>/mcp`** (Zero-Install Remote Streamable HTTP MCP `2025-03-26`)
+   - Exposes `initialize`, `202 notifications/initialized`, `ping`, `tools/list`, and `tools/call` (`cast`, `peek`, `sea`, `fetch_blob`, `list_tongues`) straight over `cesweb` with zero local installs.
+   - Browser tabs send `{ type: "ack", seq, ok, err, bloom_ms, tick_ms, runtime, isolated_worker, lineage, pins, wasm_bytes }` back up their room WebSocket (stored in RAM only — 0 `ces.kv` rent), closing the full remote AI ↔ browser compile/error loop on `peek`.
+7. **`WSS /ws?room=<room>`** (Live Multiplayer `chan` + Live Cast + Browser `ack` Fan-Out)
    - Upgrades over `cesweb/src/progws.js` (`ces.conn.set_listener`).
    - Caps rooms (`<= 32`), connections per room (`<= 32`), message size (`<= 16 KiB`), and per-connection send rate (`<= 30 msg/s`).
    - Incoming `{ type: "chan", topic, msg }` from any peer fans out to all *other* peers in the same `(room, topic)` (zero self-echo; drops non-blocking on `"tx_backpressure"`).
@@ -117,7 +122,7 @@ Inside `spell` (`magic/mcp.shimu` + `dev.sh`), drop bespoke CLI plumbing in favo
 
 | Risk | Mitigation |
 |---|---|
-| **Anonymous storage / rent drain** | Strict ring buffer in `ces.kv` (e.g., max `64` blobs × `64 KiB` = `<= 4 MiB` total active data, oldest keys erased on wrap), per-key small rent deposit, and hard service wallet floor (`503` before threatening 24h service rent). |
+| **Anonymous storage / rent drain** | Strictly O(1) bounded rings in `ces.kv` (`<= 64` blobs × `64 KiB` + `<= 64` persisted rooms LRU, oldest peerless rooms and unreferenced blobs erased automatically), `0.001 cr` per-key deposit with 0-dep graceful fallback near the 24h reserve, on-wake `ces.spawn(keep_keys)` upkeep, RAM-only zero-rent `last_ack`, token-bucket `429`, and owner `on_l2call pause`/`purge`. |
 | **Malicious spell uploaded to public room** | Every visitor executes casts strictly inside the hardened isolated Web Worker (`shimu.wasm`, rolling-MAC `__host_dispatch`, sealed ambient globals, 16 MiB V8 WASM memory/table caps, hard `worker.terminate()` watchdog, `?safe` escape hatch). |
 | **Content moderation & single bad entry** | One `ces.kv` key per cast (`b:<sha256>`), never one giant monolithic blob, so CES server moderation can erase a single abusive key without destroying the store. |
 | **WebSocket flood / micro-tier backpressure** | `cesweb` enforces `maxPerIp = 16` / `maxTotal = 64`; Lua enforces `<= 16 KiB/frame`, `<= 30 msg/s` per socket, and drops frames on `"tx_backpressure"` rather than buffering unboundedly. |

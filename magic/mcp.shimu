@@ -422,7 +422,7 @@
                 (for (ref upload-order)
                   (when all-ok
                     (let ((fp (path/join _CAS_DIR (str/slice ref 3)))
-                          (res (try (proc/run (list _SHIMU_BIN "-x" "ces" "publish" "--commons" fp) (map "timeout" 15000))
+                          (res (try (proc/run (list _SHIMU_BIN "-x" "ces" "commons" "put" fp) (map "timeout" 15000))
                                  (catch e (map "code" 1 "out" "" "err" (to-str e))))))
                       (if (= (get res "code" 1) 0)
                         (do (set! uploaded (+ uploaded 1))
