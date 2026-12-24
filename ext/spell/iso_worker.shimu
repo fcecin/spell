@@ -21,6 +21,8 @@
             (ipc/write (str (json/encode (map "ok" false "err" "E_IPC: invalid JSON request")) "\n"))
             (let ((op (get req "op" "")))
               (cond
+                ((= op "ping")
+                 (ipc/write (str (json/encode (map "ok" true "pong" true)) "\n")))
                 ((= op "quit")
                  (try (ipc/write (str (json/encode (map "ok" true "bye" true)) "\n")) (catch _ nil))
                  (set! running false))

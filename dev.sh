@@ -87,6 +87,7 @@ case "$cmd" in
     ;;
   test)
     SHIMU=$(find_shimu) || { echo "shimu not found — run: ./dev.sh bootstrap" >&2; exit 1; }
+    export SHIMU_BIN="$SHIMU"
     echo "=== Checking Shimu extension syntax & discovery ==="
     "$SHIMU" --check "$ROOT/ext/spell/vmsdk.shimu"
     "$SHIMU" --check "$ROOT/ext/spell/machine.shimu"
@@ -101,7 +102,7 @@ case "$cmd" in
     "$SHIMU" --check "$ROOT/ext.shimu"
     "$SHIMU" -x ext check spell
     "$SHIMU" -x ext run spell info >/dev/null
-    echo "=== Running SPELL/1 Level-1 Normative Conformance Suite (TV-01..TV-12) ==="
+    echo "=== Running SPELL/1 Normative Conformance Suite (TV-01..TV-17) ==="
     "$SHIMU" "$ROOT/spec/conformance_test.shimu"
     echo "=== Running Headless VM-SDK & Self-Rewriting Machine Suite ==="
     "$SHIMU" "$ROOT/ext/spell/test_machine.shimu"
@@ -111,14 +112,21 @@ case "$cmd" in
     "$SHIMU" "$ROOT/lab/exp17_language_zoo.shimu"
     echo "=== Running Live Spell->Shimu->C99->WASM32 JIT Suite (exp18) ==="
     "$SHIMU" "$ROOT/lab/exp18_wasm_jit.shimu"
-    echo "=== Running 6-Pin Local Cloud & Black Hole Suite (exp19) ==="
+    echo "=== Running 7-Pin Local Cloud & Black Hole Suite (exp19) ==="
     "$SHIMU" "$ROOT/lab/exp19_local_cloud.shimu"
     echo "=== Running Native MCP JSON-RPC 2.0 Suite for magic (exp20) ==="
     "$SHIMU" "$ROOT/lab/exp20_magic_mcp.shimu"
-    echo "=== Checking JS syntax across lab/ & magic/ ==="
-    for f in "$ROOT"/lab/*.mjs "$ROOT"/lab/r0_ref/*.js "$ROOT"/lab/scratch_01_engine_v2.js "$ROOT"/magic/*.mjs; do
-      node --check "$f"
+    echo "=== Checking JS syntax across host/, web/, magic/ & lab/ ==="
+    for f in "$ROOT"/web/*.mjs "$ROOT"/magic/*.mjs "$ROOT"/lab/*.mjs "$ROOT"/lab/r0_ref/*.js "$ROOT"/lab/scratch_01_engine_v2.js; do
+      [ -f "$f" ] && node --check "$f"
     done
+    for f in "$ROOT"/host/*.mjs "$ROOT"/host/*.js; do
+      [ -f "$f" ] && node --check "$f"
+    done
+    if [ -f "$ROOT/magic/test_serve.mjs" ]; then
+      echo "=== Running magic/serve.mjs security & closed-loop suite ==="
+      node "$ROOT/magic/test_serve.mjs"
+    fi
     echo "=== Running Node lab suite (exp14) ==="
     node "$ROOT/lab/exp14_ai_resident_and_cli_inspect.mjs" >/dev/null
     if command -v luajit >/dev/null 2>&1; then
@@ -132,13 +140,17 @@ case "$cmd" in
 spell self-contained dev & demo harness (./dev.sh)
 
 Usage:
+  ./dev.sh magic            Start zero-chrome Magic Glass (http://127.0.0.1:4319/) + MCP ready
+  ./dev.sh magic-build      Rebuild standalone magic/index.html
+  ./dev.sh cloud            Launch native multi-window 7-Pin Local Cloud (#! sea)
   ./dev.sh machine          Launch live native VM-SDK window (Invaders / Sheet / X-Ray / Mode40)
-  ./dev.sh web              Rebuild zero-server web/index.html ("The URL Is the Machine")
+  ./dev.sh web              Rebuild zero-server web/index.html (Engine Room)
+  ./dev.sh pages            Deploy web/ + magic/ to gh-pages
   ./dev.sh bootstrap        Clone/verify Shimu locally into .deps/shimu/ (zero touch to ~/shimu)
   ./dev.sh showcase         Launch Landmark #1 (4-exhibit interactive browser showcase)
   ./dev.sh spell [cmd...]   Run `shimu -x ext run spell ...` live from ./ext/spell/
   ./dev.sh shimu [args...]  Run Shimu with SHIMU_EXT_PATH="$PWD/ext"
-  ./dev.sh test             Verify extension, headless VM-SDK machine suite, and lab suites
+  ./dev.sh test             Verify extension, conformance, VM-SDK, Local Cloud, MCP, and JS suites
 EOF
     ;;
   *)

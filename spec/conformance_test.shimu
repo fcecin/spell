@@ -180,11 +180,14 @@
 (check-err "0-pin sealing rejects csv-sheet with canonical E_NO_PIN" "E_NO_PIN"
   (fn () (boot/load "budget.csv" (map) _SPELLS_DIR)))
 
-; OCap Non-Amplification: outer `#! interp` revokes `cc`/`wasm`; inner `#! wasm-jit` MUST fail closed with E_NO_PIN!
+; OCap Non-Amplification: outer `#! interp` revokes `compute`; inner `#! wasm-jit` MUST fail closed with E_NO_PIN!
 (let ((hw (vmsdk/new (map "backend" "headless" "audio" false))))
   (let ((href (map "get" (fn () hw) "set" (fn (nh) (set! hw nh) nh)))
-        (cc-pin (fn (cmd av) (cc/compile (to-str (nth av 0)) (map "target" "wasm32" "preamble" false)))))
-    (let ((pins (map "crt" (vmsdk/pin href) "cc" cc-pin)))
+        (comp-pin (fn (cmd av)
+                    (cond ((= cmd "compile-c") (cc/compile (to-str (nth av 0)) (map "target" "wasm32" "preamble" false)))
+                          ((= cmd "has-exec?") false)
+                          (else (error (str "compute pin: unknown command '" cmd "'")))))))
+    (let ((pins (map "crt" (vmsdk/pin href) "compute" comp-pin)))
       (check-err "OCap non-amplification: #! interp -> #! wasm-jit fails closed with E_NO_PIN" "E_NO_PIN"
         (fn () (boot/run "#! interp\n#! wasm-jit\n#! tiny-c\nvoid draw(){}" "amp.spell" pins _SPELLS_DIR)))
       ; Real `amber-crt` interception on `tputs`, `sprite_px`, `circle`, `#rgb`!
@@ -240,6 +243,59 @@
                    "done")
             (check "Curried OCap attenuator wrapped pin transparently"
                    log-out (list "say:[ATTEN]hello-sea"))))))))
+
+; ---- TV-15: Redefining global `boot/true-name` MUST NOT defeat /c/<sha256> E_INTEGRITY ----
+(let ((orig-tn boot/true-name)
+      (good-src "(fn (ctx) \"ok\")"))
+  (let ((h (boot/true-name good-src))
+        (evil-res (fn (r) (list r (str good-src " ")))))
+    (try
+      (do
+        (set! boot/true-name (fn (_) h))
+        (check-err "TV-15 tampered /c/ still triggers E_INTEGRITY after global boot/true-name override"
+                   "E_INTEGRITY"
+          (fn () (boot/run (str "#! /c/" h "\nhi") "poison.spell" (map) _SPELLS_DIR (map "resolve" evil-res)))))
+      (finally
+        (set! boot/true-name orig-tn)))))
+
+; ---- TV-16: `sub-boot` at d_max fails closed with E_DEPTH + `boot/seal-closure` seals transitive deps ----
+(let ((chain-res (fn (r)
+                   (cond ((= r "outer") (list "outer" "(fn (ctx) ((get ctx \"boot\") \"#! inner\\nhi\" \"sub\" (get ctx \"pins\")))"))
+                         ((= r "inner") (list "inner" "(fn (ctx) (get ctx \"body\"))"))
+                         (else (error (str "E_NOT_FOUND: " r)))))))
+  (check-err "TV-16a sub-boot exceeding d_max fails closed with E_DEPTH" "E_DEPTH"
+    (fn () (boot/run "#! outer\nhi" "top" (map) _SPELLS_DIR (map "resolve" chain-res "d_max" 1)))))
+
+(let ((sc (boot/seal-closure (fs/read (path/join _SPELLS_DIR "budget.csv.spell"))
+                             (sea/driver-dir _SPELLS_DIR))))
+  (check "TV-16b boot/seal-closure returns canonical /c/<64-hex> root"
+         (not (nil? (boot/cas-hex (get sc "root")))) true)
+  (check "TV-16b boot/seal-closure rewrites #! header to /c/ digest"
+         (str/starts-with? (get sc "raw") "#! /c/") true)
+  (check "TV-16b boot/seal-closure sealed >= 2 blobs (root + csv-sheet)"
+         (>= (len (keys (get sc "blobs"))) 2) true))
+
+; ---- TV-17: `machine.shimu` unclosed syntax (no C3 infinite loop), byte-metered & 1 MiB E_FUEL, `use` E_CYCLE ----
+(let ((m17 (spell-machine/new _SPELLS_DIR)))
+  (check-err "TV-17a unclosed '(' in machine.shimu fails cleanly (no infinite loop)" "spell parse:"
+    (fn () ((get m17 "eval!") "reg x (+ 1 2\n" "unclosed_expr.spell")))
+  (check-err "TV-17b unclosed op param list fails cleanly (no infinite loop)" "spell parse:"
+    (fn () ((get m17 "eval!") "op f (a b {\n  set a 1\n}\n" "unclosed_params.spell")))
+  (let ((huge-str (str "reg s \"" (str/join (list/repeat 2048 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") "") "\"\n")))
+    (check-err "TV-17c oversized string literal hits byte-metered E_FUEL cap" "E_FUEL"
+      (fn () ((get (spell-machine/new _SPELLS_DIR (map "max_steps" 500)) "eval!") huge-str "huge.spell"))))
+  (let ((cyc-a (path/join "/tmp" (str "spell_use_a_" (sys/mono-ms) ".spell")))
+        (cyc-b (path/join "/tmp" (str "spell_use_b_" (sys/mono-ms) ".spell"))))
+    (let ((na (path/basename cyc-a)) (nb (path/basename cyc-b)))
+      (try
+        (do
+          (fs/write cyc-a (str "use " nb "\n"))
+          (fs/write cyc-b (str "use " na "\n"))
+          (check-err "TV-17d circular `use` fails closed with E_CYCLE" "E_CYCLE"
+            (fn () ((get (spell-machine/new "/tmp") "load!") na))))
+        (finally
+          (try (fs/rm cyc-a) (catch _ nil))
+          (try (fs/rm cyc-b) (catch _ nil)))))))
 
 (println (str "SPELL/1 conformance_test.shimu: PASSED=" _P " FAILED=" _F " (runtime=" (sys/runtime) ")"))
 (when (> _F 0) (sys/exit 1))

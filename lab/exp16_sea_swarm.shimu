@@ -83,7 +83,7 @@
           (fn () (boot/run (str "#! /c/" h-md "\n# Hello") "t.md" (map "crt" (nth c3 1)) _SDIR (map "resolve" res-evil))))))))
 
 ; ---- World 4: LIVE GitHub (`gh:fcecin/spell@main/...`) fetch over HTTPS! ----
-(let ((gh-enabled (not (= (try (sys/env "SPELL_OFFLINE") (catch _ "")) "1"))))
+(let ((gh-enabled (not (= (env/get "SPELL_OFFLINE" "") "1"))))
   (when gh-enabled
     (let ((res-gh (sea/mount (list (sea/driver-gh) (sea/driver-dir _SDIR))))
           (c4 (make-headless-crt)))
@@ -165,9 +165,9 @@
   (let ((cas-pin (fn (cmd args)
                    (if (= cmd "put") ((get shared-cas "put!") (nth args 0)) nil)))
         (c8 (make-headless-crt)) (c9 (make-headless-crt)) (c10 (make-headless-crt)))
-    (let ((n8  (boot/load "multi-board" (map "crt" (nth c8 1)  "room" (make-room-pin 0) "cas" cas-pin) _SDIR))
-          (n9  (boot/load "multi-board" (map "crt" (nth c9 1)  "room" (make-room-pin 1) "cas" cas-pin) _SDIR))
-          (n10 (boot/load "multi-board" (map "crt" (nth c10 1) "room" (make-room-pin 2) "cas" cas-pin) _SDIR)))
+    (let ((n8  (boot/load "multi-board" (map "crt" (nth c8 1)  "chan" (make-room-pin 0) "cas" cas-pin) _SDIR))
+          (n9  (boot/load "multi-board" (map "crt" (nth c9 1)  "chan" (make-room-pin 1) "cas" cas-pin) _SDIR))
+          (n10 (boot/load "multi-board" (map "crt" (nth c10 1) "chan" (make-room-pin 2) "cas" cas-pin) _SDIR)))
       ; Each node selects a different brush color and paints a distinct pixel on the 40x20 grid (ox=40, oy=64, cell=14)
       ((get n8  "hook!") "key"   (list "1" "down" "1")) ; #5ce1e6
       ((get n8  "hook!") "mouse" (list "down" 1 (+ 40 (* 3 14) 4)  (+ 64 (* 4 14) 4)))  ; (3,4)

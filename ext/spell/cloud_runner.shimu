@@ -1,10 +1,13 @@
 #!/usr/bin/env shimu
 ; ============================================================================
-; ext/spell/cloud_runner.shimu — Native Multi-Window Local Cloud Host (`./dev.sh cloud`)
+; ext/spell/cloud_runner.shimu — Native Multi-Window 7-Pin Local Cloud Host
 ;
 ; Boots any `#! sea` tape (default: `cloud-demo.spell`) natively with real
-; multi-window OS surfaces (`GFX_MAX_WINS=16` on Wayland/X11/Cocoa/Win32/Headless),
-; bounded capability `chan`, origin-allowlisted `net`, local `cas`, and `proc`!
+; multi-window OS surfaces (`GFX_MAX_WINS=16`), bounded `chan`, SSRF-blocking
+; `net`, verified `cas`, `clock`, `compute`, and `proc` (with wired `iso_worker`!).
+;
+; Security default: remote resolver drivers (`gh:`, `ces:`, `web:`) are OFF
+; unless opted in via `--sea-remote`.
 ; ============================================================================
 
 (def _CDIR
@@ -15,6 +18,13 @@
       ((and (str? sd) (> (str/len sd) 0)) sd)
       (else (sys/cwd)))))
 
+(def _CROOT (path/dirname (path/dirname _CDIR)))
+(def _CSHIMU
+  (or (env/get "SHIMU_BIN" nil)
+      (if (fs/file? (path/join _CROOT ".deps/shimu/shimu")) (path/join _CROOT ".deps/shimu/shimu") nil)
+      (sys/which "shimu")
+      "shimu"))
+
 (load (path/join _CDIR "vmsdk.shimu"))
 (load (path/join _CDIR "machine.shimu"))
 (load (path/join _CDIR "boot.shimu"))
@@ -22,17 +32,19 @@
 (load (path/join _CDIR "cloud.shimu"))
 
 (let ((args (sys/args))
-      (backend "auto") (frames -1) (target "cloud-demo.spell") (fps 30) (i 0))
+      (backend "auto") (frames -1) (target "cloud-demo.spell") (fps 30) (sea-remote false) (i 0))
   (while (< i (len args))
     (let ((a (nth args i)))
       (cond
-        ((= a "--backend") (set! backend (nth args (+ i 1))) (set! i (+ i 2)))
-        ((= a "--frames")  (set! frames (to-int (nth args (+ i 1)))) (set! i (+ i 2)))
-        ((= a "--spell")   (set! target (nth args (+ i 1))) (set! i (+ i 2)))
-        ((= a "--fps")     (set! fps (to-int (nth args (+ i 1)))) (set! i (+ i 2)))
+        ((= a "--backend")    (set! backend (nth args (+ i 1))) (set! i (+ i 2)))
+        ((= a "--frames")     (set! frames (to-int (nth args (+ i 1)))) (set! i (+ i 2)))
+        ((= a "--spell")      (set! target (nth args (+ i 1))) (set! i (+ i 2)))
+        ((= a "--fps")        (set! fps (to-int (nth args (+ i 1)))) (set! i (+ i 2)))
+        ((= a "--sea-remote") (set! sea-remote true) (set! i (+ i 1)))
         (else (set! target a) (set! i (+ i 1))))))
 
   (let ((spells-dir (path/join _CDIR "spells"))
+        (worker-p   (path/join _CDIR "iso_worker.shimu"))
         (cas-obj    (cloud/new-cas))
         (ch-obj     (cloud/new-chan))
         (surf-mgr   (cloud/new-surface-manager (map "backend" backend "max_surfaces" 8)))
@@ -40,16 +52,20 @@
     (let ((cp (get cas-obj "pin"))
           (ch (get ch-obj "pin"))
           (net-obj (cloud/new-net ch))
-          (res ((get cas-obj "resolver") (sea/mount (list (sea/driver-dir spells-dir)
-                                                          (sea/driver-gh)
-                                                          (sea/driver-ces "https://ces.pubcom.org")
-                                                          (sea/driver-web))))))
-      (let ((proc-mgr (cloud/new-proc-manager (map "resolve" res "cas" cas-obj "clock" clock-pin))))
+          (res ((get cas-obj "resolver")
+                (sea/mount
+                  (if sea-remote
+                    (list (sea/driver-dir spells-dir)
+                          (sea/driver-gh)
+                          (sea/driver-ces "https://ces.pubcom.org")
+                          (sea/driver-web (map "allow_prefixes" CLOUD_DEFAULT_ORIGINS)))
+                    (list (sea/driver-dir spells-dir)))))))
+      (let ((proc-mgr (cloud/new-proc-manager (map "resolve" res "cas" cas-obj "clock" clock-pin
+                                                   "shimu_bin" _CSHIMU "worker_path" worker-p))))
         (try
           (let ((root-surf ((get surf-mgr "open!") (map "w" 640 "h" 400 "title" (str "spell cloud — " target)) true))
-                (root-proc ((get proc-mgr "make-pin") (map "net" true "proc" true "cas" true "surface" true "chan" true) false)))
+                (root-proc ((get proc-mgr "make-pin") false)))
             (let ((pins (map "surface" root-surf
-                             "crt"     (cloud/surface->crt root-surf)
                              "proc"    root-proc
                              "chan"    ch
                              "cas"     cp

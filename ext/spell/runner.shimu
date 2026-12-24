@@ -3,13 +3,15 @@
 ; ext/spell/runner.shimu — Unified Native SPELL/1 Host for `spell`
 ;
 ; Boots ANY SPELL/1 world natively (Wayland / X11 / Cocoa / Win32 / Headless)
-; through the exact same `boot.shimu` + `sea.shimu` bootloader as the browser:
+; through `boot.shimu` + `sea.shimu`:
 ;   shimu ext/spell/runner.shimu                           (live 4-world demo)
 ;   shimu ext/spell/runner.shimu --spell budget.csv        (1x CSV sheet)
 ;   shimu ext/spell/runner.shimu --spell mandelbrot.c      (Tiny-C Mandelbrot)
-;   shimu ext/spell/runner.shimu --spell manifesto.md      (0-clock Markdown)
-;   shimu ext/spell/runner.shimu --spell gh:fcecin/spell@main/ext/spell/spells/budget.csv.spell
+;   shimu ext/spell/runner.shimu --sea-remote --spell gh:fcecin/spell@main/ext/spell/spells/budget.csv.spell
 ;   shimu ext/spell/runner.shimu --backend headless --frames 10
+;
+; Security default: remote drivers (`gh:`, `ces:`, `web:`) are OFF unless
+; explicitly opted in via `--sea-remote` (prevents untrusted remote floor eval).
 ; ============================================================================
 
 (def _RUNNER_DIR
@@ -24,6 +26,7 @@
 (load (path/join _RUNNER_DIR "machine.shimu"))
 (load (path/join _RUNNER_DIR "boot.shimu"))
 (load (path/join _RUNNER_DIR "sea.shimu"))
+(load (path/join _RUNNER_DIR "cloud.shimu"))
 
 (defn spell-runner/start (opts)
   (let ((o (if (map? opts) opts (map)))
@@ -32,9 +35,10 @@
         (single-spell (get o "spell" ""))
         (fps (get o "fps" 30))
         (enable-cc (get o "cc" false))
+        (sea-remote (get o "sea_remote" false))
         (spells-dir (path/join _RUNNER_DIR "spells"))
         (hw (vmsdk/new (map "backend" backend "audio" (get o "audio" true))))
-        (cas-store (sea/new-cas-store))
+        (cas-obj (cloud/new-cas))
         (slots (map))
         (slot-modes (map))
         (active-id 1)
@@ -50,29 +54,27 @@
     (def clock-pin (fn (cmd _args)
                      (cond ((= cmd "mono-ms") (sys/mono-ms))
                            (else (error (str "clock pin: unknown command '" cmd "'"))))))
-    (def cas-pin (fn (cmd av)
-                   (cond
-                     ((and (= cmd "put") (> (len av) 0)) ((get cas-store "put!") (nth av 0)))
-                     ((and (= cmd "get") (> (len av) 0))
-                      (let ((k (to-str (nth av 0))))
-                        (let ((ref (if (str/starts-with? k "/c/") k (str "/c/" k))))
-                          (get ((get cas-store "get")) ref nil))))
-                     (else (error (str "cas pin: unknown command '" cmd "'"))))))
+    (def cas-pin (get cas-obj "pin"))
     (def base-pins
       (let ((p (map "crt" crt-pin "clock" clock-pin "cas" cas-pin)))
         (if (and enable-cc (defined? cc/compile))
-          (assoc p "cc" (fn (cmd av)
-                          (cond ((and (= cmd "compile-wasm") (> (len av) 0))
-                                 (cc/compile (to-str (nth av 0)) (map "target" "wasm32" "preamble" false)))
-                                (else (error (str "cc pin: unknown command '" cmd "'"))))))
+          (assoc p "compute"
+            (fn (cmd av)
+              (cond
+                ((and (= cmd "compile-c") (> (len av) 0))
+                 (cc/compile (to-str (nth av 0)) (map "target" "wasm32" "preamble" false)))
+                ((= cmd "has-exec?") false)
+                (else (error (str "compute pin: unsupported native command '" cmd "'"))))))
           p)))
     (def sea-resolve
-      (sea/mount (list
-        (sea/driver-mem-cas cas-store)
-        (sea/driver-dir spells-dir)
-        (sea/driver-gh)
-        (sea/driver-ces "https://ces.pubcom.org")
-        (sea/driver-web))))
+      ((get cas-obj "resolver")
+       (sea/mount
+         (if sea-remote
+           (list (sea/driver-dir spells-dir)
+                 (sea/driver-gh)
+                 (sea/driver-ces "https://ces.pubcom.org")
+                 (sea/driver-web (map "allow_prefixes" CLOUD_DEFAULT_ORIGINS)))
+           (list (sea/driver-dir spells-dir))))))
 
     (defn remember-mode! (id)
       (let ((h (cur-hw)))
@@ -130,7 +132,6 @@
 
         (let ((step-frame (fn (fidx)
                 (set! frame-n (+ frame-n 1))
-                ; Drain all queued OS events
                 (let ((ev (vmsdk/poll-event (cur-hw) 0)))
                   (while (and (not (nil? ev)) running)
                     (let ((et (get ev "type" "")))
@@ -178,17 +179,19 @@
 
 (when (not (try SPELL_RUNNER_LIB_ONLY (catch _ false)))
   (let ((args (sys/args))
-        (backend "auto") (frames -1) (sp "") (fps 30) (audio true) (cc false) (i 0))
+        (backend "auto") (frames -1) (sp "") (fps 30) (audio true) (cc false) (sea-remote false) (i 0))
     (while (< i (len args))
       (let ((a (nth args i)))
         (cond
-          ((= a "--backend") (set! backend (nth args (+ i 1))) (set! i (+ i 2)))
-          ((= a "--frames")  (set! frames (to-int (nth args (+ i 1)))) (set! i (+ i 2)))
-          ((= a "--spell")   (set! sp (nth args (+ i 1))) (set! i (+ i 2)))
-          ((= a "--fps")     (set! fps (to-int (nth args (+ i 1)))) (set! i (+ i 2)))
-          ((= a "--no-audio") (set! audio false) (set! i (+ i 1)))
-          ((= a "--cc")      (set! cc true) (set! i (+ i 1)))
+          ((= a "--backend")    (set! backend (nth args (+ i 1))) (set! i (+ i 2)))
+          ((= a "--frames")     (set! frames (to-int (nth args (+ i 1)))) (set! i (+ i 2)))
+          ((= a "--spell")      (set! sp (nth args (+ i 1))) (set! i (+ i 2)))
+          ((= a "--fps")        (set! fps (to-int (nth args (+ i 1)))) (set! i (+ i 2)))
+          ((= a "--no-audio")   (set! audio false) (set! i (+ i 1)))
+          ((= a "--cc")         (set! cc true) (set! i (+ i 1)))
+          ((= a "--sea-remote") (set! sea-remote true) (set! i (+ i 1)))
           (else (set! sp a) (set! i (+ i 1))))))
-    (let ((r (spell-runner/start (map "backend" backend "frames" frames "spell" sp "fps" fps "audio" audio "cc" cc))))
+    (let ((r (spell-runner/start (map "backend" backend "frames" frames "spell" sp "fps" fps
+                                      "audio" audio "cc" cc "sea_remote" sea-remote))))
       (when (= backend "headless")
         (println (json/encode r))))))

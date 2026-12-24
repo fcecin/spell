@@ -1,19 +1,22 @@
 #!/usr/bin/env shimu
 ; ============================================================================
-; lab/exp19_local_cloud.shimu — Headless Proof of the 6-Pin Local Cloud & Black Hole
+; lab/exp19_local_cloud.shimu — Headless Proof of the 7-Pin Local Cloud & Black Hole
 ;
-; Proves EVERY structural claim of `docs/architecture/16-LOCAL-CLOUD-6PIN-ABI.md`
-; deterministically in milliseconds with zero GUI flake:
-;   1. `cas` pin: SHA-256 put/get/has/list + fail-closed `E_INTEGRITY` on tampering
-;   2. `chan` pin: bounded FIFO backpressure (zero OOM) + pub/sub bus zero self-echo
-;   3. `net` pin: origin allowlist + hard SSRF block (`127.0.0.1`, `169.254.*`, `file://`)
-;   4. Async `net -> chan -> cas -> proc` pipeline (kills `preResolveSea`!)
-;   5. Multi-window native `surface "sub"` (`GFX_MAX_WINS=16`) + uniform P3 Amber `filter`
-;   6. OCap non-amplification in `proc "spawn"` + read-only `proc:ro` denial
-;   7. True OS-level process isolation via `proc/spawn` (`isolate: true`, IPC fds 3/4)
-;   8. Full `#! sea` Black Hole grammar (`cloud-demo.spell`): 3 live windows,
-;      painting on Peer A syncs live to Peer B over `chan`, monitored by unprivileged
-;      `cloud-monitor.spell` (`proc:ro`), and cleanly reaps all windows on `dispose!`
+; Proves EVERY structural & security claim of the 7-Pin ABI deterministically:
+;   1. `cas` pin: SHA-256 put/get/has/list, 2 MiB blob cap (`E_FUEL`), tampered
+;      resolver fail-closed (`E_INTEGRITY`), zero debug backdoors
+;   2. `chan` pin: bounded FIFO backpressure, pub/sub zero self-echo, closed
+;      endpoint (`L7`) returns false/empty cleanly
+;   3. `net` pin: strict origin allowlist + RFC1918/IPv6/userinfo/file SSRF block
+;   4. `surface` + `cloud/surface->crt` adapter: sprites + mode scaling (`H4`),
+;      unknown cmd error, multi-window native `surface "sub"` + uniform filter
+;   5. `proc` pin: `proc:ro` denies `spawn`, `kill`, `step`, `event`;
+;      fault-isolated child crash (`H5`) leaves siblings alive;
+;      true OS-process isolation (`--allow "" --ipc-fds 3,4`) rejects non-empty
+;      pins (`E_NO_PIN`) and blocks `(fs/read "/etc/passwd")` (`E_FLOOR`)
+;   6. Full `#! sea` Black Hole grammar: 3 live windows, peer sync over `chan`,
+;      host-computed untamperable Event Horizon pin badges, `alias` cycle (`M2`),
+;      multi-space `window` (`M4`), sub-window `close` (`M6`), clean `dispose!`
 ; ============================================================================
 
 (def _ROOT
@@ -53,20 +56,26 @@
 
 (def CLOCK_PIN (fn (cmd _a) (if (= cmd "mono-ms") (sys/mono-ms) 0)))
 
-; ---- 1. `cas` pin: put/get/has/list + fail-closed E_INTEGRITY ----
-(let ((cas-obj (cloud/new-cas)))
+; ---- 1. `cas` pin: put/get/has/list + no tamper backdoor + E_FUEL cap ----
+(let ((cas-obj (cloud/new-cas (map "max_blob_bytes" 1024 "max_total_bytes" 2048))))
   (let ((cp (get cas-obj "pin")))
+    (check "cas has no corrupt-for-test! backdoor" (not (has? cas-obj "corrupt-for-test!")))
     (let ((ref (cp "put" (list "#! md\n# Hello CAS\n"))))
       (check "cas put returns canonical /c/<64-hex>" (and (str/starts-with? ref "/c/") (= (str/len ref) 67)))
       (check "cas has? true for sealed blob" (cp "has?" (list ref)))
       (check "cas get returns exact bytes" (= (cp "get" (list ref)) "#! md\n# Hello CAS\n"))
       (check "cas list contains True Name" (list/contains? (cp "list" (list)) ref))
-      ; Tamper storage and prove fail-closed E_INTEGRITY!
-      ((get cas-obj "corrupt-for-test!") (str/slice ref 3) "CORRUPTED")
-      (check-err "cas get detects tampering with E_INTEGRITY" "E_INTEGRITY"
-        (fn () (cp "get" (list ref)))))))
+      ; Oversized blob fails closed with E_FUEL!
+      (let ((big (str/join (list/repeat 1200 "a") "")))
+        (check-err "cas put rejects blob > max_blob with E_FUEL" "E_FUEL"
+          (fn () (cp "put" (list big)))))
+      ; Tampered fallback resolver behind CAS still fails closed with E_INTEGRITY!
+      (let ((tampered-res ((get cas-obj "resolver") (fn (r) (list r "CORRUPTED"))))
+            (other-hash (boot/true-name "good-content")))
+        (check-err "cas resolver detects tampered fallback with E_INTEGRITY" "E_INTEGRITY"
+          (fn () (boot/verified-resolve tampered-res (str "/c/" other-hash))))))))
 
-; ---- 2. `chan` pin: bounded FIFO backpressure + pub/sub bus zero self-echo ----
+; ---- 2. `chan` pin: bounded FIFO backpressure + pub/sub zero self-echo + closed endpoint (L7) ----
 (let ((ch-obj (cloud/new-chan)))
   (let ((ch (get ch-obj "pin")))
     (let ((p (ch "new" (list (map "kind" "fifo" "cap" 2)))))
@@ -80,9 +89,13 @@
             (ep-b (ch "sub" (list bus))))
         (check "bus ep-a send delivers to ep-b" (ep-a "send" (list "px 3 4 #5ce1e6")))
         (check "bus ep-a sees zero self-echo" (= (len (ep-a "poll" (list))) 0))
-        (check "bus ep-b receives peer message" (= (ep-b "poll" (list)) (list "px 3 4 #5ce1e6")))))))
+        (check "bus ep-b receives peer message" (= (ep-b "poll" (list)) (list "px 3 4 #5ce1e6")))
+        ; L7: closing ep-a permanently prevents sends/polls!
+        (check "bus ep-a close returns true" (ep-a "close" (list)))
+        (check "closed ep-a send returns false (L7)" (not (ep-a "send" (list "ghost"))))
+        (check "ep-b receives nothing from closed ep-a" (= (len (ep-b "poll" (list))) 0))))))
 
-; ---- 3. `net` pin: origin allowlist + hard SSRF block + async net->chan->cas ----
+; ---- 3. `net` pin: origin allowlist + strict RFC1918/IPv6/userinfo SSRF block ----
 (let ((cas-obj (cloud/new-cas))
       (ch-obj  (cloud/new-chan)))
   (let ((cp (get cas-obj "pin"))
@@ -91,18 +104,25 @@
     (let ((net-obj (cloud/new-net ch (map "transport" (fn (rm)
                                                         (map "status" 200 "body" mock-body "err" nil))))))
       (let ((np (get net-obj "pin"))
-            (rch (ch "new" (list))))
-        ; SSRF attempts MUST fail closed with E_NET_DENIED!
-        (np "req" (list (map "method" "GET" "url" "http://127.0.0.1:8080/secret" "reply" rch)))
-        (np "req" (list (map "method" "GET" "url" "http://169.254.169.254/latest/meta-data" "reply" rch)))
-        (np "req" (list (map "method" "GET" "url" "file:///etc/passwd" "reply" rch)))
-        (np "req" (list (map "method" "GET" "url" "https://evil.example.com/pwn.spell" "reply" rch)))
-        (let ((denied (ch "recv" (list rch 10))))
-          (check "net blocked all 4 SSRF / non-allowlisted origins" (= (len denied) 4))
-          (check "net delivered E_NET_DENIED on localhost" (str/contains? (to-str (get (nth denied 0) "err")) "E_NET_DENIED"))
-          (check "net delivered E_NET_DENIED on AWS metadata IP" (str/contains? (to-str (get (nth denied 1) "err")) "E_NET_DENIED"))
-          (check "net delivered E_NET_DENIED on file://" (str/contains? (to-str (get (nth denied 2) "err")) "E_NET_DENIED"))
-          (check "net delivered E_NET_DENIED on unknown HTTPS origin" (str/contains? (to-str (get (nth denied 3) "err")) "E_NET_DENIED")))
+            (rch (ch "new" (list)))
+            (bad-urls (list
+              "http://127.0.0.1:8080/secret"
+              "http://169.254.169.254/latest/meta-data"
+              "file:///etc/passwd"
+              "https://evil.example.com/pwn.spell"
+              "http://172.16.0.1/internal"
+              "https://10.0.0.1/internal"
+              "http://[::1]/loopback"
+              "https://raw.githubusercontent.com@127.0.0.1/ssrf")))
+        (for (u bad-urls)
+          (np "req" (list (map "method" "GET" "url" u "reply" rch))))
+        (let ((denied (ch "recv" (list rch 20))))
+          (check "net blocked all 8 SSRF / RFC1918 / IPv6 / userinfo / unknown origins" (= (len denied) 8))
+          (let ((all-denied true))
+            (for (d denied)
+              (when (not (str/contains? (to-str (get d "err" "")) "E_NET_DENIED"))
+                (set! all-denied false)))
+            (check "every SSRF probe received canonical E_NET_DENIED" all-denied)))
         ; Allowlisted raw.githubusercontent.com fetch succeeds & seals into CAS!
         (np "req" (list (map "method" "GET" "url" "https://raw.githubusercontent.com/fcecin/spell/main/ext/spell/spells/manifesto.md.spell" "reply" rch)))
         (let ((ok-msgs (ch "recv" (list rch 4))))
@@ -110,29 +130,61 @@
           (let ((sealed-ref (cp "put" (list (get (nth ok-msgs 0) "body")))))
             (check "net->chan->cas sealed remote tape to /c/<sha256>" (cp "has?" (list sealed-ref)))))))))
 
-; ---- 4. Multi-window `surface` + uniform P3 Amber `filter` + `proc` Non-Amplification + OS Isolation ----
+; ---- 4. `surface` + `cloud/surface->crt` (H4 sprites/scaling) + `proc` Isolation & Fault Isolation (H5) ----
 (let ((cas-obj  (cloud/new-cas))
       (ch-obj   (cloud/new-chan))
       (surf-mgr (cloud/new-surface-manager (map "backend" "headless" "max_surfaces" 8))))
   (let ((cp (get cas-obj "pin"))
         (ch (get ch-obj "pin"))
         (res ((get cas-obj "resolver") (sea/mount (list (sea/driver-dir _SPELLS))))))
-    (let ((proc-mgr (cloud/new-proc-manager (map "resolve" res "cas" cas-obj "clock" CLOCK_PIN
-                                                 "shimu_bin" _SHIMU "worker_path" _WORKER))))
+    (let ((proc-mgr (cloud/new-proc-manager (map "resolve" res "cas" cas-obj "surf_mgr" surf-mgr
+                                                 "clock" CLOCK_PIN "shimu_bin" _SHIMU "worker_path" _WORKER))))
       (try
         (do
-          ; 4a. Test OCap non-amplification: caller WITHOUT "net" cannot grant "net" to child!
-          (let ((weak-proc ((get proc-mgr "make-pin") (map "surface" true) false))
-                (ro-proc   ((get proc-mgr "make-pin") (map) true)))
-            (check-err "proc spawn blocks non-amplification of unheld 'net' pin" "E_NO_PIN"
-              (fn () (weak-proc "spawn" (list (map "raw" "(+ 1 2)" "name" "esc.spell" "pins" (map "net" (fn (c a) nil)))))))
+          ; 4a. Test `cloud/surface->crt` sprite rendering & 320x200 -> 640x400 scaling (H4)
+          (let ((s-crt-test ((get surf-mgr "open!") (map "w" 640 "h" 400 "title" "CRT Adapter Test") false)))
+            (let ((crt-ad (cloud/surface->crt s-crt-test)))
+              (crt-ad "mode" (list "video" 320 200))
+              (crt-ad "clear" (list "#000000"))
+              (let ((h0 (s-crt-test "bmp-hash" (list))))
+                (crt-ad "sprite_new" (list "alien" 2 2))
+                (crt-ad "sprite_px" (list "alien" 0 0 "#5ce1e6"))
+                (crt-ad "sprite_px" (list "alien" 1 1 "#ff6b9d"))
+                (crt-ad "sprite_draw" (list "alien" 10 10 4))
+                (let ((h1 (s-crt-test "bmp-hash" (list))))
+                  (check "surface->crt renders sprites cleanly onto 640x400 surface (H4)" (not (= h0 h1)))))
+              (check-err "surface->crt rejects unknown cmd cleanly" "unknown command"
+                (fn () (crt-ad "bogus_cmd" (list)))))
+            (s-crt-test "close" (list)))
+
+          ; 4b. Test `proc:ro` denies spawn, kill, step, AND event!
+          (let ((ro-proc   ((get proc-mgr "make-pin") true))
+                (root-proc ((get proc-mgr "make-pin") false)))
             (check-err "proc:ro denies spawn with E_NO_PIN" "E_NO_PIN"
               (fn () (ro-proc "spawn" (list (map "raw" "(+ 1 2)" "name" "no.spell" "pins" (map))))))
             (check-err "proc:ro denies kill with E_NO_PIN" "E_NO_PIN"
-              (fn () (ro-proc "kill" (list "p1")))))
+              (fn () (ro-proc "kill" (list "p1"))))
+            (check-err "proc:ro denies step with E_NO_PIN" "E_NO_PIN"
+              (fn () (ro-proc "step" (list "p1"))))
+            (check-err "proc:ro denies event with E_NO_PIN" "E_NO_PIN"
+              (fn () (ro-proc "event" (list "p1" (map "type" "key" "key" "a")))))
 
-          ; 4b. Test TRUE ZERO-CAPABILITY OS-process isolation (`--allow "" --ipc-fds 3,4`)!
-          (let ((root-proc ((get proc-mgr "make-pin") (map "net" true "proc" true "cas" true "surface" true) false)))
+            ; 4c. Test Fault Isolation (H5): crashing child marks itself dead without killing host/siblings!
+            (let ((boom-pid (root-proc "spawn" (list (map "raw" "(fn (ctx) (map \"has-hook?\" (fn (h) (= h \"tick\")) \"hook!\" (fn (h a) (error \"BOOM_CHILD\"))))"
+                                                          "name" "boom_m.spell" "pins" (map))))))
+              ; Boot a tape delegating to boom_m via raw floor returning machine map
+              (let ((c-pid (root-proc "spawn" (list (map "raw" "(map \"has-hook?\" (fn (h) (= h \"tick\")) \"hook!\" (fn (h a) (error \"CHILD_EXPLODED\")) \"lineage\" (fn () (list \"crash.spell\")))"
+                                                         "name" "crash.spell" "pins" (map))))))
+                (check "H5: step on crashing child returns false instead of throwing" (not (root-proc "step" (list c-pid true))))
+                (let ((st (root-proc "stat" (list c-pid))))
+                  (check "H5: crashed child marked alive=false with last_err recorded"
+                         (and (not (get st "alive" true)) (str/contains? (get st "last_err" "") "CHILD_EXPLODED"))))
+                (root-proc "kill" (list c-pid)))
+              (root-proc "kill" (list boom-pid)))
+
+            ; 4d. Test TRUE ZERO-CAPABILITY OS-process isolation (`--allow "" --ipc-fds 3,4`)!
+            (check-err "OS-isolated child rejects non-empty pins with E_NO_PIN" "E_NO_PIN"
+              (fn () (root-proc "spawn" (list (map "raw" "(+ 1 2)" "name" "bad_iso.spell" "isolate" true "pins" (map "cas" cp))))))
             (let ((iso-pid (root-proc "spawn" (list (map "raw" "(+ 40 2)" "name" "iso42.spell" "isolate" true)))))
               (let ((st (root-proc "stat" (list iso-pid))))
                 (check "OS-isolated child process booted via --allow '' --ipc-fds 3,4" (and (get st "alive") (get st "isolated")))
@@ -142,12 +194,33 @@
             (check-err "OS-isolated child blocks adversarial floor tape (fs/read \"/etc/passwd\")" "E_FLOOR"
               (fn () (root-proc "spawn" (list (map "raw" "(fs/read \"/etc/passwd\")" "name" "evil_floor.spell" "isolate" true))))))
 
-          ; 4c. Test FULL `#! sea` Black Hole Grammar (`cloud-demo.spell`) — 3 simultaneous OS windows!
+          ; 4e. Test `#! sea` fixes: alias cycle (M2), multi-space window (M4), `->` in title (L5), host pin badge!
+          (let ((s-root ((get surf-mgr "open!") (map "w" 640 "h" 400 "title" "Sea Edge Root") true))
+                (rp ((get proc-mgr "make-pin") false)))
+            (let ((sp (map "surface" s-root "proc" rp "chan" ch "cas" cp "clock" CLOCK_PIN)))
+              (let ((m-cyc (boot/run "#! sea\nalias a = b\nalias b = a\nwindow wbad 320x200 \"Bad\" -> a\n" "cyc.sea" sp _SPELLS (map "resolve" res))))
+                (check "M2: #! sea catches circular alias chain and records E_CYCLE error"
+                       (str/contains? (str/join ((get m-cyc "reg") "errors") "\n") "E_CYCLE"))
+                ((get m-cyc "dispose!")))
+              (let ((m-ws (boot/run "#! sea\nwindow   w1   640x400   \"Spaced -> Title\"   ->   manifesto.md   [cas]\n" "ws.sea" sp _SPELLS (map "resolve" res))))
+                (let ((ws-wins ((get m-ws "reg") "windows")))
+                  (check "M4+L5: #! sea parses multi-space window with '->' inside quoted title"
+                         (and (= (len ws-wins) 1) (= (get (nth ws-wins 0) "title") "Spaced -> Title")))
+                  (let ((surf-list ((get surf-mgr "list")))
+                        (child-badge ""))
+                    (for (si surf-list)
+                      (when (= (get si "title") "Spaced -> Title")
+                        (set! child-badge (get si "pins_badge" ""))))
+                    (check "Host-computed Event Horizon pin badge shows real [cas, surface]"
+                           (= child-badge "[cas, surface]")))
+                  ((get m-ws "dispose!")))))
+            (s-root "close" (list)))
+
+          ; 4f. Test FULL `#! sea` Black Hole Grammar (`cloud-demo.spell`) — 3 simultaneous OS windows!
           (let ((root-surf ((get surf-mgr "open!") (map "w" 640 "h" 400 "title" "Root Sea Host") true))
                 (net-obj   (cloud/new-net ch (map "transport" (fn (rm) (map "status" 200 "body" "#! md\n# Net OK\n" "err" nil)))))
-                (root-proc ((get proc-mgr "make-pin") (map "net" true "proc" true "cas" true "surface" true "chan" true) false)))
+                (root-proc ((get proc-mgr "make-pin") false)))
             (let ((sea-pins (map "surface" root-surf
-                                 "crt"     (cloud/surface->crt root-surf)
                                  "proc"    root-proc
                                  "chan"    ch
                                  "cas"     cp
@@ -164,7 +237,7 @@
                   ((get sea-inst "hook!") "tick" (list))
                   ((get sea-inst "hook!") "draw" (list))
 
-                  ; Paint a cyan pixel on Peer A (grid cell (2,2) -> x = 40+2*14+4 = 72, y = 64+2*14+4 = 96)!
+                  ; Paint a cyan pixel on Peer A (grid cell (2,2) -> x = 72, y = 96)!
                   (let ((pid-a (get (nth wins 0) "pid"))
                         (pid-b (get (nth wins 1) "pid"))
                         (pid-m (get (nth wins 2) "pid"))
@@ -197,5 +270,5 @@
           ((get proc-mgr "kill-all!"))
           ((get surf-mgr "close-all!")))))))
 
-(println (str "exp19_local_cloud.shimu: PASSED=" PASS " FAILED=" FAIL " (6-Pin Local Cloud, runtime=" (sys/runtime) ")"))
+(println (str "exp19_local_cloud.shimu: PASSED=" PASS " FAILED=" FAIL " (7-Pin Local Cloud, runtime=" (sys/runtime) ")"))
 (when (> FAIL 0) (sys/exit 1))

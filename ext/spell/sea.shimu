@@ -2,15 +2,116 @@
 ; ext/spell/sea.shimu — Composable Mounted Sea Resolver for SPELL/1
 ;
 ; Fuses drivers and resolution order cleanly via pluggable resolver functions:
+;   - `sea/url-allowed?`   : strict SSRF-blocking host + origin policy
 ;   - `sea/driver-dir`     : root-confined binary-safe local filesystem directory
-;   - `sea/driver-mem-cas` : in-memory content-addressed store (`/c/<sha256>`)
+;   - `sea/driver-mem-cas` : in-memory SHA-256-verified CAS (`/c/<sha256>`)
 ;   - `sea/driver-alias`   : cycle-safe, SHA-256-verifying alias table
 ;   - `sea/driver-gh`      : live GitHub (`gh:owner/repo@ref/path` -> raw.githubusercontent.com)
-;   - `sea/driver-ces`     : live CES `/c/<sha256>` HTTP gateway (`https://ces.pubcom.org` etc.)
-;   - `sea/driver-web`     : arbitrary CORS/HTTPS web origins (`web:https://...` / `https://...`)
-;   - `sea/mount`          : composes drivers in ANY chosen priority order
+;   - `sea/driver-ces`     : live CES `/c/<sha256>` HTTP gateway
+;   - `sea/driver-web`     : SSRF-blocking HTTPS origins (`web:https://...` / `https://...`)
+;   - `sea/mount`          : composes drivers with per-driver `/c/` verification & bounded cache
 ; ============================================================================
 
+; ---- Strict Host-Parsing SSRF Blocker & Origin Policy (shared by sea & cloud) ----
+(defn _sea-all-digits? (s)
+  (if (= (str/len s) 0)
+    false
+    (let ((bs (str/to-bytes s)) (i 0) (ok true))
+      (while (and (< i (len bs)) ok)
+        (let ((b (nth bs i)))
+          (when (or (< b 48) (> b 57)) (set! ok false)))
+        (set! i (+ i 1)))
+      ok)))
+
+(defn _sea-parse-ipv4-octets (host)
+  (let ((ps (str/split host ".")))
+    (if (!= (len ps) 4)
+      nil
+      (let ((out (list)) (ok true))
+        (for (p ps)
+          (if (or (not (_sea-all-digits? p)) (> (str/len p) 3))
+            (set! ok false)
+            (let ((v (to-int p)))
+              (if (or (< v 0) (> v 255))
+                (set! ok false)
+                (set! out (push out v))))))
+        (if ok out nil)))))
+
+(defn _sea-private-host? (host)
+  (let ((h (str/lower (str/trim host))))
+    (cond
+      ((= (str/len h) 0) true)
+      ((or (= h "localhost") (str/ends-with? h ".localhost") (str/ends-with? h ".local")) true)
+      ; IPv6 literal (`[...]`) — block loopback, unspecified, ULA fc/fd, link-local fe80-febf, mapped IPv4
+      ((str/starts-with? h "[")
+       (let ((inner (if (str/ends-with? h "]") (str/slice h 1 (- (str/len h) 1)) h)))
+         (or (= inner "::1") (= inner "::") (= inner "0:0:0:0:0:0:0:1") (= inner "0:0:0:0:0:0:0:0")
+             (str/starts-with? inner "fc") (str/starts-with? inner "fd")
+             (str/starts-with? inner "fe8") (str/starts-with? inner "fe9")
+             (str/starts-with? inner "fea") (str/starts-with? inner "feb")
+             (str/contains? inner "::ffff:") (str/contains? inner "."))))
+      ; Decimal / hex / octal single-integer IPv4 bypasses (`http://2130706433/`, `http://0x7f000001/`)
+      ((or (_sea-all-digits? h) (str/starts-with? h "0x")) true)
+      (else
+       (let ((octs (_sea-parse-ipv4-octets h)))
+         (if (nil? octs)
+           ; Block octal/short IPv4 forms like `0177.0.0.1` or `127.1`
+           (let ((ps (str/split h ".")))
+             (and (>= (len ps) 2) (<= (len ps) 4)
+                  (let ((all-num true))
+                    (for (p ps)
+                      (when (not (or (_sea-all-digits? p) (str/starts-with? p "0x")))
+                        (set! all-num false)))
+                    all-num)))
+           (let ((a (nth octs 0)) (b (nth octs 1)))
+             (or (= a 0) (= a 10) (= a 127)
+                 (and (= a 169) (= b 254))
+                 (and (= a 172) (>= b 16) (<= b 31))
+                 (and (= a 192) (= b 168))
+                 (and (= a 100) (>= b 64) (<= b 127))))))))))
+
+(defn sea/extract-host (url)
+  (let ((s (str/trim (to-str url))))
+    (let ((sep (str/index-of s "://")))
+      (if (< sep 0)
+        nil
+        (let ((scheme (str/lower (str/slice s 0 sep)))
+              (rest   (str/slice s (+ sep 3))))
+          (if (not (or (= scheme "https") (= scheme "http")))
+            nil
+            (let ((slash (str/index-of rest "/"))
+                  (qmark (str/index-of rest "?"))
+                  (hashi (str/index-of rest "#")))
+              (let ((end (len (str/to-bytes rest))))
+                (let ((cut (str/len rest)))
+                  (when (and (>= slash 0) (< slash cut)) (set! cut slash))
+                  (when (and (>= qmark 0) (< qmark cut)) (set! cut qmark))
+                  (when (and (>= hashi 0) (< hashi cut)) (set! cut hashi))
+                  (let ((auth (str/slice rest 0 cut)))
+                    ; Reject userinfo (`user@host`) and backslashes unconditionally!
+                    (if (or (= (str/len auth) 0) (str/contains? auth "@") (str/contains? auth "\\"))
+                      nil
+                      (if (str/starts-with? auth "[")
+                        (let ((rb (str/index-of auth "]")))
+                          (if (< rb 0) nil (str/slice auth 0 (+ rb 1))))
+                        (let ((col (str/index-of auth ":")))
+                          (if (>= col 0) (str/slice auth 0 col) auth))))))))))))))
+
+(defn sea/url-allowed? (url allow-prefixes)
+  (let ((s (str/trim (to-str url)))
+        (host (sea/extract-host url)))
+    (if (or (nil? host) (_sea-private-host? host))
+      false
+      (let ((ok false))
+        (for (pfx allow-prefixes)
+          (let ((p (to-str pfx)))
+            (when (and (> (str/len p) 0)
+                       (or (str/ends-with? p "/") (= s p))
+                       (str/starts-with? s p))
+              (set! ok true))))
+        ok))))
+
+; ---- In-Memory Verified CAS Store ----
 (defn sea/cas-put! (store-box raw)
   (let ((h (boot/true-name raw)))
     (let ((ref (str "/c/" h))
@@ -34,8 +135,11 @@
   (fn (ref)
     (let ((m ((get store-box "get"))))
       (if (has? m ref)
-        (list (if (str/starts-with? ref "/c/") (str (str/slice ref 0 15) "..") ref)
-              (get m ref))
+        (let ((raw (get m ref))
+              (h (boot/cas-hex ref)))
+          (when (and (not (nil? h)) (not (= (boot/true-name raw) h)))
+            (error (str "E_INTEGRITY: mem-cas corruption on " ref)))
+          (list (if (str/starts-with? ref "/c/") (str (str/slice ref 0 15) "..") ref) raw))
         nil))))
 
 (defn sea/driver-dir (dir)
@@ -51,7 +155,6 @@
                       (boot/confined-path dir (str clean ".spell")))))
           (if (nil? fp) nil (list (path/basename fp) (boot/read-tape-file fp))))))))
 
-; Cycle-safe & Level-1 integrity-preserving alias driver (closes aliased `/c/` bypass!)
 (defn sea/driver-alias (alias-map next-resolve)
   (fn (ref)
     (let ((clean (str/trim (to-str ref))))
@@ -70,7 +173,6 @@
               nil
               (list clean (nth pr 1)))))))))
 
-; Parse `gh:<owner>/<repo>@<ref>/<path>` or `gh:<owner>/<repo>/<path>` (ref defaults to `main`)
 (defn sea/gh-to-url (ref)
   (if (not (str/starts-with? ref "gh:"))
     nil
@@ -81,10 +183,12 @@
           (let ((owner (nth parts 0))
                 (repo-at (nth parts 1))
                 (rest-path (str/join (list/slice parts 2 (len parts)) "/")))
-            (let ((at-i (str/index-of repo-at "@")))
-              (let ((repo (if (< at-i 0) repo-at (str/slice repo-at 0 at-i)))
-                    (branch (if (< at-i 0) "main" (str/slice repo-at (+ at-i 1)))))
-                (str "https://raw.githubusercontent.com/" owner "/" repo "/" branch "/" rest-path)))))))))
+            (if (or (str/contains? owner "..") (str/contains? repo-at "..") (str/contains? rest-path ".."))
+              nil
+              (let ((at-i (str/index-of repo-at "@")))
+                (let ((repo (if (< at-i 0) repo-at (str/slice repo-at 0 at-i)))
+                      (branch (if (< at-i 0) "main" (str/slice repo-at (+ at-i 1)))))
+                  (str "https://raw.githubusercontent.com/" owner "/" repo "/" branch "/" rest-path))))))))))
 
 (defn _sea-default-http-get (url)
   (http/get url))
@@ -127,33 +231,44 @@
                      ((str/starts-with? ref "web:") (str/slice ref 4))
                      ((str/starts-with? ref "https://") ref)
                      (else nil))))
-          (if (nil? url)
+          (if (or (nil? url) (not (sea/url-allowed? url allow-prefixes)))
             nil
-            (let ((ok false))
-              (for (pfx allow-prefixes)
-                (when (str/starts-with? url pfx) (set! ok true)))
-              (if (not ok)
+            (let ((body (try (getter url) (catch _ nil))))
+              (if (nil? body)
                 nil
-                (let ((body (try (getter url) (catch _ nil))))
-                  (if (nil? body)
-                    nil
-                    (let ((ps (str/split url "/")))
-                      (list (nth ps (- (len ps) 1)) (if (list? body) body (to-str body))))))))))))))
+                (let ((ps (str/split url "/")))
+                  (list (nth ps (- (len ps) 1)) (if (list? body) body (to-str body))))))))))))
 
-; Compose an ordered stack of resolver drivers into one SPELL/1 resolver
+; Compose an ordered stack of resolver drivers into one SPELL/1 resolver.
+; Verifies `/c/` digests per driver before accepting/caching (so one corrupted mirror
+; falls through cleanly to later intact mirrors instead of poisoning the cache!).
 (defn sea/mount (drivers)
-  (let ((cache (map)))
+  (let ((cache (map))
+        (cache-order (list))
+        (cache-max 256))
     (fn (ref)
       (let ((key (str/trim (to-str ref))))
         (if (has? cache key)
           (get cache key)
-          (let ((found nil) (i 0) (n (len drivers)))
+          (let ((found nil) (bad-integrity nil) (cas-h (boot/cas-hex key)) (i 0) (n (len drivers)))
             (while (and (< i n) (nil? found))
               (let ((r ((nth drivers i) key)))
                 (when (and (list? r) (>= (len r) 2))
-                  (set! found r)))
+                  (if (not (nil? cas-h))
+                    (let ((actual (boot/true-name (nth r 1))))
+                      (if (= actual cas-h)
+                        (set! found r)
+                        (set! bad-integrity (str "E_INTEGRITY: /c/" cas-h " digest mismatch (got " actual ")"))))
+                    (set! found r))))
               (set! i (+ i 1)))
             (when (nil? found)
-              (error (str "E_NOT_FOUND: no mounted Sea driver resolved '" key "'")))
+              (if (not (nil? bad-integrity))
+                (error bad-integrity)
+                (error (str "E_NOT_FOUND: no mounted Sea driver resolved '" key "'"))))
+            (when (>= (len cache-order) cache-max)
+              (let ((oldest (nth cache-order 0)))
+                (set! cache (dissoc cache oldest))
+                (set! cache-order (list/slice cache-order 1 (len cache-order)))))
             (set! cache (assoc cache key found))
+            (set! cache-order (push cache-order key))
             found))))))
