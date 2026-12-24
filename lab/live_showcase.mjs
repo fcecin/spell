@@ -427,9 +427,9 @@ const mkBtn=(id,label,bg)=>{const b=document.createElement('button');b.id=id;b.t
 const undoBtn=mkBtn('btn-undo','Undo');
 const redoBtn=mkBtn('btn-redo','Redo');
 const saveBtn=mkBtn('btn-save','Save (Diff)', '#1d1b18');
-const tamperBtn=mkBtn('btn-tamper-save','Test: Strip Shebang Attack','#8a2d1b');
-const btBtn=mkBtn('btn-bt-attack','Test: Backtick Pin Spoof','#8a2d1b');
-const casBtn=mkBtn('btn-inline-cas','Test: Raw Inline CAS Injection','#8a2d1b');
+const tamperBtn=mkBtn('btn-tamper-save','Simulate Evil Editor: Strip #!','#8a2d1b');
+const btBtn=mkBtn('btn-bt-attack','Simulate Evil Editor: Spoof Pin','#8a2d1b');
+const casBtn=mkBtn('btn-inline-cas','Simulate Evil Editor: Inject Raw Code','#8a2d1b');
 top.append(envPill,undoBtn,redoBtn,saveBtn,tamperBtn,btBtn,casBtn);
 const hint=document.createElement('div');hint.style.cssText='font:12px system-ui,sans-serif;color:#665f55;margin-bottom:8px';
 hint.textContent='Try typing [[ anywhere for live caret (x,y) wiki autocomplete, or / at the start of a line for the spell palette (press Enter to accept).';
@@ -690,7 +690,7 @@ const outerBootstrapSrc=document.getElementById('shimu-outer-boot').textContent;
 const outerMetaCsp=document.querySelector('meta[http-equiv="Content-Security-Policy"]').getAttribute('content');
 fb.hidden=true; root.hidden=false;
 const badge=document.createElement('div'); badge.className='badge';
-badge.textContent='Standalone shimu-offline/3 — 0 server calls, SHA-256 verified engine ('+bundle.cas.engine.sha256.slice(0,12)+'...) running in 3-plane sandboxed Worker';
+badge.textContent='What is crazy here: this ENTIRE ~99 KiB .html file has ZERO server — the full reflective Shimu Lisp interpreter ('+bundle.cas.engine.sha256.slice(0,10)+'…) is gzipped inside it, runs in a locked sandboxed Worker, and Edit Offline rewrites and downloads a brand-new standalone .html copy.';
 const card=document.createElement('div'); card.className='card';
 const previewPane=document.createElement('div');
 const controlsBar=document.createElement('div'); controlsBar.style.marginTop='10px';
@@ -1161,6 +1161,7 @@ document.getElementById('btn-pause').addEventListener('click', () => ch.port1.po
         <button id="btn-rescue" class="alt">Open Rescue &lt;textarea&gt; (Unbrickable Fallback)</button>
         <span id="studio-status">Booting air-gapped editor...</span>
       </div>
+      <p style="margin:0 0 10px;font-size:13px;color:#4f4940;background:#ebe4d6;padding:8px 12px;border-radius:8px"><strong>What is crazy here:</strong> The editor box below is untrusted userland code running in a total <em>chalk circle</em> (<code>connect-src 'none'</code> — it literally tried to phone home on startup and got blocked). It cannot save your post directly: clicking <strong>Save</strong> or any red <em>Simulate Evil Editor</em> button hands the proposed text out to this trusted host for a human-confirmed diff.</p>
       <iframe id="ed-frame" sandbox="allow-scripts"></iframe>
       <div id="diff-bar" hidden>
         <strong>Ring-0 Save Diff Gate (outside the editor sandbox — 350ms arm delay)</strong>

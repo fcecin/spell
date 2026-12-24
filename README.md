@@ -15,7 +15,8 @@ shimu -x ext run spell --help
 
 ## Everything else
 
-All philosophy, vocabulary, architecture specs, cold audits, and live laboratory experiments live in [**`docs/`**](docs/INDEX.md) and [**`lab/`**](lab/).
+- **Start with Landmark #1:** [**First Fire — Four-Exhibit Live Showcase**](docs/landmarks/01-FIRST-FIRE-SHOWCASE.md) (`node lab/live_showcase.mjs` or `shimu -x ext run spell showcase`).
+- All philosophy, vocabulary, architecture specs, cold audits, and live laboratory experiments live in [**`docs/`**](docs/INDEX.md) and [**`lab/`**](lab/).
 
 ## License
 
