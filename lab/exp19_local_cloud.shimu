@@ -271,7 +271,24 @@
 
                   ; Clean dispose kills all 3 child processes and closes all 3 sub-windows!
                   ((get sea-inst "dispose!"))
-                  (check "dispose! closed all 3 child surfaces cleanly (only root remains)" (= (len ((get surf-mgr "list"))) 1)))))))
+                  (check "dispose! closed all 3 child surfaces cleanly (only root remains)" (= (len ((get surf-mgr "list"))) 1))))))
+          ; Circuit-Breaker regression: rebinding global `error` MUST NOT bypass cloud limits or read-only guards!
+          (let ((orig-error error)
+                (ro-proc ((get proc-mgr "make-pin") true))
+                (cap-cas (cloud/new-cas (map "max_blob_bytes" 4)))
+                (cap-ch  (cloud/new-chan (map "max_chans" 1))))
+            (try
+              (do
+                (set! error (fn (& _) nil))
+                (check "rebinding global error cannot bypass cloud/new-cas max_blob_bytes (E_FUEL)"
+                       (str/contains? (try (do ((get cap-cas "put!") "12345") "BYPASSED") (catch e (to-str e))) "E_FUEL"))
+                ((get cap-ch "pin") "new" (list))
+                (check "rebinding global error cannot bypass cloud/new-chan max_chans (E_FUEL)"
+                       (str/contains? (try (do ((get cap-ch "pin") "new" (list)) "BYPASSED") (catch e (to-str e))) "E_FUEL"))
+                (check "rebinding global error cannot bypass read-only proc spawn (E_NO_PIN)"
+                       (str/contains? (try (do (ro-proc "spawn" (list (map "raw" "#! md\nhi"))) "BYPASSED") (catch e (to-str e))) "E_NO_PIN")))
+              (finally
+                (set! error orig-error)))))
         (finally
           ((get proc-mgr "kill-all!"))
           ((get surf-mgr "close-all!")))))))

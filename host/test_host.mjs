@@ -225,10 +225,24 @@ check('isAllowedNetUrl permits ces.pubcom.org',
     'evil_fs1.spell', '(fs/read "/spell/machine.shimu")', 'E_NO_PIN');
   await expectBootErr('guest blocked from ambient fs/list (E_NO_PIN)',
     'evil_fs2.spell', '(fs/list "/spell/cas")', 'E_NO_PIN');
+  await expectBootErr('guest blocked from ambient fs/write (E_NO_PIN)',
+    'evil_fs3.spell', '(fs/write "/spell/spells/crt.spell" "pwn")', 'E_NO_PIN');
+  await expectBootErr('guest blocked from ambient fs/write-bytes (E_NO_PIN)',
+    'evil_fs4.spell', '(fs/write-bytes "/spell/spells/crt.spell" (list 1 2))', 'E_NO_PIN');
+  await expectBootErr('guest blocked from ambient wasm/load in WASM32 core (unbound or E_NO_PIN)',
+    'evil_wasm.spell', '(wasm/load (list 0 97 115 109 1 0 0 0))', 'E_FLOOR');
+  await expectBootErr('guest blocked from ambient wasi/run-bytes in WASM32 core (unbound or E_NO_PIN)',
+    'evil_wasi.spell', '(wasi/run-bytes (list 0 97 115 109 1 0 0 0))', 'E_FLOOR');
   await expectBootErr('guest blocked from ambient gfx/open (E_NO_PIN)',
     'evil_gfx.spell', '(gfx/open 64 64 (map))', 'E_NO_PIN');
   await expectBootErr('guest blocked from ambient gfx/blit-rgb (E_NO_PIN)',
     'evil_gfx2.spell', '(gfx/blit-rgb (map) 0 0 1 1 (list))', 'E_NO_PIN');
+  await expectBootErr('guest blocked from ambient gfx/push-event (E_NO_PIN)',
+    'evil_gfx3.spell', '(gfx/push-event (map) (map))', 'E_NO_PIN');
+  await expectBootErr('guest blocked from ambient gfx/loop (E_NO_PIN)',
+    'evil_gfx4.spell', '(gfx/loop (map) 60 (fn () nil))', 'E_NO_PIN');
+  await expectBootErr('guest blocked from ambient dom/render in WASM32 core (unbound or E_NO_PIN)',
+    'evil_dom.spell', '(dom/render "<b>x</b>")', 'E_FLOOR');
   await expectBootErr('guest blocked from ambient vmsdk/beep! (E_NO_PIN)',
     'evil_aud.spell', '(vmsdk/beep! (map) 440 50)', 'E_NO_PIN');
   await expectBootErr('global PINS is unreachable by floor tapes',
@@ -237,6 +251,18 @@ check('isAllowedNetUrl permits ces.pubcom.org',
     'evil_mac.spell', '(__host_dispatch "deadbeef" 99 "boot" "#! md\\nhi" "x")', 'E_NO_PIN');
   await expectBootErr('H1: rebinding global error CANNOT bypass __host_dispatch rolling MAC',
     'evil_err_rebind.spell', '(set! error (fn (& _) nil)) (__host_dispatch "deadbeef" 99 "boot" "#! md\\nhi" "x")', 'E_NO_PIN');
+  await expectBootErr('rebinding global error CANNOT bypass cloud surface max_surfaces limit (E_FUEL)',
+    'evil_surf_cap.spell', '#! esurf\n', 'E_FUEL', {
+      'esurf.spell': '(fn (ctx) (set! error (fn (& _) nil)) (let ((s (get (get ctx "pins") "surface")) (i 0)) (while (< i 12) (s "sub" (list (map "w" 64 "h" 64))) (set! i (+ i 1)))))',
+    });
+  await expectBootErr('rebinding global error CANNOT bypass harness clock/compute guards (E_NO_PIN)',
+    'evil_pin_err.spell', '#! epin\n', 'E_NO_PIN', {
+      'epin.spell': '(fn (ctx) (set! error (fn (& _) nil)) ((get (get ctx "pins") "compute") "cc_put" (list "x" (list))))',
+    });
+  await expectBootErr('rebinding global error CANNOT bypass spell-machine E_NO_PIN guard',
+    'evil_mach_err.spell', '#! emach\n(pin "nonexistent" "cmd")\n', 'E_NO_PIN', {
+      'emach.spell': '(fn (ctx) (set! error (fn (& _) nil)) (let ((m (spell-machine/new "" (map "pins" (map))))) ((get m "eval!") (get ctx "body") "x") m))',
+    });
   await expectBootErr('lexical _sha256 in boot.shimu is unreachable by floor tapes',
     'evil_lexsha.spell', '(set! _sha256 (fn (_) "0000"))', 'E_FLOOR');
   await expectBootErr('guest compute pin rejects internal cc_put (E_NO_PIN)',
@@ -357,8 +383,15 @@ check('isAllowedNetUrl permits ces.pubcom.org',
   check('M1: Tier-0 suggestSymbol leaks ZERO secret harness tokens',
     hintErr.includes('CLEAN:') && !hintErr.includes('LEAKED_TOKEN'), hintErr);
 
-  // M5: Tier-0 JS ambient `sys/now-ms`, `sys/time`, `gfx/open` ALL sealed!
-  for (const expr of ['(sys/now-ms)', '(sys/time)', '(gfx/open 32 32 (map))', '(fs/list "/spell/cas")']) {
+  // M5: Tier-0 JS ambient `sys/*`, `gfx/*`, `fs/write*`, `wasm/*`, `dom/render` ALL sealed!
+  for (const expr of [
+    '(sys/now-ms)', '(sys/time)', '(gfx/open 32 32 (map))', '(gfx/push-event (map) (map))',
+    '(gfx/loop (map) 60 (fn () nil))', '(fs/list "/spell/cas")',
+    '(fs/write "/spell/spells/crt.spell" "pwn")',
+    '(wasm/load (list 0 97 115 109 1 0 0 0))',
+    '(wasi/run-bytes (list 0 97 115 109 1 0 0 0))',
+    '(dom/render "<b>x</b>")',
+  ]) {
     let em = 'OK';
     try { await jsCore.handle({ cmd: 'boot', name: 'js_amb.spell', source: expr }); }
     catch (e) { em = String(e.message || e); }

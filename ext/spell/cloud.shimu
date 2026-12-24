@@ -62,6 +62,7 @@
 ; ============================================================================
 (defn cloud/new-cas (& opts-arg)
   (let ((o (if (and (> (len opts-arg) 0) (map? (nth opts-arg 0))) (nth opts-arg 0) (map)))
+        (_error error)
         (max-blob-bytes  (get o "max_blob_bytes"  2097152))   ; 2 MiB per blob
         (max-total-bytes (get o "max_total_bytes" 16777216))  ; 16 MiB total store
         (store (map))
@@ -74,21 +75,21 @@
       (let ((s (str/trim (to-str ref))))
         (if (str/starts-with? s "/c/")
           (let ((h (boot/cas-hex s)))
-            (when (nil? h) (error (str "E_BAD_HEADER: malformed /c/ ref '" s "'")))
+            (when (nil? h) (_error (str "E_BAD_HEADER: malformed /c/ ref '" s "'")))
             h)
           (do
             (when (not (boot/hex64-lower? s))
-              (error (str "E_BAD_HEADER: malformed CAS digest '" s "'")))
+              (_error (str "E_BAD_HEADER: malformed CAS digest '" s "'")))
             s))))
 
     (defn cas-put! (raw)
       (let ((sz (raw-byte-len raw)))
         (when (> sz max-blob-bytes)
-          (error (str "E_FUEL: CAS blob (" sz " B) exceeds limit (" max-blob-bytes " B)")))
+          (_error (str "E_FUEL: CAS blob (" sz " B) exceeds limit (" max-blob-bytes " B)")))
         (let ((h (boot/true-name raw)))
           (when (not (has? store h))
             (when (> (+ total-bytes sz) max-total-bytes)
-              (error (str "E_FUEL: CAS store quota (" max-total-bytes " B) exceeded")))
+              (_error (str "E_FUEL: CAS store quota (" max-total-bytes " B) exceeded")))
             (set! store (assoc store h raw))
             (set! total-bytes (+ total-bytes sz)))
           (str "/c/" h))))
@@ -100,7 +101,7 @@
           (let ((raw (get store h)))
             (let ((actual (boot/true-name raw)))
               (when (not (= actual h))
-                (error (str "E_INTEGRITY: CAS corruption on /c/" h " (got " actual ")")))
+                (_error (str "E_INTEGRITY: CAS corruption on /c/" h " (got " actual ")")))
               raw)))))
 
     (defn cas-pin (cmd av)
@@ -112,7 +113,7 @@
          (let ((out (list)))
            (for (h (list/sort (keys store))) (set! out (push out (str "/c/" h))))
            out))
-        (else (error (str "cas pin: unknown command '" cmd "'")))))
+        (else (_error (str "cas pin: unknown command '" cmd "'")))))
 
     (defn cas-resolver (fallback-fn)
       (fn (ref)
@@ -122,7 +123,7 @@
               (list (str "/c/" (str/slice h 0 12)) (cas-get clean))
               (if (fn? fallback-fn)
                 (fallback-fn clean)
-                (error (str "E_NOT_FOUND: '" clean "' not in local CAS"))))))))
+                (_error (str "E_NOT_FOUND: '" clean "' not in local CAS"))))))))
 
     (map "pin" cas-pin
          "resolver" cas-resolver
@@ -137,6 +138,7 @@
 ; ============================================================================
 (defn cloud/new-chan (& opts-arg)
   (let ((o (if (and (> (len opts-arg) 0) (map? (nth opts-arg 0))) (nth opts-arg 0) (map)))
+        (_error error)
         (max-chans     (get o "max_chans" 128))
         (max-subs      (get o "max_subs" 64))
         (max-msg-bytes (get o "max_msg_bytes" 262144))
@@ -147,11 +149,11 @@
     (defn check-msg-size! (msg)
       (let ((sz (if (str? msg) (str/len msg) (str/len (to-str msg)))))
         (when (> sz max-msg-bytes)
-          (error (str "E_FUEL: chan message (" sz " B) exceeds limit (" max-msg-bytes " B)")))))
+          (_error (str "E_FUEL: chan message (" sz " B) exceeds limit (" max-msg-bytes " B)")))))
 
     (defn make-chan! (copts)
       (when (>= (len (keys chans)) max-chans)
-        (error (str "E_FUEL: max channels (" max-chans ") reached")))
+        (_error (str "E_FUEL: max channels (" max-chans ") reached")))
       (let ((co (if (map? copts) copts (map)))
             (cid (str "ch" next-id))
             (topic (to-str (get co "topic" "")))
@@ -192,10 +194,10 @@
     (defn sub-bus! (cid)
       (let ((c (get chans cid nil)))
         (when (or (nil? c) (get c "closed" false))
-          (error (str "chan: unknown or closed channel '" cid "'")))
+          (_error (str "chan: unknown or closed channel '" cid "'")))
         (let ((subs (get c "subs")))
           (when (>= (len (keys subs)) max-subs)
-            (error (str "E_FUEL: max subscribers (" max-subs ") on channel '" cid "'")))
+            (_error (str "E_FUEL: max subscribers (" max-subs ") on channel '" cid "'")))
           (let ((sid (str cid "_s" (get c "sub_seq" 1)))
                 (ep-closed false))
             (set! chans (assoc chans cid (assoc c "subs" (assoc subs sid (list))
@@ -247,7 +249,7 @@
                    (when (not (nil? cur))
                      (set! chans (assoc chans cid (assoc cur "subs" (dissoc (get cur "subs") sid)))))
                    true)
-                  (else (error (str "chan endpoint: unknown command '" cmd "'"))))))))))
+                  (else (_error (str "chan endpoint: unknown command '" cmd "'"))))))))))
 
     (defn chan-pin (cmd av)
       (cond
@@ -264,7 +266,7 @@
            (when (has? chans cid)
              (set! chans (dissoc chans cid)))
            true))
-        (else (error (str "chan pin: unknown command '" cmd "'")))))
+        (else (_error (str "chan pin: unknown command '" cmd "'")))))
 
     (map "pin" chan-pin)))
 
@@ -301,6 +303,7 @@
 
 (defn cloud/new-net (chan-pin & opts-arg)
   (let ((o (if (and (> (len opts-arg) 0) (map? (nth opts-arg 0))) (nth opts-arg 0) (map)))
+        (_error error)
         (allow-prefixes (get o "allow_prefixes" CLOUD_DEFAULT_ORIGINS))
         (transport (get o "transport" nil))
         (async-host (get o "async_host" false))
@@ -338,7 +341,7 @@
                (hdrs   (get rmap "headers" (map)))
                (reply  (get rmap "reply" nil)))
            (set! req-seq (+ req-seq 1))
-           (when (nil? reply) (error "net pin: req requires 'reply' channel id"))
+           (when (nil? reply) (_error "net pin: req requires 'reply' channel id"))
            (if (not (cloud/net-url-allowed? url allow-prefixes))
              (do
                (chan-pin "send" (list reply (map "id" rid "url" url "status" 0 "body" ""
@@ -353,7 +356,7 @@
                                (catch e (map "status" 0 "body" "" "err" (to-str e))))))
                    (chan-pin "send" (list reply (assoc resp "id" rid "url" url)))
                    rid))))))
-        (else (error (str "net pin: unknown command '" cmd "'")))))
+        (else (_error (str "net pin: unknown command '" cmd "'")))))
 
     (map "pin" net-pin)))
 
@@ -362,7 +365,8 @@
 ;    plus Userland `cloud/surface->crt` Adapter (Sprites + Mode Scaling!)
 ; ============================================================================
 (defn cloud/surface->crt (surf-pin)
-  (let ((raw-info (try (surf-pin "info" (list)) (catch _ (map))))
+  (let ((_error error)
+        (raw-info (try (surf-pin "info" (list)) (catch _ (map))))
         (info (if (map? raw-info) raw-info (map)))
         (sw (get info "w" 640))
         (sh (get info "h" 400))
@@ -458,7 +462,7 @@
           ((= cmd "info_mode") mode)
           ((= cmd "vw")      vw)
           ((= cmd "vh")      vh)
-          (else (error (str "crt adapter: unknown command '" cmd "'"))))))))
+          (else (_error (str "crt adapter: unknown command '" cmd "'"))))))))
 
 (defn cloud/new-surface-manager (& opts-arg)
   (let ((o (if (and (> (len opts-arg) 0) (map? (nth opts-arg 0))) (nth opts-arg 0) (map)))
@@ -567,7 +571,7 @@
                (let ((ramp (if (and (>= (len av) 5) (list? (nth av 4))) (nth av 4) (get s "ramp" nil))))
                  (hc "surface" "blit" (list sid (nth av 0) (nth av 1) (nth av 2) (nth av 3) ramp))
                  true)
-               (error "E_NO_PIN: native surface does not support WASM blit")))
+               (_error "E_NO_PIN: native surface does not support WASM blit")))
             ((= cmd "present")
              (if browser-host
                (hc "surface" "present" (list sid))
@@ -593,7 +597,7 @@
     (defn open-surface! (sopts allow-sub)
       (let ((so (if (map? sopts) sopts (map))))
         (when (>= (len (keys surfs)) max-surfaces)
-          (error (str "E_FUEL: max open surfaces (" max-surfaces ") reached")))
+          (_error (str "E_FUEL: max open surfaces (" max-surfaces ") reached")))
         (let ((sid (str "s" seq))
               (w (max 64 (min 1280 (to-int (get so "w" 640)))))
               (h (max 64 (min 800  (to-int (get so "h" 400)))))
@@ -645,6 +649,7 @@
 ; ============================================================================
 (defn cloud/new-proc-manager (opts)
   (let ((o (if (map? opts) opts (map)))
+        (_error      error)
         (_boot-run   boot/run)
         (_boot-vres  boot/verified-resolve)
         (_boot-tname boot/true-name)
@@ -740,11 +745,11 @@
 
           ((= cmd "spawn")
            (when read-only?
-             (error "E_NO_PIN: read-only proc pin cannot spawn child processes"))
+             (_error "E_NO_PIN: read-only proc pin cannot spawn child processes"))
            (when (or (= (len av) 0) (not (map? (nth av 0))))
-             (error "proc spawn: expected spec map"))
+             (_error "proc spawn: expected spec map"))
            (when (>= (len (keys procs)) max-procs)
-             (error (str "E_FUEL: max live processes (" max-procs ") reached")))
+             (_error (str "E_FUEL: max live processes (" max-procs ") reached")))
            (let ((spec (nth av 0))
                  (cpins (get spec "pins" (map)))
                  (surf  (or (get spec "surface" nil) (get (get spec "pins" (map)) "surface" nil)))
@@ -764,9 +769,9 @@
                    ; True ZERO-CAPABILITY OS-process isolation via `shimu --allow "" --ipc-fds 3,4`!
                    (do
                      (when (or (= (str/len shimu-bin) 0) (= (str/len worker-path) 0))
-                       (error "E_FLOOR: isolated OS spawn requires shimu_bin and worker_path"))
+                       (_error "E_FLOOR: isolated OS spawn requires shimu_bin and worker_path"))
                      (when (or (> (len (keys cpins)) 0) (fn? surf))
-                       (error "E_NO_PIN: isolated OS spawn runs with 0 pins (cannot attach pins or surface)"))
+                       (_error "E_NO_PIN: isolated OS spawn runs with 0 pins (cannot attach pins or surface)"))
                      (let ((bsrc (if (> (str/len boot-src) 0)
                                    boot-src
                                    (fs/read (path/join (path/dirname worker-path) "boot.shimu"))))
@@ -782,13 +787,13 @@
                            (let ((init-line (proc/ipc-read-line h 5000)))
                              (let ((ires (if (nil? init-line) nil (json/parse init-line))))
                                (when (or (not (map? ires)) (not (get ires "ok" false)))
-                                 (error (if (map? ires) (get ires "err" "E_FLOOR: isolated worker init failed")
+                                 (_error (if (map? ires) (get ires "err" "E_FLOOR: isolated worker init failed")
                                           "E_FLOOR: isolated worker init EOF/invalid JSON")))))
                            (proc/ipc-write h (str (json/encode (map "op" "boot" "raw" raw "name" nm "cas" cas-snap)) "\n"))
                            (let ((rline (proc/ipc-read-line h 5000)))
                              (let ((resp (if (nil? rline) nil (json/parse rline))))
                                (when (or (not (map? resp)) (not (get resp "ok" false)))
-                                 (error (if (map? resp) (get resp "err" "E_FLOOR: isolated spawn failed")
+                                 (_error (if (map? resp) (get resp "err" "E_FLOOR: isolated spawn failed")
                                           "E_FLOOR: isolated worker boot EOF/invalid JSON")))
                                (set! procs (assoc procs pid
                                  (map "pid" pid "name" nm "true_name" tid "alive" true "isolated" true
@@ -799,7 +804,7 @@
                          (catch e
                            (try (proc/kill h) (catch _ nil))
                            (try (proc/wait h) (catch _ nil))
-                           (error e)))))
+                           (_error e)))))
                    ; Cooperative Local-Cloud process booted via SPELL/1 `boot/run`
                    (let ((eff-pins (if (and (fn? surf) (not (has? cpins "crt")))
                                      (_assoc (_assoc cpins "surface" surf) "crt" (cloud/surface->crt surf))
@@ -827,7 +832,7 @@
 
           ((and (= cmd "step") (> (len av) 0))
            (when read-only?
-             (error "E_NO_PIN: read-only proc pin cannot step processes"))
+             (_error "E_NO_PIN: read-only proc pin cannot step processes"))
            (let ((pid (to-str (nth av 0)))
                  (do-tick (if (>= (len av) 2) (nth av 1) true)))
              (let ((p (get procs pid nil)))
@@ -855,7 +860,7 @@
 
           ((and (= cmd "event") (>= (len av) 2))
            (when read-only?
-             (error "E_NO_PIN: read-only proc pin cannot inject events"))
+             (_error "E_NO_PIN: read-only proc pin cannot inject events"))
            (let ((pid (to-str (nth av 0)))
                  (ev  (nth av 1)))
              (let ((p (get procs pid nil)))
@@ -882,10 +887,10 @@
 
           ((and (= cmd "kill") (> (len av) 0))
            (when read-only?
-             (error "E_NO_PIN: read-only proc pin cannot kill processes"))
+             (_error "E_NO_PIN: read-only proc pin cannot kill processes"))
            (kill-proc! (to-str (nth av 0))))
 
-          (else (error (str "proc pin: unknown command '" cmd "'"))))))
+          (else (_error (str "proc pin: unknown command '" cmd "'"))))))
 
     (map "make-pin" make-pin
          "kill-all!" kill-all!)))
