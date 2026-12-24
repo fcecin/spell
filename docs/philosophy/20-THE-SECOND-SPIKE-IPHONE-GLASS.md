@@ -6,7 +6,7 @@
 
 ## 1. Why Spike 1 Is Done — And Why It Is NOT the Product
 
-Spike 1 ([`web/index.html`](../../web/index.html)) served its exact purpose: it exerted maximum pressure on the substrate until every core capability was proven beyond doubt (`SPELL/1.0-rc1`, 11-language Zoo, 10,000× C99→WASM32 AOT, `/c/` True Name integrity, 6-Pin Local Cloud multi-window `#! sea`, and `shimu --allow ""` OS isolation — `195/195` tests).
+Spike 1 ([`web/index.html`](../../web/index.html)) served its exact purpose: it exerted maximum pressure on the substrate until every core capability was proven (`SPELL/1.0-rc1`, 11-language Zoo, live client-side C99→WASM32 AOT, `/c/` True Name integrity, 7-Pin Local Cloud multi-window `#! sea`, and `shimu --allow ""` OS isolation).
 
 As a **human experience**, however, that window full of 50 controls (sidebar, omnibar, driver chips, Conjure drawer, `<textarea>`, tower bar, injector buttons, X-Ray, URL buttons) is **not it**. It assumes the human is going to sit inside a browser IDE and type `.spell` code.
 

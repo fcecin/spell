@@ -50,8 +50,10 @@ curl -s http://127.0.0.1:4319/agent.json
    - `int fb[256000];` (`640×400` RGBA32 little-endian: `(-16777216) | (r&255) | ((g&255)<<8) | ((b&255)<<16)`).
    - Export optional `int frame_w(void)`, `int frame_h(void)`, `int init(void)`, `int tick(void)`, `int render(int tick)`, `int on_key(int code)` (`1=Up 2=Dn 3=Lt 4=Rt 5=Space 6=R 7=P`), `int on_mouse(int act, int x, int y)`.
    - Exported C functions MUST have `<= 6` params and NOT start with `_`.
-2. **60 FPS Lua World (`#! lua-wasm`):**
-   - `arr = array(N)`, `function tick()`, `function render(t)`, `rgba(r, g, b)` (supports 2-arg and 3-arg `for i = a, b, step do`).
+2. **60 Hz Lua-Subset World (`#! lua-wasm`):**
+   - Integer-only Lua-like subset compiled to C99 → WASM32 (no tables, strings, floats, or closures).
+   - Write RGBA32 pixels into `fb[y * w + x] = rgba(r, g, b)` — **default frame is `160×100`** (override by defining `function frame_w() return 320 end` and `function frame_h() return 200 end`).
+   - Supports `arr = array(N)`, `function init()`, `function tick()`, `function render(t)`, `local`, 2-arg and 3-arg `for i = a, b, step do`, `while`, `if/elseif/else`.
 3. **Composable `#!` Layers (stack on top of ANY spell):**
    - `#! amber-crt` — 1982 IBM P3 Amber Phosphor filter.
    - `#! profile` — live frame-time + sparkline overlay.

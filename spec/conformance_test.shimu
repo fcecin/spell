@@ -267,9 +267,21 @@
                    "E_INTEGRITY"
           (fn () (boot/run (str "#! /c/" h "\nhi") "poison_eq.spell" (map) _SPELLS_DIR (map "resolve" evil-res))))
         (set! = orig-eq)
-        (check-err "TV-15e tampered /c/ still triggers E_INTEGRITY after all attacks"
-                   "E_INTEGRITY"
-          (fn () (boot/run (str "#! /c/" h "\nhi") "poison2.spell" (map) _SPELLS_DIR (map "resolve" evil-res)))))
+        (let ((orig-sw str/starts-with?) (orig-err error))
+          (let ((got-sw (try (do (set! str/starts-with? (fn (& _) false))
+                                 (boot/run (str "#! /c/" h "\nhi") "poison_sw.spell" (map) _SPELLS_DIR (map "resolve" evil-res))
+                                 "NO_ERROR")
+                             (catch e (to-str e))
+                             (finally (set! str/starts-with? orig-sw))))
+                (got-er (try (do (set! error (fn (& _) nil))
+                                 (boot/run (str "#! /c/" h "\nhi") "poison_err.spell" (map) _SPELLS_DIR (map "resolve" evil-res))
+                                 "NO_ERROR")
+                             (catch e (to-str e))
+                             (finally (set! error orig-err)))))
+            (check "TV-15e tampered /c/ still triggers E_INTEGRITY after global str/starts-with? override"
+                   (str/starts-with? got-sw "E_INTEGRITY") true)
+            (check "TV-15f tampered /c/ still triggers E_INTEGRITY after global error override"
+                   (str/starts-with? got-er "E_INTEGRITY") true))))
       (finally
         (set! = orig-eq)
         (set! boot/true-name orig-tn)))))

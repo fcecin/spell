@@ -152,9 +152,24 @@ check('isAllowedNetUrl permits ces.pubcom.org',
     new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 5, 1, 1, 16, 128, 4]), 'E_FUEL');
   expectErr('validateWasmBinary rejects imported memory',
     new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 2, 7, 1, 1, 101, 1, 109, 2, 0, 1]), 'E_WASM_MEM');
-  // Table section (id=4) requesting 20000 elements (> 10000 cap)
+  // Table section (id=4) requesting 20000 elements (> 10000 cap) + 0x40 init-expr form + live table.grow cap!
   expectErr('validateWasmBinary rejects oversized WASM table (> 10000)',
     new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 4, 6, 1, 0x70, 0x00, 0xa0, 0x9c, 0x01]), 'E_FUEL');
+  expectErr('validateWasmBinary rejects 0x40 table init-expr form',
+    new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 4, 5, 1, 0x40, 0x00, 0x70, 0x00]), 'E_BAD_WASM');
+  // Unbounded table (fl=0, init=1) gets max=10000 injected so WebAssembly enforces it
+  {
+    const tblMod = new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      0x04, 0x04, 0x01, 0x70, 0x00, 0x01, // table 0: funcref, fl=0, min=1 (UNBOUNDED)
+      0x07, 0x05, 0x01, 0x01, 0x74, 0x01, 0x00, // export "t" table 0
+    ]);
+    const patchedTbl = WU.validateWasmBinary(tblMod);
+    const tInst = new WebAssembly.Instance(new WebAssembly.Module(patchedTbl));
+    let grewPastCap = false;
+    try { tInst.exports.t.grow(10005); grewPastCap = true; } catch (_) {}
+    check('validateWasmBinary injects table max=10000 so live V8 rejects table.grow(10005)', !grewPastCap);
+  }
 
   const growBomb = new Uint8Array([
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
@@ -209,12 +224,16 @@ check('isAllowedNetUrl permits ces.pubcom.org',
     'evil_fs2.spell', '(fs/list "/spell/cas")', 'E_NO_PIN');
   await expectBootErr('guest blocked from ambient gfx/open (E_NO_PIN)',
     'evil_gfx.spell', '(gfx/open 64 64 (map))', 'E_NO_PIN');
+  await expectBootErr('guest blocked from ambient gfx/blit-rgb (E_NO_PIN)',
+    'evil_gfx2.spell', '(gfx/blit-rgb (map) 0 0 1 1 (list))', 'E_NO_PIN');
   await expectBootErr('guest blocked from ambient vmsdk/beep! (E_NO_PIN)',
     'evil_aud.spell', '(vmsdk/beep! (map) 440 50)', 'E_NO_PIN');
   await expectBootErr('global PINS is unreachable by floor tapes',
     'evil_pins.spell', '(get PINS "net")', 'E_FLOOR');
   await expectBootErr('forged __host_dispatch call fails closed with E_NO_PIN (rolling MAC)',
     'evil_mac.spell', '(__host_dispatch "deadbeef" 99 "boot" "#! md\\nhi" "x")', 'E_NO_PIN');
+  await expectBootErr('H1: rebinding global error CANNOT bypass __host_dispatch rolling MAC',
+    'evil_err_rebind.spell', '(set! error (fn (& _) nil)) (__host_dispatch "deadbeef" 99 "boot" "#! md\\nhi" "x")', 'E_NO_PIN');
   await expectBootErr('lexical _sha256 in boot.shimu is unreachable by floor tapes',
     'evil_lexsha.spell', '(set! _sha256 (fn (_) "0000"))', 'E_FLOOR');
   await expectBootErr('guest compute pin rejects internal cc_put (E_NO_PIN)',
@@ -222,14 +241,14 @@ check('isAllowedNetUrl permits ces.pubcom.org',
       'evil_m.spell': '(fn (ctx) ((get (get ctx "pins") "compute") "cc_put" (list "int main(){}" (list 0 97 115 109))))',
     });
 
-  // Per-cast CAS isolation: Cast 1 writes a secret blob; Cast 2 MUST NOT see it!
+  // L8: REAL Per-cast CAS isolation proof via ctx.resolve("/c/<hash>") (exercises /spell/cas/ VFS mount!)
   const secretTxt = '#! md\n# TOP_SECRET_CAST_1\n';
   const secretHash = WU.sha256Str(secretTxt);
   await core.handle({ cmd: 'boot', name: 'secret1.md.spell', source: secretTxt });
   const casLeakProbe = `(fn (ctx)
-    (let ((cas (get (get ctx "pins") "cas")) (s (get (get ctx "pins") "surface")))
-      (let ((got (cas "get" (list "/c/${secretHash}"))))
-        (s "title" (list (if (nil? got) "NO_LEAK" "LEAKED")))
+    (let ((res (get ctx "resolve")) (s (get (get ctx "pins") "surface")))
+      (let ((status (try (do (res "/c/${secretHash}") "LEAKED") (catch e (to-str e)))))
+        (s "title" (list status))
         (map "has-hook?" (fn (_) false) "hook!" (fn (_ _) nil)
              "lineage" (fn () (list "p")) "pins" (fn () (list "cas"))
              "readers" (fn () (list)) "user_ops" (fn () (list))))))`;
@@ -238,8 +257,17 @@ check('isAllowedNetUrl permits ces.pubcom.org',
     extraSpells: { 'pcas.spell': casLeakProbe },
   });
   const leakOp = leakRes.ops.find((o) => o.kind === 'surface_title');
-  check('Per-cast CAS isolation: Cast 2 CANNOT read Cast 1 blob from /spell/cas/',
-    leakOp && leakOp.title === 'NO_LEAK', JSON.stringify(leakOp));
+  check('L8: Per-cast CAS isolation — Cast 2 ctx.resolve(/c/<cast1>) fails with E_NOT_FOUND',
+    leakOp && leakOp.title.includes('E_NOT_FOUND'), JSON.stringify(leakOp));
+
+  // M2: Control chars (\f, \b) in deliver_net MUST NOT break the rolling MAC sequence!
+  const ctrlEpoch = core.getEpoch();
+  await core.handle({
+    cmd: 'deliver_net', epoch: ctrlEpoch, replyCh: 'ch1', rid: 'r-ctrl',
+    url: 'https://raw.githubusercontent.com/x', status: 200, body: 'abc\fdef\bghi', err: null,
+  });
+  const afterCtrlStep = await core.handle({ cmd: 'step', doTick: false });
+  check('M2: deliver_net with \\f and \\b control chars preserves rolling MAC lockstep', afterCtrlStep.ok === true);
 
   // Core shadowing guard without .spell suffix
   const noShadow = await core.handle({
@@ -342,12 +370,17 @@ check('isAllowedNetUrl permits ces.pubcom.org',
   class MockWorker {
     constructor() {
       this.idx = ++spawned;
+      this.inited = false;
       this.onmessage = null;
       this.onerror = null;
     }
     postMessage(msg) {
       if (msg.cmd === 'init') {
+        this.inited = true;
         setTimeout(() => this.onmessage?.({ data: { id: msg.id, ok: true, result: { runtime: 'wasm32', bootMs: 1, ops: [], frames: [], beeps: [] } } }), 5);
+      } else if (!this.inited) {
+        // Real Worker invariant (M1): ANY command arriving before `init` MUST fail!
+        setTimeout(() => this.onmessage?.({ data: { id: msg.id, ok: false, error: 'TypeError: payload is null (boot arrived before init!)' } }), 1);
       } else if (msg.cmd === 'boot') {
         setTimeout(() => this.onmessage?.({ data: { id: msg.id, ok: true, result: { meta: { tick: true, fps: 60, name: msg.name }, ops: [], frames: [], beeps: [] } } }), 8);
       } else if (msg.cmd === 'step' && this.idx === 1 && hangFirstStep) {

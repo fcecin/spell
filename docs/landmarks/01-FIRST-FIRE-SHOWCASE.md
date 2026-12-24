@@ -8,10 +8,9 @@
 
 ## Run the Exact Showcase (For Humans & Cold AIs)
 
-### Option A — Via Shimu Extension
+### Option A — Via Repo Dev Script
 ```sh
-shimu -x ext add https://github.com/fcecin/spell.git spell
-shimu -x ext run spell showcase
+./dev.sh showcase
 ```
 
 ### Option B — Direct Clone (Only Node 20/22+ Required)

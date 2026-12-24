@@ -125,7 +125,8 @@
       pos += n;
       return s;
     }
-    let patched = null;
+    let patchedParts = [];
+    let lastEnd = 0;
     while (pos < u8.length) {
       const secStart = pos;
       const secId = u8[pos++];
@@ -149,17 +150,34 @@
           else throw new Error('E_BAD_WASM: unknown import kind ' + kind);
         }
       } else if (secId === 4) {
-        // Table section: cap indirect-call table sizes to prevent OOM allocation bombs!
+        // Table section: reject 0x40 init-expr form, enforce <= 10000 cap, and inject max=10000 when omitted!
         const cnt = readU32();
         if (cnt > 8) throw new Error('E_FUEL: wasm table count exceeds cap (8)');
+        const rebuiltEntries = [];
+        let needPatchTable = false;
         for (let i = 0; i < cnt; i++) {
-          pos++; // elemType
+          const elemType = u8[pos++];
+          if (elemType === 0x40) {
+            throw new Error('E_BAD_WASM: table init-expr form (0x40) not permitted');
+          }
           const fl = u8[pos++];
           const initT = readU32();
           const maxT = (fl & 1) ? readU32() : null;
           if (initT > 10000 || (maxT !== null && maxT > 10000)) {
             throw new Error('E_FUEL: wasm table size exceeds cap (10000)');
           }
+          if (maxT === null) {
+            needPatchTable = true;
+            rebuiltEntries.push(elemType, fl | 1, ...encodeU32Leb(initT), ...encodeU32Leb(10000));
+          } else {
+            rebuiltEntries.push(elemType, fl, ...encodeU32Leb(initT), ...encodeU32Leb(maxT));
+          }
+        }
+        if (needPatchTable) {
+          const newPayload = [...encodeU32Leb(cnt), ...rebuiltEntries];
+          const newSec = new Uint8Array([4, ...encodeU32Leb(newPayload.length), ...newPayload]);
+          patchedParts.push(u8.subarray(lastEnd, secStart), newSec);
+          lastEnd = secEnd;
         }
       } else if (secId === 5) {
         // Memory section: strictly enforce page limits and inject declared max when omitted!
@@ -177,18 +195,22 @@
           }
           if (maxP === null) {
             const newPayload = [1, 1, ...encodeU32Leb(initP), ...encodeU32Leb(MAX_WASM_MAX_PAGES)];
-            const newSec = [5, ...encodeU32Leb(newPayload.length), ...newPayload];
-            const out = new Uint8Array(secStart + newSec.length + (u8.length - secEnd));
-            out.set(u8.subarray(0, secStart), 0);
-            out.set(newSec, secStart);
-            out.set(u8.subarray(secEnd), secStart + newSec.length);
-            patched = out;
+            const newSec = new Uint8Array([5, ...encodeU32Leb(newPayload.length), ...newPayload]);
+            patchedParts.push(u8.subarray(lastEnd, secStart), newSec);
+            lastEnd = secEnd;
           }
         }
       }
       pos = secEnd;
     }
-    return patched || u8;
+    if (patchedParts.length === 0) return u8;
+    patchedParts.push(u8.subarray(lastEnd));
+    let total = 0;
+    for (const p of patchedParts) total += p.length;
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const p of patchedParts) { out.set(p, off); off += p.length; }
+    return out;
   }
 
   function decodeWasmBytes(src) {
@@ -238,6 +260,19 @@
       let s = '';
       for (let i = 0; i < 32; i++) s += b[i].toString(16).padStart(2, '0');
       return s;
+    }
+
+    // Encode JS strings safely for Shimu's reader (never emit \b, \f, \uXXXX escapes
+    // that Shimu rejects, preserving exact bytes via str/from-bytes when C0 controls appear!)
+    function encodeShimuStr(val) {
+      const s = String(val ?? '');
+      if (!/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(s)) {
+        return JSON.stringify(s);
+      }
+      const bs = enc.encode(s);
+      const parts = [];
+      for (let i = 0; i < bs.length; i++) parts.push(bs[i]);
+      return `(str/from-bytes (list ${parts.join(' ')}))`;
     }
 
     function callHarness(op, argForms) {
@@ -592,6 +627,7 @@
             (_sha hash/sha256)
             (_eq =)
             (_not not)
+            (_error error)
             (_str str)
             (_to-str to-str)
             (_list list)
@@ -763,7 +799,7 @@
                           (fn (mac seq op & av)
                             (when (or (_not (_eq seq (+ _seq 1)))
                                       (_not (_eq mac (_sha (_str _secret ":" seq ":" op)))))
-                              (error "E_NO_PIN: host dispatch sealed"))
+                              (_error "E_NO_PIN: host dispatch sealed"))
                             (set! _seq seq)
                             (cond
                               ((_eq op "boot")  (do-boot! (_nth av 0) (_nth av 1)))
@@ -772,10 +808,10 @@
                               ((_eq op "mouse") (do-mouse! (_nth av 0) (_nth av 1) (_nth av 2) (_nth av 3)))
                               ((_eq op "xray")  (do-xray!))
                               ((_eq op "net")   (do-net! (_nth av 0) (_nth av 1) (_nth av 2) (_nth av 3) (_nth av 4) (_nth av 5)))
-                              (else (error "E_NO_PIN: unknown host op")))))))))))
+                              (else (_error "E_NO_PIN: unknown host op")))))))))))
 
           ; Seal ALL ambient side-effecting globals before any guest tape can execute!
-          (let ((_seal (fn (lbl) (fn (& _) (error (_str "E_NO_PIN: ambient " lbl " is sealed"))))))
+          (let ((_seal (fn (lbl) (fn (& _) (_error (_str "E_NO_PIN: ambient " lbl " is sealed"))))))
             (set! host/call (_seal "host/call"))
             (when (defined? cc/compile)     (set! cc/compile (_seal "cc/compile")))
             (when (defined? sys/mono-ms)    (set! sys/mono-ms (_seal "sys/mono-ms")))
@@ -801,12 +837,18 @@
             (when (defined? gfx/circle)     (set! gfx/circle (_seal "gfx/circle")))
             (when (defined? gfx/text)       (set! gfx/text (_seal "gfx/text")))
             (when (defined? gfx/blit)       (set! gfx/blit (_seal "gfx/blit")))
+            (when (defined? gfx/ellipse)    (set! gfx/ellipse (_seal "gfx/ellipse")))
+            (when (defined? gfx/poly)       (set! gfx/poly (_seal "gfx/poly")))
+            (when (defined? gfx/blit-rgb)   (set! gfx/blit-rgb (_seal "gfx/blit-rgb")))
+            (when (defined? gfx/blit-indexed) (set! gfx/blit-indexed (_seal "gfx/blit-indexed")))
+            (when (defined? gfx/get-pixel)  (set! gfx/get-pixel (_seal "gfx/get-pixel")))
             (when (defined? gfx/poll-event) (set! gfx/poll-event (_seal "gfx/poll-event")))
             (when (defined? gfx/to-bmp)     (set! gfx/to-bmp (_seal "gfx/to-bmp")))
             (when (defined? gfx/set-title)  (set! gfx/set-title (_seal "gfx/set-title")))
             (when (defined? gfx/close)      (set! gfx/close (_seal "gfx/close")))
             (when (defined? audio/open)     (set! audio/open (_seal "audio/open")))
             (when (defined? audio/write)    (set! audio/write (_seal "audio/write")))
+            (when (defined? audio/write-pcm) (set! audio/write-pcm (_seal "audio/write-pcm")))
             (when (defined? audio/beep)     (set! audio/beep (_seal "audio/beep")))
             (when (defined? audio/close)    (set! audio/close (_seal "audio/close")))
             (when (defined? _VMSDK_MOD)     (set! _VMSDK_MOD nil))
@@ -994,7 +1036,7 @@
         }
         // Always boot inside a brand-new isolated VM instance (zero cross-cast poisoning!)
         await resetVm(castExtras);
-        const meta = callHarness('boot', `${JSON.stringify(src)} ${JSON.stringify(name)}`);
+        const meta = callHarness('boot', `${encodeShimuStr(src)} ${encodeShimuStr(name)}`);
         const beeps = callHarness('step', 'false') || [];
         for (const b of beeps) outBeeps.push(b);
         captureJsCanvasFrame();
@@ -1025,12 +1067,12 @@
       }
 
       if (msg.cmd === 'key') {
-        callHarness('key', `${JSON.stringify(String(msg.key || ''))} ${JSON.stringify(String(msg.action || 'down'))} ${JSON.stringify(String(msg.text || ''))}`);
+        callHarness('key', `${encodeShimuStr(msg.key || '')} ${encodeShimuStr(msg.action || 'down')} ${encodeShimuStr(msg.text || '')}`);
         return { ok: true, ...drainOutput() };
       }
 
       if (msg.cmd === 'mouse') {
-        callHarness('mouse', `${JSON.stringify(String(msg.action || 'down'))} ${Number(msg.button) | 0} ${Number(msg.x) | 0} ${Number(msg.y) | 0}`);
+        callHarness('mouse', `${encodeShimuStr(msg.action || 'down')} ${Number(msg.button) | 0} ${Number(msg.x) | 0} ${Number(msg.y) | 0}`);
         return { ok: true, ...drainOutput() };
       }
 
@@ -1047,7 +1089,7 @@
         if (typeof msg.epoch === 'number' && msg.epoch !== vmEpoch) {
           return { ok: true, dropped: true, ...drainOutput() };
         }
-        callHarness('net', `${JSON.stringify(String(msg.replyCh))} ${JSON.stringify(String(msg.rid))} ${JSON.stringify(String(msg.url))} ${Number(msg.status) | 0} ${JSON.stringify(String(msg.body || ''))} ${msg.err === null || msg.err === undefined ? 'nil' : JSON.stringify(String(msg.err))}`);
+        callHarness('net', `${encodeShimuStr(msg.replyCh)} ${encodeShimuStr(msg.rid)} ${encodeShimuStr(msg.url)} ${Number(msg.status) | 0} ${encodeShimuStr(msg.body || '')} ${msg.err === null || msg.err === undefined ? 'nil' : encodeShimuStr(msg.err)}`);
         return { ok: true, ...drainOutput() };
       }
 

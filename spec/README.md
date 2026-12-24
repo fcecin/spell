@@ -4,7 +4,7 @@ This directory holds normative specifications — separate from philosophical es
 
 ## Core Specification
 
-- [**`SPELL-1.md`**](SPELL-1.md) — **The Spell Language and Machine Specification, Version 1 (`SPELL/1`).** Normative ABNF syntax, recursive `#!` operational semantics, the Translucent Floor contract, OCap pin containment, error taxonomy, and conformance test vectors (`TV-01`..`TV-17`). Substrate-independent.
+- [**`SPELL-1.md`**](SPELL-1.md) — **The Spell Language and Machine Specification, Version 1 (`SPELL/1`).** Normative ABNF syntax, recursive `#!` operational semantics, the Translucent Floor contract, OCap pin containment, error taxonomy, and core conformance vectors (`TV-01`..`TV-14`; extended Shimu security vectors `TV-15`..`TV-17` live in `spec/conformance_test.shimu`). Substrate-independent.
 
 ## World Binding Profiles
 

@@ -353,6 +353,7 @@
     let workerGen = 0;
     let bootSeq = 0;
     let fallbackCore = null;
+    let fallbackChain = Promise.resolve();
     let respawnPromise = null;
     let nextReqId = 1;
     let activeRpc = null;
@@ -722,13 +723,14 @@
             rejectAllPending('Worker crash: ' + (e && e.message || 'unknown'));
           };
           isolatedWorker = true;
+          // Push `init` to the FRONT of rpcQueue so preserved `boot` RPCs never outrun `init`!
           const initRes = await callWorker({
             cmd: 'init',
             payload,
             wasmDeflateB64,
             forceJs,
             allowLayerOverride,
-          }, 15000);
+          }, 15000, true);
           runtime = initRes.runtime || 'js';
           return initRes;
         }
@@ -746,24 +748,28 @@
       return initFallbackCore(myGen);
     }
 
-    function callWorker(msg, timeoutMs) {
+    function callWorker(msg, timeoutMs, front = false) {
       if (!isolatedWorker && fallbackCore) {
-        return fallbackCore.handle(msg).then((res) => {
+        const run = fallbackChain.then(() => fallbackCore.handle(msg)).then((res) => {
           applyOutput(res);
           return res;
         });
+        fallbackChain = run.catch(() => {});
+        return run;
       }
       if (!worker) return Promise.reject(new Error('Worker not initialized'));
       return new Promise((resolve, reject) => {
         const id = nextReqId++;
-        rpcQueue.push({
+        const entry = {
           id,
           msg,
           timeoutMs,
           timer: null,
           resolve(res) { applyOutput(res); resolve(res); },
           reject,
-        });
+        };
+        if (front) rpcQueue.unshift(entry);
+        else rpcQueue.push(entry);
         dispatchNextRpc();
       });
     }

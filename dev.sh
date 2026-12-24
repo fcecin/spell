@@ -72,7 +72,7 @@ case "$cmd" in
     echo "Built: $ROOT/magic/index.html (run ./dev.sh magic to serve over http://127.0.0.1:4319/ with Web Worker isolation)"
     ;;
   magic)
-    if [ -n "${SHIMU_WEB_DIR:-}" ] || [ -f "$DEPS_SHIMU/web/01_engine.js" ] || [ -f "$ROOT/../shimu/web/01_engine.js" ]; then
+    if [ -n "${SHIMU_JS_ENGINE:-}" ] || [ -f "$DEPS_SHIMU/src/web/01_engine.js" ] || [ -f "$ROOT/../shimu/src/web/01_engine.js" ]; then
       node "$ROOT/magic/build.mjs"
     elif [ -f "$ROOT/magic/index.html" ]; then
       echo "Note: Shimu web source tree not found locally — serving prebuilt magic/index.html (run ./dev.sh bootstrap to rebuild)." >&2

@@ -158,13 +158,14 @@ try {
   const rAck = await rawReq({
     port, method: 'POST', reqPath: '/ack',
     headers: { Host: validHost, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ seq: 1, ok: false, err: 'E_FUEL: worker terminated' }),
+    body: JSON.stringify({ seq: 1, ok: false, tick_ms: 4.5, err: 'E_FUEL: worker terminated' }),
   });
   check('POST /ack records failed seq=1', rAck.status === 200);
 
   const rGetAck = await rawReq({ port, reqPath: '/ack', headers: { Host: validHost } });
   const ackJson = JSON.parse(rGetAck.body);
-  check('GET /ack returns recorded failure telemetry', ackJson.seq === 1 && ackJson.ok === false && ackJson.err.includes('E_FUEL'));
+  check('GET /ack returns recorded failure telemetry including tick_ms',
+    ackJson.seq === 1 && ackJson.ok === false && ackJson.tick_ms === 4.5 && ackJson.err.includes('E_FUEL'));
 
   const sseFail = await readFirstSseEvent(port);
   check('SSE /events does NOT replay crashed seq=1 (sends event: last_failed instead)',

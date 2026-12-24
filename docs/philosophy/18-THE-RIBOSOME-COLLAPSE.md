@@ -1,6 +1,6 @@
 # 18 — The Ribosome Collapse (Cutting Drift Without Losing Speed)
 
-*Recorded: 2026-12-24 · Origin: Stepping back after our 10,000× AOT breakthrough to run a cold architectural scalpel over every line of incremental drift — without sacrificing a single millisecond of speed*
+*Recorded: 2026-12-24 · Origin: Stepping back after our client-side C99→WASM32 AOT breakthrough to run a cold architectural scalpel over every line of incremental drift — without sacrificing a single millisecond of speed*
 
 ---
 

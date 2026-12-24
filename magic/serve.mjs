@@ -375,6 +375,7 @@ const server = http.createServer((req, res) => {
         ok: Boolean(body.ok),
         err: body.err ? String(body.err) : '',
         bloom_ms: Number(body.bloom_ms) || 0,
+        tick_ms: Number(body.tick_ms) || 0,
         fps: String(body.fps || ''),
         lineage: Array.isArray(body.lineage) ? body.lineage.map(String) : [],
         pins: Array.isArray(body.pins) ? body.pins.map(String) : [],

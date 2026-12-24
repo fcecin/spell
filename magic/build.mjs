@@ -483,10 +483,13 @@ ${hostTags}
            Object.prototype.hasOwnProperty.call(coreSpells, norm);
   }
 
-  async function fetchRef(ref) {
+  async function fetchRef(ref, overlayMap) {
+    const ov = overlayMap || castOverlay;
     const clean = String(ref || '').trim();
-    if (getSpellText(clean) !== undefined) return { name: clean, raw: getSpellText(clean) };
-    if (getSpellText(clean + '.spell') !== undefined) return { name: clean + '.spell', raw: getSpellText(clean + '.spell') };
+    if (Object.prototype.hasOwnProperty.call(coreSpells, clean)) return { name: clean, raw: coreSpells[clean] };
+    if (Object.prototype.hasOwnProperty.call(ov, clean)) return { name: clean, raw: ov[clean] };
+    if (Object.prototype.hasOwnProperty.call(coreSpells, clean + '.spell')) return { name: clean + '.spell', raw: coreSpells[clean + '.spell'] };
+    if (Object.prototype.hasOwnProperty.call(ov, clean + '.spell')) return { name: clean + '.spell', raw: ov[clean + '.spell'] };
     if (/^\\/c\\/[0-9a-f]{64}$/.test(clean)) {
       const h = clean.slice(3);
       if (casMap.has(h)) return { name: hashToName.get(h) || ('c-' + h.slice(0,10) + '.spell'), raw: casMap.get(h) };
@@ -501,7 +504,7 @@ ${hostTags}
           const nm = 'c-' + h.slice(0, 10) + '.spell';
           casMap.set(h, raw);
           if (!hashToName.has(h)) hashToName.set(h, nm);
-          if (!Object.prototype.hasOwnProperty.call(coreSpells, nm)) castOverlay[nm] = raw;
+          if (!isCoreSpellName(nm)) ov[nm] = raw;
           return { name: nm, raw };
         } catch (e) { if (String(e).includes('E_INTEGRITY')) throw e; }
       }
@@ -515,14 +518,14 @@ ${hostTags}
       const h = H.sha256U8(r.bytes);
       const nm = clean.split('/').pop() || ('gh-' + h.slice(0,8) + '.spell');
       casMap.set(h, raw);
-      if (!Object.prototype.hasOwnProperty.call(coreSpells, nm)) castOverlay[nm] = raw;
-      castOverlay[clean] = raw;
+      if (!isCoreSpellName(nm)) ov[nm] = raw;
+      ov[clean] = raw;
       return { name: nm, raw };
     }
     throw new Error('E_NOT_FOUND: ' + clean);
   }
 
-  async function warmChain(src, seen, neededCas) {
+  async function warmChain(src, seen, neededCas, overlayMap) {
     const s = seen || new Set();
     let cur = src;
     for (let i = 0; i < 16; i++) {
@@ -538,17 +541,17 @@ ${hostTags}
         const tok = after.slice(arr + 2).trim().split(/\\s+/)[0];
         if (tok && (/^\\/c\\/[0-9a-f]{64}$/.test(tok) || tok.startsWith('gh:')) && !s.has(tok)) {
           s.add(tok);
-          const gotW = await fetchRef(tok);
+          const gotW = await fetchRef(tok, overlayMap);
           if (neededCas) neededCas[H.sha256Str(gotW.raw)] = gotW.raw;
-          await warmChain(gotW.raw, s, neededCas);
+          await warmChain(gotW.raw, s, neededCas, overlayMap);
         }
       }
       const r = H.extractShebangRef(cur);
       if (!r || s.has(r)) break;
       s.add(r);
       const nl = cur.indexOf('\\n');
-      if (nl >= 0 && cur.slice(nl + 1).startsWith('#!')) await warmChain(cur.slice(nl + 1), s, neededCas);
-      const got = await fetchRef(r);
+      if (nl >= 0 && cur.slice(nl + 1).startsWith('#!')) await warmChain(cur.slice(nl + 1), s, neededCas, overlayMap);
+      const got = await fetchRef(r, overlayMap);
       if (neededCas) neededCas[H.sha256Str(got.raw)] = got.raw;
       cur = got.raw;
     }
@@ -572,7 +575,7 @@ ${hostTags}
     showErr('');
     paused = true;
     lastWasmMeta = null;
-    castOverlay = Object.create(null);
+    const myOverlay = Object.create(null);
     const seq = Number(opts.seq) || 0;
     const t0 = performance.now();
     try {
@@ -585,21 +588,22 @@ ${hostTags}
       for (const [ek, ev] of Object.entries(extras)) {
         const esrc = typeof ev === 'string' ? ev : String(ev && ev.source || '');
         if (esrc && !isCoreSpellName(ek)) {
-          castOverlay[ek] = esrc;
+          myOverlay[ek] = esrc;
           const eh = H.sha256Str(esrc);
           casMap.set(eh, esrc);
           neededCas[eh] = esrc;
         }
       }
-      if (!isCoreSpellName(name)) castOverlay[name] = src;
+      if (!isCoreSpellName(name)) myOverlay[name] = src;
       const h = H.sha256Str(src);
       casMap.set(h, src);
       neededCas[h] = src;
-      await warmChain(src, null, neededCas);
+      await warmChain(src, null, neededCas, myOverlay);
       if (myGen !== castGen) return false;
+      castOverlay = myOverlay;
 
       // Pass ONLY THIS cast's resolved CAS closure (never prior casts from earlier sessions!)
-      const res = await host.boot(src, name, castOverlay, neededCas);
+      const res = await host.boot(src, name, myOverlay, neededCas);
       if (myGen !== castGen) return false;
       const meta = res.meta || {};
       const bootErrors = Array.isArray(meta.errors) ? meta.errors.filter(Boolean) : [];
@@ -834,25 +838,27 @@ ${hostTags}
   // ---- Boot from URL Hash OR Silent Phosphor Horizon (?safe skips SSE replay!) ----
   let lastCastKey = '';
   let bootedInitial = false;
+  let initialErr = '';
   const hash = location.hash || '';
   if (!safeMode && hash.startsWith('#play=')) {
     try {
       const decSrc = await H.decompressSpell(hash.slice(6));
       bootedInitial = await manifestSpell({ name: 'shared.spell', title: 'Shared Spell', source: decSrc });
-    } catch (e) { showErr(String(e && e.message || e)); }
+    } catch (e) { initialErr = String(e && e.message || e); }
   } else if (!safeMode && hash.startsWith('#c=')) {
     try {
       const got = await fetchRef('/c/' + decodeURIComponent(hash.slice(3)).replace(/^\\/c\\//, ''));
       bootedInitial = await manifestSpell({ name: got.name, title: got.name, source: got.raw });
-    } catch (e) { showErr(String(e && e.message || e)); }
+    } catch (e) { initialErr = String(e && e.message || e); }
   } else if (!safeMode && hash.startsWith('#gh=')) {
     try {
       const got = await fetchRef('gh:' + decodeURIComponent(hash.slice(4)));
       bootedInitial = await manifestSpell({ name: got.name, title: got.name, source: got.raw });
-    } catch (e) { showErr(String(e && e.message || e)); }
+    } catch (e) { initialErr = String(e && e.message || e); }
   }
   if (!bootedInitial) {
     await bootHomeSpell();
+    if (initialErr) showErr(initialErr);
   }
 
   // Keep /events connected even in ?safe mode (?safe=1 skips ONLY initial replay

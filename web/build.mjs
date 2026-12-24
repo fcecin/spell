@@ -1549,6 +1549,7 @@ ${hostTags}
   canvas.addEventListener('mousemove', (e) => { if (!paused) pendingMove = canvasPos(e); });
 
   let bootedFromUrl = false;
+  let urlBootErr = '';
   const h = location.hash || '';
   if (h.startsWith('#gh=')) {
     const ref = 'gh:' + decodeURIComponent(h.slice(4));
@@ -1571,11 +1572,12 @@ ${hostTags}
       await openFile('url.spell', true, true);
       await updateUrlBadge(decoded, false);
       bootedFromUrl = true;
-    } catch (e) { showErr('Failed to decode URL spell: ' + String(e && e.message || e)); }
+    } catch (e) { urlBootErr = 'Failed to decode URL spell: ' + String(e && e.message || e); }
   }
   if (!bootedFromUrl) {
     await openFile('tiny_1kb.spell', false, true);
     await updateUrlBadge(spellFiles['tiny_1kb.spell'], false);
+    if (urlBootErr) showErr(urlBootErr);
   }
 
   H.createFixedLoop({
