@@ -132,12 +132,8 @@
   function isAllowedNetUrl(urlStr, opts = {}) {
     let u;
     try { u = new URL(String(urlStr)); } catch { return false; }
-    if (u.username || u.password) return false;
-    if (opts.allowAnyHttps && u.protocol === 'https:') {
-      return !isPrivateOrBlockedHost(u.hostname);
-    }
-    if (u.protocol !== 'https:') return false;
-    if (isPrivateOrBlockedHost(u.hostname)) return false;
+    if (u.username || u.password || u.protocol !== 'https:' || isPrivateOrBlockedHost(u.hostname)) return false;
+    if (opts.allowAnyHttps) return true;
     const allow = opts.allowOrigins || DEFAULT_NET_ORIGINS;
     return allow.includes(u.origin);
   }
@@ -389,8 +385,9 @@
     }
 
     function paintFrame(frame) {
-      const targetCtx = frame.sid === 's0' ? rootCtx : (cloudSurfaces.get(frame.sid) && cloudSurfaces.get(frame.sid).ctx);
-      const targetCanvas = frame.sid === 's0' ? canvas : (cloudSurfaces.get(frame.sid) && cloudSurfaces.get(frame.sid).canvas);
+      const surf = frame.sid === 's0' ? null : cloudSurfaces.get(frame.sid);
+      const targetCtx = frame.sid === 's0' ? rootCtx : (surf && surf.ctx);
+      const targetCanvas = frame.sid === 's0' ? canvas : (surf && surf.canvas);
       if (!targetCtx || !targetCanvas) return;
       const rgba = new Uint8ClampedArray(frame.buf);
       if (frame.w === targetCanvas.width && frame.h === targetCanvas.height) {
@@ -408,6 +405,71 @@
       }
     }
 
+    function openCloudTile(op) {
+      const tile = document.createElement('div');
+      tile.className = 'cloud-tile';
+      tile.dataset.sid = op.sid;
+      const bar = document.createElement('div');
+      bar.className = 'cloud-tile-bar';
+      const tSpan = document.createElement('span');
+      tSpan.className = 'tile-title';
+      tSpan.textContent = op.title;
+      const pSpan = document.createElement('span');
+      pSpan.className = 'tile-pins';
+      pSpan.title = 'Host-Computed Event Horizon Pin Badge';
+      pSpan.textContent = op.badge;
+      const xBtn = document.createElement('button');
+      xBtn.type = 'button';
+      xBtn.className = 'tile-close';
+      xBtn.title = 'Close sub-window';
+      xBtn.textContent = '×';
+      xBtn.style.cssText = 'border:0;background:transparent;color:inherit;cursor:pointer;padding:0 4px;font:inherit;opacity:0.7;';
+      xBtn.addEventListener('click', () => {
+        pendingSurfEvents.push({ sid: op.sid, ev: { type: 'close' } });
+        onDirty();
+      });
+      bar.appendChild(tSpan);
+      bar.appendChild(pSpan);
+      bar.appendChild(xBtn);
+      const cv = document.createElement('canvas');
+      cv.width = op.w; cv.height = op.h; cv.tabIndex = 0;
+      tile.appendChild(bar); tile.appendChild(cv);
+      cloudStageEl.appendChild(tile);
+      const rec = { el: tile, canvas: cv, ctx: cv.getContext('2d'), titleEl: tSpan, badgeEl: pSpan, w: op.w, h: op.h, ramp: null };
+      const sendTileMouse = (action, e) => {
+        const [x, y] = canvasPoint(cv, e);
+        pendingSurfEvents.push({
+          sid: op.sid,
+          ev: { type: 'mouse', action, button: mouseButton(e), x, y },
+        });
+        onDirty();
+      };
+      const sendTileKey = (action, e) => {
+        const k = normKey(e);
+        if (['space','left','right','up','down','tab','backspace'].includes(k)) e.preventDefault();
+        pendingSurfEvents.push({
+          sid: op.sid,
+          ev: { type: 'key', key: k, action, text: keyText(e) },
+        });
+        onDirty();
+      };
+      let lastMoveTs = 0;
+      cv.addEventListener('mousedown', (e) => { cv.focus(); sendTileMouse('down', e); });
+      cv.addEventListener('mouseup', (e) => sendTileMouse('up', e));
+      cv.addEventListener('mousemove', (e) => {
+        const now = performance.now();
+        if (now - lastMoveTs < 16) return;
+        lastMoveTs = now;
+        const [x, y] = canvasPoint(cv, e);
+        pendingSurfEvents.push({ sid: op.sid, ev: { type: 'mouse', action: 'move', button: 0, x, y } });
+        onDirty();
+      });
+      cv.addEventListener('keydown', (e) => sendTileKey('down', e));
+      cv.addEventListener('keyup', (e) => sendTileKey('up', e));
+      cloudSurfaces.set(op.sid, rec);
+      syncCloudLayout();
+    }
+
     function applyOutput(res) {
       if (!res) return;
       const drawOps = [];
@@ -416,68 +478,7 @@
           if (op.kind === 'surface_draw') {
             drawOps.push(op);
           } else if (op.kind === 'surface_open' && cloudStageEl) {
-            const tile = document.createElement('div');
-            tile.className = 'cloud-tile';
-            tile.dataset.sid = op.sid;
-            const bar = document.createElement('div');
-            bar.className = 'cloud-tile-bar';
-            const tSpan = document.createElement('span');
-            tSpan.className = 'tile-title';
-            tSpan.textContent = op.title;
-            const pSpan = document.createElement('span');
-            pSpan.className = 'tile-pins';
-            pSpan.title = 'Host-Computed Event Horizon Pin Badge';
-            pSpan.textContent = op.badge;
-            const xBtn = document.createElement('button');
-            xBtn.type = 'button';
-            xBtn.className = 'tile-close';
-            xBtn.title = 'Close sub-window';
-            xBtn.textContent = '×';
-            xBtn.style.cssText = 'border:0;background:transparent;color:inherit;cursor:pointer;padding:0 4px;font:inherit;opacity:0.7;';
-            xBtn.addEventListener('click', () => {
-              pendingSurfEvents.push({ sid: op.sid, ev: { type: 'close' } });
-              onDirty();
-            });
-            bar.appendChild(tSpan);
-            bar.appendChild(pSpan);
-            bar.appendChild(xBtn);
-            const cv = document.createElement('canvas');
-            cv.width = op.w; cv.height = op.h; cv.tabIndex = 0;
-            tile.appendChild(bar); tile.appendChild(cv);
-            cloudStageEl.appendChild(tile);
-            const rec = { el: tile, canvas: cv, ctx: cv.getContext('2d'), titleEl: tSpan, badgeEl: pSpan, w: op.w, h: op.h, ramp: null };
-            const sendTileMouse = (action, e) => {
-              const [x, y] = canvasPoint(cv, e);
-              pendingSurfEvents.push({
-                sid: op.sid,
-                ev: { type: 'mouse', action, button: mouseButton(e), x, y },
-              });
-              onDirty();
-            };
-            const sendTileKey = (action, e) => {
-              const k = normKey(e);
-              if (['space','left','right','up','down','tab','backspace'].includes(k)) e.preventDefault();
-              pendingSurfEvents.push({
-                sid: op.sid,
-                ev: { type: 'key', key: k, action, text: keyText(e) },
-              });
-              onDirty();
-            };
-            let lastMoveTs = 0;
-            cv.addEventListener('mousedown', (e) => { cv.focus(); sendTileMouse('down', e); });
-            cv.addEventListener('mouseup', (e) => sendTileMouse('up', e));
-            cv.addEventListener('mousemove', (e) => {
-              const now = performance.now();
-              if (now - lastMoveTs < 16) return;
-              lastMoveTs = now;
-              const [x, y] = canvasPoint(cv, e);
-              pendingSurfEvents.push({ sid: op.sid, ev: { type: 'mouse', action: 'move', button: 0, x, y } });
-              onDirty();
-            });
-            cv.addEventListener('keydown', (e) => sendTileKey('down', e));
-            cv.addEventListener('keyup', (e) => sendTileKey('up', e));
-            cloudSurfaces.set(op.sid, rec);
-            syncCloudLayout();
+            openCloudTile(op);
           } else if (op.kind === 'surface_title') {
             const s = cloudSurfaces.get(op.sid);
             if (s) s.titleEl.textContent = op.title;

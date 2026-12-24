@@ -292,11 +292,14 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  if (u.pathname === '/cast' && req.method === 'POST') {
+  if (req.method === 'POST' && (u.pathname === '/cast' || u.pathname === '/ack' || u.pathname === '/reset')) {
     if (!isAllowedOrigin(req.headers.origin, actualPort)) {
-      sendJson(res, 403, { ok: false, err: 'E_FORBIDDEN: cross-origin /cast denied' });
+      sendJson(res, 403, { ok: false, err: `E_FORBIDDEN: cross-origin ${u.pathname} denied` });
       return;
     }
+  }
+
+  if (u.pathname === '/cast' && req.method === 'POST') {
     readJsonBody(req, res, (body) => {
       try {
         const src = String(body.source || '');
@@ -360,10 +363,6 @@ const server = http.createServer((req, res) => {
   }
 
   if (u.pathname === '/ack' && req.method === 'POST') {
-    if (!isAllowedOrigin(req.headers.origin, actualPort)) {
-      sendJson(res, 403, { ok: false, err: 'E_FORBIDDEN: cross-origin /ack denied' });
-      return;
-    }
     readJsonBody(req, res, (body) => {
       const ack = {
         seq: Number(body.seq) || 0,
@@ -393,10 +392,6 @@ const server = http.createServer((req, res) => {
   }
 
   if (u.pathname === '/reset' && req.method === 'POST') {
-    if (!isAllowedOrigin(req.headers.origin, actualPort)) {
-      sendJson(res, 403, { ok: false, err: 'E_FORBIDDEN: cross-origin /reset denied' });
-      return;
-    }
     try { fs.unlinkSync(STATE_FILE); } catch {}
     try { fs.unlinkSync(ACK_FILE); } catch {}
     lastStateHash = '';

@@ -151,7 +151,6 @@
       }
     }
     catalogState = { shelves, worldSet, tools, toolSet, toolPrio };
-    return catalogState;
   }
 
   function isWorldFile(fname) {
@@ -941,9 +940,10 @@
 
   async function copyShareUrl(modePrefix, btn) {
     const tok = await H.compressSpell(spellFiles[runningCart] || tapeEl.value);
-    const full = location.origin + location.pathname + '#' + modePrefix + '=' + tok;
-    history.replaceState(null, '', '#' + modePrefix + '=' + tok);
-    urlBytesEl.textContent = 'URL: ' + ('#' + modePrefix + '=' + tok).length + ' B';
+    const hashStr = '#' + modePrefix + '=' + tok;
+    const full = location.origin + location.pathname + hashStr;
+    history.replaceState(null, '', hashStr);
+    urlBytesEl.textContent = 'URL: ' + hashStr.length + ' B';
     try { await navigator.clipboard.writeText(full); } catch (_) {}
     const orig = btn.textContent;
     btn.textContent = 'Copied! (' + tok.length + ' B)';
@@ -987,18 +987,16 @@
   let bootedFromUrl = false;
   let urlBootErr = '';
   const h = location.hash || '';
-  if (h.startsWith('#gh=')) {
-    const ref = 'gh:' + decodeURIComponent(h.slice(4));
-    seaInput.value = ref;
-    bootedFromUrl = await bootFromSeaRef(ref);
-  } else if (h.startsWith('#c=')) {
-    const ref = '/c/' + decodeURIComponent(h.slice(3)).replace(/^\/c\//, '');
-    seaInput.value = ref;
-    bootedFromUrl = await bootFromSeaRef(ref);
-  } else if (h.startsWith('#web=')) {
-    const ref = 'web:' + decodeURIComponent(h.slice(5));
-    seaInput.value = ref;
-    bootedFromUrl = await bootFromSeaRef(ref);
+  const urlSeaRef = h.startsWith('#gh=')
+    ? ('gh:' + decodeURIComponent(h.slice(4)))
+    : h.startsWith('#c=')
+      ? ('/c/' + decodeURIComponent(h.slice(3)).replace(/^\/c\//, ''))
+      : h.startsWith('#web=')
+        ? ('web:' + decodeURIComponent(h.slice(5)))
+        : null;
+  if (urlSeaRef) {
+    seaInput.value = urlSeaRef;
+    bootedFromUrl = await bootFromSeaRef(urlSeaRef);
   } else if (h.startsWith('#play=') || h.startsWith('#s=')) {
     const isPlay = h.startsWith('#play=');
     try {
@@ -1036,10 +1034,7 @@
     onIdleStep(dt) {
       fpsPill.textContent = (liveMeta.clocks || 'Event-driven') + ' (' + dt.toFixed(1) + ' ms/f)';
     },
-    onError(e) {
-      paused = true;
-      showErr(String(e && e.message || e));
-    },
+    onError: handleInputErr,
   });
 
   window.__SPELL_WEB__ = {

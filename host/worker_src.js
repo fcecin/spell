@@ -347,6 +347,57 @@
       return shim;
     }
 
+    function compileWasmModule(srcArg) {
+      const u8 = validateWasmBinary(decodeWasmBytes(srcArg));
+      const sha = sha256U8(u8);
+      let entry = wasmModCache.get(sha);
+      let cached = true;
+      let compileMs = 0;
+      if (!entry) {
+        cached = false;
+        const t0 = performance.now();
+        const mod = new WebAssembly.Module(u8);
+        compileMs = performance.now() - t0;
+        entry = { mod, hits: 0 };
+        if (wasmModCache.size >= WASM_MOD_CACHE_MAX) {
+          wasmModCache.delete(wasmModCache.keys().next().value);
+        }
+        wasmModCache.set(sha, entry);
+      } else {
+        entry.hits = (entry.hits || 0) + 1;
+        wasmModCache.delete(sha);
+        wasmModCache.set(sha, entry);
+      }
+      const inst = new WebAssembly.Instance(entry.mod, {
+        wasi_snapshot_preview1: {
+          fd_write() { return 0; },
+          fd_read() { return 0; },
+          fd_close() { return 0; },
+          fd_seek() { return 29; },
+          proc_exit() {},
+        },
+      });
+      if (inst.exports.memory && inst.exports.memory.buffer.byteLength > MAX_WASM_LIVE_BYTES) {
+        throw new Error('E_FUEL: wasm linear memory exceeds 16 MiB cap');
+      }
+      if (wasmInstances.size >= 32) {
+        wasmInstances.delete(wasmInstances.keys().next().value);
+      }
+      const id = 'w' + (wasmNextId++);
+      wasmInstances.set(id, { inst });
+      lastWasmMeta = {
+        id,
+        bytes: u8.length,
+        sha256: sha,
+        compile_ms: Math.round(compileMs * 100) / 100,
+        cached,
+        hits: entry.hits,
+        cache_size: wasmModCache.size,
+        exports: Object.keys(inst.exports),
+      };
+      return lastWasmMeta;
+    }
+
     const hostPorts = {
       surface(cmd, arg) {
         const args = Array.isArray(arg) ? arg : [];
@@ -449,7 +500,7 @@
         const args = Array.isArray(arg) ? arg : [];
         if (cmd === 'put' && args.length > 0) {
           const txt = String(args[0]);
-          const h = indexCastCas(txt, null);
+          const h = indexCastCas(txt);
           outOps.push({ kind: 'cas_put', hash: h, text: txt });
           return '/c/' + h;
         }
@@ -480,54 +531,7 @@
           return true;
         }
         if (cmd === 'compile' && args.length > 0) {
-          const u8 = validateWasmBinary(decodeWasmBytes(args[0]));
-          const sha = sha256U8(u8);
-          let entry = wasmModCache.get(sha);
-          let cached = true;
-          let compileMs = 0;
-          if (!entry) {
-            cached = false;
-            const t0 = performance.now();
-            const mod = new WebAssembly.Module(u8);
-            compileMs = performance.now() - t0;
-            entry = { mod, hits: 0 };
-            if (wasmModCache.size >= WASM_MOD_CACHE_MAX) {
-              wasmModCache.delete(wasmModCache.keys().next().value);
-            }
-            wasmModCache.set(sha, entry);
-          } else {
-            entry.hits = (entry.hits || 0) + 1;
-            wasmModCache.delete(sha);
-            wasmModCache.set(sha, entry);
-          }
-          const inst = new WebAssembly.Instance(entry.mod, {
-            wasi_snapshot_preview1: {
-              fd_write() { return 0; },
-              fd_read() { return 0; },
-              fd_close() { return 0; },
-              fd_seek() { return 29; },
-              proc_exit() {},
-            },
-          });
-          if (inst.exports.memory && inst.exports.memory.buffer.byteLength > MAX_WASM_LIVE_BYTES) {
-            throw new Error('E_FUEL: wasm linear memory exceeds 16 MiB cap');
-          }
-          if (wasmInstances.size >= 32) {
-            wasmInstances.delete(wasmInstances.keys().next().value);
-          }
-          const id = 'w' + (wasmNextId++);
-          wasmInstances.set(id, { inst });
-          lastWasmMeta = {
-            id,
-            bytes: u8.length,
-            sha256: sha,
-            compile_ms: Math.round(compileMs * 100) / 100,
-            cached,
-            hits: entry.hits,
-            cache_size: wasmModCache.size,
-            exports: Object.keys(inst.exports),
-          };
-          return lastWasmMeta;
+          return compileWasmModule(args[0]);
         }
         if (cmd === 'drop' && args.length >= 1) {
           return wasmInstances.delete(String(args[0]));

@@ -465,14 +465,12 @@
       const decSrc = await H.decompressSpell(hash.slice(6));
       bootedInitial = await manifestSpell({ name: 'shared.spell', title: 'Shared Spell', source: decSrc });
     } catch (e) { initialErr = String(e && e.message || e); }
-  } else if (!safeMode && hash.startsWith('#c=')) {
+  } else if (!safeMode && (hash.startsWith('#c=') || hash.startsWith('#gh='))) {
     try {
-      const got = await fetchRef('/c/' + decodeURIComponent(hash.slice(3)).replace(/^\/c\//, ''));
-      bootedInitial = await manifestSpell({ name: got.name, title: got.name, source: got.raw });
-    } catch (e) { initialErr = String(e && e.message || e); }
-  } else if (!safeMode && hash.startsWith('#gh=')) {
-    try {
-      const got = await fetchRef('gh:' + decodeURIComponent(hash.slice(4)));
+      const ref = hash.startsWith('#c=')
+        ? ('/c/' + decodeURIComponent(hash.slice(3)).replace(/^\/c\//, ''))
+        : ('gh:' + decodeURIComponent(hash.slice(4)));
+      const got = await fetchRef(ref);
       bootedInitial = await manifestSpell({ name: got.name, title: got.name, source: got.raw });
     } catch (e) { initialErr = String(e && e.message || e); }
   }
