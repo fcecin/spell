@@ -1,171 +1,184 @@
 ; ============================================================================
-; c-wasm.spell — Live C99 -> WASM32 (\x00asm) JIT Compiler on SPELL/1
+; c-wasm.spell — Live C99 -> WASM32 (\x00asm) AOT Tongue on 7-Pin SPELL/1
 ;
-; Pipeline: Spell (#! c-wasm) -> Shimu (cc/compile wasm32) -> \x00asm -> V8 JIT
-; Zero server CPU, zero external toolchain: compiles pure C99 text straight
-; into a native WebAssembly binary in ~8 ms inside client RAM, caches it by
-; SHA-256, and DMAs its 32-bit RGBA linear framebuffer straight onto the
-; 640x400 glass CRT at 60 FPS (~10,000x faster than AST interpretation).
+; Uses ONLY orthogonal `compute` (pure C99->WASM compile & exec) + `surface`
+; (pixel blit & optional 2D HUD) / `crt` + `clock`. Zero graphics inside `compute`.
 ;
 ; Cartridge exports (all optional except `render`):
-;   int frame_w(void) / int frame_h(void)     -> framebuffer size (default 640x400)
+;   int frame_w(void) / int frame_h(void)     -> framebuffer size (default 640x400; <= 1024000 B)
 ;   int init(void)                            -> called once after instantiation
-;   int tick(void)                            -> called at 60 Hz
+;   int tick(void)                            -> called at fixed 60 Hz
 ;   int render(int tick)                      -> writes RGBA32 pixels into `fb[]`
 ;   int on_key(int code)                      -> 1=Up 2=Dn 3=Lt 4=Rt 5=Space 6=R 7=P 8=S 9=G 10=C
 ;   int on_mouse(int act, int x, int y)       -> act: 1=down 2=move 3=up
 ; ============================================================================
 
 (fn (ctx)
-  (let ((pins (get ctx "pins"))
-        (crt  (get pins "crt" nil))
-        (cc   (get pins "cc" nil))
-        (wasm (get pins "wasm" nil))
-        (clock (get pins "clock" nil))
-        (body (get ctx "body"))
-        (name (get ctx "name"))
-        (raw  (get ctx "raw")))
-    (when (nil? crt) (error "E_NO_PIN: c-wasm requires pin \"crt\""))
+  (let ((pins    (get ctx "pins"))
+        (surf    (get pins "surface" nil))
+        (crt     (get pins "crt" nil))
+        (comp    (get pins "compute" nil))
+        (clock   (get pins "clock" nil))
+        (body    (get ctx "body"))
+        (name    (get ctx "name"))
+        (raw     (get ctx "raw")))
+    (when (and (nil? surf) (nil? crt))
+      (error "E_NO_PIN: c-wasm requires pin 'surface' or 'crt'"))
 
-    (if (not (fn? cc))
+    (defn disp-crt () (if (fn? crt) crt (cloud/surface->crt surf)))
+
+    (if (not (fn? comp))
       (map
-        "clocks" "Requires pin 'cc' (Tier-1 WASM32)"
+        "clocks" "Requires pin 'compute' (WASM32)"
         "fps" 30
         "has-hook?" (fn (h) (= h "draw"))
         "hook!" (fn (h args)
           (when (= h "draw")
-            (crt "mode" (list "video" 640 400))
-            (crt "clear" (list "#0d0f18"))
-            (crt "text" (list 24 140 "c-wasm requires capability pin 'cc' (Tier-1 Shimu WASM32)." "#ff6b9d" 1 "8x8"))
-            (crt "text" (list 24 164 "Click the top-left runtime pill to switch back from ?rt=js." "#ffe066" 1 "8x8"))))
+            (let ((c (disp-crt)))
+              (c "mode" (list "video" 640 400))
+              (c "clear" (list "#0d0f18"))
+              (c "text" (list 24 140 "c-wasm requires capability pin 'compute' (Tier-1 Shimu WASM32)." "#ff6b9d" 1 "8x8")))))
         "root_name" (fn () name)
         "tape"      (fn () raw)
         "lineage"   (fn () (list "c-wasm.spell" name))
         "pins"      (fn () (list/sort (keys pins)))
-        "readers"   (fn () (list (list "pin:cc->wasm32" "c-wasm.spell")))
+        "readers"   (fn () (list (list "pin:compute->wasm32" "c-wasm.spell")))
         "user_ops"  (fn () (list))
         "reg_list"  (fn () (list))
         "reg"       (fn (k) nil))
 
       (let ((now-ms (fn () (if (fn? clock) (clock "mono-ms" (list)) 0)))
-          (full-c (str
-            "int fb[256000];\n"
-            "int get_fb(void) { return (int)fb; }\n"
-            body
-            (if (str/contains? body "int main(") "" "\nint main(void) { return 0; }\n")))
-          (t0 (now-ms))
-          (wasm-bytes (cc "compile-wasm" (list full-c)))
-          (cc-ms (max 0 (- (now-ms) t0)))
-          (wid nil)
-          (wmeta (map "bytes" (len wasm-bytes) "cc_ms" cc-ms "cached" false "exports" (list)))
-          (fb-ptr 0)
-          (fw 640)
-          (fh 400)
-          (has-init false)
-          (has-tick false)
-          (has-render false)
-          (has-key false)
-          (has-mouse false)
-          (has-hud-val false)
-          (ticks 0)
-          (last-hud-v 0))
+            (full-c (str
+              "int fb[256000];\n"
+              "int get_fb(void) { return (int)fb; }\n"
+              "int fb_bytes(void) { return 1024000; }\n"
+              body
+              (if (str/contains? body "int main(") "" "\nint main(void) { return 0; }\n")))
+            (t0 (now-ms))
+            (wasm-bytes (comp "compile-c" (list full-c)))
+            (cc-ms (max 0 (- (now-ms) t0)))
+            (can-exec (try (comp "has-exec?" (list)) (catch _ true)))
+            (wid nil)
+            (wmeta (map "bytes" (len wasm-bytes) "cc_ms" cc-ms "cached" false "exports" (list)))
+            (fb-ptr 0)
+            (fb-cap 1024000)
+            (fw 640)
+            (fh 400)
+            (has-init false)
+            (has-tick false)
+            (has-render false)
+            (has-key false)
+            (has-mouse false)
+            (has-hud-val false)
+            (ticks 0)
+            (last-hud-v 0))
 
-      (when (not (nil? wasm))
-        (let ((m (wasm "compile" (list wasm-bytes name))))
-          (set! wid (get m "id"))
-          (set! wmeta (assoc m "cc_ms" cc-ms))
-          (let ((exps (get m "exports" (list))))
-            (defn exp? (s)
-              (let ((ok false))
-                (for (e exps) (when (= e s) (set! ok true)))
-                ok))
-            (set! has-init    (exp? "init"))
-            (set! has-tick    (exp? "tick"))
-            (set! has-render  (exp? "render"))
-            (set! has-key     (exp? "on_key"))
-            (set! has-mouse   (exp? "on_mouse"))
-            (set! has-hud-val (exp? "hud_val"))
-            (set! fb-ptr (wasm "call" (list wid "get_fb")))
-            (when (exp? "frame_w") (set! fw (wasm "call" (list wid "frame_w"))))
-            (when (exp? "frame_h") (set! fh (wasm "call" (list wid "frame_h"))))
-            (when has-init (wasm "call" (list wid "init"))))))
+        (when can-exec
+          (let ((m (comp "compile" (list wasm-bytes name))))
+            (set! wid (get m "id"))
+            (set! wmeta (assoc m "cc_ms" cc-ms))
+            (let ((exps (get m "exports" (list))))
+              (defn exp? (s)
+                (let ((ok false))
+                  (for (e exps) (when (= e s) (set! ok true)))
+                  ok))
+              (set! has-init    (exp? "init"))
+              (set! has-tick    (exp? "tick"))
+              (set! has-render  (exp? "render"))
+              (set! has-key     (exp? "on_key"))
+              (set! has-mouse   (exp? "on_mouse"))
+              (set! has-hud-val (exp? "hud_val"))
+              (set! fb-ptr (comp "call" (list wid "get_fb")))
+              (when (exp? "fb_bytes") (set! fb-cap (comp "call" (list wid "fb_bytes"))))
+              (when (exp? "frame_w")  (set! fw (comp "call" (list wid "frame_w"))))
+              (when (exp? "frame_h")  (set! fh (comp "call" (list wid "frame_h"))))
+              ; Enforce strict framebuffer bounds against `fb[]` capacity (P03-12)!
+              (when (or (<= fw 0) (<= fh 0) (> (* fw fh 4) fb-cap))
+                (error (str "E_WASM_OOB: frame " fw "x" fh " exceeds fb_bytes (" fb-cap ")")))
+              (when has-init (comp "call" (list wid "init"))))))
 
-      (defn key->code (k)
-        (cond
-          ((= k "up") 1) ((= k "down") 2) ((= k "left") 3) ((= k "right") 4)
-          ((= k "space") 5) ((= k "r") 6) ((= k "p") 7) ((= k "s") 8)
-          ((= k "g") 9) ((= k "c") 10) ((= k "w") 11) ((= k "a") 12) ((= k "d") 13)
-          (else 0)))
+        (defn key->code (k)
+          (cond
+            ((= k "up") 1) ((= k "down") 2) ((= k "left") 3) ((= k "right") 4)
+            ((= k "space") 5) ((= k "r") 6) ((= k "p") 7) ((= k "s") 8)
+            ((= k "g") 9) ((= k "c") 10) ((= k "w") 11) ((= k "a") 12) ((= k "d") 13)
+            (else 0)))
 
-      (defn draw! ()
-        (if (nil? wid)
-          (do
-            (crt "mode" (list "video" 640 400))
-            (crt "clear" (list "#090d16"))
-            (crt "text" (list 16 16 (str "C-WASM COMPILED: " (len wasm-bytes) " B \\x00asm in " cc-ms " ms (headless)") "#7bf1a8" 1 "8x8")))
-          (do
-            (when has-render
-              (set! last-hud-v (wasm "call" (list wid "render" ticks))))
-            (wasm "blit" (list wid fb-ptr fw fh))
-            (when has-hud-val
-              (let ((hval (wasm "call" (list wid "hud_val")))
-                    (cmds (list
-                      (list "rect" 0 2 640 20 "rgba(8,12,22,0.72)" true)
-                      (list "text" 10 6 (str "C->WASM32 AOT | " name " | " fw "x" fh " | " (len wasm-bytes) " B .wasm (" cc-ms " ms cc) | val=" hval) "#7bf1a8" 12)
-                      (list "rect" 0 378 640 20 "rgba(8,12,22,0.72)" true)
-                      (list "text" 10 382 "Space: Auto-Dive | Click/Up/Down: Zoom | Arrows: Pan | P: Palette | R: Reset" "#d8e2ec" 12))))
-                (wasm "draw2d" (list cmds)))))))
+        (defn draw! ()
+          (if (nil? wid)
+            (let ((c (disp-crt)))
+              (c "mode" (list "video" 640 400))
+              (c "clear" (list "#090d16"))
+              (c "text" (list 16 16 (str "C-WASM COMPILED: " (len wasm-bytes) " B \\x00asm in " cc-ms " ms (headless)") "#7bf1a8" 1 "8x8")))
+            (do
+              (when has-render
+                (set! last-hud-v (comp "call" (list wid "render" ticks))))
+              (if (fn? surf)
+                (surf "blit" (list wid fb-ptr fw fh))
+                ((disp-crt) "blit" (list wid fb-ptr fw fh)))
+              (when has-hud-val
+                (let ((hval (comp "call" (list wid "hud_val")))
+                      (cmds (list
+                        (list "rect" 0 2 640 20 "rgba(8,12,22,0.72)" true)
+                        (list "text" 10 6 (str "C->WASM32 AOT | " name " | " fw "x" fh " | " (len wasm-bytes) " B .wasm (" cc-ms " ms cc) | val=" hval) "#7bf1a8" 1 "5x7")
+                        (list "rect" 0 378 640 20 "rgba(8,12,22,0.72)" true)
+                        (list "text" 10 382 "Space: Auto-Dive | Click/Up/Down: Zoom | Arrows: Pan | P: Palette | R: Reset" "#d8e2ec" 1 "5x7"))))
+                  (if (fn? surf)
+                    (surf "draw" (list cmds))
+                    (for (it cmds)
+                      (when (= (nth it 0) "rect") ((disp-crt) "rect" (list/slice it 1 (len it))))
+                      (when (= (nth it 0) "text") ((disp-crt) "text" (list/slice it 1 (len it)))))))))))
 
-      (defn tick! ()
-        (set! ticks (+ ticks 1))
-        (when (and (not (nil? wid)) has-tick)
-          (wasm "call" (list wid "tick"))))
+        (defn tick! ()
+          (set! ticks (+ ticks 1))
+          (when (and (not (nil? wid)) has-tick)
+            (comp "call" (list wid "tick"))))
 
-      (defn on-key! (args)
-        (when (and (not (nil? wid)) has-key (= (nth args 1) "down"))
-          (let ((code (key->code (nth args 0))))
-            (when (> code 0)
-              (wasm "call" (list wid "on_key" code))))))
+        (defn on-key! (args)
+          (when (and (not (nil? wid)) has-key (= (nth args 1) "down"))
+            (let ((code (key->code (nth args 0))))
+              (when (> code 0)
+                (comp "call" (list wid "on_key" code))))))
 
-      (defn on-mouse! (args)
-        (when (and (not (nil? wid)) has-mouse)
-          (let ((act (nth args 0))
-                (vx (to-int (nth args 2)))
-                (vy (to-int (nth args 3)))
-                (ac (cond ((= act "down") 1) ((= act "move") 2) ((= act "up") 3) (else 0))))
-            (when (> ac 0)
-              (wasm "call" (list wid "on_mouse" ac vx vy))))))
+        (defn on-mouse! (args)
+          (when (and (not (nil? wid)) has-mouse)
+            (let ((act (nth args 0))
+                  (vx (to-int (nth args 2)))
+                  (vy (to-int (nth args 3)))
+                  (ac (cond ((= act "down") 1) ((= act "move") 2) ((= act "up") 3) (else 0))))
+              (when (> ac 0)
+                (comp "call" (list wid "on_mouse" ac vx vy))))))
 
-      (map
-        "clocks" "C->WASM32 (60 FPS)"
-        "fps" 60
-        "has-hook?" (fn (h)
-          (cond ((= h "draw") true)
-                ((= h "tick") (or has-tick has-render))
-                ((= h "key") has-key)
-                ((= h "mouse") has-mouse)
-                (else false)))
-        "hook!" (fn (h args)
-          (cond ((= h "tick")  (tick!))
-                ((= h "draw")  (draw!))
-                ((= h "key")   (on-key! args))
-                ((= h "mouse") (on-mouse! args))
-                (else nil)))
-        "root_name" (fn () name)
-        "tape"      (fn () raw)
-        "lineage"   (fn () (list "c-wasm.spell" name))
-        "pins"      (fn () (list/sort (keys pins)))
-        "readers"   (fn () (list (list "pin:cc->wasm32" "c-wasm.spell") (list "pin:wasm DMA" "c-wasm.spell")))
-        "user_ops"  (fn () (list (list "render" name) (list "on_key" name) (list "on_mouse" name)))
-        "reg_list"  (fn () (list (list "wasm_len" (len wasm-bytes) "c-wasm.spell") (list "cc_ms" cc-ms "c-wasm.spell") (list "ticks" ticks name)))
-        "dispose!"  (fn () (when (and (not (nil? wid)) (fn? wasm)) (try (wasm "drop" (list wid)) (catch _ nil)) (set! wid nil)) true)
-        "reg"       (fn (k)
-          (cond ((= k "wasm_bytes") wasm-bytes)
-                ((= k "wasm_len")   (len wasm-bytes))
-                ((= k "cc_ms")      cc-ms)
-                ((= k "meta")       wmeta)
-                ((= k "ticks")      ticks)
-                ((= k "hud_val")    last-hud-v)
-                ((= k "fw")         fw)
-                ((= k "fh")         fh)
-                (else nil))))))))
+        (map
+          "clocks" "C->WASM32 (60 Hz)"
+          "fps" 60
+          "has-hook?" (fn (h)
+            (cond ((= h "draw") true)
+                  ((= h "tick") (or has-tick has-render))
+                  ((= h "key") has-key)
+                  ((= h "mouse") has-mouse)
+                  (else false)))
+          "hook!" (fn (h args)
+            (cond ((= h "tick")  (tick!))
+                  ((= h "draw")  (draw!))
+                  ((= h "key")   (on-key! args))
+                  ((= h "mouse") (on-mouse! args))
+                  (else nil)))
+          "root_name" (fn () name)
+          "tape"      (fn () raw)
+          "lineage"   (fn () (list "c-wasm.spell" name))
+          "pins"      (fn () (list/sort (keys pins)))
+          "readers"   (fn () (list (list "pin:compute->wasm32" "c-wasm.spell")))
+          "user_ops"  (fn () (list (list "render" name)))
+          "reg_list"  (fn () (list (list "wasm_len" (len wasm-bytes) "c-wasm.spell") (list "cc_ms" cc-ms "c-wasm.spell") (list "ticks" ticks name)))
+          "dispose!"  (fn () (when (and (not (nil? wid)) (fn? comp)) (try (comp "drop" (list wid)) (catch _ nil)) (set! wid nil)) true)
+          "reg"       (fn (k)
+            (cond ((= k "wasm_bytes") wasm-bytes)
+                  ((= k "wasm_len")   (len wasm-bytes))
+                  ((= k "cc_ms")      cc-ms)
+                  ((= k "meta")       wmeta)
+                  ((= k "ticks")      ticks)
+                  ((= k "hud_val")    last-hud-v)
+                  ((= k "fw")         fw)
+                  ((= k "fh")         fh)
+                  (else nil))))))))

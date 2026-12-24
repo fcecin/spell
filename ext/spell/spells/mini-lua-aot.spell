@@ -45,13 +45,14 @@
 
     (let ((lines (str/split body "\n"))
           (tables (map)) (out (list)) (init-stmts (list)) (blocks (list))
+          (fn-arities (map))
           (in-fn false) (cur-str-vars (map)))
       (for (raw-ln lines)
         (let ((ln (strip-cmt raw-ln)))
           (when (and (str/ends-with? ln "= {}") (not (str/starts-with? ln "local ")))
             (let ((lhs (str/trim (str/slice ln 0 (- (str/len ln) 4)))))
               (when (not (str/contains? lhs " ")) (set! tables (assoc tables lhs true)))))))
-      (for (tb (keys tables)) (set! out (push out (str "int " tb "[2048];"))))
+      (for (tb (keys tables)) (set! out (push out (str "int " tb "[4096];"))))
 
       (for (raw-ln lines)
         (let ((ln (strip-cmt raw-ln)))
@@ -67,10 +68,12 @@
                                           (else (map))))
                  (let ((cparams (if (= (str/len pstr) 0) "void"
                                   (let ((ps (str/split pstr ",")) (cp (list)))
+                                    (set! fn-arities (assoc fn-arities fnm (len ps)))
                                     (for (p ps)
                                       (let ((pn (str/trim p)))
                                         (set! cp (push cp (str (if (has? cur-str-vars pn) "char *" "int") " " pn)))))
                                     (str/join cp ", ")))))
+                   (when (= (str/len pstr) 0) (set! fn-arities (assoc fn-arities fnm 0)))
                    (set! out (push out (str "int " fnm "(" cparams ") {")))
                    (set! blocks (push blocks "fn"))
                    (set! in-fn true))))
@@ -99,9 +102,15 @@
                      (eq (str/index-of hdr "="))
                      (vnm (str/trim (str/slice hdr 0 eq)))
                      (rhs (str/trim (str/slice hdr (+ eq 1) (str/len hdr))))
-                     (cm (str/index-of rhs ",")))
-                 (set! out (push out (str "  { int " vnm "; for (" vnm " = " (expr-c (str/slice rhs 0 cm) cur-str-vars) "; " vnm " <= " (expr-c (str/slice rhs (+ cm 1) (str/len rhs)) cur-str-vars) "; " vnm " = " vnm " + 1) {")))
-                 (set! blocks (push blocks "for"))))
+                     (parts (str/split rhs ",")))
+                 (let ((s0 (expr-c (nth parts 0) cur-str-vars))
+                       (s1 (expr-c (nth parts 1) cur-str-vars))
+                       (stp (if (>= (len parts) 3) (expr-c (nth parts 2) cur-str-vars) "1")))
+                   (set! out (push out
+                     (str "  { int " vnm "; int _stp = " stp "; int _lim = " s1 "; "
+                          "for (" vnm " = " s0 "; (_stp > 0 ? " vnm " <= _lim : (_stp < 0 ? " vnm " >= _lim : 0)); "
+                          vnm " = " vnm " + _stp) {")))
+                   (set! blocks (push blocks "for")))))
               ((str/starts-with? ln "local ")
                (let ((rest (str/trim (str/slice ln 6 (str/len ln))))
                      (eq (str/index-of rest "="))
@@ -124,7 +133,7 @@
                    (cond
                      ((and (str/ends-with? s "= {}") (has? tables (str/trim (str/slice s 0 (- (str/len s) 4)))))
                       (let ((tb (str/trim (str/slice s 0 (- (str/len s) 4)))))
-                        (set! out (push out (str "  for (int _zi = 0; _zi < 2048; _zi = _zi + 1) " tb "[_zi] = 0;")))))
+                        (set! out (push out (str "  for (int _zi = 0; _zi < 4096; _zi = _zi + 1) " tb "[_zi] = 0;")))))
                      ((and (str/contains? s " = ")
                            (let ((ep (str/index-of s " = "))
                                  (l (str/trim (str/slice s 0 ep)))
@@ -133,7 +142,7 @@
                       (let ((ep (str/index-of s " = "))
                             (l (str/trim (str/slice s 0 ep)))
                             (r (str/trim (str/slice s (+ ep 3) (str/len s)))))
-                        (set! out (push out (str "  for (int _ci = 0; _ci < 2048; _ci = _ci + 1) " l "[_ci] = " r "[_ci];")))))
+                        (set! out (push out (str "  for (int _ci = 0; _ci < 4096; _ci = _ci + 1) " l "[_ci] = " r "[_ci];")))))
                      ((str/starts-with? s "crt_rect(")
                       (let ((s2 (str/replace (str/replace s ", true)" ", 1)") ", false)" ", 0)")))
                         (set! out (push out (str "  crt_rect_f(" (expr-c (str/slice s2 9 (str/len s2)) cur-str-vars) ";")))))
@@ -151,21 +160,31 @@
                      (else (set! out (push out (str "  " (expr-c s cur-str-vars) ";"))))))))))))
 
       (set! out (push out (str "int init(void) {\n" (str/join init-stmts "\n") "\n  return 0;\n}")))
-      (set! out (push out "int on_key_code(int kc) {
-  if (kc == 5) return on_key(\"space\", \"down\");
-  if (kc == 8) return on_key(\"s\", \"down\");
-  if (kc == 9) return on_key(\"g\", \"down\");
-  if (kc == 10) return on_key(\"c\", \"down\");
-  if (kc == 6) return on_key(\"r\", \"down\");
-  return 0;
-}
-int on_mouse_code(int ac, int vx, int vy) {
-  if (ac == 1) return on_mouse(\"down\", vx, vy);
-  return 0;
-}"))
+      ; Conditional hook dispatchers matching exact arity & full key/mouse vocabulary (fixes H2!)
+      (when (has? fn-arities "on_key")
+        (let ((ka (get fn-arities "on_key" 2)))
+          (defn kcall (ks) (if (= ka 1) (str "on_key(\"" ks "\")") (str "on_key(\"" ks "\", \"down\")")))
+          (set! out (push out (str
+            "int on_key_code(int kc) {\n"
+            "  if (kc == 1) return " (kcall "up") ";\n"
+            "  if (kc == 2) return " (kcall "down") ";\n"
+            "  if (kc == 3) return " (kcall "left") ";\n"
+            "  if (kc == 4) return " (kcall "right") ";\n"
+            "  if (kc == 5) return " (kcall "space") ";\n"
+            "  if (kc == 6) return " (kcall "r") ";\n"
+            "  if (kc == 7) return " (kcall "p") ";\n"
+            "  if (kc == 8) return " (kcall "s") ";\n"
+            "  if (kc == 9) return " (kcall "g") ";\n"
+            "  if (kc == 10) return " (kcall "c") ";\n"
+            "  return 0;\n}")))))
+      (when (has? fn-arities "on_mouse")
+        (set! out (push out
+          "int on_mouse_code(int ac, int vx, int vy) {\n  if (ac == 1) return on_mouse(\"down\", vx, vy);\n  if (ac == 2) return on_mouse(\"move\", vx, vy);\n  if (ac == 3) return on_mouse(\"up\", vx, vy);\n  return 0;\n}")))
       (let ((rt-pair (res-fn "crt-rt"))
             (rt ((sub-boot (nth rt-pair 1) (nth rt-pair 0) pins) (map))))
         ((get rt "run") (map
           "c_body" (str/join out "\n") "lang" "mini-lua" "lang_file" "mini-lua.spell"
           "name" name "raw" raw "pins" pins
-          "key_fn" (fn (k) (cond ((= k "space") 5) ((= k "r") 6) ((= k "s") 8) ((= k "g") 9) ((= k "c") 10) (else 0)))))))))
+          "key_fn" (fn (k) (cond ((= k "up") 1) ((= k "down") 2) ((= k "left") 3) ((= k "right") 4)
+                                 ((= k "space") 5) ((= k "r") 6) ((= k "p") 7) ((= k "s") 8) ((= k "g") 9) ((= k "c") 10)
+                                 (else 0)))))))))

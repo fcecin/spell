@@ -1,14 +1,13 @@
-; spells/interp.spell — Pure OCap AOT Revocation Layer (SPELL/1 §7.2)!
-; Put `#! interp` on Line 1 of ANY spell to permanently revoke `pin "cc"` and
-; `pin "wasm"` from the subtree below it — forcing pure AST interpretation with
-; mathematical non-amplification (inner layers CANNOT re-enable AOT!).
+; spells/interp.spell — Pure OCap AOT Revocation Layer (SPELL/1 §7.2)
+; Put `#! interp` on Line 1 of ANY spell to revoke `pin "compute"` from the
+; subtree below it — forcing pure AST interpretation with non-amplification.
 
 (fn (ctx)
   (let ((pins (get ctx "pins"))
         (body (get ctx "body"))
         (name (get ctx "name"))
         (sub-boot (get ctx "boot")))
-    (let ((revoked (dissoc (dissoc pins "cc") "wasm")))
+    (let ((revoked (dissoc pins "compute")))
       (let ((inst (sub-boot body name revoked)))
         (if (map? inst)
           (let ((olin (get inst "lineage" (fn () (list name)))))

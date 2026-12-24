@@ -167,7 +167,7 @@
              (let ((e (emit-expr node str-fns str-vars))) (if is-ret (str "  return " e ";") (str "  " e ";"))))))
         (let ((e (emit-expr node str-fns str-vars))) (if is-ret (str "  return " e ";") (str "  " e ";")))))
 
-    (let ((forms (parse-all body)) (factories (map)) (str-fns (map)) (globs (list)) (defs (list)))
+    (let ((forms (parse-all body)) (factories (map)) (str-fns (map)) (globs (list)) (defs (list)) (has-on-key false))
       (for (f forms)
         (when (and (list? f) (>= (len f) 3) (= (nth f 0) "define"))
           (let ((head (nth f 1)))
@@ -200,6 +200,7 @@
                   (set! globs (push globs (str "int " (cid head) " = " (emit-expr rhs str-fns (map)) ";")))))
               (let ((fnm (nth head 0)))
                 (when (not (has? factories fnm))
+                  (when (= fnm "on-key") (set! has-on-key true))
                   (let ((params (list/slice head 1 (len head)))
                         (str-vars (if (= fnm "on-key") (map (nth params 0) true) (map)))
                         (rt (if (has? str-fns fnm) "char *" "int"))
@@ -211,14 +212,9 @@
                     (for (k (range 0 (len fb))) (set! bl (push bl (emit-stmt (nth fb k) (= k (- (len fb) 1)) str-fns str-vars))))
                     (set! defs (push defs (str rt " " (cid fnm) "(" cp ") {\n" (str/join bl "\n") "\n}"))))))))))
       (let ((c-body (str (str/join globs "\n") "\n" (str/join defs "\n\n") "\n"
-                         "int on_key_code(int kc) {\n"
-                         "  if (kc == 1) return on_key(\"up\");\n"
-                         "  if (kc == 2) return on_key(\"down\");\n"
-                         "  if (kc == 3) return on_key(\"left\");\n"
-                         "  if (kc == 4) return on_key(\"right\");\n"
-                         "  if (kc == 5) return on_key(\"space\");\n"
-                         "  if (kc == 6) return on_key(\"r\");\n"
-                         "  return 0;\n}\n"))
+                         (if has-on-key
+                           "int on_key_code(int kc) {\n  if (kc == 1) return on_key(\"up\");\n  if (kc == 2) return on_key(\"down\");\n  if (kc == 3) return on_key(\"left\");\n  if (kc == 4) return on_key(\"right\");\n  if (kc == 5) return on_key(\"space\");\n  if (kc == 6) return on_key(\"r\");\n  return 0;\n}\n"
+                           "")))
             (rt-pair (res-fn "crt-rt"))
             (rt ((sub-boot (nth rt-pair 1) (nth rt-pair 0) pins) (map))))
         ((get rt "run") (map

@@ -1,68 +1,136 @@
 ; ============================================================================
-; spells/magic-room.spell — Empty Glass Waiting Room (`#! magic-room`)
+; spells/magic-room.spell — Silent Zero-Volt Phosphor Horizon (`#! magic-room`)
 ;
-; Zero buttons. Zero demos. Just calm obsidian glass waiting for an AI cast.
-; Even this empty room is itself a 3-line SPELL/1 tape (tap Veil to see it).
+; Zero words. Zero buttons. Zero status pills.
+; Pitch-black optical glass with faint peripheral hairline edge ticks and a
+; single live zero-volt phosphor trace breathing with micro-thermal jitter
+; and subtle magnetic deflection near the cursor.
 ; ============================================================================
 
 (fn (ctx)
-  (let ((pins  (get ctx "pins"))
-        (crt   (get pins "crt" nil))
-        (glass (get pins "glass" nil))
-        (body  (get ctx "body" ""))
-        (name  (get ctx "name" "magic-home.spell"))
-        (raw   (get ctx "raw" ""))
-        (title "magic")
-        (prompt "Empty glass. Tell your AI what you want to see.")
-        (ticks 0))
+  (let ((pins (get ctx "pins"))
+        (surf (get pins "surface" nil))
+        (crt  (get pins "crt" nil))
+        (comp (get pins "compute" nil))
+        (name (get ctx "name" "magic-home.spell"))
+        (raw  (get ctx "raw" ""))
+        (sub-boot (get ctx "boot" nil)))
 
-    (when (nil? crt) (error "E_NO_PIN: magic-room.spell requires pin 'crt'"))
-    (crt "mode" (list "video" 640 400))
+    (when (and (nil? surf) (nil? crt))
+      (error "E_NO_PIN: magic-room.spell requires pin 'surface' or 'crt'"))
 
-    (for (raw-ln (str/split body "\n"))
-      (let ((ln (str/trim raw-ln)))
-        (cond
-          ((str/starts-with? ln "title ")  (set! title  (str/trim (str/slice ln 6))))
-          ((str/starts-with? ln "prompt ") (set! prompt (str/trim (str/slice ln 7))))
-          (else nil))))
+    ; 60 Hz C99->WASM32 Phosphor Horizon when `compute` exec is present!
+    (if (and (fn? comp) (try (comp "has-exec?" (list)) (catch _ false)) (fn? sub-boot))
+      (let ((c-horizon (str
+        "#! c-wasm\n"
+        "int mx = -1000; int my = -1000; int m_active = 0;\n"
+        "int rng = 0x51a7c31d;\n"
+        "int trail[640];\n"
+        "int init(void) { for (int i = 0; i < 640; i = i + 1) trail[i] = 204 * 16; return 0; }\n"
+        "int on_mouse(int act, int x, int y) { mx = x; my = y; m_active = 1; return 0; }\n"
+        "int _rnd(void) { rng = (rng * 1103515245 + 12345) & 2147483647; return (rng >> 16) & 255; }\n"
+        "int _px(int r, int g, int b) {\n"
+        "  if (r < 0) r = 0; if (r > 255) r = 255;\n"
+        "  if (g < 0) g = 0; if (g > 255) g = 255;\n"
+        "  if (b < 0) b = 0; if (b > 255) b = 255;\n"
+        "  return (-16777216) | r | (g << 8) | (b << 16);\n"
+        "}\n"
+        "int render(int t) {\n"
+        "  int bg = _px(4, 6, 7);\n"
+        "  for (int i = 0; i < 256000; i = i + 1) fb[i] = bg;\n"
+        "  /* Faint peripheral optical edge ticks only (zero center clutter) */\n"
+        "  int tick_c = _px(18, 28, 25);\n"
+        "  for (int x = 80; x < 640; x = x + 80) {\n"
+        "    for (int k = 0; k < 5; k = k + 1) { fb[k * 640 + x] = tick_c; fb[(399 - k) * 640 + x] = tick_c; }\n"
+        "  }\n"
+        "  for (int y = 80; y < 400; y = y + 80) {\n"
+        "    for (int k = 0; k < 5; k = k + 1) { fb[y * 640 + k] = tick_c; fb[y * 640 + (639 - k)] = tick_c; }\n"
+        "  }\n"
+        "  /* Subtle slow phosphor scan-head position */\n"
+        "  int head_x = (t * 5) % 640;\n"
+        "  for (int x = 0; x < 640; x = x + 1) {\n"
+        "    /* Quiet baseline resting at y=204 with faint thermal micro-noise */\n"
+        "    int n0 = (_rnd() - 128) >> 5;\n"
+        "    int target = 204 * 16 + n0 * 2;\n"
+        "    /* Gentle magnetic field deflection near cursor */\n"
+        "    if (m_active) {\n"
+        "      int dx = x - mx;\n"
+        "      int d2 = dx * dx;\n"
+        "      if (d2 < 9000) {\n"
+        "        int pull = (my - 204) * (9000 - d2) / 28000;\n"
+        "        if (pull > 42) pull = 42; if (pull < -42) pull = -42;\n"
+        "        target = target + pull * 16;\n"
+        "      }\n"
+        "    }\n"
+        "    /* Smooth persistence towards target */\n"
+        "    trail[x] = (trail[x] * 3 + target) / 4;\n"
+        "    int cy = trail[x] >> 4;\n"
+        "    /* Edge taper near left/right glass borders */\n"
+        "    int edge = 255;\n"
+        "    if (x < 36) edge = x * 7;\n"
+        "    else if (x > 603) edge = (639 - x) * 7;\n"
+        "    /* Faint traveling sweep luminance */\n"
+        "    int hd = head_x - x; if (hd < 0) hd = hd + 640;\n"
+        "    int sweep = hd < 140 ? (48 - hd / 3) : 0;\n"
+        "    /* Vertical phosphor Gaussian-like bloom across +-7 px */\n"
+        "    for (int dy = -7; dy <= 7; dy = dy + 1) {\n"
+        "      int py = cy + dy;\n"
+        "      if (py >= 0 && py < 400) {\n"
+        "        int ad = dy < 0 ? (0 - dy) : dy;\n"
+        "        int fall = ad == 0 ? 225 : (ad == 1 ? 112 : (ad == 2 ? 46 : (ad == 3 ? 20 : (ad == 4 ? 10 : (ad == 5 ? 5 : 2)))));\n"
+        "        int lum = ((fall + (ad <= 1 ? sweep : (sweep >> 2))) * edge) >> 8;\n"
+        "        int r = 4 + (lum * 92) / 255;\n"
+        "        int g = 6 + (lum * 212) / 255;\n"
+        "        int b = 7 + (lum * 164) / 255;\n"
+        "        fb[py * 640 + x] = _px(r, g, b);\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "  return 0;\n"
+        "}\n")))
+        (let ((inst (sub-boot c-horizon name pins)))
+          (if (map? inst)
+            (assoc inst
+              "clocks" "Phosphor Horizon (60 Hz)"
+              "lineage" (fn () (list "c-wasm.spell" "magic-room.spell" name)))
+            inst)))
 
-    (defn draw! ()
-      (crt "clear" (list "#060911"))
-      (let ((phase (% ticks 90)))
-        (let ((pulse (if (< phase 45) phase (- 90 phase))))
-          (crt "circle" (list 320 192 (+ 114 (/ pulse 4)) "#0b1120" true))
-          (crt "circle" (list 320 192 (+ 124 (/ pulse 3)) "#111b30" false))
-          (crt "circle" (list 320 192 (+ 164 (/ pulse 2)) "#0c1322" false))))
+      ; Pure CRT/surface fallback (headless / no WASM exec) — still zero words!
+      (let ((c (if (fn? crt) crt (cloud/surface->crt surf)))
+            (ticks 0)
+            (mx -1000) (my 204) (m-act false))
+        (c "mode" (list "video" 640 400))
 
-      (let ((chars (list)) (n (str/len title)) (i 0))
-        (while (< i n)
-          (set! chars (push chars (str/slice title i (+ i 1))))
-          (set! i (+ i 1)))
-        (let ((spaced (str/join chars " ")))
-          (crt "text" (list (/ (- 640 (* (str/len spaced) 16)) 2) 152 spaced "#eef4fc" 2 "8x8"))))
+        (defn draw! ()
+          (c "clear" (list "#040607"))
+          ; Faint peripheral ticks only
+          (for (tx (list 80 160 240 320 400 480 560))
+            (c "line" (list tx 0 tx 4 "#121c19"))
+            (c "line" (list tx 395 tx 399 "#121c19")))
+          (for (ty (list 80 160 240 320))
+            (c "line" (list 0 ty 4 ty "#121c19"))
+            (c "line" (list 635 ty 639 ty "#121c19")))
+          ; Soft horizontal zero-volt phosphor bloom
+          (c "rect" (list 24 201 592 7 "#091814" true))
+          (c "rect" (list 20 203 600 3 "#1a5242" true))
+          (c "line" (list 16 204 624 204 "#66d9b3"))
+          (let ((hx (+ 20 (% (* ticks 7) 600))))
+            (c "rect" (list hx 203 18 3 "#9ef5d8" true))))
 
-      (crt "text" (list (/ (- 640 (* (str/len prompt) 8)) 2) 196 prompt "#7f8ea8" 1 "8x8"))
-
-      (let ((st (if (fn? glass) (try (glass "status" (list)) (catch _ "pure spell glass")) "pure spell glass")))
-        (let ((sw (* (str/len st) 6))
-              (live (str/contains? st "MCP")))
-          (let ((sx (/ (- 640 (+ sw 14)) 2)))
-            (crt "circle" (list (+ sx 3) 228 3 (if live "#7bf1a8" "#67e8f9") true))
-            (crt "text"   (list (+ sx 12) 225 st "#6c7c96" 1 "5x7"))))))
-
-    (map
-      "clocks"    "Empty Glass"
-      "fps"       30
-      "has-hook?" (fn (h) (or (= h "tick") (= h "draw")))
-      "hook!"     (fn (h _args)
-                    (cond ((= h "tick") (set! ticks (+ ticks 1)))
-                          ((= h "draw") (draw!))
-                          (else nil)))
-      "root_name" (fn () name)
-      "tape"      (fn () raw)
-      "lineage"   (fn () (list "magic-room.spell" name))
-      "pins"      (fn () (list/sort (keys pins)))
-      "readers"   (fn () (list (list "title/prompt" "magic-room.spell")))
-      "user_ops"  (fn () (list))
-      "reg_list"  (fn () (list))
-      "reg"       (fn (_k) nil))))
+        (map
+          "clocks"    "Phosphor Horizon"
+          "fps"       30
+          "has-hook?" (fn (h) (or (= h "tick") (= h "draw") (= h "mouse")))
+          "hook!"     (fn (h args)
+                        (cond ((= h "tick")  (set! ticks (+ ticks 1)))
+                              ((= h "draw")  (draw!))
+                              ((= h "mouse") (set! m-act true) (set! mx (to-int (nth args 2))) (set! my (to-int (nth args 3))))
+                              (else nil)))
+          "root_name" (fn () name)
+          "tape"      (fn () raw)
+          "lineage"   (fn () (list "magic-room.spell" name))
+          "pins"      (fn () (list/sort (keys pins)))
+          "readers"   (fn () (list (list "horizon" "magic-room.spell")))
+          "user_ops"  (fn () (list))
+          "reg_list"  (fn () (list))
+          "reg"       (fn (_k) nil))))))

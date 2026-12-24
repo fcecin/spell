@@ -1,13 +1,14 @@
 ; spells/coral-room.spell — 1x Ribosome Multiplayer Shared-Board + CAS Snapshot Machine!
 ; Uses ONLY mounted OCap pins:
-;   - `crt`  (required): 640x400 pure raw glass
-;   - `room` (optional): peer-to-peer stroke broadcast across browser tabs / headless swarm!
+;   - `crt`  (or `surface`): 640x400 pure raw glass
+;   - `chan` (optional): peer-to-peer stroke broadcast across browser tabs / headless swarm!
 ;   - `cas`  (optional): seal current board state into an immutable `/c/<sha256>` True Name!
 
 (fn (ctx)
   (let ((pins (get ctx "pins"))
-        (crt  (get pins "crt" nil))
-        (room (get pins "room" nil))
+        (surf (get pins "surface" nil))
+        (crt  (or (get pins "crt" nil) (if (fn? surf) (cloud/surface->crt surf) nil)))
+        (room (get pins "chan" nil))
         (cas  (get pins "cas" nil))
         (body (get ctx "body"))
         (name (get ctx "name"))

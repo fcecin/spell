@@ -1,17 +1,19 @@
-; spells/amber-crt.spell — Curried OCap CRT Hardware Attenuator!
-; Put `#! amber-crt` on line 1 of ANY spell — intercepts EVERY `pin "crt"`
-; command (`clear`, `pixel`, `rect`, `line`, `circle`, `text`, `sprite_px`,
-; `tclear`, `tcell`, `tputs`) AND `pin "wasm"` (`blit` luminance ramp + `draw2d`)
-; to remap RGB colors (`#rrggbb`, `#rgb`, `rgba(...)`) onto 1982 IBM P3 Amber!
+; spells/amber-crt.spell — Curried OCap P3 Amber Phosphor Attenuator!
+; Put `#! amber-crt` on Line 1 of ANY spell — wraps `surface` (unified display
+; + WASM blit + `sub`) AND `crt` (when present) with memoized O(1) color remapping
+; onto 1982 IBM P3 Amber Phosphor. Zero overlap leak, zero per-pixel alloc storm!
 
 (fn (ctx)
   (let ((pins (get ctx "pins"))
-        (orig-crt (get pins "crt" nil))
+        (orig-surf (get pins "surface" nil))
+        (orig-crt  (get pins "crt" nil))
         (body (get ctx "body"))
         (name (get ctx "name"))
-        (sub-boot (get ctx "boot")))
-    (when (nil? orig-crt)
-      (error "E_NO_PIN: amber-crt.spell requires pin 'crt'"))
+        (sub-boot (get ctx "boot"))
+        (p3-ramp (list 12 243 5 182 0 32))
+        (col-cache (map)))
+    (when (and (nil? orig-surf) (nil? orig-crt))
+      (error "E_NO_PIN: amber-crt.spell requires pin 'surface' or 'crt'"))
 
     (defn hex-nib (b)
       (cond
@@ -32,7 +34,7 @@
               (min 215 (+ 5  (/ (* lum 182) 255)))
               (min 72  (/ (* lum 32) 255)))))
 
-    (defn to-amber (col)
+    (defn to-amber-raw (col)
       (cond
         ((and (str? col) (str/starts-with? col "#") (= (str/len col) 7))
          (let ((bs (str/to-bytes col)))
@@ -60,7 +62,40 @@
              col)))
         (else col)))
 
-    (defn map-color-args (cmd args)
+    ; Memoized O(1) color lookup (eliminates per-pixel allocation storm!)
+    (defn to-amber (col)
+      (if (not (str? col))
+        col
+        (if (has? col-cache col)
+          (get col-cache col)
+          (let ((mapped (to-amber-raw col)))
+            (when (< (len (keys col-cache)) 256)
+              (set! col-cache (assoc col-cache col mapped)))
+            mapped))))
+
+    (defn map-draw-cmds (cmds)
+      (let ((out (list)))
+        (for (it cmds)
+          (if (and (list? it) (>= (len it) 2))
+            (let ((op (nth it 0)))
+              (cond
+                ((= op "clear")
+                 (set! out (push out (list/set it 1 (to-amber (nth it 1))))))
+                ((and (= op "pixel") (>= (len it) 4))
+                 (set! out (push out (list/set it 3 (to-amber (nth it 3))))))
+                ((and (= op "rect") (>= (len it) 6))
+                 (set! out (push out (list/set it 5 (to-amber (nth it 5))))))
+                ((and (= op "line") (>= (len it) 6))
+                 (set! out (push out (list/set it 5 (to-amber (nth it 5))))))
+                ((and (= op "circle") (>= (len it) 5))
+                 (set! out (push out (list/set it 4 (to-amber (nth it 4))))))
+                ((and (= op "text") (>= (len it) 5))
+                 (set! out (push out (list/set it 4 (to-amber (nth it 4))))))
+                (else (set! out (push out it)))))
+            (set! out (push out it))))
+        out))
+
+    (defn map-crt-args (cmd args)
       (cond
         ((= cmd "clear")     (if (> (len args) 0) (list/set args 0 (to-amber (nth args 0))) args))
         ((= cmd "pixel")     (if (> (len args) 2) (list/set args 2 (to-amber (nth args 2))) args))
@@ -74,34 +109,30 @@
         ((or (= cmd "tcell") (= cmd "tputs"))
          (let ((a1 (if (> (len args) 3) (list/set args 3 (to-amber (nth args 3))) args)))
            (if (> (len a1) 4) (list/set a1 4 (to-amber (nth a1 4))) a1)))
+        ((= cmd "blit")
+         (if (>= (len args) 4)
+           (list (nth args 0) (nth args 1) (nth args 2) (nth args 3) p3-ramp)
+           args))
         (else args)))
 
-    (let ((orig-wasm (get pins "wasm" nil))
-          (amber-pin (fn (cmd args)
-                       (orig-crt cmd (map-color-args cmd args))))
-          (amber-wasm (if (nil? orig-wasm)
-                        nil
-                        (fn (cmd args)
-                          (cond
-                            ; Generic 6-number P3 luminance ramp [r0, r1, g0, g1, b0, b1]
-                            ((= cmd "blit")
-                             (orig-wasm "blit" (list (nth args 0) (nth args 1) (nth args 2) (nth args 3) (list 12 243 5 182 0 32))))
-                            ((= cmd "draw2d")
-                             (let ((cmds (if (> (len args) 0) (nth args 0) (list)))
-                                   (acmds (list)))
-                               (for (it cmds)
-                                 (if (and (list? it) (>= (len it) 5))
-                                   (let ((op (nth it 0)))
-                                     (cond
-                                       ((= op "text") (set! acmds (push acmds (list/set it 4 (to-amber (nth it 4))))))
-                                       ((and (= op "rect") (>= (len it) 6)) (set! acmds (push acmds (list/set it 5 (to-amber (nth it 5))))))
-                                       (else (set! acmds (push acmds it)))))
-                                   (set! acmds (push acmds it))))
-                               (orig-wasm "draw2d" (list acmds))))
-                            (else (orig-wasm cmd args))))))
-          (next-pins (if (nil? amber-wasm)
-                       (assoc pins "crt" amber-pin)
-                       (assoc (assoc pins "crt" amber-pin) "wasm" amber-wasm))))
+    (defn wrap-surface (s)
+      (fn (cmd args)
+        (cond
+          ((and (= cmd "draw") (> (len args) 0) (list? (nth args 0)))
+           (s "draw" (list (map-draw-cmds (nth args 0)))))
+          ((and (= cmd "blit") (>= (len args) 4))
+           (s "blit" (list (nth args 0) (nth args 1) (nth args 2) (nth args 3) p3-ramp)))
+          ((= cmd "filter") true) ; outer P3 filter stays authoritative
+          ((= cmd "sub")
+           (let ((child-s (s "sub" args)))
+             (wrap-surface child-s)))
+          (else (s cmd args)))))
+
+    (let ((next-pins pins))
+      (when (fn? orig-surf)
+        (set! next-pins (assoc next-pins "surface" (wrap-surface orig-surf))))
+      (when (fn? orig-crt)
+        (set! next-pins (assoc next-pins "crt" (fn (cmd args) (orig-crt cmd (map-crt-args cmd args))))))
       (let ((inst (sub-boot body name next-pins)))
         (if (map? inst)
           (let ((orig-lin (get inst "lineage" (fn () (list name)))))

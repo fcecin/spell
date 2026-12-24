@@ -12,6 +12,6 @@ seal  monitor = #! cloud-monitor\n; unprivileged read-only proc monitor
 seal  note    = #! md\n# Sealed inside #! sea\nContent-addressed straight from plain-text Sea grammar!
 
 chan   lobby
-window peer-a 640x400 "Peer A (RGB + CAS)"    -> peer    [room:lobby, cas]
-window peer-b 640x400 "Peer B (P3 Amber)"     -> peer    [room:lobby, amber]
+window peer-a 640x400 "Peer A (RGB + CAS)"    -> peer    [chan:lobby, cas]
+window peer-b 640x400 "Peer B (P3 Amber)"     -> peer    [chan:lobby, amber]
 window xray   640x400 "Cloud Monitor [ro]"    -> monitor [proc:ro]

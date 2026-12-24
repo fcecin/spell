@@ -1,18 +1,19 @@
 ; ============================================================================
 ; crt-rt.spell — Shared C99 Software-CRT Runtime & Generic AOT Runner (DNA)
 ;
-; Shared by all AOT-compiling languages (`tiny-c`, `mini-lua`, `scheme-aot`).
-; Uses ONLY explicit OCap pins (`crt`, `cc`, optional `wasm`, optional `clock`)
-; — zero ambient `cc/compile` or `sys/mono-ms` calls!
+; Shared by AOT-compiling languages (`tiny-c`, `mini-lua`, `scheme-aot`).
+; Uses ONLY orthogonal `compute` + `surface`/`crt` + `clock`.
 ; ============================================================================
 
 (def CRT_RT_C "
 int fb[256000];
-int txt_x[64]; int txt_y[64]; int txt_s[64]; int txt_c[64]; int txt_n = 0;
+int txt_x[128]; int txt_y[128]; int txt_s[128]; int txt_c[128]; int txt_n = 0; int txt_dropped = 0;
 int beep_f[16]; int beep_d[16]; int beep_n = 0;
 char sbuf[8192]; int sp = 0;
 int get_fb(void) { return (int)fb; }
+int fb_bytes(void) { return 1024000; }
 int get_txt_n(void) { return txt_n; }
+int get_txt_dropped(void) { return txt_dropped; }
 int get_txt_x(int i) { return txt_x[i]; }
 int get_txt_y(int i) { return txt_y[i]; }
 int get_txt_s(int i) { return txt_s[i]; }
@@ -20,7 +21,7 @@ int get_txt_c(int i) { return txt_c[i]; }
 int get_beep_n(void) { return beep_n; }
 int get_beep_f(int i) { return beep_f[i]; }
 int get_beep_d(int i) { return beep_d[i]; }
-void reset_frame(void) { txt_n = 0; beep_n = 0; sp = 0; }
+void reset_frame(void) { txt_n = 0; txt_dropped = 0; beep_n = 0; sp = 0; }
 int _hnib(int c) {
   if (c >= 48 && c <= 57) return c - 48;
   if (c >= 97 && c <= 102) return c - 87;
@@ -75,35 +76,37 @@ void crt_line(int x0, int y0, int x1, int y1, char *c) {
   }
 }
 void crt_text(int x, int y, char *s, char *c) {
-  if (txt_n < 64) { txt_x[txt_n] = x; txt_y[txt_n] = y; txt_s[txt_n] = (int)s; txt_c[txt_n] = (int)c; txt_n = txt_n + 1; }
+  if (txt_n < 128) { txt_x[txt_n] = x; txt_y[txt_n] = y; txt_s[txt_n] = (int)s; txt_c[txt_n] = (int)c; txt_n = txt_n + 1; }
+  else { txt_dropped = txt_dropped + 1; }
 }
 void crt_text6(int x, int y, char *s, char *c, int sc, char *f) { crt_text(x, y, s, c); }
 void crt_beep(int f, int d) {
   if (beep_n < 16) { beep_f[beep_n] = f; beep_d[beep_n] = d; beep_n = beep_n + 1; }
 }
+/* Strictly bounds-checked string arena (fixes M11 sbuf overflow!) */
 char *_cat_ss(char *a, char *b) {
+  if (sp >= 8190) { sbuf[8191] = 0; return &sbuf[8191]; }
   int base = sp; int i = 0;
-  while (a[i] && sp < 8000) { sbuf[sp] = a[i]; sp = sp + 1; i = i + 1; }
+  while (a[i] && sp < 8190) { sbuf[sp] = a[i]; sp = sp + 1; i = i + 1; }
   i = 0;
-  while (b[i] && sp < 8100) { sbuf[sp] = b[i]; sp = sp + 1; i = i + 1; }
+  while (b[i] && sp < 8190) { sbuf[sp] = b[i]; sp = sp + 1; i = i + 1; }
   sbuf[sp] = 0; sp = sp + 1;
   return &sbuf[base];
 }
 char *str_cat(char *a, int v) {
+  if (sp >= 8190) { sbuf[8191] = 0; return &sbuf[8191]; }
   int base = sp; int i = 0;
-  while (a[i] && sp < 8000) { sbuf[sp] = a[i]; sp = sp + 1; i = i + 1; }
-  if (v < 0) { sbuf[sp] = 45; sp = sp + 1; v = 0 - v; }
+  while (a[i] && sp < 8190) { sbuf[sp] = a[i]; sp = sp + 1; i = i + 1; }
+  if (v < 0 && sp < 8190) { sbuf[sp] = 45; sp = sp + 1; v = 0 - v; }
   char tmp[16]; int tn = 0;
   if (v == 0) { tmp[0] = 48; tn = 1; }
   while (v > 0 && tn < 15) { tmp[tn] = (char)(48 + (v % 10)); tn = tn + 1; v = v / 10; }
-  while (tn > 0 && sp < 8180) { tn = tn - 1; sbuf[sp] = tmp[tn]; sp = sp + 1; }
+  while (tn > 0 && sp < 8190) { tn = tn - 1; sbuf[sp] = tmp[tn]; sp = sp + 1; }
   sbuf[sp] = 0; sp = sp + 1;
   return &sbuf[base];
 }
 ")
 
-; Generic C global getter generator: inspects ONLY top-level (brace-depth 0)
-; `int <name> = ...;` declarations -> returns (list getters-c var-names)!
 (defn crt-rt/discover-globals (c-body)
   (let ((out (list)) (names (list)) (seen (map)) (depth 0))
     (for (raw-ln (str/split c-body "\n"))
@@ -134,86 +137,98 @@ char *str_cat(char *a, int v) {
         (raw      (get opts "raw"))
         (pins     (get opts "pins"))
         (key-fn   (get opts "key_fn"))
+        (surf     (get pins "surface" nil))
         (crt      (get pins "crt" nil))
-        (cc       (get pins "cc" nil))
-        (wasm     (get pins "wasm" nil))
+        (comp     (get pins "compute" nil))
         (clock    (get pins "clock" nil)))
-    (when (not (fn? crt)) (error "E_NO_PIN: crt-rt.spell requires pin 'crt'"))
-    (when (not (fn? cc))  (error "E_NO_PIN: crt-rt.spell requires pin 'cc'"))
+    (when (and (not (fn? surf)) (not (fn? crt)))
+      (error "E_NO_PIN: crt-rt.spell requires pin 'surface' or 'crt'"))
+    (when (not (fn? comp)) (error "E_NO_PIN: crt-rt.spell requires pin 'compute'"))
+
+    (defn disp-crt () (if (fn? crt) crt (cloud/surface->crt surf)))
+
     (let ((now-ms (fn () (if (fn? clock) (clock "mono-ms" (list)) 0)))
           (disc   (crt-rt/discover-globals c-body))
           (getters (nth disc 0))
           (gnames  (nth disc 1))
           (full-c  (str CRT_RT_C "\n" c-body "\n" getters "\nint main(void) { return 0; }\n"))
           (t0      (now-ms))
-          (wasm-bytes (cc "compile-wasm" (list full-c)))
+          (wasm-bytes (comp "compile-c" (list full-c)))
           (cc-ms   (max 0 (- (now-ms) t0)))
+          (can-exec (try (comp "has-exec?" (list)) (catch _ true)))
           (wid nil) (fb-ptr 0)
           (has-tick false) (has-key false) (has-key-code false) (has-mouse-code false)
           (exp-set (map)))
 
-      (when (fn? wasm)
-        (let ((m (wasm "compile" (list wasm-bytes (str lang ":" name)))))
+      (when can-exec
+        (let ((m (comp "compile" (list wasm-bytes (str lang ":" name)))))
           (set! wid (get m "id"))
           (for (e (get m "exports" (list))) (set! exp-set (assoc exp-set e true)))
-          (set! fb-ptr         (wasm "call" (list wid "get_fb")))
+          (set! fb-ptr         (comp "call" (list wid "get_fb")))
           (set! has-tick       (has? exp-set "tick"))
           (set! has-key        (has? exp-set "on_key"))
           (set! has-key-code   (has? exp-set "on_key_code"))
           (set! has-mouse-code (has? exp-set "on_mouse_code"))
-          (when (has? exp-set "init") (wasm "call" (list wid "init")))))
+          (when (has? exp-set "init") (comp "call" (list wid "init")))))
 
       (defn drain-beeps! ()
         (when (not (nil? wid))
-          (let ((bn (wasm "call" (list wid "get_beep_n"))))
+          (let ((bn (comp "call" (list wid "get_beep_n"))))
             (for (bi (range 0 bn))
-              (crt "beep" (list (wasm "call" (list wid "get_beep_f" bi))
-                                (wasm "call" (list wid "get_beep_d" bi))))))))
+              ((disp-crt) "beep" (list (comp "call" (list wid "get_beep_f" bi))
+                                       (comp "call" (list wid "get_beep_d" bi))))))))
 
       (defn draw! ()
         (if (nil? wid)
+          (let ((c (disp-crt)))
+            (c "mode" (list "video" 640 400))
+            (c "clear" (list "#080c14"))
+            (c "text" (list 16 16 (str "AOT:" lang " (" (len wasm-bytes) " B .wasm in " cc-ms " ms)") "#7bf1a8" 1 "8x8")))
           (do
-            (crt "mode" (list "video" 640 400))
-            (crt "clear" (list "#080c14"))
-            (crt "text" (list 16 16 (str "AOT:" lang " (" (len wasm-bytes) " B .wasm in " cc-ms " ms)") "#7bf1a8" 1 "8x8")))
-          (do
-            (wasm "call" (list wid "reset_frame"))
-            (wasm "call" (list wid "draw"))
-            (wasm "blit" (list wid fb-ptr 640 400))
-            (let ((tn (wasm "call" (list wid "get_txt_n")))
+            (comp "call" (list wid "reset_frame"))
+            (comp "call" (list wid "draw"))
+            (if (fn? surf)
+              (surf "blit" (list wid fb-ptr 640 400))
+              ((disp-crt) "blit" (list wid fb-ptr 640 400)))
+            (let ((tn (comp "call" (list wid "get_txt_n")))
                   (cmds (list)))
               (for (ti (range 0 tn))
-                (let ((tx (wasm "call" (list wid "get_txt_x" ti)))
-                      (ty (wasm "call" (list wid "get_txt_y" ti)))
-                      (sp (wasm "call" (list wid "get_txt_s" ti)))
-                      (cp (wasm "call" (list wid "get_txt_c" ti))))
+                (let ((tx (comp "call" (list wid "get_txt_x" ti)))
+                      (ty (comp "call" (list wid "get_txt_y" ti)))
+                      (sp (comp "call" (list wid "get_txt_s" ti)))
+                      (cp (comp "call" (list wid "get_txt_c" ti))))
                   (set! cmds (push cmds (list "text" tx ty
-                    (wasm "read" (list wid sp 256 "cstr"))
-                    (wasm "read" (list wid cp 64 "cstr")) 12)))))
+                    (comp "read" (list wid sp 256 "cstr"))
+                    (comp "read" (list wid cp 64 "cstr")) 1 "8x8")))))
               (when (> (len cmds) 0)
-                (wasm "draw2d" (list cmds))))
+                (if (fn? surf)
+                  (surf "draw" (list cmds))
+                  (for (it cmds) ((disp-crt) "text" (list/slice it 1 (len it)))))))
             (drain-beeps!))))
 
       (defn tick! ()
         (when (and (not (nil? wid)) has-tick)
-          (wasm "call" (list wid "tick"))))
+          (comp "call" (list wid "tick"))))
 
       (defn on-key! (args)
         (when (and (not (nil? wid)) (= (nth args 1) "down"))
           (let ((kc (key-fn (nth args 0))))
             (when (> kc 0)
-              (wasm "call" (list wid "reset_frame"))
+              (comp "call" (list wid "reset_frame"))
               (cond
-                (has-key-code (wasm "call" (list wid "on_key_code" kc)))
-                (has-key      (wasm "call" (list wid "on_key" kc)))
+                (has-key-code (comp "call" (list wid "on_key_code" kc)))
+                (has-key      (comp "call" (list wid "on_key" kc)))
                 (else nil))
               (drain-beeps!)))))
 
       (defn on-mouse! (args)
-        (when (and (not (nil? wid)) has-mouse-code (= (nth args 0) "down"))
-          (wasm "call" (list wid "reset_frame"))
-          (wasm "call" (list wid "on_mouse_code" 1 (to-int (nth args 2)) (to-int (nth args 3))))
-          (drain-beeps!)))
+        (when (and (not (nil? wid)) has-mouse-code)
+          (let ((act (nth args 0))
+                (ac (cond ((= act "down") 1) ((= act "move") 2) ((= act "up") 3) (else 0))))
+            (when (> ac 0)
+              (comp "call" (list wid "reset_frame"))
+              (comp "call" (list wid "on_mouse_code" ac (to-int (nth args 2)) (to-int (nth args 3))))
+              (drain-beeps!)))))
 
       (map
         "clocks" (str "AOT:" lang)
@@ -242,7 +257,7 @@ char *str_cat(char *a, int v) {
             (for (gn gnames)
               (let ((gfn (str "reg_" gn)))
                 (when (and (not (nil? wid)) (has? exp-set gfn))
-                  (set! out (push out (list gn (wasm "call" (list wid gfn)) name))))))
+                  (set! out (push out (list gn (comp "call" (list wid gfn)) name))))))
             out))
         "reg"       (fn (k)
           (let ((gfn (str "reg_" k)))
@@ -252,11 +267,11 @@ char *str_cat(char *a, int v) {
               ((= k "cc_ms")      cc-ms)
               ((= k "target")     lang)
               ((= k "c_src")      full-c)
-              ((and (not (nil? wid)) (has? exp-set gfn)) (wasm "call" (list wid gfn)))
+              ((and (not (nil? wid)) (has? exp-set gfn)) (comp "call" (list wid gfn)))
               (else nil))))
         "dispose!"  (fn ()
-          (when (and (not (nil? wid)) (fn? wasm))
-            (try (wasm "drop" (list wid)) (catch _ nil))
+          (when (and (not (nil? wid)) (fn? comp))
+            (try (comp "drop" (list wid)) (catch _ nil))
             (set! wid nil))
           true)))))
 

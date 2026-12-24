@@ -1,10 +1,12 @@
 ; ============================================================================
 ; lab/exp18_wasm_jit.shimu — Live Spell -> Shimu -> C99 -> WASM32 (\x00asm) Suite
 ;
-; Proves headlessly that all 3 WASM-compiling tongues (`c-wasm`, `bf-wasm`,
-; `lua-wasm`) compile live plain-text Spell cartridges into valid WebAssembly
-; 1.0 MVP binaries (`\x00asm\x01\x00\x00\x00`), honor optimizing passes and
-; E_FUEL loop guards, and compose cleanly with `#! amber-crt`.
+; Proves headlessly that all WASM-compiling tongues (`c-wasm`, `bf-wasm`,
+; `lua-wasm`, `mini-lua-aot`, `scheme-aot`, `tiny-c`, `magic-room`) compile
+; live plain-text Spell cartridges into valid WebAssembly 1.0 MVP binaries
+; (`\x00asm\x01\x00\x00\x00`) through the orthogonal `compute` pin, honor
+; optimizing passes, 3-arg Lua `for` steps, top-level Lua init, `fb_bytes()`
+; bounds, and E_FUEL loop guards, and actually execute in WebAssembly (Node).
 ; ============================================================================
 
 (def _ROOT
@@ -20,54 +22,81 @@
 (load (path/join _ROOT "ext/spell/vmsdk.shimu"))
 (load (path/join _ROOT "ext/spell/machine.shimu"))
 (load (path/join _ROOT "ext/spell/boot.shimu"))
+(load (path/join _ROOT "ext/spell/cloud.shimu"))
 
 (def PASS 0)
 (def FAIL 0)
 (defn check (label cond)
   (if cond
     (set! PASS (+ PASS 1))
-    (do (set! FAIL (+ FAIL 1)) (println (str "FAIL: " label)))))
+    (do (set! FAIL (+ FAIL 1)) (eprintln (str "FAIL: " label)))))
 
 (def HW (vmsdk/new (map "backend" "headless" "audio" false)))
 (def HW_REF (map "get" (fn () HW) "set" (fn (nh) (set! HW nh) nh)))
-(def CC_PIN (fn (cmd args)
-              (cond ((and (= cmd "compile-wasm") (> (len args) 0))
-                     (cc/compile (to-str (nth args 0)) (map "target" "wasm32" "preamble" false)))
-                    (else (error (str "cc pin: unknown command '" cmd "'"))))))
+(def COMP_PIN (fn (cmd args)
+                (cond ((and (= cmd "compile-c") (> (len args) 0))
+                       (cc/compile (to-str (nth args 0)) (map "target" "wasm32" "preamble" false)))
+                      ((= cmd "has-exec?") false)
+                      (else (error (str "compute pin: unknown command '" cmd "'"))))))
 (def CLOCK_PIN (fn (cmd _args)
                  (cond ((= cmd "mono-ms") (sys/mono-ms))
                        (else (error (str "clock pin: unknown command '" cmd "'"))))))
-(def PINS (map "crt" (vmsdk/pin HW_REF) "cc" CC_PIN "clock" CLOCK_PIN))
+(def PINS (map "crt" (vmsdk/pin HW_REF) "compute" COMP_PIN "clock" CLOCK_PIN))
 
 (defn valid-wasm? (bs)
   (and (list? bs) (>= (len bs) 8)
        (= (nth bs 0) 0) (= (nth bs 1) 97) (= (nth bs 2) 115) (= (nth bs 3) 109)
        (= (nth bs 4) 1) (= (nth bs 5) 0)  (= (nth bs 6) 0)   (= (nth bs 7) 0)))
 
-; 1. `#! c-wasm` -> `mandelbrot_hd.c.spell` (Full 640x400 C99 -> \x00asm)
+(defn node-exec-wasm (bs js-check)
+  (let ((nb (sys/which "node")))
+    (if (nil? nb)
+      "SKIP"
+      (let ((tmp (str "/tmp/spell_exp18_" (sys/mono-ms) "_" (len bs) ".wasm")))
+        (try
+          (do
+            (fs/write-bytes tmp bs)
+            (let ((res (proc/run (list nb "-e" js-check tmp) (map "timeout" 8000))))
+              (if (= (get res "code" 1) 0)
+                (str/trim (get res "out" ""))
+                (str "ERR:" (get res "err" "")))))
+          (finally
+            (try (fs/rm tmp) (catch _ nil))))))))
+
+; 1. `#! c-wasm` -> `mandelbrot_hd.c.spell` (Full 640x400 C99 -> \x00asm + REAL V8 execution!)
 (let ((m (boot/load "mandelbrot_hd.c.spell" PINS SPELLS))
       (bs ((get m "reg") "wasm_bytes")))
   (check "c-wasm compiles mandelbrot_hd.c.spell to valid \\x00asm" (valid-wasm? bs))
   (check "c-wasm binary is compact (< 16 KiB)" (< (len bs) 16384))
   (check "c-wasm exposes 60 FPS clock hint" (= (get m "fps" 0) 60))
   ((get m "hook!") "draw" (list))
-  (check "c-wasm headless draw fallback works cleanly" true))
+  (let ((r (node-exec-wasm bs
+             "const fs=require('fs');const b=fs.readFileSync(process.argv[1]);const inst=new WebAssembly.Instance(new WebAssembly.Module(b),{wasi_snapshot_preview1:{proc_exit:()=>{},fd_write:()=>0,fd_read:()=>0,fd_close:()=>0,fd_seek:()=>0}});const e=inst.exports;if(e.init)e.init();e.render(0);const p=e.get_fb();const fb=new Uint32Array(e.memory.buffer,p,640*400);let diff=0;for(let i=0;i<fb.length;i++)if(fb[i]!==fb[0])diff++;console.log(diff>1000?'OK':'BAD:'+diff);")))
+    (check (str "mandelbrot_hd.c.spell executes in real WebAssembly and paints pixels (" r ")")
+           (or (= r "OK") (= r "SKIP")))))
 
-; 2. `#! bf-wasm` -> `sierpinski_jit.bf.spell` (3-stage BF -> C99 -> \x00asm)
+; 2. `#! bf-wasm` -> `sierpinski_jit.bf.spell` (3-stage BF -> C99 -> \x00asm + REAL V8 execution!)
 (let ((m (boot/load "sierpinski_jit.bf.spell" PINS SPELLS))
       (bs ((get m "reg") "wasm_bytes"))
       (ir ((get m "reg") "ir_ops")))
   (check "bf-wasm compiles sierpinski_jit.bf.spell to valid \\x00asm" (valid-wasm? bs))
   (check "bf-wasm RLE + [-] optimizer shrinks 127 ops -> < 75 IR ops" (< ir 75))
   ((get m "hook!") "draw" (list))
-  (check "bf-wasm headless draw works cleanly" true))
+  (let ((r (node-exec-wasm bs
+             "const fs=require('fs');const b=fs.readFileSync(process.argv[1]);const inst=new WebAssembly.Instance(new WebAssembly.Module(b),{wasi_snapshot_preview1:{proc_exit:()=>{},fd_write:()=>0,fd_read:()=>0,fd_close:()=>0,fd_seek:()=>0}});const e=inst.exports;e.run_bf();const len=e.get_out_len();const ptr=e.get_out_ptr();const txt=Buffer.from(e.memory.buffer,ptr,len).toString('utf8');console.log(len>100&&txt.includes('*')?'OK':'BAD:'+len);")))
+    (check (str "sierpinski_jit.bf.spell executes in real WebAssembly and emits '*' triangle (" r ")")
+           (or (= r "OK") (= r "SKIP")))))
 
-; 3. `#! bf-wasm` adversarial `+[]` still compiles with E_FUEL loop guard
+; 3. `#! bf-wasm` adversarial `+[]` compiles with E_FUEL loop guard AND terminates in real WASM!
 (let ((m (boot/run "#! bf-wasm\n+[]" "inf.bf.spell" PINS SPELLS))
       (bs ((get m "reg") "wasm_bytes")))
-  (check "bf-wasm compiles adversarial +[] with E_FUEL guard" (valid-wasm? bs)))
+  (check "bf-wasm compiles adversarial +[] with E_FUEL guard" (valid-wasm? bs))
+  (let ((r (node-exec-wasm bs
+             "const fs=require('fs');const b=fs.readFileSync(process.argv[1]);const inst=new WebAssembly.Instance(new WebAssembly.Module(b),{wasi_snapshot_preview1:{proc_exit:()=>{},fd_write:()=>0,fd_read:()=>0,fd_close:()=>0,fd_seek:()=>0}});const rc=inst.exports.run_bf();console.log(rc===-1?'OK':'BAD:'+rc);")))
+    (check (str "bf-wasm adversarial +[] halts cleanly with fuel status rc=-1 (" r ")")
+           (or (= r "OK") (= r "SKIP")))))
 
-; 4. `#! lua-wasm` -> `life_hd.lua.spell` (3-stage Lua -> C99 -> \x00asm)
+; 4. `#! lua-wasm` -> `life_hd.lua.spell` + 3-arg negative step `for` (H1) + top-level init (M14)!
 (let ((m (boot/load "life_hd.lua.spell" PINS SPELLS))
       (bs ((get m "reg") "wasm_bytes"))
       (csrc ((get m "reg") "c_src")))
@@ -76,18 +105,41 @@
     (and (str/contains? csrc "int grid[16000];") (str/contains? csrc "int step_sim(void)")))
   (check "lua-wasm exposes 60 FPS clock hint" (= (get m "fps" 0) 60))
   ((get m "hook!") "draw" (list))
-  (check "lua-wasm headless draw works cleanly" true))
+  (let ((r (node-exec-wasm bs
+             "const fs=require('fs');const b=fs.readFileSync(process.argv[1]);const inst=new WebAssembly.Instance(new WebAssembly.Module(b),{wasi_snapshot_preview1:{proc_exit:()=>{},fd_write:()=>0,fd_read:()=>0,fd_close:()=>0,fd_seek:()=>0}});const e=inst.exports;if(e.init)e.init();e.render(0);const p=e.get_fb();const fb=new Uint32Array(e.memory.buffer,p,640*400);let diff=0;for(let i=0;i<fb.length;i++)if(fb[i]!==fb[0])diff++;console.log(diff>100?'OK':'BAD:'+diff);")))
+    (check (str "life_hd.lua.spell executes in real WebAssembly and paints cells (" r ")")
+           (or (= r "OK") (= r "SKIP")))))
+
+(let ((m-step (boot/run (str "#! lua-wasm\n"
+                             "local acc = 0\n"
+                             "acc = 100\n"
+                             "function render(t)\n"
+                             "  local s = acc\n"
+                             "  for i = 10, 2, -2 do\n"
+                             "    s = s + i\n"
+                             "  end\n"
+                             "  return s\n"
+                             "end\n")
+                        "step_test.lua.spell" PINS SPELLS)))
+  (let ((bs ((get m-step "reg") "wasm_bytes")))
+    (check "lua-wasm compiles 3-arg negative-step for + top-level assignment" (valid-wasm? bs))
+    (let ((r (node-exec-wasm bs
+               "const fs=require('fs');const b=fs.readFileSync(process.argv[1]);const inst=new WebAssembly.Instance(new WebAssembly.Module(b),{wasi_snapshot_preview1:{proc_exit:()=>{},fd_write:()=>0,fd_read:()=>0,fd_close:()=>0,fd_seek:()=>0}});const e=inst.exports;if(e.lua_top_init)e.lua_top_init();if(e.init)e.init();console.log(e.render(0));")))
+      (check (str "lua-wasm 3-arg for (10..2 step -2) + top-level acc=100 returns 130 (" r ")")
+             (or (= r "130") (= r "SKIP"))))))
 
 ; 5. Curried OCap composition: `#! amber-crt` wrapping `#! bf-wasm`!
 (let ((src (str "#! amber-crt\n#! bf-wasm\n"
                 (str/slice (fs/read (str SPELLS "/sierpinski_jit.bf.spell")) 11 9999)))
       (m (boot/run src "amber-bf-jit.spell" PINS SPELLS)))
   ((get m "hook!") "draw" (list))
-  (check "curried #! amber-crt wraps #! bf-wasm cleanly" true))
+  (check "curried #! amber-crt wraps #! bf-wasm and preserves amber-crt lineage"
+         (and (valid-wasm? ((get m "reg") "wasm_bytes"))
+              (str/contains? (to-str ((get m "lineage"))) "amber-crt.spell"))))
 
-; 6. Fail-closed E_NO_PIN when `crt` is missing
+; 6. Fail-closed E_NO_PIN when `surface`/`crt` is missing
 (let ((err (try (boot/run "#! c-wasm\nint render(int t){return 0;}" "no_crt.c" (map) SPELLS) (catch e e))))
-  (check "c-wasm fails closed with E_NO_PIN when pin crt is absent" (str/contains? (to-str err) "E_NO_PIN")))
+  (check "c-wasm fails closed with E_NO_PIN when display pin is absent" (str/contains? (to-str err) "E_NO_PIN")))
 
 ; 7. Curried `#! wasm-jit` injected over ALL 4 unmodified Zoo cartridges!
 (for (f (list "mandelbrot.c.spell" "fractal.scm.spell" "life.lua.spell" "sierpinski.bf.spell"))
@@ -111,5 +163,23 @@
          (str/contains? (to-str ((get m "lineage"))) "amber-crt.spell")
          (str/contains? (to-str ((get m "lineage"))) "wasm-jit.spell"))))
 
+; 10. Silent Phosphor Horizon (`magic-home.spell` -> `#! magic-room` -> `#! c-wasm`) compiles & executes cleanly!
+(let ((h-wasm nil)
+      (exec-comp (fn (cmd args)
+                   (cond ((= cmd "has-exec?") true)
+                         ((= cmd "compile-c") (let ((bs (cc/compile (to-str (nth args 0)) (map "target" "wasm32" "preamble" false)))) (set! h-wasm bs) bs))
+                         ((= cmd "compile") (map "id" "h1" "bytes" (len (nth args 0)) "exports" (list "get_fb" "fb_bytes" "init" "render" "on_mouse")))
+                         ((= cmd "call") (if (= (nth args 1) "fb_bytes") 1024000 0))
+                         (else nil)))))
+  (let ((mh (boot/load "magic-home.spell" (map "crt" (vmsdk/pin HW_REF) "compute" exec-comp "clock" CLOCK_PIN) SPELLS)))
+    (check "magic-home compiles silent Phosphor Horizon to valid \\x00asm" (valid-wasm? h-wasm))
+    (check "magic-home lineage is c-wasm -> magic-room -> magic-home"
+           (= ((get mh "lineage")) (list "c-wasm.spell" "magic-room.spell" "magic-home.spell")))
+    (let ((r (node-exec-wasm h-wasm
+               "const fs=require('fs');const b=fs.readFileSync(process.argv[1]);const inst=new WebAssembly.Instance(new WebAssembly.Module(b),{wasi_snapshot_preview1:{proc_exit:()=>{},fd_write:()=>0,fd_read:()=>0,fd_close:()=>0,fd_seek:()=>0}});const e=inst.exports;e.init();e.render(0);e.on_mouse(2,320,180);e.render(5);const p=e.get_fb();const fb=new Uint32Array(e.memory.buffer,p,640*400);let diff=0;for(let i=0;i<fb.length;i++)if(fb[i]!==fb[0])diff++;console.log(diff>1000?'OK':'BAD:'+diff);")))
+      (check (str "magic-home Phosphor Horizon executes in real WebAssembly and lights trace (" r ")")
+             (or (= r "OK") (= r "SKIP"))))))
+
+(vmsdk/close! HW)
 (println (str "exp18_wasm_jit.shimu: PASSED=" PASS " FAILED=" FAIL " (Spell->Shimu->C99->WASM32, runtime=" (sys/runtime) ")"))
 (when (> FAIL 0) (sys/exit 1))
