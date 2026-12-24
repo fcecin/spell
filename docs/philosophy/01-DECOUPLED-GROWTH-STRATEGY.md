@@ -44,3 +44,17 @@ Only after `spell` is already ludicrous and undeniably working on its own legs d
    Every P2P text node across Lichen's Commons, archives, and rooms *is* a `spell` — an entire decentralized living hypertext-and-tongues civilization layered cleanly on top of Lichen on top of CES.
 
 Count the layers of madness — and keep every single one decoupled so each layer wins on its own before the next one climbs on top.
+
+---
+
+## 4. Self-Sufficient Recursive Repo Layout (`~/spell` Is Our World)
+
+We do **not** need to touch or commit to `~/shimu` at all while evolving `spell`:
+
+- **Clean installable extension subdirectory (`ext/spell/`):** Separate the small, clean extension payload users actually install from the giant growing laboratory (`docs/`, `audits/`, `lab/`, dev harnesses).
+  - *Ground truth in Shimu v0.2.0 (`ext/lib.shimu`):*
+    - `$SHIMU_EXT_PATH` **already** loads `ext/spell/ext.shimu` directly with zero copy (`SHIMU_EXT_PATH="$PWD/ext"`).
+    - Local `shimu -x ext add ~/spell/ext/spell spell` **already** installs only that subdirectory.
+    - Remote `shimu -x ext add <git-url>` currently clones the repo root (`ext.shimu`) and does not yet support git `#subdir` / sparse-checkout; keeping a tiny forwarding `ext.shimu` at root bridges unmodified Shimu v0.2.0 until Shimu later adds subdirectory git installs.
+- **Shimu as a dev/build dependency of `spell`:** Inside a full clone of `~/spell`, a lightweight dev bootstrap (`.deps/shimu/`, gitignored) can pull, build, and run Shimu directly from inside `spell` — giving `spell` a 100% self-contained "use, learn, and develop" sandbox without ever modifying `~/shimu`.
+
