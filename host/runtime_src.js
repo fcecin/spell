@@ -190,7 +190,8 @@
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(new Error('E_NET_TIMEOUT')), timeoutMs);
     try {
-      const resp = await fetch(url, Object.assign({}, init, { signal: ctrl.signal }));
+      // Never blindly follow cross-origin/loopback redirects past the SSRF allowlist!
+      const resp = await fetch(url, Object.assign({}, init, { redirect: 'error', signal: ctrl.signal }));
       const cl = Number(resp.headers.get('content-length') || 0);
       if (cl > maxBytes) throw new Error('E_FUEL: HTTP body exceeds ' + maxBytes + ' byte limit');
       const u8 = resp.body
@@ -330,12 +331,17 @@
     const allowOrigins = opts.allowOrigins || DEFAULT_NET_ORIGINS;
     const bootTimeoutMs = opts.bootTimeoutMs || 3500;
     const stepTimeoutMs = opts.stepTimeoutMs || 450;
+    const allowInProcessFallback = opts.allowInProcessFallback !== undefined
+      ? Boolean(opts.allowInProcessFallback)
+      : (typeof location !== 'undefined' && location.protocol === 'file:');
     const audio = opts.audio || createAudio();
     const onCasPut = opts.onCasPut || null;
     const onWasmMeta = opts.onWasmMeta || null;
     const onDirty = opts.onDirty || (() => {});
 
     const cloudSurfaces = new Map();
+    const topicChans = new Map(); // topic -> BroadcastChannel (capped at 16 topics!)
+    const MAX_PENDING_BCAST = 256;
     let rootRamp = null;
     let pendingSurfEvents = [];
     let pendingBcastMsgs = [];
@@ -345,6 +351,7 @@
     let worker = null;
     let workerUrl = null;
     let workerGen = 0;
+    let bootSeq = 0;
     let fallbackCore = null;
     let respawnPromise = null;
     let nextReqId = 1;
@@ -352,19 +359,41 @@
     let rpcQueue = [];
     let bootingInFlight = false;
 
-    // Scoped cross-tab BroadcastChannel (web vs magic isolated!)
-    let bcast = null;
-    try {
-      if (typeof BroadcastChannel !== 'undefined') {
-        bcast = new BroadcastChannel(channelTopic);
-        bcast.onmessage = (ev) => {
-          if (typeof ev.data === 'string') {
-            pendingBcastMsgs.push(ev.data);
-            onDirty();
-          }
+    function pushBcastMsg(topic, msg) {
+      if (pendingBcastMsgs.length >= MAX_PENDING_BCAST) pendingBcastMsgs.shift();
+      pendingBcastMsgs.push({ topic: String(topic || ''), msg: String(msg) });
+      onDirty();
+    }
+
+    function ensureTopicChannel(topic) {
+      const t = String(topic || '');
+      if (typeof BroadcastChannel === 'undefined') return null;
+      if (topicChans.has(t)) return topicChans.get(t);
+      if (topicChans.size >= 16) return null;
+      try {
+        const wireName = t ? (channelTopic + ':' + t) : channelTopic;
+        const ch = new BroadcastChannel(wireName);
+        ch.onmessage = (ev) => {
+          if (typeof ev.data === 'string') pushBcastMsg(t, ev.data);
         };
+        topicChans.set(t, ch);
+        return ch;
+      } catch (_) {
+        return null;
       }
-    } catch (_) {}
+    }
+
+    function clearTopicChannels() {
+      for (const [k, ch] of Array.from(topicChans.entries())) {
+        if (k !== '') {
+          try { ch.close(); } catch (_) {}
+          topicChans.delete(k);
+        }
+      }
+    }
+
+    // Default root BroadcastChannel (scoped per host page: web vs magic)
+    ensureTopicChannel('');
 
     function syncCloudLayout() {
       if (!cloudStageEl || !crtFrameEl) return;
@@ -380,6 +409,7 @@
     function clearCloudSurfaces() {
       for (const s of cloudSurfaces.values()) s.el.remove();
       cloudSurfaces.clear();
+      clearTopicChannels();
       rootRamp = null;
       pendingSurfEvents = [];
       syncCloudLayout();
@@ -534,11 +564,16 @@
       return n > 0 ? out : undefined;
     }
 
-    // Handle async `net_req` & `chan_bcast` messages from Worker with JS-host enforcement!
+    // Handle async `net_req` & topic-scoped `chan_*` messages from Worker with JS-host enforcement!
     async function handleAsyncEvent(ev, gen) {
       if (!ev || gen !== workerGen) return;
+      if (ev.type === 'chan_join') {
+        ensureTopicChannel(ev.topic || '');
+        return;
+      }
       if (ev.type === 'chan_bcast') {
-        if (bcast) try { bcast.postMessage(String(ev.msg)); } catch (_) {}
+        const ch = ensureTopicChannel(ev.topic || '');
+        if (ch) try { ch.postMessage(String(ev.msg)); } catch (_) {}
         return;
       }
       if (ev.type === 'net_req') {
@@ -567,7 +602,7 @@
       }
     }
 
-    function rejectAllPending(reason) {
+    function rejectAllPending(reason, keepQueuedBoots = false) {
       if (activeRpc) {
         clearTimeout(activeRpc.timer);
         const cur = activeRpc;
@@ -575,22 +610,35 @@
         cur.reject(new Error(reason));
       }
       const queued = rpcQueue.splice(0, rpcQueue.length);
-      for (const q of queued) q.reject(new Error(reason));
+      for (const q of queued) {
+        if (keepQueuedBoots && q.msg && q.msg.cmd === 'boot') {
+          rpcQueue.push(q);
+        } else {
+          q.reject(new Error(reason));
+        }
+      }
     }
 
     function dispatchNextRpc() {
       if (activeRpc || rpcQueue.length === 0 || !worker) return;
       const next = rpcQueue.shift();
       activeRpc = next;
-      // Start watchdog timer ONLY when this RPC actually begins executing (fixes M2!)
+      // Start watchdog timer ONLY when this RPC actually begins executing!
       next.timer = setTimeout(() => {
         if (activeRpc !== next) return;
         activeRpc = null;
         terminateWorker();
+        const isInit = next.msg && next.msg.cmd === 'init';
         const errMsg = 'E_FUEL: guest execution exceeded budget (' + next.timeoutMs + ' ms) — worker terminated';
-        rejectAllPending(errMsg);
+        // Preserve any innocent queued `boot` RPCs across a non-init watchdog respawn!
+        rejectAllPending(errMsg, !isInit);
         next.reject(new Error(errMsg));
-        respawnPromise = spawnWorker().catch(() => {}).finally(() => { respawnPromise = null; });
+        if (!isInit) {
+          respawnPromise = spawnWorker()
+            .then(() => { dispatchNextRpc(); })
+            .catch(() => {})
+            .finally(() => { respawnPromise = null; });
+        }
       }, next.timeoutMs);
       worker.postMessage(Object.assign({ id: next.id }, next.msg));
     }
@@ -657,7 +705,7 @@
             if (myGen !== workerGen) return;
             const d = e.data;
             if (!d) return;
-            if (d.type === 'net_req' || d.type === 'chan_bcast') {
+            if (d.type === 'net_req' || d.type === 'chan_bcast' || d.type === 'chan_join') {
               handleAsyncEvent(d, myGen);
               return;
             }
@@ -684,8 +732,16 @@
           runtime = initRes.runtime || 'js';
           return initRes;
         }
-      } catch (_) {
-        // Fall back cleanly if Worker creation OR async initial load fails (e.g. strict file:// SOP)
+      } catch (e) {
+        if (myGen !== workerGen) {
+          throw new Error('Superseded by new cast');
+        }
+        terminateWorker();
+        isolatedWorker = false;
+        // Fail closed outside `file://` so the hard Worker watchdog NEVER vanishes silently!
+        if (!allowInProcessFallback) {
+          throw new Error('E_WORKER_REQUIRED: isolated Web Worker failed to initialize (' + String(e && e.message || e) + ')');
+        }
       }
       return initFallbackCore(myGen);
     }
@@ -722,13 +778,21 @@
       cloudSurfaces,
       audio,
       async boot(source, name, extraSpells, casObj) {
-        // If a previous boot is stuck in-flight, hard-reset the Worker cleanly first (fixes M2!)
+        const myBoot = ++bootSeq;
+        // If a previous boot is stuck in-flight, hard-reset the Worker cleanly first!
         if (bootingInFlight && isolatedWorker) {
-          rejectAllPending('Superseded by new cast');
+          rejectAllPending('Superseded by new cast', false);
           await spawnWorker();
+          if (myBoot !== bootSeq) throw new Error('Superseded by new cast');
         }
-        if (respawnPromise) await respawnPromise;
-        if (!worker && isolatedWorker) await spawnWorker();
+        if (respawnPromise) {
+          await respawnPromise;
+          if (myBoot !== bootSeq) throw new Error('Superseded by new cast');
+        }
+        if (!worker && isolatedWorker) {
+          await spawnWorker();
+          if (myBoot !== bootSeq) throw new Error('Superseded by new cast');
+        }
         clearCloudSurfaces();
         bootingInFlight = true;
         try {
@@ -740,7 +804,7 @@
             cas: casObj || {},
           }, bootTimeoutMs);
         } finally {
-          bootingInFlight = false;
+          if (myBoot === bootSeq) bootingInFlight = false;
         }
       },
       step(doTick) {
@@ -757,9 +821,8 @@
       toggleXray() {
         return callWorker({ cmd: 'toggle_xray' }, bootTimeoutMs);
       },
-      injectRoomMsg(msg) {
-        pendingBcastMsgs.push(String(msg));
-        onDirty();
+      injectRoomMsg(msg, topic = '') {
+        pushBcastMsg(topic, msg);
       },
     };
   }

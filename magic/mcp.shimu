@@ -114,7 +114,9 @@
       (let ((emsg (to-str e)))
         ; If server replied with HTTP 4xx/5xx error (not unreachable), propagate it instead of falling back!
         (if (or (str/contains? emsg "HTTP 4") (str/contains? emsg "HTTP 5")
-                (str/contains? emsg "400") (str/contains? emsg "403") (str/contains? emsg "413") (str/contains? emsg "507"))
+                (str/contains? emsg "status 4") (str/contains? emsg "status 5")
+                (str/contains? emsg "E_BAD_HEADER") (str/contains? emsg "E_PAYLOAD_TOO_LARGE")
+                (str/contains? emsg "E_FORBIDDEN") (str/contains? emsg "E_FUEL"))
           (map "reachable" true "body" (map "ok" false "err" emsg))
           (map "reachable" false "body" nil))))))
 
@@ -225,9 +227,11 @@
                          "stack" stack
                          "glass_url" (str _BASE_HTTP "/")
                          "glass_online" (> clients 0)
+                         "isolated_worker" (if (map? ack) (get ack "isolated_worker" false) false)
                          "manifested" (if (map? ack) (get ack "ok" false) false)
                          "boot_err" (if (map? ack) (get ack "err" "") (if (= clients 0) "no glass browser tab connected" "ack timeout"))
                          "bloom_ms" (if (map? ack) (get ack "bloom_ms" 0) 0)
+                         "tick_ms" (if (map? ack) (get ack "tick_ms" 0) 0)
                          "lineage" (if (map? ack) (get ack "lineage" (list)) (list))
                          "pins" (if (map? ack) (get ack "pins" (list)) (list))
                          "wasm_bytes" (if (map? ack) (get ack "wasm_bytes" 0) 0))))
@@ -303,21 +307,49 @@
                           ((and (str/starts-with? clean "/c/") (fs/file? (path/join _CAS_DIR (str/slice clean 3))))
                            (list clean (fs/read (path/join _CAS_DIR (str/slice clean 3)))))
                           (else (base-dir clean)))))))
-        ; Refuse incomplete `#! sea` closure publishing when `window ... ->` has unsealed symbolic refs
-        (let ((hdr0 (boot/parse-header src)))
-          (when (or (= (get hdr0 "ref" "") "sea") (= (get hdr0 "ref" "") "sea.spell"))
-            (for (raw-ln (str/split (get hdr0 "body" "") "\n"))
-              (let ((ln (str/trim raw-ln)))
-                (when (and (str/starts-with? ln "window ") (str/contains? ln "->"))
-                  (let ((rhs (str/trim (nth (str/split ln "->") 1))))
-                    (let ((tok (nth (str/split rhs " ") 0)))
-                      (when (nil? (boot/cas-hex tok))
-                        (error (str "E_UNSEALED_DEPS: #! sea window target '" tok "' is not content-addressed (/c/<sha256>); seal child targets first"))))))))))
-        ; Fail cleanly if closure sealing fails (never silently publish unsealed source!)
-        (let ((sealed (boot/seal-closure src res-fn)))
-          (let ((tref (get sealed "root"))
-                (blobs (get sealed "blobs" (map)))
-                (dep-refs (list)))
+        ; Walk ALL nested `#!` headers (e.g. `#! amber-crt\n#! sea\n...`) and seal/check `#! sea` window targets!
+        (defn _extract-win-target (ln)
+          (let ((q1 (str/index-of ln "\"")))
+            (let ((q2 (if (>= q1 0) (str/index-of (str/slice ln (+ q1 1)) "\"") -1)))
+              (let ((after (if (>= q2 0) (str/slice ln (+ q1 q2 2)) ln)))
+                (let ((arr (str/index-of after "->")))
+                  (if (< arr 0)
+                    nil
+                    (let ((rhs (str/trim (str/slice after (+ arr 2)))))
+                      (nth (str/split rhs " ") 0))))))))
+
+        (let ((extra-child-blobs (map))
+              (cur-src src))
+          (let ((scan cur-src) (depth 0))
+            (while (and (< depth 16) (str/starts-with? scan "#!"))
+              (let ((hcur (boot/parse-header scan))
+                    (href (get (boot/parse-header scan) "ref" ""))
+                    (hbody (get (boot/parse-header scan) "body" "")))
+                (when (or (= href "sea") (= href "sea.spell"))
+                  (for (raw-ln (str/split hbody "\n"))
+                    (let ((ln (str/trim raw-ln)))
+                      (when (str/starts-with? ln "window ")
+                        (let ((tok (_extract-win-target ln)))
+                          (when (not (nil? tok))
+                            (if (not (nil? (boot/cas-hex tok)))
+                              ; Already content-addressed -> include its transitive closure in upload!
+                              (let ((c-pr (try (res-fn tok) (catch _ nil))))
+                                (when (nil? c-pr)
+                                  (error (str "E_UNSEALED_DEPS: sealed #! sea window target '" tok "' not found locally for upload")))
+                                (let ((c-sc (boot/seal-closure (nth c-pr 1) res-fn)))
+                                  (for (cbk (keys (get c-sc "blobs" (map))))
+                                    (set! extra-child-blobs (assoc extra-child-blobs cbk (get (get c-sc "blobs") cbk))))))
+                              (error (str "E_UNSEALED_DEPS: #! sea window target '" tok "' is not content-addressed (/c/<sha256>); seal child targets first")))))))))
+                (set! scan hbody)
+                (set! depth (+ depth 1)))))
+          ; Fail cleanly if closure sealing fails (never silently publish unsealed source!)
+          (let ((sealed (boot/seal-closure cur-src res-fn)))
+            (let ((tref (get sealed "root"))
+                  (blobs (let ((b (get sealed "blobs" (map))))
+                           (for (ck (keys extra-child-blobs))
+                             (set! b (assoc b ck (get extra-child-blobs ck))))
+                           b))
+                  (dep-refs (list)))
             ; Persist every blob in local CAS and upload dependencies BEFORE root!
             (for (bk (list/sort (keys blobs)))
               (_seal-blob! (get blobs bk))
@@ -360,7 +392,7 @@
                        "local_cas_path" (path/join _CAS_DIR h)
                        "share_url_hint" pub-url
                        "ces_detail" last-err
-                       "note" "Sealed full closure locally in CAS; CES upload incomplete (run `shimu -x ces doctor`)."))))))))))
+                       "note" "Sealed full closure locally in CAS; CES upload incomplete (run `shimu -x ces doctor`).")))))))))))
 
 ; ---- Tool 6: `open_room` (Strict Topic Regex + Pure 7-Pin `chan:` Snippet!) ----
 (defn tool-open-room (args)
@@ -384,7 +416,7 @@
                "backend" "local-cloud-chan"
                "topic" topic
                "sea_snippet" (str "#! sea\nchan " topic "\nwindow peer-a 640x400 \"Peer A\" -> multi-board.spell [chan:" topic ", cas]\nwindow peer-b 640x400 \"Peer B\" -> multi-board.spell [chan:" topic ", amber]")
-               "note" "Local Cloud bounded pub/sub channel ready (in-memory multi-window + same-browser BroadcastChannel)."))))))
+               "note" "Local Cloud bounded pub/sub channel ready (in-memory multi-window + topic-scoped same-browser BroadcastChannel)."))))))
 
 ; ---- MCP Server Registry ----
 (map

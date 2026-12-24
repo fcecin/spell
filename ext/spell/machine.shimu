@@ -51,7 +51,11 @@
               (set! i (+ i 1)))
             ok))))))
 
-(defn spell-machine/new (spells-dir & opts-arg)
+(def spell-machine/new
+  (let ((_fs-file?    fs/file?)
+        (_fs-read     fs/read)
+        (_fs-realpath (try (if (fn? fs/realpath) fs/realpath nil) (catch _ nil))))
+    (fn (spells-dir & opts-arg)
   ; Completely host-agnostic: plug in capabilities via `"pins"` map in opts or `mount!`.
   ; Every pin is `(fn (cmd args-list) -> val)`. With no pins, runs as a sealed pure VM.
   (let ((o (if (and (> (len opts-arg) 0) (map? (nth opts-arg 0))) (nth opts-arg 0) (map)))
@@ -734,15 +738,15 @@
               (str/contains? rel "\\"))
         nil
         (let ((cand (cond
-                      ((fs/file? (path/join spells-dir rel)) (path/join spells-dir rel))
-                      ((fs/file? (path/join spells-dir (str rel ".spell"))) (path/join spells-dir (str rel ".spell")))
+                      ((_fs-file? (path/join spells-dir rel)) (path/join spells-dir rel))
+                      ((_fs-file? (path/join spells-dir (str rel ".spell"))) (path/join spells-dir (str rel ".spell")))
                       (else nil))))
           (if (nil? cand)
             nil
-            (if (not (try (fn? fs/realpath) (catch _ false)))
+            (if (not (fn? _fs-realpath))
               cand
-              (let ((rp-root (try (fs/realpath spells-dir) (catch _ nil)))
-                    (rp-cand (try (fs/realpath cand) (catch _ nil))))
+              (let ((rp-root (try (_fs-realpath spells-dir) (catch _ nil)))
+                    (rp-cand (try (_fs-realpath cand) (catch _ nil))))
                 (if (or (nil? rp-root) (nil? rp-cand))
                   nil
                   (let ((pfx (if (str/ends-with? rp-root "/") rp-root (str rp-root "/"))))
@@ -760,7 +764,7 @@
             (let ((fp (_confined-spell-path clean)))
               (when (nil? fp)
                 (error (str "E_NOT_FOUND: cannot find confined spell '" clean "' in " spells-dir)))
-              (let ((src (fs/read fp))
+              (let ((src (_fs-read fp))
                     (nm (path/basename fp)))
                 (parse-and-run-str! src nm))))
           (finally
@@ -771,7 +775,7 @@
         (let ((fp (_confined-spell-path clean)))
           (when (nil? fp)
             (error (str "E_NOT_FOUND: confined file not found: " clean)))
-          (let ((src (fs/read fp))
+          (let ((src (_fs-read fp))
                 (nm (path/basename fp)))
             (set! root-tape src)
             (set! root-name nm)
@@ -831,4 +835,4 @@
       "tape"       (fn () root-tape)
       "root_name"  (fn () root-name)
       "steps"      (fn () steps)
-      "last_err"   (fn () last-err))))
+      "last_err"   (fn () last-err))))))

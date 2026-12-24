@@ -642,6 +642,13 @@ ${hostTags}
     setTimeout(() => { wasmPill.textContent = orig; }, 1600);
   });
 
+  let vfsTreeScheduled = false;
+  function scheduleVfsTreeRender() {
+    if (vfsTreeScheduled) return;
+    vfsTreeScheduled = true;
+    requestAnimationFrame(() => { vfsTreeScheduled = false; renderVfsTree(); });
+  }
+
   const host = await H.createHost({
     payload: PAYLOAD,
     wasmDeflateB64: WASM_DEFLATE_B64,
@@ -657,7 +664,7 @@ ${hostTags}
       if (spellFiles[snapName] === undefined) {
         spellFiles[snapName] = txt;
         hashToName.set(hash, snapName);
-        renderVfsTree();
+        scheduleVfsTreeRender();
       }
     },
     onWasmMeta(meta) { updateWasmPill(meta); },

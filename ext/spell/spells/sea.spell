@@ -168,7 +168,7 @@
             ((str/starts-with? ln "chan ")
              (let ((cname (str/trim (str/slice ln 5))))
                (when (and (> (str/len cname) 0) (fn? chan))
-                 (let ((cid (chan "new" (list (map "cap" 256)))))
+                 (let ((cid (chan "new" (list (map "cap" 256 "topic" cname)))))
                    (set! chans (assoc chans cname cid))))))
 
             ((str/starts-with? ln "fetch ")

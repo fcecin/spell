@@ -144,6 +144,7 @@ function validateSpellLine0(src) {
 const clients = new Set();
 let lastStateHash = '';
 let lastStatSig = '';
+const deliveredAtBySeq = new Map(); // seq -> first SSE delivery timestamp (detects hung unacked tabs!)
 
 function sseSend(res, eventName, obj) {
   if (res.writableEnded || res.destroyed || res.writableLength > MAX_SSE_BACKLOG) {
@@ -341,6 +342,7 @@ const server = http.createServer((req, res) => {
           const st = fs.statSync(STATE_FILE);
           lastStatSig = `${st.mtimeMs}:${st.size}`;
         } catch {}
+        if (clients.size > 0) deliveredAtBySeq.set(next.seq, Date.now());
         broadcastEvent('cast', next);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
@@ -405,6 +407,7 @@ const server = http.createServer((req, res) => {
     try { fs.unlinkSync(ACK_FILE); } catch {}
     lastStateHash = '';
     lastStatSig = '';
+    deliveredAtBySeq.clear();
     broadcastEvent('reset', { ts_ms: Date.now() });
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok: true, reset: true }));
@@ -429,10 +432,17 @@ const server = http.createServer((req, res) => {
     const ack = readJsonFile(ACK_FILE);
     const skipReplay = u.searchParams.get('safe') === '1';
     if (!skipReplay && cur && cur.source) {
-      // Anti-replay: never blindly replay a cast whose last ack failed or hung!
-      if (ack && ack.seq === cur.seq && ack.ok === false) {
-        sseSend(res, 'last_failed', { seq: cur.seq, name: cur.name, err: ack.err || 'previous cast failed' });
+      const firstDeliv = deliveredAtBySeq.get(cur.seq) || 0;
+      const hungUnacked = firstDeliv > 0 && (!ack || ack.seq !== cur.seq) && (Date.now() - firstDeliv) > 6000;
+      // Anti-replay: never blindly replay a cast whose last ack failed OR hung unacked > 6s!
+      if ((ack && ack.seq === cur.seq && ack.ok === false) || hungUnacked) {
+        sseSend(res, 'last_failed', {
+          seq: cur.seq,
+          name: cur.name,
+          err: (ack && ack.err) ? ack.err : 'previous cast hung without /ack',
+        });
       } else {
+        if (!firstDeliv) deliveredAtBySeq.set(cur.seq, Date.now());
         sseSend(res, 'cast', cur);
       }
     }

@@ -30,7 +30,7 @@ When a Tape $T$ is a `floor-tape` (does not begin with `0x23 0x21`):
 |---|---|---|
 | **Tier A — Cooperative In-Process** | Native `boot/run` / cooperative `proc "spawn"` | Shared Shimu interpreter global namespace. Trusted/cooperative spells consume host authority via explicit OCap pins; failing child hooks are fault-isolated via `try/catch`, but adversarial floor tapes MUST use Tier B or C. |
 | **Tier B — OS-Isolated Child** | Native `proc "spawn"` with `"isolate" true` | Spawns a separate OS process `shimu --allow "" --ipc-fds 3,4 ext/spell/iso_worker.shimu` with **0 ambient capabilities** and **0 pins** (`E_FLOOR` on any `(fs/read ...)` attempt; process killed & reaped on error or timeout). |
-| **Tier C — Browser Worker Sandbox** | `host/worker_src.js` + `host/runtime_src.js` (`web/index.html`, `magic/index.html`) | Runs `shimu.wasm` (`64 MiB` linear memory cap, zero-authority WASI stubs) in an off-main-thread Blob **Web Worker** with a **fresh VM per cast**, pre-instantiation child WASM memory-section validator (`<= 128` initial / `<= 256` max pages), JS host-enforced `net` allowlist, strict CSP, and a hard main-thread **`worker.terminate()` watchdog** (`3.5 s` boot / `450 ms` frame → `E_FUEL` + clean Worker respawn). *(If strict `file://` SOP blocks Blob Workers, falls back transparently to in-process execution with `isolatedWorker: false`.)* |
+| **Tier C — Browser Worker Sandbox** | `host/worker_src.js` + `host/runtime_src.js` (`web/index.html`, `magic/index.html`) | Runs `shimu.wasm` (`64 MiB` linear memory cap, zero-authority WASI stubs) in an off-main-thread Blob **Web Worker** with a **fresh VM per cast**, per-cast isolated CAS VFS, rolling-MAC authenticated `__host_dispatch`, sealed ambient `host/call`/`cc/compile`/`sys/*`/`fs/*`/`gfx/*`/`audio/*`/`vmsdk/*`, pre-instantiation child WASM memory/table validation (`<= 128` init / hard `<= 256` max pages injected), JS host-enforced `net` allowlist (`redirect: 'error'`), and a hard main-thread **`worker.terminate()` watchdog** (`3.5 s` boot / `450 ms` frame → `E_FUEL` + clean Worker respawn). Fails closed on `http:`/`https:` if Worker init fails; strict `file://` SOP permits an explicit in-process fallback (`isolatedWorker: false`). |
 
 ---
 
@@ -84,7 +84,7 @@ Every host authority enters strictly through **7 orthogonal pins** (plus the pur
 | 7 | `"proc"` | `spawn`, `step`, `event`, `stat`, `kill` | Multi-process Spell spawner (fault-isolated cooperative + OS `--allow ""` isolation) |
 
 - **0-Pin Sealed Profile (`P_0 = (map)`):** Supported unconditionally; any pin request fails closed with `E_NO_PIN`.
-- **Legacy Userland Adapter:** `cloud/surface->crt` implements `crt` (`mode`, `clear`, `pixel`, `rect`, `line`, `circle`, `text`, `sprite_*`, `tclear`/`tcell`/`tputs`, `blit`, `title`) purely on top of `surface`.
+- **Legacy `crt` Pin:** Root browser and native `runner.shimu` mount `crt` directly on `vmsdk.shimu` hardware for single-screen cartridges; child `#! sea` surfaces wrap `surface` with the pure-userland `cloud/surface->crt` adapter.
 
 ---
 
@@ -98,12 +98,12 @@ Every host authority enters strictly through **7 orthogonal pins** (plus the pur
 
 ## 7. Conformance Status & Honest Conformance Deltas
 
-[`ext/spell/boot.shimu`](../../ext/spell/boot.shimu) passes **all 17 normative & security test vector groups** (`TV-01`..`TV-17`, **`61/61`** assertions) via [`spec/conformance_test.shimu`](../conformance_test.shimu), including delegated binary bodies with `0x00` NUL, global `boot/true-name` AND lexical `_sha256` tampering resistance (`TV-15`), `sub-boot` `E_DEPTH` + `boot/seal-closure` (`TV-16`), and `machine.shimu` unclosed syntax / byte-metered `E_FUEL` / circular `use` `E_CYCLE` (`TV-17`).
+[`ext/spell/boot.shimu`](../../ext/spell/boot.shimu) passes **all 17 normative & security test vector groups** (`TV-01`..`TV-17`, **`63/63`** assertions) via [`spec/conformance_test.shimu`](../conformance_test.shimu), including delegated binary bodies with `0x00` NUL, global `boot/true-name` / `=` AND lexical `_sha256` / `_ef` tampering resistance (`TV-15`), `sub-boot` `E_DEPTH` + `boot/seal-closure` (`TV-16`), and `machine.shimu` unclosed syntax / byte-metered `E_FUEL` / circular `use` `E_CYCLE` (`TV-17`).
 
 ### Honest Conformance Deltas against `SPELL/1 §7` (Ambient Authority & Isolation)
 
 | Execution Mode | Parser, Resolver & `/c/` Integrity (`§3–§6`, Level 1) | `§7` Ambient-Authority Containment | Known Limitation |
 |---|---|---|---|
-| **Tier A (Native in-process `boot/run`, `dev.sh machine/cloud`)** | **Conforming** (`61/61` vectors pass) | **NOT Met** — shared Shimu global namespace (`fs/*`, `sys/*`, etc.) | Trusted/cooperative local spells only; do not run hostile floor tapes in Tier A. |
+| **Tier A (Native in-process `boot/run`, `dev.sh machine/cloud`)** | **Conforming** (`63/63` vectors pass) | **NOT Met** — shared Shimu global namespace (`fs/*`, `sys/*`, etc.) | Trusted/cooperative local spells only; do not run hostile floor tapes in Tier A. |
 | **Tier B (Native OS-isolated `proc "spawn"` with `isolate: true`)** | **Conforming** | **Met** — separate OS process launched with `shimu --allow ""` (0 ambient authority, 0 pins) | Headless pure computation only (cannot attach a native `surface` or pins). |
-| **Tier C (Browser Web Worker `host/worker_src.js` + `host/runtime_src.js`)** | **Conforming** | **Met at single-cast boundary** — fresh `shimu.wasm` VM per cast, zero `host/*` globals (per-VM random harness symbols), sealed `host/call`, `cc/compile`, `sys/mono-ms`, `sys/time-ms`, JS-enforced `net` allowlist, hard `worker.terminate()` wall-clock watchdog | Sibling `#! sea` windows inside a *single* cast share one interpreter namespace and one whole-cast Worker watchdog (true per-window isolation requires one Worker per window). Strict `file://` SOP fallback runs in-process (`isolatedWorker: false`). |
+| **Tier C (Browser Web Worker `host/worker_src.js` + `host/runtime_src.js`)** | **Conforming** | **Met at single-cast boundary** — fresh `shimu.wasm` VM per cast, per-cast CAS VFS isolation, rolling-MAC `__host_dispatch` (zero secret globals), sealed ambient `host/call`/`cc/compile`/`sys/*`/`fs/*`/`gfx/*`/`audio/*`/`vmsdk/*`, JS-enforced `net` allowlist (`redirect: 'error'`), hard `worker.terminate()` wall-clock watchdog | Sibling `#! sea` windows inside a *single* cast share one interpreter namespace and one whole-cast Worker watchdog (true per-window isolation requires one Worker per window). On `file://`, falls back to in-process execution (`isolatedWorker: false`, no watchdog); `http:`/`https:` fails closed if Worker init fails. |

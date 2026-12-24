@@ -6,6 +6,7 @@ set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 DEPS_SHIMU="$ROOT/.deps/shimu"
+SHIMU_COMMIT="${SHIMU_COMMIT:-c4326bfebeb69d8d3c2ef7cdf3080d1767917c23}"
 
 find_shimu() {
   if [ -n "${SHIMU_BIN:-}" ] && [ -x "${SHIMU_BIN}" ]; then
@@ -24,14 +25,16 @@ find_shimu() {
 cmd_bootstrap() {
   mkdir -p "$ROOT/.deps"
   if [ -d "$DEPS_SHIMU/.git" ]; then
-    echo "Updating local Shimu checkout in $DEPS_SHIMU..."
-    git -C "$DEPS_SHIMU" pull --ff-only
+    echo "Fetching pinned Shimu commit $SHIMU_COMMIT in $DEPS_SHIMU..."
+    git -C "$DEPS_SHIMU" fetch --depth 1 origin "$SHIMU_COMMIT"
+    git -C "$DEPS_SHIMU" checkout -q "$SHIMU_COMMIT"
   else
-    echo "Cloning Shimu into $DEPS_SHIMU..."
-    git clone --depth 1 https://github.com/fcecin/shimu.git "$DEPS_SHIMU"
+    echo "Cloning Shimu (pinned at $SHIMU_COMMIT) into $DEPS_SHIMU..."
+    git clone --no-checkout --filter=blob:none https://github.com/fcecin/shimu.git "$DEPS_SHIMU"
+    git -C "$DEPS_SHIMU" checkout -q "$SHIMU_COMMIT"
   fi
   "$DEPS_SHIMU/shimu" --verify
-  echo "Ready: $DEPS_SHIMU/shimu"
+  echo "Ready: $DEPS_SHIMU/shimu ($SHIMU_COMMIT)"
 }
 
 export SPELL_ROOT="$ROOT"
@@ -62,20 +65,20 @@ case "$cmd" in
     ;;
   web)
     node "$ROOT/web/build.mjs" "$@"
-    echo "Open: file://$ROOT/web/index.html"
+    echo "Built: $ROOT/web/index.html (serve over http://127.0.0.1 for Web Worker isolation; file:// uses in-process fallback)"
     ;;
   magic-build)
     node "$ROOT/magic/build.mjs" "$@"
-    echo "Open: file://$ROOT/magic/index.html"
+    echo "Built: $ROOT/magic/index.html (run ./dev.sh magic to serve over http://127.0.0.1:4319/ with Web Worker isolation)"
     ;;
   magic)
-    if ! node "$ROOT/magic/build.mjs" 2>/dev/null; then
-      if [ -f "$ROOT/magic/index.html" ]; then
-        echo "Note: Shimu source tree not found locally — serving prebuilt magic/index.html (run ./dev.sh bootstrap to rebuild)." >&2
-      else
-        echo "magic/index.html missing and Shimu source tree not found — run: ./dev.sh bootstrap" >&2
-        exit 1
-      fi
+    if [ -n "${SHIMU_WEB_DIR:-}" ] || [ -f "$DEPS_SHIMU/web/01_engine.js" ] || [ -f "$ROOT/../shimu/web/01_engine.js" ]; then
+      node "$ROOT/magic/build.mjs"
+    elif [ -f "$ROOT/magic/index.html" ]; then
+      echo "Note: Shimu web source tree not found locally — serving prebuilt magic/index.html (run ./dev.sh bootstrap to rebuild)." >&2
+    else
+      echo "magic/index.html missing and Shimu source tree not found — run: ./dev.sh bootstrap" >&2
+      exit 1
     fi
     exec node "$ROOT/magic/serve.mjs" "$@"
     ;;

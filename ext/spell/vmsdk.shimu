@@ -9,8 +9,8 @@
 ;   - text  80  25   (80x25 UTF-8 cell grid, IBM VGA 8x16 font = exact 640x400)
 ;   - text  40  25   (40x25 chunky cell grid, 8x8 @ 2x = exact 640x400)
 ;
-; Runs identically on native Wayland/X11/Cocoa/Win32, browser JS, AND
-; deterministically under `backend: "headless"` for zero-flake GitHub CI.
+; Captures `gfx/*` and `audio/*` inside a load-time closure so browser hosts
+; can seal all ambient display/audio globals before any guest tape executes.
 ; ============================================================================
 
 (def VMSDK_CRT_W 640)
@@ -18,291 +18,353 @@
 (def VMSDK_WIN_W 640)
 (def VMSDK_WIN_H 400)
 
-(defn vmsdk/new (& opts-arg)
-  (let ((o (if (and (> (len opts-arg) 0) (map? (nth opts-arg 0))) (nth opts-arg 0) (map)))
-        (backend (get o "backend" "auto"))
-        (title   (get o "title" "spell — Self-Rewriting UTF-8 Machine"))
-        (use-audio (get o "audio" true))
-        (win (gfx/open VMSDK_WIN_W VMSDK_WIN_H
-                       (map "title" title
-                            "backend" backend
-                            "titlebar_h" 0
-                            "close_right_w" 0)))
-        (crt-fb (gfx/fb VMSDK_WIN_W VMSDK_WIN_H "#0b0d12"))
-        (mode-fb (gfx/fb 640 400 "#0b0d12"))
-        (aud (if (and use-audio (not (= backend "headless")))
-               (try (audio/open (map "rate" 22050 "channels" 1 "backend" "auto")) (catch _ nil))
-               nil)))
-    (map
-      "win" win
-      "backend" (get win "backend" backend)
-      "win_w" VMSDK_WIN_W
-      "win_h" VMSDK_WIN_H
-      "crt_fb" crt-fb
-      "mode" "video"
-      "vw" 640
-      "vh" 400
-      "scale" 1
-      "mode_fb" mode-fb
-      "tcols" 80
-      "trows" 25
-      "tchars" (list)
-      "tfg" (list)
-      "tbg" (list)
-      "tdirty" false
-      "tcur_c" -1
-      "tcur_r" -1
-      "sprites" (map)
-      "audio" aud
-      "beeps" 0
-      "ticks" 0
-      "closed" false)))
+(def _VMSDK_MOD
+  (let ((_gfx-open       gfx/open)
+        (_gfx-fb         gfx/fb)
+        (_gfx-fb-free    gfx/fb-free)
+        (_gfx-present    gfx/present)
+        (_gfx-clear      gfx/clear)
+        (_gfx-pixel      gfx/pixel)
+        (_gfx-rect       gfx/rect)
+        (_gfx-line       gfx/line)
+        (_gfx-circle     gfx/circle)
+        (_gfx-text       gfx/text)
+        (_gfx-blit       gfx/blit)
+        (_gfx-poll-event gfx/poll-event)
+        (_gfx-set-title  (try (if (fn? gfx/set-title) gfx/set-title nil) (catch _ nil)))
+        (_gfx-close      gfx/close)
+        (_aud-open       (try (if (fn? audio/open) audio/open nil) (catch _ nil)))
+        (_aud-write      (try (if (fn? audio/write) audio/write nil) (catch _ nil)))
+        (_aud-close      (try (if (fn? audio/close) audio/close nil) (catch _ nil))))
 
-(defn _vmsdk-init-text-cells! (hw cols rows fg bg)
-  (let ((n (* cols rows)))
-    (set! hw (assoc hw
-      "tcols" cols "trows" rows
-      "tchars" (list/repeat n " ")
-      "tfg"    (list/repeat n fg)
-      "tbg"    (list/repeat n bg)
-      "tdirty" true))
-    hw))
+    (defn new-hw (& opts-arg)
+      (let ((o (if (and (> (len opts-arg) 0) (map? (nth opts-arg 0))) (nth opts-arg 0) (map)))
+            (backend (get o "backend" "auto"))
+            (title   (get o "title" "spell — Self-Rewriting UTF-8 Machine"))
+            (use-audio (get o "audio" true))
+            (on-beep (get o "on_beep" nil))
+            (win (_gfx-open VMSDK_WIN_W VMSDK_WIN_H
+                            (map "title" title
+                                 "backend" backend
+                                 "titlebar_h" 0
+                                 "close_right_w" 0)))
+            (crt-fb (_gfx-fb VMSDK_WIN_W VMSDK_WIN_H "#0b0d12"))
+            (mode-fb (_gfx-fb 640 400 "#0b0d12"))
+            (aud (if (and use-audio (fn? _aud-open) (not (= backend "headless")))
+                   (try (_aud-open (map "rate" 22050 "channels" 1 "backend" "auto")) (catch _ nil))
+                   nil)))
+        (map
+          "win" win
+          "backend" (get win "backend" backend)
+          "win_w" VMSDK_WIN_W
+          "win_h" VMSDK_WIN_H
+          "crt_fb" crt-fb
+          "mode" "video"
+          "vw" 640
+          "vh" 400
+          "scale" 1
+          "mode_fb" mode-fb
+          "tcols" 80
+          "trows" 25
+          "tchars" (list)
+          "tfg" (list)
+          "tbg" (list)
+          "tdirty" false
+          "tcur_c" -1
+          "tcur_r" -1
+          "sprites" (map)
+          "audio" aud
+          "on_beep" on-beep
+          "beeps" 0
+          "ticks" 0
+          "closed" false)))
 
-(defn vmsdk/set-mode! (hw kind w h)
-  (let ((k (str/lower (to-str kind)))
-        (old-fb (get hw "mode_fb" nil)))
-    (cond
-      ((and (= k "video") (= w 320) (= h 200))
-       (when (not (nil? old-fb)) (try (gfx/fb-free old-fb) (catch _ nil)))
-       (assoc hw "mode" "video" "vw" 320 "vh" 200 "scale" 2
-                 "mode_fb" (gfx/fb 320 200 "#090c14") "tdirty" false))
-      ((and (= k "video") (= w 640) (= h 400))
-       (when (not (nil? old-fb)) (try (gfx/fb-free old-fb) (catch _ nil)))
-       (assoc hw "mode" "video" "vw" 640 "vh" 400 "scale" 1
-                 "mode_fb" (gfx/fb 640 400 "#181a20") "tdirty" false))
-      ((and (= k "text") (= w 80) (= h 25))
-       (when (not (nil? old-fb)) (try (gfx/fb-free old-fb) (catch _ nil)))
-       (let ((hw2 (assoc hw "mode" "text" "vw" 640 "vh" 400 "scale" 1
-                            "mode_fb" (gfx/fb 640 400 "#0a0e18"))))
-         (_vmsdk-init-text-cells! hw2 80 25 "#d8e2ec" "#0a0e18")))
-      ((and (= k "text") (= w 40) (= h 25))
-       (when (not (nil? old-fb)) (try (gfx/fb-free old-fb) (catch _ nil)))
-       (let ((hw2 (assoc hw "mode" "text" "vw" 320 "vh" 200 "scale" 2
-                            "mode_fb" (gfx/fb 320 200 "#120c1c"))))
-         (_vmsdk-init-text-cells! hw2 40 25 "#f6e7c1" "#120c1c")))
-      (else
-       (error (str "vmsdk: unsupported mode '" k " " w " " h "' (use video 320 200 | video 640 400 | text 80 25 | text 40 25)"))))))
+    (defn _init-text-cells! (hw cols rows fg bg)
+      (let ((n (* cols rows)))
+        (assoc hw
+          "tcols" cols "trows" rows
+          "tchars" (list/repeat n " ")
+          "tfg"    (list/repeat n fg)
+          "tbg"    (list/repeat n bg)
+          "tdirty" true)))
 
-(defn vmsdk/clear! (hw color)
-  (gfx/clear (get hw "mode_fb") (to-str color))
-  hw)
-
-(defn vmsdk/pixel! (hw x y color)
-  (gfx/pixel (get hw "mode_fb") (to-int x) (to-int y) (to-str color))
-  hw)
-
-(defn vmsdk/rect! (hw x y w h color fill?)
-  (gfx/rect (get hw "mode_fb") (to-int x) (to-int y) (to-int w) (to-int h) (to-str color) fill?)
-  hw)
-
-(defn vmsdk/line! (hw x0 y0 x1 y1 color)
-  (gfx/line (get hw "mode_fb") (to-int x0) (to-int y0) (to-int x1) (to-int y1) (to-str color))
-  hw)
-
-(defn vmsdk/circle! (hw x y r color fill?)
-  (gfx/circle (get hw "mode_fb") (to-int x) (to-int y) (to-int r) (to-str color) fill?)
-  hw)
-
-(defn vmsdk/text! (hw x y txt color scale font)
-  (gfx/text (get hw "mode_fb") (to-int x) (to-int y) (to-str txt) (to-str color) (to-int scale) (to-str font))
-  hw)
-
-; ---- Hardware Sprite Table (pre-rendered offscreen framebuffers for 60 FPS blits!) ----
-(defn vmsdk/sprite-new! (hw name w h)
-  (let ((sp (get hw "sprites"))
-        (old (get sp name nil)))
-    (when (not (nil? old)) (try (gfx/fb-free old) (catch _ nil)))
-    (assoc hw "sprites" (assoc sp name (gfx/fb (to-int w) (to-int h) "#00000000")))))
-
-(defn vmsdk/sprite-px! (hw name x y color)
-  (let ((fb (get (get hw "sprites") name nil)))
-    (when (not (nil? fb))
-      (gfx/pixel fb (to-int x) (to-int y) (to-str color))))
-  hw)
-
-(defn vmsdk/sprite-draw! (hw name x y scale)
-  (let ((fb (get (get hw "sprites") name nil)))
-    (when (not (nil? fb))
-      (gfx/blit (get hw "mode_fb") fb (to-int x) (to-int y) (map "scale" (max 1 (to-int scale))))))
-  hw)
-
-(defn vmsdk/free-sprites! (hw)
-  (let ((sp (get hw "sprites")))
-    (for (k (keys sp))
-      (try (gfx/fb-free (get sp k)) (catch _ nil))))
-  (assoc hw "sprites" (map)))
-
-; ---- Polymorphic Text-Mode Cell Buffer (80x25 IBM VGA 8x16 or 40x25 8x8@2x) ----
-(defn vmsdk/tclear! (hw fg bg)
-  (_vmsdk-init-text-cells! hw (get hw "tcols") (get hw "trows") (to-str fg) (to-str bg)))
-
-(defn vmsdk/tcell! (hw col row ch fg bg)
-  (let ((cols (get hw "tcols"))
-        (rows (get hw "trows"))
-        (c (to-int col)) (r (to-int row)))
-    (if (and (>= c 0) (< c cols) (>= r 0) (< r rows))
-      (let ((idx (+ (* r cols) c))
-            (s (to-str ch)))
-        (let ((g (if (> (str/len s) 0) (str/slice s 0 1) " ")))
-          (assoc hw
-            "tchars" (list/set (get hw "tchars") idx g)
-            "tfg"    (list/set (get hw "tfg") idx (to-str fg))
-            "tbg"    (list/set (get hw "tbg") idx (to-str bg))
-            "tdirty" true)))
-      hw)))
-
-(defn vmsdk/tputs! (hw col row txt fg bg)
-  (let ((cols (get hw "tcols"))
-        (rows (get hw "trows"))
-        (c0 (to-int col)) (r (to-int row))
-        (s (to-str txt))
-        (fgs (to-str fg)) (bgs (to-str bg)))
-    (if (or (< r 0) (>= r rows))
-      hw
-      (let ((tchars (get hw "tchars"))
-            (tfg    (get hw "tfg"))
-            (tbg    (get hw "tbg"))
-            (n (str/len s)) (i 0))
-        (while (< i n)
-          (let ((c (+ c0 i)))
-            (when (and (>= c 0) (< c cols))
-              (let ((idx (+ (* r cols) c)))
-                (set! tchars (list/set tchars idx (str/slice s i (+ i 1))))
-                (set! tfg    (list/set tfg idx fgs))
-                (set! tbg    (list/set tbg idx bgs)))))
-          (set! i (+ i 1)))
-        (assoc hw "tchars" tchars "tfg" tfg "tbg" tbg "tdirty" true)))))
-
-(defn _vmsdk-flush-text! (hw)
-  (when (and (= (get hw "mode") "text") (get hw "tdirty" false))
-    (let ((fb   (get hw "mode_fb"))
-          (cols (get hw "tcols"))
-          (rows (get hw "trows"))
-          (cw 8)
-          (ch (if (= cols 80) 16 8))
-          (fnt (if (= cols 80) "8x16" "8x8"))
-          (tchars (get hw "tchars"))
-          (tfg    (get hw "tfg"))
-          (tbg    (get hw "tbg"))
-          (r 0))
-      (while (< r rows)
-        (let ((c 0) (py (* r ch)))
-          ; Batch contiguous runs of identical (fg, bg) per row for fast C rendering!
-          (while (< c cols)
-            (let ((idx (+ (* r cols) c))
-                  (bg0 (nth tbg idx))
-                  (fg0 (nth tfg idx))
-                  (run (nth tchars idx))
-                  (c2 (+ c 1)))
-              (while (and (< c2 cols)
-                          (= (nth tbg (+ (* r cols) c2)) bg0)
-                          (= (nth tfg (+ (* r cols) c2)) fg0))
-                (set! run (str run (nth tchars (+ (* r cols) c2))))
-                (set! c2 (+ c2 1)))
-              (let ((px (* c cw)) (rw (* (- c2 c) cw)))
-                (gfx/rect fb px py rw ch bg0 true)
-                (when (> (str/len (str/trim run)) 0)
-                  (gfx/text fb px py run fg0 1 fnt)))
-              (set! c c2))))
-        (set! r (+ r 1)))
-      (let ((cc (get hw "tcur_c" -1)) (cr (get hw "tcur_r" -1)))
-        (when (and (>= cc 0) (< cc cols) (>= cr 0) (< cr rows))
-          (let ((cur-col (nth tfg (+ (* cr cols) cc))))
-            (gfx/rect fb (* cc cw) (+ (* cr ch) (- ch 2)) cw 2 cur-col true))))))
-  (assoc hw "tdirty" false))
-
-; ---- Hardware Audio Synth (Square-Wave Bleeps) ----
-(defn vmsdk/beep! (hw freq-hz dur-ms)
-  (let ((aud (get hw "audio" nil))
-        (f (max 60 (min 4000 (to-int freq-hz))))
-        (ms (max 5 (min 250 (to-int dur-ms)))))
-    (when (not (nil? aud))
-      (let ((n (/ (* 22050 ms) 1000))
-            (half (max 1 (/ 22050 (* f 2))))
-            (samples (list)) (i 0))
-        (while (< i n)
-          (let ((amp (if (< (% i (* half 2)) half) 4500 -4500)))
-            (set! samples (push samples amp)))
-          (set! i (+ i 1)))
-        (try (audio/write aud samples) (catch _ nil))))
-    (assoc hw "beeps" (+ (get hw "beeps" 0) 1))))
-
-; ---- Pure 640x400 CRT Blit & Present (Zero Etched Chrome!) ----
-(defn vmsdk/present! (hw)
-  (let ((hw2 (_vmsdk-flush-text! hw)))
-    (gfx/blit (get hw2 "crt_fb") (get hw2 "mode_fb") 0 0
-              (map "scale" (get hw2 "scale" 1)))
-    (gfx/present (get hw2 "win") (get hw2 "crt_fb"))
-    hw2))
-
-(defn vmsdk/translate-event (hw ev)
-  ; Translates raw 640x400 glass coordinates into current hardware mode coordinates
-  (if (and (map? ev) (= (get ev "type" "") "mouse"))
-    (let ((wx (get ev "x" 0)) (wy (get ev "y" 0))
-          (sc (max 1 (get hw "scale" 1)))
-          (mode (get hw "mode" "video")))
-      (let ((vx (/ wx sc))
-            (vy (/ wy sc)))
-        (let ((base (assoc ev "wx" wx "wy" wy "vx" vx "vy" vy "in_crt" true)))
-          (if (= mode "text")
-            (let ((cw 8) (ch (if (= (get hw "tcols" 80) 80) 16 8)))
-              (assoc base "col" (/ vx cw) "row" (/ vy ch)))
-            base))))
-    ev))
-
-(defn vmsdk/poll-event (hw timeout-ms)
-  (gfx/poll-event (get hw "win") timeout-ms))
-
-(defn vmsdk/close! (hw)
-  (let ((hw2 (vmsdk/free-sprites! hw)))
-    (when (not (nil? (get hw2 "audio" nil)))
-      (try (audio/close (get hw2 "audio")) (catch _ nil)))
-    (try (gfx/fb-free (get hw2 "mode_fb")) (catch _ nil))
-    (try (gfx/fb-free (get hw2 "crt_fb")) (catch _ nil))
-    (try (gfx/close (get hw2 "win")) (catch _ nil))
-    (assoc hw2 "closed" true)))
-
-; ---- Cartridge Pin Adapter (plugs VM-SDK hardware into `machine.shimu` pin "crt") ----
-(defn vmsdk/pin (hw-ref)
-  (let ((get-hw (get hw-ref "get"))
-        (set-hw (get hw-ref "set")))
-    (fn (cmd av)
-      (let ((a0 (if (> (len av) 0) (nth av 0) nil))
-            (a1 (if (> (len av) 1) (nth av 1) nil))
-            (a2 (if (> (len av) 2) (nth av 2) nil))
-            (a3 (if (> (len av) 3) (nth av 3) nil))
-            (a4 (if (> (len av) 4) (nth av 4) nil))
-            (a5 (if (> (len av) 5) (nth av 5) nil))
-            (truthy (fn (v) (and (not (nil? v)) (not (= v false)) (not (= v 0))))))
+    (defn set-mode! (hw kind w h)
+      (let ((k (str/lower (to-str kind)))
+            (old-fb (get hw "mode_fb" nil)))
         (cond
-          ((= cmd "mode")        (set-hw (vmsdk/set-mode! (get-hw) a0 (to-int a1) (to-int a2))) true)
-          ((= cmd "clear")       (vmsdk/clear! (get-hw) a0) true)
-          ((= cmd "pixel")       (vmsdk/pixel! (get-hw) a0 a1 a2) true)
-          ((= cmd "rect")        (vmsdk/rect! (get-hw) a0 a1 a2 a3 a4 (if (nil? a5) true (truthy a5))) true)
-          ((= cmd "line")        (vmsdk/line! (get-hw) a0 a1 a2 a3 a4) true)
-          ((= cmd "circle")      (vmsdk/circle! (get-hw) a0 a1 a2 a3 (if (nil? a4) true (truthy a4))) true)
-          ((= cmd "text")        (vmsdk/text! (get-hw) a0 a1 a2 a3 (if (nil? a4) 1 a4) (if (nil? a5) "8x8" a5)) true)
-          ((= cmd "sprite_new")  (set-hw (vmsdk/sprite-new! (get-hw) (to-str a0) a1 a2)) true)
-          ((= cmd "sprite_px")   (vmsdk/sprite-px! (get-hw) (to-str a0) a1 a2 a3) true)
-          ((= cmd "sprite_draw") (vmsdk/sprite-draw! (get-hw) (to-str a0) a1 a2 (if (nil? a3) 1 a3)) true)
-          ((= cmd "tclear")      (set-hw (vmsdk/tclear! (get-hw) a0 a1)) true)
-          ((= cmd "tcell")       (set-hw (vmsdk/tcell! (get-hw) a0 a1 a2 a3 a4)) true)
-          ((= cmd "tputs")       (set-hw (vmsdk/tputs! (get-hw) a0 a1 a2 a3 a4)) true)
-          ((= cmd "tcursor")     (set-hw (assoc (get-hw) "tcur_c" (to-int a0) "tcur_r" (to-int a1) "tdirty" true)) true)
-          ((= cmd "beep")        (set-hw (vmsdk/beep! (get-hw) a0 a1)) true)
-          ((= cmd "title")       (try (gfx/set-title (get (get-hw) "win") (to-str a0)) (catch _ nil)) true)
-          ((= cmd "ticks")       (get (get-hw) "ticks" 0))
-          ((= cmd "info_mode")   (get (get-hw) "mode" "video"))
-          ((= cmd "vw")          (get (get-hw) "vw" 640))
-          ((= cmd "vh")          (get (get-hw) "vh" 400))
-          (else (error (str "crt pin: unknown command '" cmd "'"))))))))
+          ((and (= k "video") (= w 320) (= h 200))
+           (when (not (nil? old-fb)) (try (_gfx-fb-free old-fb) (catch _ nil)))
+           (assoc hw "mode" "video" "vw" 320 "vh" 200 "scale" 2
+                     "mode_fb" (_gfx-fb 320 200 "#090c14") "tdirty" false))
+          ((and (= k "video") (= w 640) (= h 400))
+           (when (not (nil? old-fb)) (try (_gfx-fb-free old-fb) (catch _ nil)))
+           (assoc hw "mode" "video" "vw" 640 "vh" 400 "scale" 1
+                     "mode_fb" (_gfx-fb 640 400 "#181a20") "tdirty" false))
+          ((and (= k "text") (= w 80) (= h 25))
+           (when (not (nil? old-fb)) (try (_gfx-fb-free old-fb) (catch _ nil)))
+           (let ((hw2 (assoc hw "mode" "text" "vw" 640 "vh" 400 "scale" 1
+                                "mode_fb" (_gfx-fb 640 400 "#0a0e18"))))
+             (_init-text-cells! hw2 80 25 "#d8e2ec" "#0a0e18")))
+          ((and (= k "text") (= w 40) (= h 25))
+           (when (not (nil? old-fb)) (try (_gfx-fb-free old-fb) (catch _ nil)))
+           (let ((hw2 (assoc hw "mode" "text" "vw" 320 "vh" 200 "scale" 2
+                                "mode_fb" (_gfx-fb 320 200 "#120c1c"))))
+             (_init-text-cells! hw2 40 25 "#f6e7c1" "#120c1c")))
+          (else
+           (error (str "vmsdk: unsupported mode '" k " " w " " h "' (use video 320 200 | video 640 400 | text 80 25 | text 40 25)"))))))
+
+    (defn clear! (hw color)
+      (_gfx-clear (get hw "mode_fb") (to-str color))
+      hw)
+
+    (defn pixel! (hw x y color)
+      (_gfx-pixel (get hw "mode_fb") (to-int x) (to-int y) (to-str color))
+      hw)
+
+    (defn rect! (hw x y w h color fill?)
+      (_gfx-rect (get hw "mode_fb") (to-int x) (to-int y) (to-int w) (to-int h) (to-str color) fill?)
+      hw)
+
+    (defn line! (hw x0 y0 x1 y1 color)
+      (_gfx-line (get hw "mode_fb") (to-int x0) (to-int y0) (to-int x1) (to-int y1) (to-str color))
+      hw)
+
+    (defn circle! (hw x y r color fill?)
+      (_gfx-circle (get hw "mode_fb") (to-int x) (to-int y) (to-int r) (to-str color) fill?)
+      hw)
+
+    (defn text! (hw x y txt color scale font)
+      (_gfx-text (get hw "mode_fb") (to-int x) (to-int y) (to-str txt) (to-str color) (to-int scale) (to-str font))
+      hw)
+
+    (defn sprite-new! (hw name w h)
+      (let ((sp (get hw "sprites"))
+            (old (get sp name nil)))
+        (when (not (nil? old)) (try (_gfx-fb-free old) (catch _ nil)))
+        (assoc hw "sprites" (assoc sp name (_gfx-fb (to-int w) (to-int h) "#00000000")))))
+
+    (defn sprite-px! (hw name x y color)
+      (let ((fb (get (get hw "sprites") name nil)))
+        (when (not (nil? fb))
+          (_gfx-pixel fb (to-int x) (to-int y) (to-str color))))
+      hw)
+
+    (defn sprite-draw! (hw name x y scale)
+      (let ((fb (get (get hw "sprites") name nil)))
+        (when (not (nil? fb))
+          (_gfx-blit (get hw "mode_fb") fb (to-int x) (to-int y) (map "scale" (max 1 (to-int scale))))))
+      hw)
+
+    (defn free-sprites! (hw)
+      (let ((sp (get hw "sprites")))
+        (for (k (keys sp))
+          (try (_gfx-fb-free (get sp k)) (catch _ nil))))
+      (assoc hw "sprites" (map)))
+
+    (defn tclear! (hw fg bg)
+      (_init-text-cells! hw (get hw "tcols") (get hw "trows") (to-str fg) (to-str bg)))
+
+    (defn tcell! (hw col row ch fg bg)
+      (let ((cols (get hw "tcols"))
+            (rows (get hw "trows"))
+            (c (to-int col)) (r (to-int row)))
+        (if (and (>= c 0) (< c cols) (>= r 0) (< r rows))
+          (let ((idx (+ (* r cols) c))
+                (s (to-str ch)))
+            (let ((g (if (> (str/len s) 0) (str/slice s 0 1) " ")))
+              (assoc hw
+                "tchars" (list/set (get hw "tchars") idx g)
+                "tfg"    (list/set (get hw "tfg") idx (to-str fg))
+                "tbg"    (list/set (get hw "tbg") idx (to-str bg))
+                "tdirty" true)))
+          hw)))
+
+    (defn tputs! (hw col row txt fg bg)
+      (let ((cols (get hw "tcols"))
+            (rows (get hw "trows"))
+            (c0 (to-int col)) (r (to-int row))
+            (s (to-str txt))
+            (fgs (to-str fg)) (bgs (to-str bg)))
+        (if (or (< r 0) (>= r rows))
+          hw
+          (let ((tchars (get hw "tchars"))
+                (tfg    (get hw "tfg"))
+                (tbg    (get hw "tbg"))
+                (n (str/len s)) (i 0))
+            (while (< i n)
+              (let ((c (+ c0 i)))
+                (when (and (>= c 0) (< c cols))
+                  (let ((idx (+ (* r cols) c)))
+                    (set! tchars (list/set tchars idx (str/slice s i (+ i 1))))
+                    (set! tfg    (list/set tfg idx fgs))
+                    (set! tbg    (list/set tbg idx bgs)))))
+              (set! i (+ i 1)))
+            (assoc hw "tchars" tchars "tfg" tfg "tbg" tbg "tdirty" true)))))
+
+    (defn _flush-text! (hw)
+      (when (and (= (get hw "mode") "text") (get hw "tdirty" false))
+        (let ((fb   (get hw "mode_fb"))
+              (cols (get hw "tcols"))
+              (rows (get hw "trows"))
+              (cw 8)
+              (ch (if (= cols 80) 16 8))
+              (fnt (if (= cols 80) "8x16" "8x8"))
+              (tchars (get hw "tchars"))
+              (tfg    (get hw "tfg"))
+              (tbg    (get hw "tbg"))
+              (r 0))
+          (while (< r rows)
+            (let ((c 0) (py (* r ch)))
+              (while (< c cols)
+                (let ((idx (+ (* r cols) c))
+                      (bg0 (nth tbg idx))
+                      (fg0 (nth tfg idx))
+                      (run (nth tchars idx))
+                      (c2 (+ c 1)))
+                  (while (and (< c2 cols)
+                              (= (nth tbg (+ (* r cols) c2)) bg0)
+                              (= (nth tfg (+ (* r cols) c2)) fg0))
+                    (set! run (str run (nth tchars (+ (* r cols) c2))))
+                    (set! c2 (+ c2 1)))
+                  (let ((px (* c cw)) (rw (* (- c2 c) cw)))
+                    (_gfx-rect fb px py rw ch bg0 true)
+                    (when (> (str/len (str/trim run)) 0)
+                      (_gfx-text fb px py run fg0 1 fnt)))
+                  (set! c c2))))
+            (set! r (+ r 1)))
+          (let ((cc (get hw "tcur_c" -1)) (cr (get hw "tcur_r" -1)))
+            (when (and (>= cc 0) (< cc cols) (>= cr 0) (< cr rows))
+              (let ((cur-col (nth tfg (+ (* cr cols) cc))))
+                (_gfx-rect fb (* cc cw) (+ (* cr ch) (- ch 2)) cw 2 cur-col true))))))
+      (assoc hw "tdirty" false))
+
+    (defn beep! (hw freq-hz dur-ms)
+      (let ((cb (get hw "on_beep" nil))
+            (aud (get hw "audio" nil))
+            (f (max 60 (min 4000 (to-int freq-hz))))
+            (ms (max 5 (min 250 (to-int dur-ms)))))
+        (cond
+          ((fn? cb) (cb f ms))
+          ((and (not (nil? aud)) (fn? _aud-write))
+           (let ((n (/ (* 22050 ms) 1000))
+                 (half (max 1 (/ 22050 (* f 2))))
+                 (samples (list)) (i 0))
+             (while (< i n)
+               (let ((amp (if (< (% i (* half 2)) half) 4500 -4500)))
+                 (set! samples (push samples amp)))
+               (set! i (+ i 1)))
+             (try (_aud-write aud samples) (catch _ nil))))
+          (else nil))
+        (assoc hw "beeps" (+ (get hw "beeps" 0) 1))))
+
+    (defn present! (hw)
+      (let ((hw2 (_flush-text! hw)))
+        (_gfx-blit (get hw2 "crt_fb") (get hw2 "mode_fb") 0 0
+                   (map "scale" (get hw2 "scale" 1)))
+        (_gfx-present (get hw2 "win") (get hw2 "crt_fb"))
+        hw2))
+
+    (defn translate-event (hw ev)
+      (if (and (map? ev) (= (get ev "type" "") "mouse"))
+        (let ((wx (get ev "x" 0)) (wy (get ev "y" 0))
+              (sc (max 1 (get hw "scale" 1)))
+              (mode (get hw "mode" "video")))
+          (let ((vx (/ wx sc))
+                (vy (/ wy sc)))
+            (let ((base (assoc ev "wx" wx "wy" wy "vx" vx "vy" vy "in_crt" true)))
+              (if (= mode "text")
+                (let ((cw 8) (ch (if (= (get hw "tcols" 80) 80) 16 8)))
+                  (assoc base "col" (/ vx cw) "row" (/ vy ch)))
+                base))))
+        ev))
+
+    (defn poll-event (hw timeout-ms)
+      (_gfx-poll-event (get hw "win") timeout-ms))
+
+    (defn close! (hw)
+      (let ((hw2 (free-sprites! hw)))
+        (when (and (not (nil? (get hw2 "audio" nil))) (fn? _aud-close))
+          (try (_aud-close (get hw2 "audio")) (catch _ nil)))
+        (try (_gfx-fb-free (get hw2 "mode_fb")) (catch _ nil))
+        (try (_gfx-fb-free (get hw2 "crt_fb")) (catch _ nil))
+        (try (_gfx-close (get hw2 "win")) (catch _ nil))
+        (assoc hw2 "closed" true)))
+
+    (defn make-pin (hw-ref)
+      (let ((get-hw (get hw-ref "get"))
+            (set-hw (get hw-ref "set")))
+        (fn (cmd av)
+          (let ((a0 (if (> (len av) 0) (nth av 0) nil))
+                (a1 (if (> (len av) 1) (nth av 1) nil))
+                (a2 (if (> (len av) 2) (nth av 2) nil))
+                (a3 (if (> (len av) 3) (nth av 3) nil))
+                (a4 (if (> (len av) 4) (nth av 4) nil))
+                (a5 (if (> (len av) 5) (nth av 5) nil))
+                (truthy (fn (v) (and (not (nil? v)) (not (= v false)) (not (= v 0))))))
+            (cond
+              ((= cmd "mode")        (set-hw (set-mode! (get-hw) a0 (to-int a1) (to-int a2))) true)
+              ((= cmd "clear")       (clear! (get-hw) a0) true)
+              ((= cmd "pixel")       (pixel! (get-hw) a0 a1 a2) true)
+              ((= cmd "rect")        (rect! (get-hw) a0 a1 a2 a3 a4 (if (nil? a5) true (truthy a5))) true)
+              ((= cmd "line")        (line! (get-hw) a0 a1 a2 a3 a4) true)
+              ((= cmd "circle")      (circle! (get-hw) a0 a1 a2 a3 (if (nil? a4) true (truthy a4))) true)
+              ((= cmd "text")        (text! (get-hw) a0 a1 a2 a3 (if (nil? a4) 1 a4) (if (nil? a5) "8x8" a5)) true)
+              ((= cmd "sprite_new")  (set-hw (sprite-new! (get-hw) (to-str a0) a1 a2)) true)
+              ((= cmd "sprite_px")   (sprite-px! (get-hw) (to-str a0) a1 a2 a3) true)
+              ((= cmd "sprite_draw") (sprite-draw! (get-hw) (to-str a0) a1 a2 (if (nil? a3) 1 a3)) true)
+              ((= cmd "tclear")      (set-hw (tclear! (get-hw) a0 a1)) true)
+              ((= cmd "tcell")       (set-hw (tcell! (get-hw) a0 a1 a2 a3 a4)) true)
+              ((= cmd "tputs")       (set-hw (tputs! (get-hw) a0 a1 a2 a3 a4)) true)
+              ((= cmd "tcursor")     (set-hw (assoc (get-hw) "tcur_c" (to-int a0) "tcur_r" (to-int a1) "tdirty" true)) true)
+              ((= cmd "beep")        (set-hw (beep! (get-hw) a0 a1)) true)
+              ((= cmd "title")       (when (fn? _gfx-set-title) (try (_gfx-set-title (get (get-hw) "win") (to-str a0)) (catch _ nil))) true)
+              ((= cmd "ticks")       (get (get-hw) "ticks" 0))
+              ((= cmd "info_mode")   (get (get-hw) "mode" "video"))
+              ((= cmd "vw")          (get (get-hw) "vw" 640))
+              ((= cmd "vh")          (get (get-hw) "vh" 400))
+              (else (error (str "crt pin: unknown command '" cmd "'"))))))))
+
+    (map
+      "new"             new-hw
+      "set-mode!"       set-mode!
+      "clear!"          clear!
+      "pixel!"          pixel!
+      "rect!"           rect!
+      "line!"           line!
+      "circle!"         circle!
+      "text!"           text!
+      "sprite-new!"     sprite-new!
+      "sprite-px!"      sprite-px!
+      "sprite-draw!"    sprite-draw!
+      "free-sprites!"   free-sprites!
+      "tclear!"         tclear!
+      "tcell!"          tcell!
+      "tputs!"          tputs!
+      "beep!"           beep!
+      "present!"        present!
+      "translate-event" translate-event
+      "poll-event"      poll-event
+      "close!"          close!
+      "pin"             make-pin)))
+
+(def vmsdk/new             (get _VMSDK_MOD "new"))
+(def vmsdk/set-mode!       (get _VMSDK_MOD "set-mode!"))
+(def vmsdk/clear!          (get _VMSDK_MOD "clear!"))
+(def vmsdk/pixel!          (get _VMSDK_MOD "pixel!"))
+(def vmsdk/rect!           (get _VMSDK_MOD "rect!"))
+(def vmsdk/line!           (get _VMSDK_MOD "line!"))
+(def vmsdk/circle!         (get _VMSDK_MOD "circle!"))
+(def vmsdk/text!           (get _VMSDK_MOD "text!"))
+(def vmsdk/sprite-new!     (get _VMSDK_MOD "sprite-new!"))
+(def vmsdk/sprite-px!      (get _VMSDK_MOD "sprite-px!"))
+(def vmsdk/sprite-draw!    (get _VMSDK_MOD "sprite-draw!"))
+(def vmsdk/free-sprites!   (get _VMSDK_MOD "free-sprites!"))
+(def vmsdk/tclear!         (get _VMSDK_MOD "tclear!"))
+(def vmsdk/tcell!          (get _VMSDK_MOD "tcell!"))
+(def vmsdk/tputs!          (get _VMSDK_MOD "tputs!"))
+(def vmsdk/beep!           (get _VMSDK_MOD "beep!"))
+(def vmsdk/present!        (get _VMSDK_MOD "present!"))
+(def vmsdk/translate-event (get _VMSDK_MOD "translate-event"))
+(def vmsdk/poll-event      (get _VMSDK_MOD "poll-event"))
+(def vmsdk/close!          (get _VMSDK_MOD "close!"))
+(def vmsdk/pin             (get _VMSDK_MOD "pin"))

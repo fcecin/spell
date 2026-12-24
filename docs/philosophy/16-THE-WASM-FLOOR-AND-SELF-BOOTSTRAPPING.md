@@ -26,8 +26,8 @@ Instead of *interpreting* a language's AST on every frame, a `#!` language becom
 ```text
 Spell (#! lang)  ──►  Shimu (or self-bootstrapped L-compiler.wasm)
                  ──►  C99 / \x00asm bytes (~5–8 KiB in ~1–8 ms inside client RAM)
-                 ──►  pin "wasm" (WebAssembly.Module + Instance, cached by SHA-256)
-                 ──►  Direct zero-copy RGBA32 DMA -> 640x400 Glass CRT @ 60+ FPS
+                 ──►  pin "compute" (WebAssembly.Module + Instance, cached by SHA-256)
+                 ──►  Bounds-checked RGBA32 transferable blit -> 640x400 Glass CRT targeting 60 Hz
 ```
 
 ### The Self-Bootstrapping Loop
@@ -39,12 +39,12 @@ Why write a compiler in your own Spell language?
 
 ---
 
-## 3. Unified Byte-0 Dispatch (Zero Clash Between Shimu & WASM)
+## 3. Compiled WASM via `pin "compute"` (Beside `#!` and Shimu Floor)
 
-Raw Shimu parentheses and raw `.wasm` binaries sit peacefully on the exact same Translucent Floor:
+Raw Shimu parentheses and compiled `.wasm` modules sit cleanly across the `SPELL/1` boundary:
 
-- **`\x00asm` at Byte 0:** Drops straight to the **WASM Floor** (`WebAssembly.instantiate` with `pins`).
-- **`#! <ref>` at Byte 0:** Delegates to `<ref>` (interpreter, `→ C → WASM` compiler, self-bootstrapped `L-compiler.wasm`, or curried OCap filter like `#! amber-crt`).
+- **Compiled `\x00asm` via `pin "compute"`:** `#!` compiler tongues (`#! c-wasm`, `#! lua-wasm`, `#! bf-wasm`) compile plain-text source to `.wasm` and execute it through `pin "compute"` (`WebAssembly.Module` + `Instance` with hard 16 MiB memory cap). *(Raw binary floor tapes are rejected with `E_FLOOR` by `Shimu-World/1`.)*
+- **`#! <ref>` at Byte 0:** Delegates to `<ref>` (interpreter, `→ C → WASM` compiler, or curried OCap filter like `#! amber-crt`).
 - **Anything else (e.g. `(defn ...)`):** Drops straight to the **Shimu Floor** (`shimu.wasm`) — raw Shimu parentheses work immediately whenever no `#!` above replaces the grammar.
 
 ---

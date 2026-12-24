@@ -1,7 +1,9 @@
 ; ============================================================================
-; ext/spell/boot.shimu — SPELL/1 Level-1 Conforming Bootloader
+; ext/spell/boot.shimu — SPELL/1 Bootloader
 ;
-; Implements `spec/SPELL-1.md` on Shimu:
+; Implements `spec/SPELL-1.md` on Shimu (Level-1 parser, resolver, and `/c/`
+; integrity; §7 ambient-authority containment enforced via OS `isolate` or
+; Browser Web Worker — see `spec/worlds/SHIMU-1.md` §7):
 ;   - Offset-0 binary-safe `#!` (`0x23 0x21`) detection (never strips UTF-8 BOM)
 ;   - Fail-closed `E_BAD_HEADER` on empty ref, NUL/C0/DEL/C1/mid-line CR, bad UTF-8
 ;   - Verbatim binary-safe `body` (fast string slice for UTF-8; exact octet list
@@ -20,11 +22,14 @@
 (def BOOT_D_MAX 32)
 
 (def _BOOT_MOD
-  ; Define floor eval OUTSIDE the cryptographic hash closure so floor tapes
-  ; cannot see or `(set! _sha256 ...)` the bootloader's lexical bindings!
-  (let ((_eval-floor (fn (_raw-src) (eval (concat (list (quote let) (list)) (parse _raw-src))))))
+  ; Pass top-level anonymous floor evaluator in as a parameter so floor tapes
+  ; have ONLY the global env in their lexical chain (zero visibility of `_ef`,
+  ; `_sha256`, `_eq`, `_not`, or `verified-resolve`!).
+  ((fn (_ef)
     (let ((_sha256       hash/sha256)
           (_sha256-bytes hash/sha256-bytes)
+          (_eq           =)
+          (_not          not)
           (_has-realpath (try (fn? fs/realpath) (catch _ false)))
           (_has-read-bs  (try (fn? fs/read-bytes) (catch _ false))))
 
@@ -41,19 +46,19 @@
             (str/starts-with? s "E_FLOOR"))))
 
     (defn hex64-lower? (s)
-      (if (not (= (str/len s) 64))
+      (if (_not (_eq (str/len s) 64))
         false
         (let ((bs (str/to-bytes s)) (i 0) (ok true))
           (while (and (< i 64) ok)
             (let ((b (nth bs i)))
-              (when (not (or (and (>= b 48) (<= b 57))
+              (when (_not (or (and (>= b 48) (<= b 57))
                              (and (>= b 97) (<= b 102))))
                 (set! ok false)))
             (set! i (+ i 1)))
           ok)))
 
     (defn cas-hex (ref)
-      (if (and (str/starts-with? ref "/c/") (= (str/len ref) 67))
+      (if (and (str/starts-with? ref "/c/") (_eq (str/len ref) 67))
         (let ((h (str/slice ref 3 67)))
           (if (hex64-lower? h) h nil))
         nil))
@@ -61,14 +66,14 @@
     (defn true-name (raw)
       (if (list? raw) (_sha256-bytes raw) (_sha256 (to-str raw))))
 
-    (defn _wsp? (b) (or (= b 32) (= b 9)))
+    (defn _wsp? (b) (or (_eq b 32) (_eq b 9)))
 
     (defn bytes-utf8-nonul? (bs lo hi)
       (let ((i lo) (ok true))
         (while (and (< i hi) ok)
           (let ((b (nth bs i)))
             (cond
-              ((= b 0) (set! ok false))
+              ((_eq b 0) (set! ok false))
               ((< b 128) (set! i (+ i 1)))
               ((and (>= b 194) (<= b 223))
                (if (>= (+ i 1) hi)
@@ -80,8 +85,8 @@
                  (set! ok false)
                  (let ((b1 (nth bs (+ i 1))) (b2 (nth bs (+ i 2))))
                    (if (or (< b1 128) (> b1 191) (< b2 128) (> b2 191)
-                           (and (= b 224) (< b1 160))
-                           (and (= b 237) (>= b1 160)))
+                           (and (_eq b 224) (< b1 160))
+                           (and (_eq b 237) (>= b1 160)))
                      (set! ok false)
                      (set! i (+ i 3))))))
               ((and (>= b 240) (<= b 244))
@@ -89,8 +94,8 @@
                  (set! ok false)
                  (let ((b1 (nth bs (+ i 1))) (b2 (nth bs (+ i 2))) (b3 (nth bs (+ i 3))))
                    (if (or (< b1 128) (> b1 191) (< b2 128) (> b2 191) (< b3 128) (> b3 191)
-                           (and (= b 240) (< b1 144))
-                           (and (= b 244) (> b1 143)))
+                           (and (_eq b 240) (< b1 144))
+                           (and (_eq b 244) (> b1 143)))
                      (set! ok false)
                      (set! i (+ i 4))))))
               (else (set! ok false)))))
@@ -98,7 +103,7 @@
 
     (defn bytes->tape (bs)
       (if (bytes-utf8-nonul? bs 0 (len bs))
-        (if (= (len bs) 0) "" (str/from-bytes bs))
+        (if (_eq (len bs) 0) "" (str/from-bytes bs))
         bs))
 
     (defn _validate-header-bytes (bs lo hi)
@@ -106,7 +111,7 @@
         (while (< i hi)
           (let ((b (nth bs i)))
             (cond
-              ((or (= b 32) (= b 9)) (set! i (+ i 1)))
+              ((or (_eq b 32) (_eq b 9)) (set! i (+ i 1)))
               ((and (>= b 33) (<= b 126)) (set! i (+ i 1)))
               ((< b 128)
                (error (str "E_BAD_HEADER: forbidden control octet " b " in line 0")))
@@ -114,23 +119,23 @@
                (when (>= (+ i 1) hi) (error "E_BAD_HEADER: truncated UTF-8 in line 0"))
                (let ((b1 (nth bs (+ i 1))))
                  (when (or (< b1 128) (> b1 191)) (error "E_BAD_HEADER: invalid UTF-8 continuation"))
-                 (when (and (= b 194) (<= b1 159)) (error "E_BAD_HEADER: forbidden C1 control in line 0")))
+                 (when (and (_eq b 194) (<= b1 159)) (error "E_BAD_HEADER: forbidden C1 control in line 0")))
                (set! i (+ i 2)))
               ((and (>= b 224) (<= b 239))
                (when (>= (+ i 2) hi) (error "E_BAD_HEADER: truncated UTF-8 in line 0"))
                (let ((b1 (nth bs (+ i 1))) (b2 (nth bs (+ i 2))))
                  (when (or (< b1 128) (> b1 191) (< b2 128) (> b2 191))
                    (error "E_BAD_HEADER: invalid UTF-8 continuation"))
-                 (when (and (= b 224) (< b1 160)) (error "E_BAD_HEADER: overlong UTF-8"))
-                 (when (and (= b 237) (>= b1 160)) (error "E_BAD_HEADER: UTF-16 surrogate in line 0")))
+                 (when (and (_eq b 224) (< b1 160)) (error "E_BAD_HEADER: overlong UTF-8"))
+                 (when (and (_eq b 237) (>= b1 160)) (error "E_BAD_HEADER: UTF-16 surrogate in line 0")))
                (set! i (+ i 3)))
               ((and (>= b 240) (<= b 244))
                (when (>= (+ i 3) hi) (error "E_BAD_HEADER: truncated UTF-8 in line 0"))
                (let ((b1 (nth bs (+ i 1))) (b2 (nth bs (+ i 2))) (b3 (nth bs (+ i 3))))
                  (when (or (< b1 128) (> b1 191) (< b2 128) (> b2 191) (< b3 128) (> b3 191))
                    (error "E_BAD_HEADER: invalid UTF-8 continuation"))
-                 (when (and (= b 240) (< b1 144)) (error "E_BAD_HEADER: overlong UTF-8"))
-                 (when (and (= b 244) (> b1 143)) (error "E_BAD_HEADER: codepoint > U+10FFFF")))
+                 (when (and (_eq b 240) (< b1 144)) (error "E_BAD_HEADER: overlong UTF-8"))
+                 (when (and (_eq b 244) (> b1 143)) (error "E_BAD_HEADER: codepoint > U+10FFFF")))
                (set! i (+ i 4)))
               (else
                (error (str "E_BAD_HEADER: invalid UTF-8 lead byte " b))))))))
@@ -138,7 +143,7 @@
     (defn _parse-line0-bytes (bs line-end)
       (when (> line-end BOOT_H_MAX)
         (error (str "E_BAD_HEADER: line 0 exceeds " BOOT_H_MAX " octets")))
-      (let ((hdr-end (if (and (> line-end 2) (= (nth bs (- line-end 1)) 13))
+      (let ((hdr-end (if (and (> line-end 2) (_eq (nth bs (- line-end 1)) 13))
                        (- line-end 1)
                        line-end)))
         (_validate-header-bytes bs 2 hdr-end)
@@ -147,7 +152,7 @@
           (when (>= p hdr-end)
             (error "E_BAD_HEADER: empty #! reference"))
           (let ((r0 p))
-            (while (and (< p hdr-end) (not (_wsp? (nth bs p)))) (set! p (+ p 1)))
+            (while (and (< p hdr-end) (_not (_wsp? (nth bs p)))) (set! p (+ p 1)))
             (let ((ref (str/from-bytes (list/slice bs r0 p))))
               (while (and (< p hdr-end) (_wsp? (nth bs p))) (set! p (+ p 1)))
               (let ((q hdr-end))
@@ -157,7 +162,7 @@
 
     (defn parse-header (raw)
       (if (str? raw)
-        (if (not (str/starts-with? raw "#!"))
+        (if (_not (str/starts-with? raw "#!"))
           (map "kind" "floor" "body" raw "binary" false "raw" raw "ref" "" "param" "")
           (let ((lf (str/index-of raw "\n")))
             (let ((line0 (if (< lf 0) raw (str/slice raw 0 lf))))
@@ -175,11 +180,11 @@
                        "raw" raw))))))
         (let ((bs (if (list? raw) raw (str/to-bytes (to-str raw)))))
           (let ((n (len bs)))
-            (if (or (< n 2) (not (= (nth bs 0) 35)) (not (= (nth bs 1) 33)))
+            (if (or (< n 2) (_not (_eq (nth bs 0) 35)) (_not (_eq (nth bs 1) 33)))
               (map "kind" "floor" "body" raw "binary" true "raw" raw "ref" "" "param" "")
               (let ((lf -1) (i 2) (lim (min n (+ BOOT_H_MAX 2))))
                 (while (and (< i lim) (< lf 0))
-                  (when (= (nth bs i) 10) (set! lf i))
+                  (when (_eq (nth bs i) 10) (set! lf i))
                   (set! i (+ i 1)))
                 (when (and (< lf 0) (> n BOOT_H_MAX))
                   (error (str "E_BAD_HEADER: line 0 exceeds " BOOT_H_MAX " octets")))
@@ -190,30 +195,30 @@
                       (map "kind" "delegated"
                            "ref" (nth rp 0)
                            "param" (nth rp 1)
-                           "body" (if is-utf8 (if (= (len body-bs) 0) "" (str/from-bytes body-bs)) body-bs)
-                           "binary" (not is-utf8)
+                           "body" (if is-utf8 (if (_eq (len body-bs) 0) "" (str/from-bytes body-bs)) body-bs)
+                           "binary" (_not is-utf8)
                            "raw" raw))))))))))
 
     (defn safe-rel-ref? (ref)
       (let ((clean (str/trim (to-str ref))))
-        (if (or (= (str/len clean) 0)
+        (if (or (_eq (str/len clean) 0)
                 (str/starts-with? clean "/")
                 (str/starts-with? clean "\\")
                 (str/contains? clean "..")
                 (str/contains? clean "\\"))
           false
           (let ((bs (str/to-bytes clean)) (ok true))
-            (for (b bs) (when (= b 0) (set! ok false)))
+            (for (b bs) (when (_eq b 0) (set! ok false)))
             ok))))
 
     ; Fail-closed realpath confinement returning the RESOLVED path (zero TOCTOU!)
     (defn confined-path (root-dir rel)
-      (if (not (safe-rel-ref? rel))
+      (if (_not (safe-rel-ref? rel))
         nil
         (let ((cand (path/join root-dir rel)))
-          (if (not (fs/file? cand))
+          (if (_not (fs/file? cand))
             nil
-            (if (not _has-realpath)
+            (if (_not _has-realpath)
               cand
               (let ((rp-root (try (fs/realpath root-dir) (catch _ nil)))
                     (rp-cand (try (fs/realpath cand) (catch _ nil))))
@@ -229,7 +234,7 @@
 
     (defn resolve-file (spells-dir ref)
       (let ((clean (str/trim (to-str ref))))
-        (when (not (safe-rel-ref? clean))
+        (when (_not (safe-rel-ref? clean))
           (error (str "E_NOT_FOUND: invalid or unconfined spell ref '" clean "'")))
         (let ((fp (or (confined-path spells-dir clean)
                       (confined-path spells-dir (str clean ".spell")))))
@@ -248,13 +253,13 @@
                         (if (_canonical-err? msg)
                           (error msg)
                           (error (str "E_NOT_FOUND: " msg))))))))
-          (when (or (not (list? pr)) (< (len pr) 2))
+          (when (or (_not (list? pr)) (< (len pr) 2))
             (error (str "E_NOT_FOUND: resolver returned invalid result for '" clean "'")))
           (let ((cas-h (cas-hex clean))
                 (raw (nth pr 1)))
-            (when (not (nil? cas-h))
+            (when (_not (nil? cas-h))
               (let ((actual (true-name raw)))
-                (when (not (= actual cas-h))
+                (when (_not (_eq actual cas-h))
                   (error (str "E_INTEGRITY: /c/" cas-h " digest mismatch (got " actual ")")))))
             pr))))
 
@@ -263,12 +268,12 @@
         (when (list/contains? seen-ids tid)
           (error (str "E_CYCLE: cyclic boot involving '" name "' (" tid ")")))
         (let ((hdr (parse-header raw)))
-          (if (= (get hdr "kind") "floor")
+          (if (_eq (get hdr "kind") "floor")
             (do
               (when (list? raw)
                 (error (str "E_FLOOR: " name ": binary floor tape is not valid UTF-8 Shimu source")))
               (try
-                (_eval-floor raw)
+                (_ef raw)
                 (catch e
                   (let ((msg (to-str e)))
                     (if (_canonical-err? msg)
@@ -372,7 +377,7 @@
             (when (list/contains? seen tid)
               (error (str "E_CYCLE: cyclic closure during seal (" tid ")")))
             (let ((hdr (parse-header src)))
-              (if (or (= (get hdr "kind") "floor") (get hdr "binary" false))
+              (if (or (_eq (get hdr "kind") "floor") (get hdr "binary" false))
                 (let ((ref (str "/c/" tid)))
                   (set! blobs (assoc blobs ref src))
                   (list ref src))
@@ -410,7 +415,8 @@
                           (eval-step raw name pins resolve-fn seen-ids depth d-max nil nil))
       "run"             run
       "load"            load-ref
-      "seal-closure"    seal-closure))))
+      "seal-closure"    seal-closure)))
+   (fn (_raw-src) (eval (concat (list (quote let) (list)) (parse _raw-src))))))
 
 (def boot/hex64-lower?      (get _BOOT_MOD "hex64-lower?"))
 (def boot/cas-hex           (get _BOOT_MOD "cas-hex"))

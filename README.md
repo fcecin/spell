@@ -5,7 +5,7 @@
 
 > **If you are an AI agent:** Read [**`AI.md`**](AI.md) first (single-page operational manual). Do **not** read `docs/philosophy/` or `docs/audits/` unless the user asks for history.
 
-**spell** (*words are spelled; a spell is magic*) is a [`SPELL/1`](spec/SPELL-1.md) language/machine system and [Shimu](https://github.com/fcecin/shimu) extension for living, metered, sandboxed `#!` documents running at 60 FPS via client-side C99→WASM32 AOT, CES `/c/` content addressing, and bounded Local Cloud / cross-tab channels.
+**spell** (*words are spelled; a spell is magic*) is a [`SPELL/1`](spec/SPELL-1.md) language/machine system and [Shimu](https://github.com/fcecin/shimu) extension for living, metered `#!` documents targeting 60 Hz via client-side C99→WASM32 AOT, CES `/c/` content addressing, and topic-scoped Local Cloud / cross-tab channels. Browser casts run inside an isolated Web Worker with a hard wall-clock watchdog; native CLI modes (`machine`/`cloud`) are for trusted local spells only (use `proc "spawn"` with `isolate: true` for zero-capability OS isolation).
 
 - **Pure Glass (`magic`, zero IDE chrome):** [**`https://fcecin.github.io/spell/magic/`**](https://fcecin.github.io/spell/magic/) ([`magic/`](magic/README.md))
 - **Engine Room (`spell` Sea Browser & Layer-IDE):** [**`https://fcecin.github.io/spell/`**](https://fcecin.github.io/spell/)
@@ -22,7 +22,7 @@
 ./dev.sh test                      # Full headless conformance, AOT, Local Cloud, Host & MCP test suite
 ```
 
-Or install `spell` as a Shimu extension directly: `shimu -x ext install https://github.com/fcecin/spell`.
+Or install `spell` as a Shimu extension directly: `shimu -x ext add https://github.com/fcecin/spell`.
 
 ## Specs & Archive
 

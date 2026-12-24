@@ -147,7 +147,17 @@
                       (>= (get obj "closure_blobs" 0) 2)))))
       (let ((r12 (call-tool! 12 "publish_ces" (map "source" "#! sea\nwindow a 640x400 \"A\" -> multi-board.spell [cas]\n"))))
         (check "publish_ces refuses unsealed #! sea window targets with E_UNSEALED_DEPS"
-               (and (nth r12 0) (str/contains? (nth r12 1) "E_UNSEALED_DEPS")))))
+               (and (nth r12 0) (str/contains? (nth r12 1) "E_UNSEALED_DEPS"))))
+      (let ((r13 (call-tool! 13 "publish_ces" (map "source" "#! amber-crt\n#! sea\nwindow a 640x400 \"A -> B\" -> multi-board.spell [cas]\n"))))
+        (check "publish_ces refuses NESTED #! amber-crt -> #! sea unsealed window target with E_UNSEALED_DEPS"
+               (and (nth r13 0) (str/contains? (nth r13 1) "E_UNSEALED_DEPS"))))
+      (let ((r14 (call-tool! 14 "seal" (map "source" "#! md\n# Child\n" "name" "child.md.spell"))))
+        (let ((child-ref (get (nth r14 2) "true_name" "")))
+          (let ((r15 (call-tool! 15 "publish_ces"
+                       (map "source" (str "#! sea\nwindow a 640x400 \"A -> B\" -> " child-ref " [cas]\n")))))
+            (let ((obj (nth r15 2)))
+              (check "publish_ces accepts sealed #! sea target even when title contains '->' and bundles child closure"
+                     (and (not (nth r15 0)) (>= (get obj "closure_blobs" 0) 4))))))))
 
     (finally
       (try (proc/close-stdin h) (catch _ nil))

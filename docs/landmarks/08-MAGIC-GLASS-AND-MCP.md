@@ -21,14 +21,17 @@ Spike 1 ([`web/index.html`](../../web/index.html)) proved the engine room (`SPEL
 ```sh
 git clone https://github.com/fcecin/spell.git && cd spell
 
+# 0. Bootstrap pinned local Shimu (if shimu is not already installed)
+./dev.sh bootstrap
+
 # 1. Run full native verification suite (including real stdio JSON-RPC 2.0 MCP exp20!)
 ./dev.sh test
 
-# 2. Launch the zero-chrome Magic Glass (http://127.0.0.1:4319/)
+# 2. Launch the zero-chrome Magic Glass (serves http://127.0.0.1:4319/)
 ./dev.sh magic
 
 # 3. Connect any MCP-capable AI to the native Shimu wand:
-shimu --mcp magic/mcp.shimu
+./dev.sh shimu --mcp magic/mcp.shimu
 ```
 
 **Live public standalone Glass:** [`https://fcecin.github.io/spell/magic/`](https://fcecin.github.io/spell/magic/)

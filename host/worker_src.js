@@ -148,6 +148,19 @@
           else if (kind === 3) { pos += 2; }
           else throw new Error('E_BAD_WASM: unknown import kind ' + kind);
         }
+      } else if (secId === 4) {
+        // Table section: cap indirect-call table sizes to prevent OOM allocation bombs!
+        const cnt = readU32();
+        if (cnt > 8) throw new Error('E_FUEL: wasm table count exceeds cap (8)');
+        for (let i = 0; i < cnt; i++) {
+          pos++; // elemType
+          const fl = u8[pos++];
+          const initT = readU32();
+          const maxT = (fl & 1) ? readU32() : null;
+          if (initT > 10000 || (maxT !== null && maxT > 10000)) {
+            throw new Error('E_FUEL: wasm table size exceeds cap (10000)');
+          }
+        }
       } else if (secId === 5) {
         // Memory section: strictly enforce page limits and inject declared max when omitted!
         const cnt = readU32();
@@ -194,15 +207,15 @@
     let activeRuntime = 'js';
 
     const baseSpells = Object.create(null);
-    const vfsOverlays = Object.create(null);
-    const casStore = new Map();
+    const baseCas = new Map();       // ONLY built-in shipped spell hashes (never previous casts!)
     const hashToName = new Map();
 
-    // Persistent AOT caches across fresh VM resets inside this Worker!
+    // Persistent content-addressed WebAssembly.Module cache (keyed by SHA-256(wasmBytes) — unpoisonable!)
+    // Note: `ccCache` (cSrc -> wasmBytes) is cleared on every `resetVm()` so zero cross-cast poisoning is possible.
     const CC_CACHE_MAX = 64;
-    const ccCache = new Map();       // sha256(cSrc) -> Uint8Array
+    const ccCache = new Map();
     const WASM_MOD_CACHE_MAX = 64;
-    const wasmModCache = new Map();  // sha256(wasmBytes) -> { mod, bytes, compileMs, hits }
+    const wasmModCache = new Map();
 
     // Per-VM runtime state (cleared cleanly on every fresh VM reset!)
     let runJson = null;
@@ -210,19 +223,27 @@
     let workerDocShim = null;
     let jsCanvasWrap = null;
     let vmEpoch = 0;
-    let vmSyms = null;
+    let vmSecret = '';
+    let vmCallSeq = 0;
+    let castCasStore = new Map();
     let wasmInstances = new Map();
 
-    function randHex16() {
-      const b = new Uint8Array(16);
+    function randHex32() {
+      const b = new Uint8Array(32);
       if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
         crypto.getRandomValues(b);
       } else {
-        for (let i = 0; i < 16; i++) b[i] = (Math.random() * 256) | 0;
+        for (let i = 0; i < 32; i++) b[i] = (Math.random() * 256) | 0;
       }
       let s = '';
-      for (let i = 0; i < 16; i++) s += b[i].toString(16).padStart(2, '0');
+      for (let i = 0; i < 32; i++) s += b[i].toString(16).padStart(2, '0');
       return s;
+    }
+
+    function callHarness(op, argForms) {
+      vmCallSeq += 1;
+      const mac = sha256Str(vmSecret + ':' + vmCallSeq + ':' + op);
+      return runJson(`(__host_dispatch ${JSON.stringify(mac)} ${vmCallSeq} ${JSON.stringify(op)} ${argForms})`);
     }
 
     function isCoreSpellName(k) {
@@ -234,7 +255,7 @@
     let lastWasmMeta = null;
     let surfaceRamps = new Map();
     let surfaceEvents = new Map();
-    let roomInbox = [];
+    let roomInboxes = new Map(); // topic -> string[] (capped at MAX_ROOM_INBOX per topic)
     const MAX_ROOM_INBOX = 256;
 
     // Per-command collected outputs returned to main thread
@@ -243,9 +264,9 @@
     let outBeeps = [];
     let rootBlittedThisStep = false;
 
-    function indexCasLocal(txt, prefName) {
+    function indexCastCas(txt, prefName) {
       const h = sha256Str(txt);
-      casStore.set(h, txt);
+      castCasStore.set(h, txt);
       if (vfsSetFn) vfsSetFn('/spell/cas/' + h, txt);
       if (prefName && !hashToName.has(h)) hashToName.set(h, prefName);
       return h;
@@ -401,12 +422,21 @@
 
       chan(cmd, arg) {
         const args = Array.isArray(arg) ? arg : [];
+        if (cmd === 'topic_join' && args.length >= 1) {
+          const topic = String(args[0] || '');
+          if (topic) emitAsync({ type: 'chan_join', topic });
+          return true;
+        }
         if (cmd === 'bcast_send' && args.length > 0) {
-          emitAsync({ type: 'chan_bcast', msg: String(args[0]) });
+          const topic = args.length >= 2 ? String(args[0] || '') : '';
+          const msg = args.length >= 2 ? String(args[1]) : String(args[0]);
+          emitAsync({ type: 'chan_bcast', topic, msg });
           return true;
         }
         if (cmd === 'bcast_poll') {
-          return roomInbox.splice(0, roomInbox.length);
+          const topic = args.length >= 1 ? String(args[0] || '') : '';
+          const q = roomInboxes.get(topic);
+          return q ? q.splice(0, q.length) : [];
         }
         return null;
       },
@@ -415,14 +445,16 @@
         const args = Array.isArray(arg) ? arg : [];
         if (cmd === 'put' && args.length > 0) {
           const txt = String(args[0]);
-          const h = indexCasLocal(txt, null);
+          const h = indexCastCas(txt, null);
           outOps.push({ kind: 'cas_put', hash: h, text: txt });
           return '/c/' + h;
         }
         if (cmd === 'get' && args.length > 0) {
           const r = String(args[0]).trim();
           const h = r.startsWith('/c/') ? r.slice(3) : r;
-          return casStore.has(h) ? casStore.get(h) : null;
+          if (castCasStore.has(h)) return castCasStore.get(h);
+          if (baseCas.has(h)) return baseCas.get(h);
+          return null;
         }
         return null;
       },
@@ -542,184 +574,263 @@
       },
     };
 
-    // Sealed lexical harness: binds entrypoints to per-VM random 128-bit symbol names
-    // (zero guessable `host/*` globals), captures `host/call`, `cc/compile`, and `sys/mono-ms`
-    // in private closures, and seals the ambient globals before any guest tape can execute!
-    function buildHarnessBoot(syms) {
+    // Sealed lexical harness:
+    // - Uses ONE cryptographically authenticated rolling-MAC dispatcher (`__host_dispatch`)
+    //   bound to a 256-bit lexical secret VALUE (zero secret symbol names -> immune to
+    //   `suggestSymbol` error hints; rolling `SHA-256(secret:seq:op)` -> immune to replay
+    //   or op substitution even if a guest wraps `__host_dispatch`!).
+    // - Captures `host/call`, `cc/compile`, `sys/mono-ms`, `fs/*`, `vmsdk/*`, `hash/sha256`,
+    //   and comparison/list builtins inside private lexical closures.
+    // - Seals ALL ambient side-effecting globals (`host/call`, `cc/compile`, `sys/*`, `fs/*`,
+    //   `gfx/*`, `audio/*`, `vmsdk/*`, `_VMSDK_MOD`) BEFORE any guest tape can execute!
+    function buildHarnessBoot(secretHex) {
       return `
-      (def ${syms.boot} nil)
-      (def ${syms.step} nil)
-      (def ${syms.key} nil)
-      (def ${syms.mouse} nil)
-      (def ${syms.xray} nil)
-      (def ${syms.net} nil)
+      (def __host_dispatch nil)
 
-      (let ((_hc host/call)
+      (let ((_secret ${JSON.stringify(secretHex)})
+            (_seq 0)
+            (_sha hash/sha256)
+            (_eq =)
+            (_not not)
+            (_str str)
+            (_to-str to-str)
+            (_list list)
+            (_list? list?)
+            (_fn? fn?)
+            (_len len)
+            (_nth nth)
+            (_hc host/call)
             (_cc (if (defined? cc/compile) cc/compile nil))
             (_mono (if (defined? sys/mono-ms) sys/mono-ms (fn () 0)))
+            (_fs-exists? fs/exists?)
+            (_fs-read fs/read)
+            (_v-new vmsdk/new)
+            (_v-set-mode! vmsdk/set-mode!)
+            (_v-present! vmsdk/present!)
+            (_v-translate vmsdk/translate-event)
+            (_v-pin vmsdk/pin)
             (_beeps (list))
-            (hw (vmsdk/new (map "backend" "browser" "audio" false)))
             (cur-m nil)
             (cur-mode nil)
             (xray-m nil)
             (xray-on false))
 
-        (set! vmsdk/beep! (fn (h f d)
-          (set! _beeps (push _beeps (list (to-int f) (to-int d))))
-          (assoc h "beeps" (+ (get h "beeps" 0) 1))))
+        (let ((hw (_v-new (map "backend" "browser" "audio" false
+                               "on_beep" (fn (f d) (set! _beeps (push _beeps (_list (to-int f) (to-int d)))))))))
 
-        (defn drain-beeps! ()
-          (let ((o _beeps)) (set! _beeps (list)) o))
+          (defn drain-beeps! ()
+            (let ((o _beeps)) (set! _beeps (_list)) o))
 
-        (let ((hw-ref    (map "get" (fn () hw) "set" (fn (nh) (set! hw nh) nh)))
-              (clock-pin (fn (c _a)
-                           (cond ((= c "mono-ms") (_mono))
-                                 (else (error (str "clock pin: unknown command '" c "'"))))))
-              (cas-obj   (cloud/new-cas))
-              (chan-obj  (cloud/new-chan)))
-          (let ((crt-pin      (vmsdk/pin hw-ref))
-                (raw-chan-pin (get chan-obj "pin")))
-            (let ((chan-pin (fn (cmd av)
-                              (cond
-                                ((and (= cmd "send") (= (len av) 1)) (_hc "chan" "bcast_send" av))
-                                ((= cmd "poll")                      (_hc "chan" "bcast_poll" (list)))
-                                (else (raw-chan-pin cmd av)))))
-                  (net-obj  (cloud/new-net raw-chan-pin (map "async_host" true "host_call" _hc)))
-                  (surf-mgr (cloud/new-surface-manager (map "backend" "browser-host" "max_surfaces" 8 "host_call" _hc)))
-                  (base-res (fn (ref)
-                              (let ((clean (str/trim (to-str ref))))
-                                (let ((cas-h (boot/cas-hex clean)))
-                                  (cond
-                                    ((not (nil? cas-h))
-                                     (if (fs/exists? (str "/spell/cas/" cas-h))
-                                       (list (str "/c/" (str/slice cas-h 0 12)) (fs/read (str "/spell/cas/" cas-h)))
-                                       (error (str "E_NOT_FOUND: '" clean "' not in Sea CAS"))))
-                                    ((or (= (str/len clean) 0) (str/starts-with? clean "/") (str/contains? clean ".."))
-                                     (error (str "E_NOT_FOUND: unconfined ref '" clean "'")))
-                                    ((fs/exists? (str "/spell/spells/" clean))
-                                     (list clean (fs/read (str "/spell/spells/" clean))))
-                                    ((fs/exists? (str "/spell/spells/" clean ".spell"))
-                                     (list (str clean ".spell") (fs/read (str "/spell/spells/" clean ".spell"))))
-                                    (else (error (str "E_NOT_FOUND: '" clean "' not resolved in Sea VFS")))))))))
-              (let ((cloud-resolve ((get cas-obj "resolver") base-res))
-                    (cas-pin (fn (cmd av)
-                               (cond
-                                 ((and (= cmd "put") (> (len av) 0))
-                                  (let ((ref ((get cas-obj "put!") (nth av 0))))
-                                    (try (_hc "cas" "put" (list (nth av 0))) (catch _ nil))
-                                    ref))
-                                 (else ((get cas-obj "pin") cmd av)))))
-                    (compute-pin
-                      (if (fn? _cc)
-                        (fn (cmd av)
-                          (cond
-                            ((= cmd "has-exec?") true)
-                            ((and (= cmd "compile-c") (> (len av) 0))
-                             (let ((csrc (to-str (nth av 0))))
-                               (let ((hit (_hc "compute" "cc_get" (list csrc))))
-                                 (if (list? hit)
-                                   hit
-                                   (let ((bs (_cc csrc (map "target" "wasm32" "preamble" false))))
-                                     (try (_hc "compute" "cc_put" (list csrc bs)) (catch _ nil))
-                                     bs)))))
-                            ; Strict allowlist of documented compute commands (blocks cc_put/cc_get!)
-                            ((or (= cmd "compile") (= cmd "call") (= cmd "read") (= cmd "write-i32") (= cmd "drop"))
-                             (_hc "compute" cmd av))
-                            (else (error (str "E_NO_PIN: compute command '" cmd "' not permitted")))))
-                        nil)))
-                (let ((proc-mgr  (cloud/new-proc-manager (map "resolve" cloud-resolve
-                                                              "cas" cas-obj
-                                                              "surf_mgr" surf-mgr
-                                                              "clock" clock-pin)))
-                      (root-surf ((get surf-mgr "open!") (map "w" 640 "h" 400 "title" "Root" "root" true) true)))
-                  (let ((proc-pin ((get proc-mgr "make-pin") false))
-                        (base-pins (map "surface" root-surf
-                                        "crt"     crt-pin
-                                        "chan"    chan-pin
-                                        "cas"     cas-pin
-                                        "net"     (get net-obj "pin")
-                                        "clock"   clock-pin)))
-                    (let ((pins (let ((p1 (assoc base-pins "proc" proc-pin)))
-                                  (if (fn? compute-pin) (assoc p1 "compute" compute-pin) p1))))
+          (let ((hw-ref    (map "get" (fn () hw) "set" (fn (nh) (set! hw nh) nh)))
+                (clock-pin (fn (c _a)
+                             (cond ((_eq c "mono-ms") (_mono))
+                                   (else (error (_str "clock pin: unknown command '" c "'"))))))
+                (cas-obj   (cloud/new-cas))
+                (chan-obj  (cloud/new-chan (map "host_call" _hc))))
+            (let ((crt-pin      (_v-pin hw-ref))
+                  (raw-chan-pin (get chan-obj "pin")))
+              (let ((chan-pin (fn (cmd av)
+                                (cond
+                                  ((and (_eq cmd "send") (_eq (_len av) 1)) (_hc "chan" "bcast_send" av))
+                                  ((and (_eq cmd "poll") (_eq (_len av) 0)) (_hc "chan" "bcast_poll" (_list)))
+                                  (else (raw-chan-pin cmd av)))))
+                    (net-obj  (cloud/new-net raw-chan-pin (map "async_host" true "host_call" _hc)))
+                    (surf-mgr (cloud/new-surface-manager (map "backend" "browser-host" "max_surfaces" 8 "host_call" _hc)))
+                    (base-res (fn (ref)
+                                (let ((clean (str/trim (_to-str ref))))
+                                  (let ((cas-h (boot/cas-hex clean)))
+                                    (cond
+                                      ((_not (nil? cas-h))
+                                       (if (_fs-exists? (_str "/spell/cas/" cas-h))
+                                         (_list (_str "/c/" (str/slice cas-h 0 12)) (_fs-read (_str "/spell/cas/" cas-h)))
+                                         (error (_str "E_NOT_FOUND: '" clean "' not in Sea CAS"))))
+                                      ((or (_eq (str/len clean) 0) (str/starts-with? clean "/") (str/contains? clean ".."))
+                                       (error (_str "E_NOT_FOUND: unconfined ref '" clean "'")))
+                                      ((_fs-exists? (_str "/spell/spells/" clean))
+                                       (_list clean (_fs-read (_str "/spell/spells/" clean))))
+                                      ((_fs-exists? (_str "/spell/spells/" clean ".spell"))
+                                       (_list (_str clean ".spell") (_fs-read (_str "/spell/spells/" clean ".spell"))))
+                                      (else (error (_str "E_NOT_FOUND: '" clean "' not resolved in Sea VFS")))))))))
+                (let ((cloud-resolve ((get cas-obj "resolver") base-res))
+                      (cas-pin (fn (cmd av)
+                                 (cond
+                                   ((and (_eq cmd "put") (> (_len av) 0))
+                                    (let ((ref ((get cas-obj "put!") (_nth av 0))))
+                                      (try (_hc "cas" "put" (_list (_nth av 0))) (catch _ nil))
+                                      ref))
+                                   (else ((get cas-obj "pin") cmd av)))))
+                      (compute-pin
+                        (if (_fn? _cc)
+                          (fn (cmd av)
+                            (cond
+                              ((_eq cmd "has-exec?") true)
+                              ((and (_eq cmd "compile-c") (> (_len av) 0))
+                               (let ((csrc (_to-str (_nth av 0))))
+                                 (let ((hit (_hc "compute" "cc_get" (_list csrc))))
+                                   (if (_list? hit)
+                                     hit
+                                     (let ((bs (_cc csrc (map "target" "wasm32" "preamble" false))))
+                                       (try (_hc "compute" "cc_put" (_list csrc bs)) (catch _ nil))
+                                       bs)))))
+                              ((or (_eq cmd "compile") (_eq cmd "call") (_eq cmd "read") (_eq cmd "write-i32") (_eq cmd "drop"))
+                               (_hc "compute" cmd av))
+                              (else (error (_str "E_NO_PIN: compute command '" cmd "' not permitted")))))
+                          nil)))
+                  (let ((proc-mgr  (cloud/new-proc-manager (map "resolve" cloud-resolve
+                                                                "cas" cas-obj
+                                                                "surf_mgr" surf-mgr
+                                                                "clock" clock-pin)))
+                        (root-surf ((get surf-mgr "open!") (map "w" 640 "h" 400 "title" "Root" "root" true) true)))
+                    (let ((proc-pin ((get proc-mgr "make-pin") false))
+                          (base-pins (map "surface" root-surf
+                                          "crt"     crt-pin
+                                          "chan"    chan-pin
+                                          "cas"     cas-pin
+                                          "net"     (get net-obj "pin")
+                                          "clock"   clock-pin)))
+                      (let ((pins (let ((p1 (assoc base-pins "proc" proc-pin)))
+                                    (if (_fn? compute-pin) (assoc p1 "compute" compute-pin) p1))))
 
-                      (defn capture-mode ()
-                        (if (= (get hw "mode") "text")
-                          (list "text" (get hw "tcols") (get hw "trows"))
-                          (list "video" (get hw "vw") (get hw "vh"))))
+                        (defn capture-mode ()
+                          (if (_eq (get hw "mode") "text")
+                            (_list "text" (get hw "tcols") (get hw "trows"))
+                            (_list "video" (get hw "vw") (get hw "vh"))))
 
-                      (defn apply-mode! (md)
-                        (when (not (nil? md))
-                          (set! hw (vmsdk/set-mode! hw (nth md 0) (nth md 1) (nth md 2)))))
+                        (defn apply-mode! (md)
+                          (when (_not (nil? md))
+                            (set! hw (_v-set-mode! hw (_nth md 0) (_nth md 1) (_nth md 2)))))
 
-                      (defn active-machine () (if xray-on xray-m cur-m))
+                        (defn active-machine () (if xray-on xray-m cur-m))
 
-                      (set! ${syms.net}
-                        (fn (reply-ch rid url status body err)
-                          (raw-chan-pin "send" (list reply-ch (map "id" rid "url" url "status" status "body" body "err" err)))))
+                        (defn do-net! (reply-ch rid url status body err)
+                          (raw-chan-pin "send" (_list reply-ch (map "id" rid "url" url "status" status "body" body "err" err))))
 
-                      (set! ${syms.boot}
-                        (fn (src name)
-                          (when (and (map? cur-m) (fn? (get cur-m "dispose!" nil)))
+                        (defn do-boot! (src name)
+                          (when (and (map? cur-m) (_fn? (get cur-m "dispose!" nil)))
                             (try ((get cur-m "dispose!")) (catch _ nil)))
                           ((get proc-mgr "kill-all!"))
                           (let ((m (boot/run src name pins "/spell/spells" (map "resolve" cloud-resolve))))
                             (set! cur-m m)
                             (set! cur-mode (capture-mode))
                             (set! xray-on false)
-                            (map "tick"    ((get m "has-hook?") "tick")
-                                 "fps"     (get m "fps" 30)
-                                 "clocks"  (get m "clocks" "event-driven")
-                                 "lineage" ((get m "lineage"))
-                                 "pins"    ((get m "pins"))
-                                 "readers" ((get m "readers"))
-                                 "ops"     ((get m "user_ops"))))))
+                            (let ((m-errs (try (let ((r (get m "reg" nil)))
+                                                 (if (_fn? r) (let ((es (r "errors"))) (if (_list? es) es (_list))) (_list)))
+                                            (catch _ (_list)))))
+                              (map "tick"    ((get m "has-hook?") "tick")
+                                   "fps"     (get m "fps" 30)
+                                   "clocks"  (get m "clocks" "event-driven")
+                                   "lineage" ((get m "lineage"))
+                                   "pins"    ((get m "pins"))
+                                   "readers" ((get m "readers"))
+                                   "ops"     ((get m "user_ops"))
+                                   "errors"  m-errs))))
 
-                      (set! ${syms.xray}
-                        (fn ()
+                        (defn do-xray! ()
                           (if xray-on
                             (do
                               (set! xray-on false)
                               (apply-mode! cur-mode)
-                              (list false ((get cur-m "has-hook?") "tick")))
+                              (_list false ((get cur-m "has-hook?") "tick")))
                             (do
                               (when (nil? xray-m)
                                 (set! xray-m (boot/load "xray" pins "/spell/spells" (map "resolve" base-res))))
-                              (set! hw (vmsdk/set-mode! hw "text" 80 25))
+                              (set! hw (_v-set-mode! hw "text" 80 25))
                               ((get xray-m "set-inspect!") cur-m)
                               (set! xray-on true)
-                              (list true false)))))
+                              (_list true false))))
 
-                      (set! ${syms.key}
-                        (fn (k act txt)
+                        (defn do-key! (k act txt)
                           (let ((m (active-machine)))
-                            (when (not (nil? m))
-                              ((get m "hook!") "key" (list k act txt))))))
+                            (when (_not (nil? m))
+                              ((get m "hook!") "key" (_list k act txt)))))
 
-                      (set! ${syms.mouse}
-                        (fn (act btn wx wy)
+                        (defn do-mouse! (act btn wx wy)
                           (let ((m (active-machine)))
-                            (when (not (nil? m))
-                              (let ((tev (vmsdk/translate-event hw (map "type" "mouse" "action" act "button" btn "x" wx "y" wy))))
-                                ((get m "hook!") "mouse" (list act btn (get tev "vx" 0) (get tev "vy" 0))))))))
+                            (when (_not (nil? m))
+                              (let ((tev (_v-translate hw (map "type" "mouse" "action" act "button" btn "x" wx "y" wy))))
+                                ((get m "hook!") "mouse" (_list act btn (get tev "vx" 0) (get tev "vy" 0)))))))
 
-                      (set! ${syms.step}
-                        (fn (do-tick)
+                        (defn do-step! (do-tick)
                           (set! hw (assoc hw "ticks" (+ (get hw "ticks" 0) 1)))
                           (let ((m (active-machine)))
-                            (when (not (nil? m))
-                              (when do-tick ((get m "hook!") "tick" (list)))
-                              ((get m "hook!") "draw" (list))
-                              (set! hw (vmsdk/present! hw))))
-                          (drain-beeps!))))))))))
+                            (when (_not (nil? m))
+                              (when do-tick ((get m "hook!") "tick" (_list)))
+                              ((get m "hook!") "draw" (_list))
+                              (set! hw (_v-present! hw))))
+                          (drain-beeps!))
 
-        ; Seal ambient global escape hatches before any guest floor tape can execute!
-        (set! host/call (fn (_p _c _a) (error "E_NO_PIN: direct host/call is sealed")))
-        (when (defined? cc/compile)
-          (set! cc/compile (fn (& _) (error "E_NO_PIN: direct cc/compile is sealed; use pin 'compute'"))))
-        (when (defined? sys/mono-ms)
-          (set! sys/mono-ms (fn (& _) (error "E_NO_PIN: direct sys/mono-ms is sealed; use pin 'clock'"))))
-        (when (defined? sys/time-ms)
-          (set! sys/time-ms (fn (& _) (error "E_NO_PIN: direct sys/time-ms is sealed; use pin 'clock'")))))
+                        (set! __host_dispatch
+                          (fn (mac seq op & av)
+                            (when (or (_not (_eq seq (+ _seq 1)))
+                                      (_not (_eq mac (_sha (_str _secret ":" seq ":" op)))))
+                              (error "E_NO_PIN: host dispatch sealed"))
+                            (set! _seq seq)
+                            (cond
+                              ((_eq op "boot")  (do-boot! (_nth av 0) (_nth av 1)))
+                              ((_eq op "step")  (do-step! (_nth av 0)))
+                              ((_eq op "key")   (do-key! (_nth av 0) (_nth av 1) (_nth av 2)))
+                              ((_eq op "mouse") (do-mouse! (_nth av 0) (_nth av 1) (_nth av 2) (_nth av 3)))
+                              ((_eq op "xray")  (do-xray!))
+                              ((_eq op "net")   (do-net! (_nth av 0) (_nth av 1) (_nth av 2) (_nth av 3) (_nth av 4) (_nth av 5)))
+                              (else (error "E_NO_PIN: unknown host op")))))))))))
+
+          ; Seal ALL ambient side-effecting globals before any guest tape can execute!
+          (let ((_seal (fn (lbl) (fn (& _) (error (_str "E_NO_PIN: ambient " lbl " is sealed"))))))
+            (set! host/call (_seal "host/call"))
+            (when (defined? cc/compile)     (set! cc/compile (_seal "cc/compile")))
+            (when (defined? sys/mono-ms)    (set! sys/mono-ms (_seal "sys/mono-ms")))
+            (when (defined? sys/time-ms)    (set! sys/time-ms (_seal "sys/time-ms")))
+            (when (defined? sys/now-ms)     (set! sys/now-ms (_seal "sys/now-ms")))
+            (when (defined? sys/time)       (set! sys/time (_seal "sys/time")))
+            (when (defined? fs/read)        (set! fs/read (_seal "fs/read")))
+            (when (defined? fs/read-bytes)  (set! fs/read-bytes (_seal "fs/read-bytes")))
+            (when (defined? fs/exists?)     (set! fs/exists? (_seal "fs/exists?")))
+            (when (defined? fs/file?)       (set! fs/file? (_seal "fs/file?")))
+            (when (defined? fs/dir?)        (set! fs/dir? (_seal "fs/dir?")))
+            (when (defined? fs/list)        (set! fs/list (_seal "fs/list")))
+            (when (defined? fs/stat)        (set! fs/stat (_seal "fs/stat")))
+            (when (defined? fs/realpath)    (set! fs/realpath (_seal "fs/realpath")))
+            (when (defined? gfx/open)       (set! gfx/open (_seal "gfx/open")))
+            (when (defined? gfx/fb)         (set! gfx/fb (_seal "gfx/fb")))
+            (when (defined? gfx/fb-free)    (set! gfx/fb-free (_seal "gfx/fb-free")))
+            (when (defined? gfx/present)    (set! gfx/present (_seal "gfx/present")))
+            (when (defined? gfx/clear)      (set! gfx/clear (_seal "gfx/clear")))
+            (when (defined? gfx/pixel)      (set! gfx/pixel (_seal "gfx/pixel")))
+            (when (defined? gfx/rect)       (set! gfx/rect (_seal "gfx/rect")))
+            (when (defined? gfx/line)       (set! gfx/line (_seal "gfx/line")))
+            (when (defined? gfx/circle)     (set! gfx/circle (_seal "gfx/circle")))
+            (when (defined? gfx/text)       (set! gfx/text (_seal "gfx/text")))
+            (when (defined? gfx/blit)       (set! gfx/blit (_seal "gfx/blit")))
+            (when (defined? gfx/poll-event) (set! gfx/poll-event (_seal "gfx/poll-event")))
+            (when (defined? gfx/to-bmp)     (set! gfx/to-bmp (_seal "gfx/to-bmp")))
+            (when (defined? gfx/set-title)  (set! gfx/set-title (_seal "gfx/set-title")))
+            (when (defined? gfx/close)      (set! gfx/close (_seal "gfx/close")))
+            (when (defined? audio/open)     (set! audio/open (_seal "audio/open")))
+            (when (defined? audio/write)    (set! audio/write (_seal "audio/write")))
+            (when (defined? audio/beep)     (set! audio/beep (_seal "audio/beep")))
+            (when (defined? audio/close)    (set! audio/close (_seal "audio/close")))
+            (when (defined? _VMSDK_MOD)     (set! _VMSDK_MOD nil))
+            (when (defined? vmsdk/new)      (set! vmsdk/new (_seal "vmsdk/new")))
+            (when (defined? vmsdk/set-mode!) (set! vmsdk/set-mode! (_seal "vmsdk/set-mode!")))
+            (when (defined? vmsdk/clear!)   (set! vmsdk/clear! (_seal "vmsdk/clear!")))
+            (when (defined? vmsdk/pixel!)   (set! vmsdk/pixel! (_seal "vmsdk/pixel!")))
+            (when (defined? vmsdk/rect!)    (set! vmsdk/rect! (_seal "vmsdk/rect!")))
+            (when (defined? vmsdk/line!)    (set! vmsdk/line! (_seal "vmsdk/line!")))
+            (when (defined? vmsdk/circle!)  (set! vmsdk/circle! (_seal "vmsdk/circle!")))
+            (when (defined? vmsdk/text!)    (set! vmsdk/text! (_seal "vmsdk/text!")))
+            (when (defined? vmsdk/sprite-new!)  (set! vmsdk/sprite-new! (_seal "vmsdk/sprite-new!")))
+            (when (defined? vmsdk/sprite-px!)   (set! vmsdk/sprite-px! (_seal "vmsdk/sprite-px!")))
+            (when (defined? vmsdk/sprite-draw!) (set! vmsdk/sprite-draw! (_seal "vmsdk/sprite-draw!")))
+            (when (defined? vmsdk/free-sprites!) (set! vmsdk/free-sprites! (_seal "vmsdk/free-sprites!")))
+            (when (defined? vmsdk/tclear!)  (set! vmsdk/tclear! (_seal "vmsdk/tclear!")))
+            (when (defined? vmsdk/tcell!)   (set! vmsdk/tcell! (_seal "vmsdk/tcell!")))
+            (when (defined? vmsdk/tputs!)   (set! vmsdk/tputs! (_seal "vmsdk/tputs!")))
+            (when (defined? vmsdk/beep!)    (set! vmsdk/beep! (_seal "vmsdk/beep!")))
+            (when (defined? vmsdk/present!) (set! vmsdk/present! (_seal "vmsdk/present!")))
+            (when (defined? vmsdk/translate-event) (set! vmsdk/translate-event (_seal "vmsdk/translate-event")))
+            (when (defined? vmsdk/poll-event) (set! vmsdk/poll-event (_seal "vmsdk/poll-event")))
+            (when (defined? vmsdk/close!)   (set! vmsdk/close! (_seal "vmsdk/close!")))
+            (when (defined? vmsdk/pin)      (set! vmsdk/pin (_seal "vmsdk/pin")))))))
     `;
     }
 
@@ -736,7 +847,11 @@
           vfs.set('/spell/spells/' + k, v);
         }
       }
-      for (const [h, txt] of casStore.entries()) {
+      // Mount ONLY built-in shipped CAS + THIS cast's CAS closure (never earlier casts!)
+      for (const [h, txt] of baseCas.entries()) {
+        vfs.set('/spell/cas/' + h, txt);
+      }
+      for (const [h, txt] of castCasStore.entries()) {
         vfs.set('/spell/cas/' + h, txt);
       }
       return vfs;
@@ -744,19 +859,13 @@
 
     async function resetVm(castExtras) {
       vmEpoch += 1;
-      const tok = randHex16();
-      vmSyms = {
-        boot:  `__sp_${tok}_boot`,
-        step:  `__sp_${tok}_step`,
-        key:   `__sp_${tok}_key`,
-        mouse: `__sp_${tok}_mouse`,
-        xray:  `__sp_${tok}_xray`,
-        net:   `__sp_${tok}_net`,
-      };
+      vmSecret = randHex32();
+      vmCallSeq = 0;
+      ccCache.clear();
       wasmInstances = new Map();
       surfaceRamps = new Map();
       surfaceEvents = new Map();
-      roomInbox = [];
+      roomInboxes = new Map();
       lastWasmMeta = null;
       const vfs = buildVfsMap(castExtras);
 
@@ -804,7 +913,8 @@
       runJson(payload.vmsdk);
       runJson(payload.boot);
       runJson(payload.cloud);
-      runJson(buildHarnessBoot(vmSyms));
+      runJson(payload.machine);
+      runJson(buildHarnessBoot(vmSecret));
     }
 
     function captureJsCanvasFrame() {
@@ -845,7 +955,7 @@
         for (const [k, v] of Object.entries(payload.spells || {})) {
           baseSpells[k] = v;
           const h = (payload.hashes && payload.hashes[k]) || sha256Str(v);
-          casStore.set(h, v);
+          baseCas.set(h, v);
           hashToName.set(h, k);
         }
         if (!forceJs && msg.wasmDeflateB64 && typeof WebAssembly !== 'undefined' && typeof DecompressionStream !== 'undefined' && root.ShimuWasm) {
@@ -871,19 +981,21 @@
         if (allowLayerOverride || !isCoreSpellName(name)) {
           castExtras[name] = src;
         }
+        // Per-cast CAS isolation: reset castCasStore so earlier casts are NEVER readable!
+        castCasStore = new Map();
         if (msg.cas && typeof msg.cas === 'object') {
           for (const [h, txt] of Object.entries(msg.cas)) {
-            if (typeof txt === 'string') casStore.set(h, txt);
+            if (typeof txt === 'string') castCasStore.set(h, txt);
           }
         }
-        indexCasLocal(src, name);
+        indexCastCas(src, name);
         for (const [ek, ev] of Object.entries(castExtras)) {
-          if (typeof ev === 'string') indexCasLocal(ev, ek);
+          if (typeof ev === 'string') indexCastCas(ev, ek);
         }
         // Always boot inside a brand-new isolated VM instance (zero cross-cast poisoning!)
         await resetVm(castExtras);
-        const meta = runJson(`(${vmSyms.boot} ${JSON.stringify(src)} ${JSON.stringify(name)})`);
-        const beeps = runJson(`(${vmSyms.step} false)`) || [];
+        const meta = callHarness('boot', `${JSON.stringify(src)} ${JSON.stringify(name)}`);
+        const beeps = callHarness('step', 'false') || [];
         for (const b of beeps) outBeeps.push(b);
         captureJsCanvasFrame();
         return { meta, ...drainOutput() };
@@ -892,8 +1004,12 @@
       if (msg.cmd === 'step') {
         const doTick = Boolean(msg.doTick);
         if (Array.isArray(msg.bcastMsgs)) {
-          for (const m of msg.bcastMsgs) {
-            if (roomInbox.length < MAX_ROOM_INBOX) roomInbox.push(String(m));
+          for (const item of msg.bcastMsgs) {
+            const topic = (item && typeof item === 'object') ? String(item.topic || '') : '';
+            const text = (item && typeof item === 'object') ? String(item.msg || '') : String(item);
+            if (!roomInboxes.has(topic)) roomInboxes.set(topic, []);
+            const q = roomInboxes.get(topic);
+            if (q.length < MAX_ROOM_INBOX) q.push(text);
           }
         }
         if (Array.isArray(msg.surfEvents)) {
@@ -902,36 +1018,36 @@
             surfaceEvents.get(se.sid).push(se.ev);
           }
         }
-        const beeps = runJson(`(${vmSyms.step} ${doTick ? 'true' : 'false'})`) || [];
+        const beeps = callHarness('step', doTick ? 'true' : 'false') || [];
         for (const b of beeps) outBeeps.push(b);
         captureJsCanvasFrame();
         return { ok: true, ...drainOutput() };
       }
 
       if (msg.cmd === 'key') {
-        runJson(`(${vmSyms.key} ${JSON.stringify(String(msg.key || ''))} ${JSON.stringify(String(msg.action || 'down'))} ${JSON.stringify(String(msg.text || ''))})`);
+        callHarness('key', `${JSON.stringify(String(msg.key || ''))} ${JSON.stringify(String(msg.action || 'down'))} ${JSON.stringify(String(msg.text || ''))}`);
         return { ok: true, ...drainOutput() };
       }
 
       if (msg.cmd === 'mouse') {
-        runJson(`(${vmSyms.mouse} ${JSON.stringify(String(msg.action || 'down'))} ${Number(msg.button) | 0} ${Number(msg.x) | 0} ${Number(msg.y) | 0})`);
+        callHarness('mouse', `${JSON.stringify(String(msg.action || 'down'))} ${Number(msg.button) | 0} ${Number(msg.x) | 0} ${Number(msg.y) | 0}`);
         return { ok: true, ...drainOutput() };
       }
 
       if (msg.cmd === 'toggle_xray') {
-        const res = runJson(`(${vmSyms.xray})`);
-        const beeps = runJson(`(${vmSyms.step} false)`) || [];
+        const res = callHarness('xray', '');
+        const beeps = callHarness('step', 'false') || [];
         for (const b of beeps) outBeeps.push(b);
         captureJsCanvasFrame();
         return { on: Boolean(res[0]), tick: Boolean(res[1]), ...drainOutput() };
       }
 
       if (msg.cmd === 'deliver_net') {
-        // Drop stale network replies from a previous VM epoch (fixes M3!)
+        // Drop stale network replies from a previous VM epoch!
         if (typeof msg.epoch === 'number' && msg.epoch !== vmEpoch) {
           return { ok: true, dropped: true, ...drainOutput() };
         }
-        runJson(`(${vmSyms.net} ${JSON.stringify(String(msg.replyCh))} ${JSON.stringify(String(msg.rid))} ${JSON.stringify(String(msg.url))} ${Number(msg.status) | 0} ${JSON.stringify(String(msg.body || ''))} ${msg.err === null || msg.err === undefined ? 'nil' : JSON.stringify(String(msg.err))})`);
+        callHarness('net', `${JSON.stringify(String(msg.replyCh))} ${JSON.stringify(String(msg.rid))} ${JSON.stringify(String(msg.url))} ${Number(msg.status) | 0} ${JSON.stringify(String(msg.body || ''))} ${msg.err === null || msg.err === undefined ? 'nil' : JSON.stringify(String(msg.err))}`);
         return { ok: true, ...drainOutput() };
       }
 

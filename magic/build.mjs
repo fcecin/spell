@@ -522,16 +522,34 @@ ${hostTags}
     throw new Error('E_NOT_FOUND: ' + clean);
   }
 
-  async function warmChain(src, seen) {
+  async function warmChain(src, seen, neededCas) {
     const s = seen || new Set();
     let cur = src;
     for (let i = 0; i < 16; i++) {
+      // Also prefetch #! sea window ... "title" -> /c/<64-hex>|gh:... child targets!
+      for (const ln of String(cur).split('\\n')) {
+        const t = ln.trim();
+        if (!t.startsWith('window ')) continue;
+        const q1 = t.indexOf('"');
+        const q2 = q1 >= 0 ? t.indexOf('"', q1 + 1) : -1;
+        const after = q2 >= 0 ? t.slice(q2 + 1) : t;
+        const arr = after.indexOf('->');
+        if (arr < 0) continue;
+        const tok = after.slice(arr + 2).trim().split(/\\s+/)[0];
+        if (tok && (/^\\/c\\/[0-9a-f]{64}$/.test(tok) || tok.startsWith('gh:')) && !s.has(tok)) {
+          s.add(tok);
+          const gotW = await fetchRef(tok);
+          if (neededCas) neededCas[H.sha256Str(gotW.raw)] = gotW.raw;
+          await warmChain(gotW.raw, s, neededCas);
+        }
+      }
       const r = H.extractShebangRef(cur);
       if (!r || s.has(r)) break;
       s.add(r);
       const nl = cur.indexOf('\\n');
-      if (nl >= 0 && cur.slice(nl + 1).startsWith('#!')) await warmChain(cur.slice(nl + 1), s);
+      if (nl >= 0 && cur.slice(nl + 1).startsWith('#!')) await warmChain(cur.slice(nl + 1), s, neededCas);
       const got = await fetchRef(r);
+      if (neededCas) neededCas[H.sha256Str(got.raw)] = got.raw;
       cur = got.raw;
     }
   }
@@ -563,33 +581,46 @@ ${hostTags}
       const title = String(opts.title || name.replace(/\\.spell$/, ''));
       const caption = String(opts.caption || '');
       const extras = opts.extra_spells || {};
+      const neededCas = Object.create(null);
       for (const [ek, ev] of Object.entries(extras)) {
         const esrc = typeof ev === 'string' ? ev : String(ev && ev.source || '');
         if (esrc && !isCoreSpellName(ek)) {
           castOverlay[ek] = esrc;
-          casMap.set(H.sha256Str(esrc), esrc);
+          const eh = H.sha256Str(esrc);
+          casMap.set(eh, esrc);
+          neededCas[eh] = esrc;
         }
       }
       if (!isCoreSpellName(name)) castOverlay[name] = src;
       const h = H.sha256Str(src);
       casMap.set(h, src);
-      await warmChain(src);
+      neededCas[h] = src;
+      await warmChain(src, null, neededCas);
       if (myGen !== castGen) return false;
 
-      const casObj = Object.fromEntries(casMap.entries());
-      const res = await host.boot(src, name, castOverlay, casObj);
+      // Pass ONLY THIS cast's resolved CAS closure (never prior casts from earlier sessions!)
+      const res = await host.boot(src, name, castOverlay, neededCas);
       if (myGen !== castGen) return false;
       const meta = res.meta || {};
+      const bootErrors = Array.isArray(meta.errors) ? meta.errors.filter(Boolean) : [];
+      if (bootErrors.length > 0) {
+        throw new Error('E_BOOT_ERRORS: ' + bootErrors.join('; '));
+      }
       hasTickLoop = Boolean(meta.tick);
+      let tickMs = 0;
       // Verify first tick succeeds BEFORE acknowledging ok:true to MCP (catches tick hangs!)
       if (hasTickLoop) {
+        const tt0 = performance.now();
         await host.step(true);
+        tickMs = Math.round((performance.now() - tt0) * 10) / 10;
         if (myGen !== castGen) return false;
       }
       const bloomMs = Math.round((performance.now() - t0) * 10) / 10;
       curWorld = { seq, name, title, caption, source: src, trueName: h, publishedUrl: opts.published_url || '', meta };
       paused = false;
-      lastFpsText = (meta.clocks || 'live') + ' · ' + bloomMs.toFixed(1) + ' ms';
+      lastFpsText = hasTickLoop
+        ? ('measured ' + tickMs.toFixed(1) + ' ms/tick · bloom ' + bloomMs.toFixed(1) + ' ms')
+        : ((meta.clocks || 'event-driven') + ' · bloom ' + bloomMs.toFixed(1) + ' ms');
       if (opts.pulse !== false) {
         glassShell.classList.add('bloom');
         setTimeout(() => glassShell.classList.remove('bloom'), 380);
@@ -601,6 +632,7 @@ ${hostTags}
         ok: true,
         err: '',
         bloom_ms: bloomMs,
+        tick_ms: tickMs,
         fps: lastFpsText,
         lineage: meta.lineage || [],
         pins: meta.pins || [],
