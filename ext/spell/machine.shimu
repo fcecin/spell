@@ -16,13 +16,6 @@
 ;     on compiled AST with strict step metering.
 ; ============================================================================
 
-(defn _sp-ident-char? (b)
-  (or (and (>= b 65) (<= b 90))   ; A-Z
-      (and (>= b 97) (<= b 122))  ; a-z
-      (and (>= b 48) (<= b 57))   ; 0-9
-      (= b 95) (= b 46) (= b 45) (= b 63) (= b 33) (= b 43) (= b 42) (= b 47) (= b 37) (= b 61) (= b 60) (= b 62)
-      (>= b 128)))                ; UTF-8 multi-byte glyphs allowed in opcodes!
-
 (defn _sp-word-char? (b)
   (or (and (>= b 65) (<= b 90))
       (and (>= b 97) (<= b 122))
@@ -114,10 +107,6 @@
     (defn make-tape (src name)
       (let ((s (str/replace (to-str src) "\r\n" "\n")))
         (map "src" s "bs" (str/to-bytes s) "len" (str/len s) "pos" 0 "name" name)))
-
-    (defn tape-pos (t) (get t "pos"))
-    (defn tape-len (t) (get t "len"))
-    (defn tape-set-pos! (t p) (assoc t "pos" p))
 
     (defn _skip-inline-ws (t)
       (let ((bs (get t "bs")) (n (get t "len")) (p (get t "pos")))
@@ -460,13 +449,26 @@
     ; ---- Evaluator & Seed Builtin ISA ----
     (defn _truthy? (v) (and (not (nil? v)) (not (= v false)) (not (= v 0))))
 
+    (defn _list-user-ops ()
+      (let ((ks (list/sort (keys user-ops))) (out (list)))
+        (for (k ks) (set! out (push out (list k (get op-origin k "?")))))
+        out))
+
+    (defn _list-readers ()
+      (let ((ks (list/sort (keys readers))) (out (list)))
+        (for (k ks) (set! out (push out (list k (get reader-origin k "?")))))
+        out))
+
+    (defn _list-regs ()
+      (let ((ks (list/sort (keys regs))) (out (list)))
+        (for (k ks) (set! out (push out (list k (get regs k) (get reg-origin k "?")))))
+        out))
+
     (defn _call-builtin (op av)
       (let ((a0 (if (> (len av) 0) (nth av 0) nil))
             (a1 (if (> (len av) 1) (nth av 1) nil))
             (a2 (if (> (len av) 2) (nth av 2) nil))
-            (a3 (if (> (len av) 3) (nth av 3) nil))
-            (a4 (if (> (len av) 4) (nth av 4) nil))
-            (a5 (if (> (len av) 5) (nth av 5) nil)))
+            (a3 (if (> (len av) 3) (nth av 3) nil)))
         (cond
           ; Arithmetic / Compare / Logic
           ((= op "+") (let ((s 0) (i 0)) (while (< i (len av)) (set! s (+ s (to-int (nth av i)))) (set! i (+ i 1))) s))
@@ -592,18 +594,9 @@
           ; Live Machine Introspection (`sys.*` — reads inspect-target when X-Raying another machine!)
           ((= op "sys.pins")      (if (not (nil? inspect-target)) ((get inspect-target "pins")) (list/sort (keys pins))))
           ((= op "sys.lineage")   (if (not (nil? inspect-target)) ((get inspect-target "lineage")) lineage))
-          ((= op "sys.user_ops")  (if (not (nil? inspect-target)) ((get inspect-target "user_ops"))
-                                    (let ((ks (list/sort (keys user-ops))) (out (list)))
-                                      (for (k ks) (set! out (push out (list k (get op-origin k "?")))))
-                                      out)))
-          ((= op "sys.readers")   (if (not (nil? inspect-target)) ((get inspect-target "readers"))
-                                    (let ((ks (list/sort (keys readers))) (out (list)))
-                                      (for (k ks) (set! out (push out (list k (get reader-origin k "?")))))
-                                      out)))
-          ((= op "sys.reg_list")  (if (not (nil? inspect-target)) ((get inspect-target "reg_list"))
-                                    (let ((ks (list/sort (keys regs))) (out (list)))
-                                      (for (k ks) (set! out (push out (list k (get regs k) (get reg-origin k "?")))))
-                                      out)))
+          ((= op "sys.user_ops")  (if (not (nil? inspect-target)) ((get inspect-target "user_ops")) (_list-user-ops)))
+          ((= op "sys.readers")   (if (not (nil? inspect-target)) ((get inspect-target "readers")) (_list-readers)))
+          ((= op "sys.reg_list")  (if (not (nil? inspect-target)) ((get inspect-target "reg_list")) (_list-regs)))
           ((= op "sys.tape")      (if (not (nil? inspect-target)) ((get inspect-target "tape")) root-tape))
           ((= op "sys.root_name") (if (not (nil? inspect-target)) ((get inspect-target "root_name")) root-name))
           ((= op "sys.steps")     (if (not (nil? inspect-target)) ((get inspect-target "steps")) steps))
@@ -823,15 +816,9 @@
       "set-inspect!" (fn (other) (set! inspect-target other) nil)
       "reg"        (fn (k) (get regs k nil))
       "regs"       (fn () regs)
-      "reg_list"   (fn () (let ((ks (list/sort (keys regs))) (out (list)))
-                            (for (k ks) (set! out (push out (list k (get regs k) (get reg-origin k "?")))))
-                            out))
-      "user_ops"   (fn () (let ((ks (list/sort (keys user-ops))) (out (list)))
-                            (for (k ks) (set! out (push out (list k (get op-origin k "?")))))
-                            out))
-      "readers"    (fn () (let ((ks (list/sort (keys readers))) (out (list)))
-                            (for (k ks) (set! out (push out (list k (get reader-origin k "?")))))
-                            out))
+      "reg_list"   _list-regs
+      "user_ops"   _list-user-ops
+      "readers"    _list-readers
       "lineage"    (fn () lineage)
       "tape"       (fn () root-tape)
       "root_name"  (fn () root-name)

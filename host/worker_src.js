@@ -196,7 +196,6 @@
 
     const baseSpells = Object.create(null);
     const baseCas = new Map();       // ONLY built-in shipped spell hashes (never previous casts!)
-    const hashToName = new Map();
 
     // Persistent content-addressed WebAssembly.Module cache (keyed by SHA-256(wasmBytes) — unpoisonable!)
     // Note: `ccCache` (cSrc -> wasmBytes) is cleared on every `resetVm()` so zero cross-cast poisoning is possible.
@@ -234,10 +233,7 @@
       const s = String(val ?? '');
       if (s.indexOf('\x00') >= 0) {
         if (allowBinaryList) {
-          const bs = enc.encode(s);
-          const parts = [];
-          for (let i = 0; i < bs.length; i++) parts.push(bs[i]);
-          return `(list ${parts.join(' ')})`;
+          return `(list ${enc.encode(s).join(' ')})`;
         }
         // Shimu strings cannot contain 0x00; replace NUL cleanly for text-channel replies
         const safe = s.replace(/\x00/g, '\ufffd');
@@ -246,10 +242,7 @@
       if (!/[\x01-\x08\x0b\x0c\x0e-\x1f]/.test(s)) {
         return JSON.stringify(s);
       }
-      const bs = enc.encode(s);
-      const parts = [];
-      for (let i = 0; i < bs.length; i++) parts.push(bs[i]);
-      return `(str/from-bytes (list ${parts.join(' ')}))`;
+      return `(str/from-bytes (list ${enc.encode(s).join(' ')}))`;
     }
 
     function callHarness(op, argForms) {
@@ -276,11 +269,10 @@
     let outBeeps = [];
     let rootBlittedThisStep = false;
 
-    function indexCastCas(txt, prefName) {
+    function indexCastCas(txt) {
       const h = sha256Str(txt);
       castCasStore.set(h, txt);
       if (vfsSetFn) vfsSetFn('/spell/cas/' + h, txt);
-      if (prefName && !hashToName.has(h)) hashToName.set(h, prefName);
       return h;
     }
 
@@ -498,7 +490,7 @@
             const t0 = performance.now();
             const mod = new WebAssembly.Module(u8);
             compileMs = performance.now() - t0;
-            entry = { mod, bytes: u8, compileMs, hits: 0 };
+            entry = { mod, hits: 0 };
             if (wasmModCache.size >= WASM_MOD_CACHE_MAX) {
               wasmModCache.delete(wasmModCache.keys().next().value);
             }
@@ -524,7 +516,7 @@
             wasmInstances.delete(wasmInstances.keys().next().value);
           }
           const id = 'w' + (wasmNextId++);
-          wasmInstances.set(id, { inst, bytes: u8, sha256: sha, compileMs, cached });
+          wasmInstances.set(id, { inst });
           lastWasmMeta = {
             id,
             bytes: u8.length,
@@ -695,6 +687,12 @@
       return { ops, frames, beeps, wasmMeta: lastWasmMeta, transfers };
     }
 
+    function stepAndCapture(doTick) {
+      const beeps = callHarness('step', doTick ? 'true' : 'false') || [];
+      for (const b of beeps) outBeeps.push(b);
+      captureJsCanvasFrame();
+    }
+
     async function handle(msg) {
       outOps = [];
       outFrames = [];
@@ -709,7 +707,6 @@
           baseSpells[k] = v;
           const h = (payload.hashes && payload.hashes[k]) || sha256Str(v);
           baseCas.set(h, v);
-          hashToName.set(h, k);
         }
         if (!forceJs && msg.wasmDeflateB64 && typeof WebAssembly !== 'undefined' && typeof DecompressionStream !== 'undefined' && root.ShimuWasm) {
           try {
@@ -741,16 +738,14 @@
             if (typeof txt === 'string') castCasStore.set(h, txt);
           }
         }
-        indexCastCas(src, name);
-        for (const [ek, ev] of Object.entries(castExtras)) {
-          if (typeof ev === 'string') indexCastCas(ev, ek);
+        indexCastCas(src);
+        for (const ev of Object.values(castExtras)) {
+          if (typeof ev === 'string') indexCastCas(ev);
         }
         // Always boot inside a brand-new isolated VM instance (zero cross-cast poisoning!)
         await resetVm(castExtras);
         const meta = callHarness('boot', `${encodeShimuStr(src, true)} ${encodeShimuStr(name)}`);
-        const beeps = callHarness('step', 'false') || [];
-        for (const b of beeps) outBeeps.push(b);
-        captureJsCanvasFrame();
+        stepAndCapture(false);
         return { meta, ...drainOutput() };
       }
 
@@ -771,9 +766,7 @@
             surfaceEvents.get(se.sid).push(se.ev);
           }
         }
-        const beeps = callHarness('step', doTick ? 'true' : 'false') || [];
-        for (const b of beeps) outBeeps.push(b);
-        captureJsCanvasFrame();
+        stepAndCapture(doTick);
         return { ok: true, ...drainOutput() };
       }
 
@@ -789,9 +782,7 @@
 
       if (msg.cmd === 'toggle_xray') {
         const res = callHarness('xray', '');
-        const beeps = callHarness('step', 'false') || [];
-        for (const b of beeps) outBeeps.push(b);
-        captureJsCanvasFrame();
+        stepAndCapture(false);
         return { on: Boolean(res[0]), tick: Boolean(res[1]), ...drainOutput() };
       }
 

@@ -23,8 +23,8 @@ const SERVE_PATH = path.join(__dirname, 'serve.mjs');
 const TMP_STATE = fs.mkdtempSync(path.join(os.tmpdir(), 'magic-serve-test-'));
 
 let pass = 0;
-function check(label, cond) {
-  assert.ok(cond, `FAIL: ${label}`);
+function check(label, cond, detail = '') {
+  assert.ok(cond, `FAIL: ${label}${detail ? ' -> ' + detail : ''}`);
   pass++;
 }
 

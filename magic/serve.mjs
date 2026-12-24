@@ -201,17 +201,20 @@ function isAllowedOrigin(originHdr, actualPort) {
   return o === `http://127.0.0.1:${actualPort}` || o === `http://localhost:${actualPort}` || o === `http://[::1]:${actualPort}`;
 }
 
+function sendJson(res, status, obj) {
+  res.writeHead(status, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(obj));
+}
+
 function readJsonBody(req, res, onJson) {
   const ct = String(req.headers['content-type'] || '');
   if (!ct.toLowerCase().includes('application/json')) {
-    res.writeHead(415, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: false, err: 'E_UNSUPPORTED_MEDIA: require Content-Type: application/json' }));
+    sendJson(res, 415, { ok: false, err: 'E_UNSUPPORTED_MEDIA: require Content-Type: application/json' });
     return;
   }
   const cl = Number(req.headers['content-length'] || 0);
   if (cl > MAX_BODY_BYTES) {
-    res.writeHead(413, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: false, err: 'E_PAYLOAD_TOO_LARGE: body exceeds 1 MiB limit' }));
+    sendJson(res, 413, { ok: false, err: 'E_PAYLOAD_TOO_LARGE: body exceeds 1 MiB limit' });
     req.resume();
     return;
   }
@@ -223,8 +226,7 @@ function readJsonBody(req, res, onJson) {
     total += c.length;
     if (total > MAX_BODY_BYTES) {
       aborted = true;
-      res.writeHead(413, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, err: 'E_PAYLOAD_TOO_LARGE: body exceeds 1 MiB limit' }));
+      sendJson(res, 413, { ok: false, err: 'E_PAYLOAD_TOO_LARGE: body exceeds 1 MiB limit' });
       req.resume();
       return;
     }
@@ -236,8 +238,7 @@ function readJsonBody(req, res, onJson) {
       const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       onJson(parsed);
     } catch (e) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, err: 'E_BAD_JSON: ' + String(e && e.message || e) }));
+      sendJson(res, 400, { ok: false, err: 'E_BAD_JSON: ' + String(e && e.message || e) });
     }
   });
 }
@@ -247,8 +248,7 @@ let actualPort = PORT;
 const server = http.createServer((req, res) => {
   // 1. Hard DNS-rebinding defense on EVERY route!
   if (!isAllowedHostHeader(req.headers.host, actualPort)) {
-    res.writeHead(403, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: false, err: 'E_FORBIDDEN: invalid Host header' }));
+    sendJson(res, 403, { ok: false, err: 'E_FORBIDDEN: invalid Host header' });
     return;
   }
 
@@ -256,8 +256,7 @@ const server = http.createServer((req, res) => {
   try {
     u = new URL(req.url || '/', `http://${HOST}:${actualPort}`);
   } catch {
-    res.writeHead(400, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: false, err: 'E_BAD_URL: malformed request target' }));
+    sendJson(res, 400, { ok: false, err: 'E_BAD_URL: malformed request target' });
     return;
   }
 
@@ -295,8 +294,7 @@ const server = http.createServer((req, res) => {
 
   if (u.pathname === '/cast' && req.method === 'POST') {
     if (!isAllowedOrigin(req.headers.origin, actualPort)) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, err: 'E_FORBIDDEN: cross-origin /cast denied' }));
+      sendJson(res, 403, { ok: false, err: 'E_FORBIDDEN: cross-origin /cast denied' });
       return;
     }
     readJsonBody(req, res, (body) => {
@@ -344,8 +342,7 @@ const server = http.createServer((req, res) => {
         } catch {}
         if (clients.size > 0) deliveredAtBySeq.set(next.seq, Date.now());
         broadcastEvent('cast', next);
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({
+        sendJson(res, 200, {
           ok: true,
           seq: next.seq,
           true_name: next.true_name,
@@ -353,11 +350,10 @@ const server = http.createServer((req, res) => {
           stack: next.stack,
           glass_clients: clients.size,
           glass_url: `http://${HOST}:${actualPort}/`,
-        }));
+        });
       } catch (e) {
         const status = (e && e.httpStatus) || 400;
-        res.writeHead(status, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, err: String(e && e.message || e) }));
+        sendJson(res, status, { ok: false, err: String(e && e.message || e) });
       }
     });
     return;
@@ -365,8 +361,7 @@ const server = http.createServer((req, res) => {
 
   if (u.pathname === '/ack' && req.method === 'POST') {
     if (!isAllowedOrigin(req.headers.origin, actualPort)) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, err: 'E_FORBIDDEN: cross-origin /ack denied' }));
+      sendJson(res, 403, { ok: false, err: 'E_FORBIDDEN: cross-origin /ack denied' });
       return;
     }
     readJsonBody(req, res, (body) => {
@@ -385,8 +380,7 @@ const server = http.createServer((req, res) => {
         ts_ms: Date.now(),
       };
       atomicWriteJson(ACK_FILE, ack);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, seq: ack.seq }));
+      sendJson(res, 200, { ok: true, seq: ack.seq });
     });
     return;
   }
@@ -400,8 +394,7 @@ const server = http.createServer((req, res) => {
 
   if (u.pathname === '/reset' && req.method === 'POST') {
     if (!isAllowedOrigin(req.headers.origin, actualPort)) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, err: 'E_FORBIDDEN: cross-origin /reset denied' }));
+      sendJson(res, 403, { ok: false, err: 'E_FORBIDDEN: cross-origin /reset denied' });
       return;
     }
     try { fs.unlinkSync(STATE_FILE); } catch {}
@@ -410,8 +403,7 @@ const server = http.createServer((req, res) => {
     lastStatSig = '';
     deliveredAtBySeq.clear();
     broadcastEvent('reset', { ts_ms: Date.now() });
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, reset: true }));
+    sendJson(res, 200, { ok: true, reset: true });
     return;
   }
 

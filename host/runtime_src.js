@@ -195,6 +195,22 @@
     return m[e.key] || String(e.key || '').toLowerCase();
   }
 
+  function canvasPoint(canvas, e) {
+    const r = canvas.getBoundingClientRect();
+    return [
+      Math.floor((e.clientX - r.left) * canvas.width / r.width),
+      Math.floor((e.clientY - r.top) * canvas.height / r.height),
+    ];
+  }
+
+  function mouseButton(e) {
+    return e.button === 0 ? 1 : (e.button === 1 ? 2 : 3);
+  }
+
+  function keyText(e) {
+    return (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) ? e.key : '';
+  }
+
   function extractShebangRef(src) {
     if (!src || !src.startsWith('#!')) return null;
     const nl = src.indexOf('\n');
@@ -430,18 +446,11 @@
             tile.appendChild(bar); tile.appendChild(cv);
             cloudStageEl.appendChild(tile);
             const rec = { el: tile, canvas: cv, ctx: cv.getContext('2d'), titleEl: tSpan, badgeEl: pSpan, w: op.w, h: op.h, ramp: null };
-            const tilePos = (e) => {
-              const r = cv.getBoundingClientRect();
-              return [
-                Math.floor((e.clientX - r.left) * cv.width / r.width),
-                Math.floor((e.clientY - r.top) * cv.height / r.height),
-              ];
-            };
             const sendTileMouse = (action, e) => {
-              const [x, y] = tilePos(e);
+              const [x, y] = canvasPoint(cv, e);
               pendingSurfEvents.push({
                 sid: op.sid,
-                ev: { type: 'mouse', action, button: e.button===0?1:(e.button===1?2:3), x, y },
+                ev: { type: 'mouse', action, button: mouseButton(e), x, y },
               });
               onDirty();
             };
@@ -450,7 +459,7 @@
               if (['space','left','right','up','down','tab','backspace'].includes(k)) e.preventDefault();
               pendingSurfEvents.push({
                 sid: op.sid,
-                ev: { type: 'key', key: k, action, text: (e.key.length===1 && !e.ctrlKey && !e.metaKey && !e.altKey) ? e.key : '' },
+                ev: { type: 'key', key: k, action, text: keyText(e) },
               });
               onDirty();
             };
@@ -461,7 +470,7 @@
               const now = performance.now();
               if (now - lastMoveTs < 16) return;
               lastMoveTs = now;
-              const [x, y] = tilePos(e);
+              const [x, y] = canvasPoint(cv, e);
               pendingSurfEvents.push({ sid: op.sid, ev: { type: 'mouse', action: 'move', button: 0, x, y } });
               onDirty();
             });
@@ -628,6 +637,14 @@
       }
     }
 
+    const initMsg = {
+      cmd: 'init',
+      payload,
+      wasmDeflateB64,
+      forceJs,
+      allowLayerOverride,
+    };
+
     async function initFallbackCore(myGen) {
       terminateWorker();
       isolatedWorker = false;
@@ -640,13 +657,7 @@
         }
       }
       fallbackCore = root.__SPELL_CREATE_CORE__((ev) => handleAsyncEvent(ev, myGen));
-      const initRes = await callWorker({
-        cmd: 'init',
-        payload,
-        wasmDeflateB64,
-        forceJs,
-        allowLayerOverride,
-      }, 15000);
+      const initRes = await callWorker(initMsg, 15000);
       runtime = initRes.runtime || 'js';
       return initRes;
     }
@@ -683,13 +694,7 @@
           };
           isolatedWorker = true;
           // Push `init` to the FRONT of rpcQueue so preserved `boot` RPCs never outrun `init`!
-          const initRes = await callWorker({
-            cmd: 'init',
-            payload,
-            wasmDeflateB64,
-            forceJs,
-            allowLayerOverride,
-          }, 15000, true);
+          const initRes = await callWorker(initMsg, 15000, true);
           runtime = initRes.runtime || 'js';
           return initRes;
         }
@@ -859,6 +864,9 @@
     fetchCappedBytes,
     createAudio,
     normKey,
+    canvasPoint,
+    mouseButton,
+    keyText,
     extractShebangRef,
     ghRefToUrl,
     createHost,

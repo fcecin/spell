@@ -218,23 +218,24 @@
                       (tref (get http-resp "true_name" ""))
                       (clients (get http-resp "glass_clients" 0)))
                   (let ((ack (if (> clients 0) (_poll-ack seq 4500) nil)))
-                    (map "ok" true
-                         "seq" seq
-                         "name" name
-                         "title" disp-title
-                         "true_name" tref
-                         "bytes" (str/len src)
-                         "stack" stack
-                         "glass_url" (str _BASE_HTTP "/")
-                         "glass_online" (> clients 0)
-                         "isolated_worker" (if (map? ack) (get ack "isolated_worker" false) false)
-                         "manifested" (if (map? ack) (get ack "ok" false) false)
-                         "boot_err" (if (map? ack) (get ack "err" "") (if (= clients 0) "no glass browser tab connected" "ack timeout"))
-                         "bloom_ms" (if (map? ack) (get ack "bloom_ms" 0) 0)
-                         "tick_ms" (if (map? ack) (get ack "tick_ms" 0) 0)
-                         "lineage" (if (map? ack) (get ack "lineage" (list)) (list))
-                         "pins" (if (map? ack) (get ack "pins" (list)) (list))
-                         "wasm_bytes" (if (map? ack) (get ack "wasm_bytes" 0) 0))))
+                    (let ((ack-map (if (map? ack) ack (map))))
+                      (map "ok" true
+                           "seq" seq
+                           "name" name
+                           "title" disp-title
+                           "true_name" tref
+                           "bytes" (str/len src)
+                           "stack" stack
+                           "glass_url" (str _BASE_HTTP "/")
+                           "glass_online" (> clients 0)
+                           "isolated_worker" (get ack-map "isolated_worker" false)
+                           "manifested" (get ack-map "ok" false)
+                           "boot_err" (if (map? ack) (get ack "err" "") (if (= clients 0) "no glass browser tab connected" "ack timeout"))
+                           "bloom_ms" (get ack-map "bloom_ms" 0)
+                           "tick_ms" (get ack-map "tick_ms" 0)
+                           "lineage" (get ack-map "lineage" (list))
+                           "pins" (get ack-map "pins" (list))
+                           "wasm_bytes" (get ack-map "wasm_bytes" 0)))))
                 ; Server explicitly rejected cast (e.g. 400/413/507) — NEVER fall through to disk!
                 (error (get http-resp "err" "E_CAST_REJECTED: local glass server rejected cast"))))
             ; Offline fallback ONLY when `serve.mjs` is unreachable (e.g. headless stdio MCP)
@@ -318,32 +319,31 @@
                     (let ((rhs (str/trim (str/slice after (+ arr 2)))))
                       (nth (str/split rhs " ") 0))))))))
 
-        (let ((extra-child-blobs (map))
-              (cur-src src))
-          (let ((scan cur-src) (depth 0))
+        (let ((extra-child-blobs (map)))
+          (let ((scan src) (depth 0))
             (while (and (< depth 16) (str/starts-with? scan "#!"))
-              (let ((hcur (boot/parse-header scan))
-                    (href (get (boot/parse-header scan) "ref" ""))
-                    (hbody (get (boot/parse-header scan) "body" "")))
-                (when (or (= href "sea") (= href "sea.spell"))
-                  (for (raw-ln (str/split hbody "\n"))
-                    (let ((ln (str/trim raw-ln)))
-                      (when (str/starts-with? ln "window ")
-                        (let ((tok (_extract-win-target ln)))
-                          (when (not (nil? tok))
-                            (if (not (nil? (boot/cas-hex tok)))
-                              ; Already content-addressed -> include its transitive closure in upload!
-                              (let ((c-pr (try (res-fn tok) (catch _ nil))))
-                                (when (nil? c-pr)
-                                  (error (str "E_UNSEALED_DEPS: sealed #! sea window target '" tok "' not found locally for upload")))
-                                (let ((c-sc (boot/seal-closure (nth c-pr 1) res-fn)))
-                                  (for (cbk (keys (get c-sc "blobs" (map))))
-                                    (set! extra-child-blobs (assoc extra-child-blobs cbk (get (get c-sc "blobs") cbk))))))
-                              (error (str "E_UNSEALED_DEPS: #! sea window target '" tok "' is not content-addressed (/c/<sha256>); seal child targets first")))))))))
-                (set! scan hbody)
-                (set! depth (+ depth 1)))))
+              (let ((hcur (boot/parse-header scan)))
+                (let ((href (get hcur "ref" ""))
+                      (hbody (get hcur "body" "")))
+                  (when (or (= href "sea") (= href "sea.spell"))
+                    (for (raw-ln (str/split hbody "\n"))
+                      (let ((ln (str/trim raw-ln)))
+                        (when (str/starts-with? ln "window ")
+                          (let ((tok (_extract-win-target ln)))
+                            (when (not (nil? tok))
+                              (if (not (nil? (boot/cas-hex tok)))
+                                ; Already content-addressed -> include its transitive closure in upload!
+                                (let ((c-pr (try (res-fn tok) (catch _ nil))))
+                                  (when (nil? c-pr)
+                                    (error (str "E_UNSEALED_DEPS: sealed #! sea window target '" tok "' not found locally for upload")))
+                                  (let ((c-sc (boot/seal-closure (nth c-pr 1) res-fn)))
+                                    (for (cbk (keys (get c-sc "blobs" (map))))
+                                      (set! extra-child-blobs (assoc extra-child-blobs cbk (get (get c-sc "blobs") cbk))))))
+                                (error (str "E_UNSEALED_DEPS: #! sea window target '" tok "' is not content-addressed (/c/<sha256>); seal child targets first")))))))))
+                  (set! scan hbody)
+                  (set! depth (+ depth 1))))))
           ; Fail cleanly if closure sealing fails (never silently publish unsealed source!)
-          (let ((sealed (boot/seal-closure cur-src res-fn)))
+          (let ((sealed (boot/seal-closure src res-fn)))
             (let ((tref (get sealed "root"))
                   (blobs (let ((b (get sealed "blobs" (map))))
                            (for (ck (keys extra-child-blobs))
@@ -410,18 +410,19 @@
       (let ((lichen-res (if (and want-lichen (not (= (env/get "SPELL_NO_EXTERNAL_PUBLISH" "0") "1")))
                           (try (proc/run (list _SHIMU_BIN "-x" "lichen" "room" "create" topic) (map "timeout" 8000))
                             (catch e (map "code" 1 "out" "" "err" (to-str e))))
-                          (map "code" 1 "out" "" "err" "not requested"))))
+                          (map "code" 1 "out" "" "err" "not requested")))
+            (sea-snippet (str "#! sea\nchan " topic "\nwindow peer-a 640x400 \"Peer A\" -> multi-board.spell [chan:" topic ", cas]\nwindow peer-b 640x400 \"Peer B\" -> multi-board.spell [chan:" topic ", amber]")))
         (if (= (get lichen-res "code" 1) 0)
           (map "ok" true
                "backend" "local-cloud-chan+lichen-token"
                "topic" topic
                "token" (str/trim (get lichen-res "out" ""))
-               "sea_snippet" (str "#! sea\nchan " topic "\nwindow peer-a 640x400 \"Peer A\" -> multi-board.spell [chan:" topic ", cas]\nwindow peer-b 640x400 \"Peer B\" -> multi-board.spell [chan:" topic ", amber]")
+               "sea_snippet" sea-snippet
                "note" "Local Cloud bounded channel snippet ready (and Lichen CLI provisioned an external room token; browser #! sea runs same-tab/cross-tab channels natively).")
           (map "ok" true
                "backend" "local-cloud-chan"
                "topic" topic
-               "sea_snippet" (str "#! sea\nchan " topic "\nwindow peer-a 640x400 \"Peer A\" -> multi-board.spell [chan:" topic ", cas]\nwindow peer-b 640x400 \"Peer B\" -> multi-board.spell [chan:" topic ", amber]")
+               "sea_snippet" sea-snippet
                "note" "Local Cloud bounded pub/sub channel ready (in-memory multi-window + topic-scoped same-browser BroadcastChannel)."))))))
 
 ; ---- Tool 7: `reset` (Inverse Verb of `cast` — Clears Active Cast & Returns to Resting Glass!) ----

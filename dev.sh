@@ -22,6 +22,10 @@ find_shimu() {
   fi
 }
 
+require_shimu() {
+  SHIMU=$(find_shimu) || { echo "shimu not found — run: ./dev.sh bootstrap" >&2; exit 1; }
+}
+
 cmd_bootstrap() {
   mkdir -p "$ROOT/.deps"
   if [ -d "$DEPS_SHIMU/.git" ]; then
@@ -48,19 +52,19 @@ case "$cmd" in
     cmd_bootstrap
     ;;
   shimu)
-    SHIMU=$(find_shimu) || { echo "shimu not found — run: ./dev.sh bootstrap" >&2; exit 1; }
+    require_shimu
     exec "$SHIMU" "$@"
     ;;
   spell)
-    SHIMU=$(find_shimu) || { echo "shimu not found — run: ./dev.sh bootstrap" >&2; exit 1; }
+    require_shimu
     exec "$SHIMU" -x ext run spell "$@"
     ;;
   machine)
-    SHIMU=$(find_shimu) || { echo "shimu not found — run: ./dev.sh bootstrap" >&2; exit 1; }
+    require_shimu
     exec "$SHIMU" "$ROOT/ext/spell/runner.shimu" "$@"
     ;;
   cloud)
-    SHIMU=$(find_shimu) || { echo "shimu not found — run: ./dev.sh bootstrap" >&2; exit 1; }
+    require_shimu
     exec "$SHIMU" "$ROOT/ext/spell/cloud_runner.shimu" "$@"
     ;;
   web)
@@ -100,7 +104,7 @@ case "$cmd" in
     exec node "$ROOT/lab/live_showcase.mjs" "$@"
     ;;
   test)
-    SHIMU=$(find_shimu) || { echo "shimu not found — run: ./dev.sh bootstrap" >&2; exit 1; }
+    require_shimu
     export SHIMU_BIN="$SHIMU"
     echo "=== Checking Shimu extension syntax & discovery ==="
     "$SHIMU" --check "$ROOT/ext/spell/vmsdk.shimu"
@@ -133,9 +137,6 @@ case "$cmd" in
     SPELL_NO_EXTERNAL_PUBLISH=1 "$SHIMU" "$ROOT/lab/exp20_magic_mcp.shimu"
     echo "=== Checking JS syntax across host/, web/, magic/ & lab/ ==="
     for f in "$ROOT"/host/*.mjs "$ROOT"/host/*.js "$ROOT"/web/*.mjs "$ROOT"/web/*.js "$ROOT"/magic/*.mjs "$ROOT"/magic/*.js "$ROOT"/lab/*.mjs "$ROOT"/lab/r0_ref/*.js "$ROOT"/lab/scratch_01_engine_v2.js; do
-      [ -f "$f" ] && node --check "$f"
-    done
-    for f in "$ROOT"/host/*.mjs "$ROOT"/host/*.js; do
       [ -f "$f" ] && node --check "$f"
     done
     if [ -f "$ROOT/host/test_host.mjs" ]; then

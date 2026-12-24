@@ -81,21 +81,20 @@
             nil
             (let ((slash (str/index-of rest "/"))
                   (qmark (str/index-of rest "?"))
-                  (hashi (str/index-of rest "#")))
-              (let ((end (len (str/to-bytes rest))))
-                (let ((cut (str/len rest)))
-                  (when (and (>= slash 0) (< slash cut)) (set! cut slash))
-                  (when (and (>= qmark 0) (< qmark cut)) (set! cut qmark))
-                  (when (and (>= hashi 0) (< hashi cut)) (set! cut hashi))
-                  (let ((auth (str/slice rest 0 cut)))
-                    ; Reject userinfo (`user@host`) and backslashes unconditionally!
-                    (if (or (= (str/len auth) 0) (str/contains? auth "@") (str/contains? auth "\\"))
-                      nil
-                      (if (str/starts-with? auth "[")
-                        (let ((rb (str/index-of auth "]")))
-                          (if (< rb 0) nil (str/slice auth 0 (+ rb 1))))
-                        (let ((col (str/index-of auth ":")))
-                          (if (>= col 0) (str/slice auth 0 col) auth))))))))))))))
+                  (hashi (str/index-of rest "#"))
+                  (cut (str/len rest)))
+              (when (and (>= slash 0) (< slash cut)) (set! cut slash))
+              (when (and (>= qmark 0) (< qmark cut)) (set! cut qmark))
+              (when (and (>= hashi 0) (< hashi cut)) (set! cut hashi))
+              (let ((auth (str/slice rest 0 cut)))
+                ; Reject userinfo (`user@host`) and backslashes unconditionally!
+                (if (or (= (str/len auth) 0) (str/contains? auth "@") (str/contains? auth "\\"))
+                  nil
+                  (if (str/starts-with? auth "[")
+                    (let ((rb (str/index-of auth "]")))
+                      (if (< rb 0) nil (str/slice auth 0 (+ rb 1))))
+                    (let ((col (str/index-of auth ":")))
+                      (if (>= col 0) (str/slice auth 0 col) auth))))))))))))
 
 (defn sea/url-allowed? (url allow-prefixes)
   (let ((s (str/trim (to-str url)))

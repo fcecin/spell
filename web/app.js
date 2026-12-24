@@ -217,20 +217,24 @@
       throw new Error('E_NOT_FOUND: ' + clean + ' not found in mounted /c/ gateways');
     }
 
+    function storeRemoteSpell(bytes, base, source, aliasKey) {
+      const raw = dec.decode(bytes);
+      const h = H.sha256U8(bytes);
+      const fname = (spellFiles[base] !== undefined && spellFiles[base] !== raw)
+        ? ('remote-' + h.slice(0, 8) + '-' + base) : base;
+      spellFiles[fname] = raw;
+      indexCas(raw, fname);
+      return { name: fname, raw, source, aliasKey };
+    }
+
     if (clean.startsWith('gh:')) {
       if (!enabledDrivers.gh) throw new Error('E_NOT_FOUND: gh: driver is disabled for ' + clean);
       const url = H.ghRefToUrl(clean);
       if (!url || !H.isAllowedNetUrl(url)) throw new Error('E_NET_DENIED: invalid gh: ref ' + clean);
       const r = await H.fetchCappedBytes(url, {}, 1048576, 10000);
       if (!r.ok) throw new Error('E_NOT_FOUND: GitHub HTTP ' + r.status + ' for ' + clean);
-      const raw = dec.decode(r.bytes);
       const base = sanitizeVfsName(clean.split('/').pop() || 'remote.spell');
-      const h = H.sha256U8(r.bytes);
-      const fname = (spellFiles[base] !== undefined && spellFiles[base] !== raw)
-        ? ('remote-' + h.slice(0, 8) + '-' + base) : base;
-      spellFiles[fname] = raw;
-      indexCas(raw, fname);
-      return { name: fname, raw, source: 'gh', aliasKey: clean };
+      return storeRemoteSpell(r.bytes, base, 'gh', clean);
     }
 
     if (clean.startsWith('web:') || clean.startsWith('https://')) {
@@ -241,14 +245,8 @@
       }
       const r = await H.fetchCappedBytes(url, {}, 1048576, 10000);
       if (!r.ok) throw new Error('E_NOT_FOUND: Web HTTP ' + r.status + ' for ' + url);
-      const raw = dec.decode(r.bytes);
       const base = sanitizeVfsName(url.split('/').pop().split('?')[0] || 'web.spell');
-      const h = H.sha256U8(r.bytes);
-      const fname = (spellFiles[base] !== undefined && spellFiles[base] !== raw)
-        ? ('remote-' + h.slice(0, 8) + '-' + base) : base;
-      spellFiles[fname] = raw;
-      indexCas(raw, fname);
-      return { name: fname, raw, source: 'web', aliasKey: clean };
+      return storeRemoteSpell(r.bytes, base, 'web', clean);
     }
 
     throw new Error('E_NOT_FOUND: no mounted Sea driver resolved "' + clean + '"');
@@ -551,23 +549,21 @@
         if (!id || id === '__FLOOR__') return;
         const isMach = isLayerFile(id);
         openFile(id, true, !isMach);
-        if (isMach && graphOpen) {
-          graphOpen = false;
-          graphWrapEl.classList.remove('open'); codeWrapEl.classList.remove('hidden');
-          graphBtn.classList.remove('active'); graphBtn.textContent = '✦ Sea Graph';
-        }
+        if (isMach && graphOpen) setGraphOpen(false);
       });
     }
   }
 
-  graphBtn.addEventListener('click', () => {
-    graphOpen = !graphOpen;
+  function setGraphOpen(open) {
+    graphOpen = open;
     graphWrapEl.classList.toggle('open', graphOpen);
     codeWrapEl.classList.toggle('hidden', graphOpen);
     graphBtn.classList.toggle('active', graphOpen);
     graphBtn.textContent = graphOpen ? '✦ Code View' : '✦ Sea Graph';
     if (graphOpen) renderSeaGraph();
-  });
+  }
+
+  graphBtn.addEventListener('click', () => setGraphOpen(!graphOpen));
 
   function renderTowerAndShebang() {
     const tower = computeStaticTower(viewingFile);
@@ -971,27 +967,22 @@
     if (paused) return;
     const k = H.normKey(e);
     if (['space','left','right','up','down','tab','backspace','home'].includes(k)) e.preventDefault();
-    const txt = (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) ? e.key : '';
-    host.sendKey(k, act, txt).then(() => { dirty = true; }).catch(handleInputErr);
+    host.sendKey(k, act, H.keyText(e)).then(() => { dirty = true; }).catch(handleInputErr);
   }
   canvas.addEventListener('keydown', (e) => sendKey('down', e));
   canvas.addEventListener('keyup', (e) => sendKey('up', e));
-  function canvasPos(e) {
-    const r = canvas.getBoundingClientRect();
-    return [Math.floor((e.clientX - r.left) * canvas.width / r.width), Math.floor((e.clientY - r.top) * canvas.height / r.height)];
-  }
   canvas.addEventListener('mousedown', (e) => {
     if (paused) return;
     canvas.focus();
-    const [x, y] = canvasPos(e);
-    host.sendMouse('down', e.button===0?1:(e.button===1?2:3), x, y).then(() => { dirty = true; }).catch(handleInputErr);
+    const [x, y] = H.canvasPoint(canvas, e);
+    host.sendMouse('down', H.mouseButton(e), x, y).then(() => { dirty = true; }).catch(handleInputErr);
   });
   canvas.addEventListener('mouseup', (e) => {
     if (paused) return;
-    const [x, y] = canvasPos(e);
-    host.sendMouse('up', e.button===0?1:(e.button===1?2:3), x, y).then(() => { dirty = true; }).catch(handleInputErr);
+    const [x, y] = H.canvasPoint(canvas, e);
+    host.sendMouse('up', H.mouseButton(e), x, y).then(() => { dirty = true; }).catch(handleInputErr);
   });
-  canvas.addEventListener('mousemove', (e) => { if (!paused) pendingMove = canvasPos(e); });
+  canvas.addEventListener('mousemove', (e) => { if (!paused) pendingMove = H.canvasPoint(canvas, e); });
 
   let bootedFromUrl = false;
   let urlBootErr = '';

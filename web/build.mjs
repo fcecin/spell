@@ -146,7 +146,6 @@ ${escInlineJs(appJs)}</script>
 </html>
 `;
 
-fs.mkdirSync(path.join(ROOT, 'web'), { recursive: true });
 const outPath = path.join(ROOT, 'web', 'index.html');
 fs.writeFileSync(outPath, html, 'utf8');
 const kib = (Buffer.byteLength(html, 'utf8') / 1024).toFixed(1);
@@ -166,7 +165,7 @@ if (pagesDir) {
   };
 
   for (const [fname, content] of Object.entries(spells)) {
-    const h = sha256Hex(content);
+    const h = payload.hashes[fname];
     fs.writeFileSync(path.join(pagesDir, 'spells', fname), content, 'utf8');
     fs.writeFileSync(path.join(pagesDir, 'c', h), content, 'utf8');
     manifest.spells[fname] = {
@@ -184,28 +183,29 @@ if (pagesDir) {
   }
 
   const bodyOf = (k) => spells[k].slice(spells[k].indexOf('\n') + 1);
-  const hCsv = sha256Hex(spells['csv-sheet.spell']);
-  const hAmber = sha256Hex(spells['amber-crt.spell']);
-  const hSpell0 = sha256Hex(spells['spell0.spell']);
+  const hashOf = (k) => payload.hashes[k];
+  const hCsv = hashOf('csv-sheet.spell');
+  const hAmber = hashOf('amber-crt.spell');
+  const hSpell0 = hashOf('spell0.spell');
   const hCrtCas = emitChain('crt_cas', `#! /c/${hSpell0}\n` + bodyOf('crt.spell'));
   const hScmCas = emitChain('scheme_cas', `#! /c/${hCrtCas}\n` + bodyOf('scheme-spell0.spell'));
 
   emitChain('budget_cas', `#! /c/${hCsv}\n` + bodyOf('budget.csv.spell'));
   emitChain('amber_budget_cas', `#! /c/${hAmber}\n#! /c/${hCsv}\n` + bodyOf('budget.csv.spell'));
   emitChain('fractal_scm_cas', `#! /c/${hScmCas}\n` + bodyOf('fractal.scm.spell'));
-  emitChain('mandelbrot_c_cas', `#! /c/${sha256Hex(spells['tiny-c.spell'])}\n` + bodyOf('mandelbrot.c.spell'));
-  emitChain('mandelbrot_hd_cas', `#! /c/${sha256Hex(spells['c-wasm.spell'])}\n` + bodyOf('mandelbrot_hd.c.spell'));
-  emitChain('life_hd_cas', `#! /c/${sha256Hex(spells['lua-wasm.spell'])}\n` + bodyOf('life_hd.lua.spell'));
-  emitChain('sierpinski_jit_cas', `#! /c/${sha256Hex(spells['bf-wasm.spell'])}\n` + bodyOf('sierpinski_jit.bf.spell'));
+  emitChain('mandelbrot_c_cas', `#! /c/${hashOf('tiny-c.spell')}\n` + bodyOf('mandelbrot.c.spell'));
+  emitChain('mandelbrot_hd_cas', `#! /c/${hashOf('c-wasm.spell')}\n` + bodyOf('mandelbrot_hd.c.spell'));
+  emitChain('life_hd_cas', `#! /c/${hashOf('lua-wasm.spell')}\n` + bodyOf('life_hd.lua.spell'));
+  emitChain('sierpinski_jit_cas', `#! /c/${hashOf('bf-wasm.spell')}\n` + bodyOf('sierpinski_jit.bf.spell'));
   emitChain(
     'jit_fractal_cas',
-    `#! /c/${sha256Hex(spells['profile.spell'])}\n#! /c/${sha256Hex(spells['wasm-jit.spell'])}\n#! /c/${sha256Hex(spells['scheme.spell'])}\n` + bodyOf('fractal.scm.spell')
+    `#! /c/${hashOf('profile.spell')}\n#! /c/${hashOf('wasm-jit.spell')}\n#! /c/${hashOf('scheme.spell')}\n` + bodyOf('fractal.scm.spell')
   );
   emitChain(
     'amber_jit_mandel_cas',
-    `#! /c/${sha256Hex(spells['profile.spell'])}\n#! /c/${hAmber}\n#! /c/${sha256Hex(spells['wasm-jit.spell'])}\n#! /c/${sha256Hex(spells['tiny-c.spell'])}\n` + bodyOf('mandelbrot.c.spell')
+    `#! /c/${hashOf('profile.spell')}\n#! /c/${hAmber}\n#! /c/${hashOf('wasm-jit.spell')}\n#! /c/${hashOf('tiny-c.spell')}\n` + bodyOf('mandelbrot.c.spell')
   );
 
   fs.writeFileSync(path.join(pagesDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
-  console.log(`Exported GitHub Pages Sea mirror -> ${pagesDir} (${Object.keys(spells).length + 11} /c/ True Names)`);
+  console.log(`Exported GitHub Pages Sea mirror -> ${pagesDir} (${Object.keys(spells).length + Object.keys(manifest.cas_chains).length} /c/ True Names)`);
 }

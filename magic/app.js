@@ -290,6 +290,20 @@
     }).join('\n');
   }
 
+  function localLayerName(ref, allowCas) {
+    if (!ref) return null;
+    if (getSpellText(ref) !== undefined) return ref;
+    if (getSpellText(ref + '.spell') !== undefined) return ref + '.spell';
+    if (allowCas && ref.startsWith('/c/')) return hashToName.get(ref.slice(3)) || null;
+    return null;
+  }
+
+  function perfText() {
+    return lastWasmMeta
+      ? (lastFpsText + ' · ' + (lastWasmMeta.bytes / 1024).toFixed(1) + ' KiB .wasm')
+      : lastFpsText;
+  }
+
   function buildLayerStack(topName) {
     const chain = [];
     const seen = new Set();
@@ -300,12 +314,10 @@
       const src = getSpellText(cur);
       const nl = src.indexOf('\n');
       if (nl >= 0) {
-        const r2 = H.extractShebangRef(src.slice(nl + 1));
-        const t2 = r2 ? (getSpellText(r2) !== undefined ? r2 : (getSpellText(r2 + '.spell') !== undefined ? r2 + '.spell' : null)) : null;
+        const t2 = localLayerName(H.extractShebangRef(src.slice(nl + 1)), false);
         if (t2 && !seen.has(t2)) { seen.add(t2); chain.unshift(t2); }
       }
-      const r = H.extractShebangRef(src);
-      cur = r ? (getSpellText(r) !== undefined ? r : (getSpellText(r + '.spell') !== undefined ? r + '.spell' : (r.startsWith('/c/') ? hashToName.get(r.slice(3)) : null))) : null;
+      cur = localLayerName(H.extractShebangRef(src), true);
     }
     return chain;
   }
@@ -315,9 +327,7 @@
     veilTitle.textContent = curWorld.title;
     veilCaption.textContent = curWorld.caption || '';
     veilHash.textContent = 'sha256: ' + curWorld.trueName.slice(0, 12) + '…';
-    veilPerf.textContent = lastWasmMeta
-      ? (lastFpsText + ' · ' + (lastWasmMeta.bytes / 1024).toFixed(1) + ' KiB .wasm')
-      : lastFpsText;
+    veilPerf.textContent = perfText();
 
     const stack = buildLayerStack(curWorld.name);
     if (!veilSelected || !stack.includes(veilSelected)) veilSelected = curWorld.name;
@@ -419,7 +429,7 @@
     }
   }
 
-  // ---- Input Routing (Gated on !paused and Wired to handleRuntimeError — M2 & M4!) ----
+  // ---- Input Routing (Gated on !paused and Wired to handleRuntimeError) ----
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && veilOpen) { e.preventDefault(); setVeil(false); }
     else if (e.altKey && (e.key === 'v' || e.key === 'V')) { e.preventDefault(); setVeil(!veilOpen); }
@@ -428,27 +438,22 @@
     if (paused || veilOpen || !curWorld) return;
     const k = H.normKey(e);
     if (['space','left','right','up','down','tab','backspace','home'].includes(k)) e.preventDefault();
-    const txt = (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) ? e.key : '';
-    host.sendKey(k, act, txt).then(() => { dirty = true; }).catch(handleRuntimeError);
+    host.sendKey(k, act, H.keyText(e)).then(() => { dirty = true; }).catch(handleRuntimeError);
   }
   canvas.addEventListener('keydown', (e) => sendKey('down', e));
   canvas.addEventListener('keyup', (e) => sendKey('up', e));
-  function canvasPos(e) {
-    const r = canvas.getBoundingClientRect();
-    return [Math.floor((e.clientX - r.left) * canvas.width / r.width), Math.floor((e.clientY - r.top) * canvas.height / r.height)];
-  }
   canvas.addEventListener('pointerdown', (e) => {
     if (paused || veilOpen || !curWorld) return;
     canvas.focus();
-    const [x, y] = canvasPos(e);
-    host.sendMouse('down', e.button===0?1:(e.button===1?2:3), x, y).then(() => { dirty = true; }).catch(handleRuntimeError);
+    const [x, y] = H.canvasPoint(canvas, e);
+    host.sendMouse('down', H.mouseButton(e), x, y).then(() => { dirty = true; }).catch(handleRuntimeError);
   });
   canvas.addEventListener('pointerup', (e) => {
     if (paused || veilOpen || !curWorld) return;
-    const [x, y] = canvasPos(e);
-    host.sendMouse('up', e.button===0?1:(e.button===1?2:3), x, y).then(() => { dirty = true; }).catch(handleRuntimeError);
+    const [x, y] = H.canvasPoint(canvas, e);
+    host.sendMouse('up', H.mouseButton(e), x, y).then(() => { dirty = true; }).catch(handleRuntimeError);
   });
-  canvas.addEventListener('pointermove', (e) => { if (!paused && !veilOpen && curWorld) pendingMove = canvasPos(e); });
+  canvas.addEventListener('pointermove', (e) => { if (!paused && !veilOpen && curWorld) pendingMove = H.canvasPoint(canvas, e); });
 
   // ---- Boot from URL Hash OR Silent Phosphor Horizon (?safe skips SSE replay!) ----
   let lastCastKey = '';
@@ -521,9 +526,7 @@
     },
     onFps(fps, avgMs) {
       lastFpsText = fps + ' FPS · ' + avgMs.toFixed(1) + ' ms';
-      if (veilOpen) veilPerf.textContent = lastWasmMeta
-        ? (lastFpsText + ' · ' + (lastWasmMeta.bytes / 1024).toFixed(1) + ' KiB .wasm')
-        : lastFpsText;
+      if (veilOpen) veilPerf.textContent = perfText();
     },
     onIdleStep(dt) {
       if (curWorld) lastFpsText = (curWorld.meta.clocks || 'live') + ' · ' + dt.toFixed(1) + ' ms';
