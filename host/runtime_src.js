@@ -336,6 +336,7 @@
     let roomWsTimer = null;
     const pendingWsOut = [];
     let rootRamp = null;
+    let lastGestureMs = -1e9;
     let pendingSurfEvents = [];
     let pendingBcastMsgs = [];
     let offCanvas = null, offCtx = null;
@@ -554,7 +555,7 @@
       syncCloudLayout();
     }
 
-    function applyOutput(res) {
+    function applyOutput(res, allowCopy = false) {
       if (!res) return;
       const drawOps = [];
       if (Array.isArray(res.ops)) {
@@ -579,6 +580,11 @@
           } else if (op.kind === 'surface_close') {
             const s = cloudSurfaces.get(op.sid);
             if (s) { s.el.remove(); cloudSurfaces.delete(op.sid); syncCloudLayout(); }
+          } else if (op.kind === 'surface_copy') {
+            if (allowCopy && op.text && (performance.now() - lastGestureMs) < 1500 && typeof navigator !== 'undefined' && navigator.clipboard) {
+              lastGestureMs = -1e9;
+              navigator.clipboard.writeText(String(op.text)).catch(() => {});
+            }
           } else if (op.kind === 'cas_put' && onCasPut) {
             onCasPut(op.hash, op.text);
           }
@@ -787,10 +793,11 @@
     }
 
     function callWorker(msg, timeoutMs, front = false, clearBeforeApply = false) {
+      const allowCopy = Boolean(msg && (msg.cmd === 'key' || msg.cmd === 'mouse'));
       if (!isolatedWorker && fallbackCore) {
         const run = fallbackChain.then(() => fallbackCore.handle(msg)).then((res) => {
           if (clearBeforeApply) clearCloudSurfaces();
-          applyOutput(res);
+          applyOutput(res, allowCopy);
           return res;
         });
         fallbackChain = run.catch(() => {});
@@ -806,7 +813,7 @@
           timer: null,
           resolve(res) {
             if (clearBeforeApply) clearCloudSurfaces();
-            applyOutput(res);
+            applyOutput(res, allowCopy);
             resolve(res);
           },
           reject,
@@ -829,6 +836,7 @@
       audio,
       sendRoomJson,
       async boot(source, name, extraSpells, casObj) {
+        lastGestureMs = -1e9;
         const myBoot = ++bootSeq;
         // If a previous boot is stuck in-flight, hard-reset the Worker cleanly first!
         if (bootingInFlight && isolatedWorker) {
@@ -864,9 +872,11 @@
         return callWorker({ cmd: 'step', doTick: Boolean(doTick), bcastMsgs, surfEvents }, stepTimeoutMs);
       },
       sendKey(key, action, text) {
+        if (action === 'down') lastGestureMs = performance.now();
         return callWorker({ cmd: 'key', key, action, text }, stepTimeoutMs);
       },
       sendMouse(action, button, x, y) {
+        if (action === 'down') lastGestureMs = performance.now();
         return callWorker({ cmd: 'mouse', action, button, x, y }, stepTimeoutMs);
       },
       toggleXray() {
@@ -938,6 +948,7 @@
     decompressSpell,
     isAllowedNetUrl,
     fetchCappedBytes,
+    readStreamCapped,
     createAudio,
     normKey,
     canvasPoint,

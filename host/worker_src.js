@@ -441,6 +441,11 @@
           copyBlitFrame(sid, rec, Number(args[2]) | 0, Number(args[3]) | 0, Number(args[4]) | 0, args[5]);
           return true;
         }
+        if (cmd === 'copy' && args.length >= 2) {
+          const txt = String(args[1] || '').replace(/[\r\n\x00-\x1f\x7f]/g, '').slice(0, 256);
+          if (txt) outOps.push({ kind: 'surface_copy', sid: String(args[0]), text: txt });
+          return true;
+        }
         if (cmd === 'present') return true;
         if (cmd === 'poll' && args.length >= 1) {
           const q = surfaceEvents.get(String(args[0]));
@@ -708,8 +713,12 @@
         forceJs = Boolean(msg.forceJs);
         allowLayerOverride = Boolean(msg.allowLayerOverride);
         for (const [k, v] of Object.entries(payload.spells || {})) {
+          if (typeof v !== 'string') throw new Error('E_BAD_PACK: non-string spell entry ' + k);
           baseSpells[k] = v;
-          const h = (payload.hashes && payload.hashes[k]) || sha256Str(v);
+          const h = sha256Str(v);
+          if (payload.hashes && payload.hashes[k] && payload.hashes[k] !== h) {
+            throw new Error('E_INTEGRITY: digest mismatch for ' + k);
+          }
           baseCas.set(h, v);
         }
         if (!forceJs && msg.wasmDeflateB64 && typeof WebAssembly !== 'undefined' && typeof DecompressionStream !== 'undefined' && root.ShimuWasm) {

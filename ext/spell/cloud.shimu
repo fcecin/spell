@@ -455,6 +455,8 @@
            true)
           ((= cmd "blit")
            (surf-pin "blit" av))
+          ((= cmd "copy")
+           (surf-pin "copy" av))
           ((= cmd "tcursor") true)
           ((= cmd "beep")    true)
           ((= cmd "title")   (surf-pin "title" (list (to-str a0))) true)
@@ -572,6 +574,10 @@
                  (hc "surface" "blit" (list sid (nth av 0) (nth av 1) (nth av 2) (nth av 3) ramp))
                  true)
                (_error "E_NO_PIN: native surface does not support WASM blit")))
+            ((and (= cmd "copy") (>= (len av) 1))
+             (if browser-host
+               (do (hc "surface" "copy" (list sid (to-str (nth av 0)))) true)
+               false))
             ((= cmd "present")
              (if browser-host
                (hc "surface" "present" (list sid))

@@ -30,6 +30,7 @@ Or install `spell` as a Shimu extension directly: `shimu -x ext add https://gith
 
 - **Cold-AI Entry Point:** [`AI.md`](AI.md)
 - **Normative Specification:** [`spec/SPELL-1.md`](spec/SPELL-1.md) (`1.0-rc.1`) & [`spec/worlds/SHIMU-1.md`](spec/worlds/SHIMU-1.md)
+- **Architecture Decision Records (Content Wiring, Atlas & CES/Lichen):** [`docs/adr/`](docs/adr/ADR-001-CONTENT-WIRING-VS-MULTI-SOURCE-SOURCING.md)
 - **7-Pin Local Cloud ABI:** [`docs/architecture/16-LOCAL-CLOUD-7PIN-ABI.md`](docs/architecture/16-LOCAL-CLOUD-7PIN-ABI.md)
 - **All Landmarks, Philosophy, Lexicon, Cold Audits & Lab:** [`docs/INDEX.md`](docs/INDEX.md)
 

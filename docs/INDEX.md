@@ -35,7 +35,15 @@ Everything in this repository is tracked publicly in git as the idea evolves. St
 - [**`philosophy/20-THE-SECOND-SPIKE-IPHONE-GLASS.md`**](philosophy/20-THE-SECOND-SPIKE-IPHONE-GLASS.md) — **The Second Spike (Steve Jobs' iPhone Glass & The Invisible Engine Room):** wiping the 50-control IDE board completely — full-bleed zero-chrome Glass + one read-only "Peek Beneath the Medieval Painting" Veil for the human, paired with a native `shimu --mcp` wand where the AI silently handles coding, CES mining/publishing, and Lichen multiplayer underneath.
 - [**`LEXICON.md`**](LEXICON.md) — Living dictionary of ordinary English words appropriated to describe exploded `#!` layers and how they flow (*spell*, *sealed*, *spelled in*, *chalk circle*, *hearth*, *reef*, *glass*, *mud*, *veil*, *for a spell*, *bezel*, *screen*, *VM-SDK*, *mode*).
 
-## 2. Architecture & Historical Design Trail (`architecture/`)
+## 2. Architecture & Historical Design Trail (`architecture/` & `adr/`)
+
+Active Architecture Decision Records ([`docs/adr/`](adr/)):
+
+| # | ADR | What's Inside |
+|---|---|---|
+| **001** | [**ADR-001: Content Wiring vs. Multi-Source Sourcing**](adr/ADR-001-CONTENT-WIRING-VS-MULTI-SOURCE-SOURCING.md) | Separates content identity (`/c/<sha256>`) from untrusted sourcing mirrors (`IndexedDB` CAS → Packs → CES `ces.kv` working memory → GitHub Pages mirror → CES/Lichen `/c/`), plus live locators (`gh:`, `/k/`) and client-side cold-model security boundary. |
+| **002** | [**ADR-002: `spell-pack/1` & `spell-atlas/1` Protocol**](adr/ADR-002-SPELL-PACK-AND-ATLAS-PROTOCOL.md) | Content-addressed bundles (`/c/<pack-sha256>`), deterministic content-indexed World Map DAG (`parents` + reverse `used_by` + `pins` + `sources`), and micro-tier MCP discovery (`atlas_search`, `atlas_inspect`, `atlas_packs`). |
+| **003** | [**ADR-003: Lichen & CES Upstream Gaps**](adr/ADR-003-LICHEN-AND-CES-UPSTREAM-GAPS.md) | Audited upstream gaps in `~/shimu/base/lib/lichen/` and `~/pc/ces/` discovered while dogfooding `spell`, with clean client-side mitigations keeping zero patches inside CES/Shimu. |
 
 Active current architecture is [`16-LOCAL-CLOUD-7PIN-ABI.md`](architecture/16-LOCAL-CLOUD-7PIN-ABI.md) (**7-Pin Local Cloud ABI & Event Horizon**) and [`17-ZERO-VPS-SOCIAL-CESWEB-AND-LICHEN.md`](architecture/17-ZERO-VPS-SOCIAL-CESWEB-AND-LICHEN.md) (**Zero-VPS Social Web on `cesweb` & Shimu Lichen**). Documents `00`–`15` below record the earlier Spike-0 `ces-kernel/2` design & experimentation trail (now **superseded** by `SPELL/1` + `host/` Web Worker + 7-Pin Local Cloud + `magic/`):
 
