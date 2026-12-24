@@ -1,0 +1,1329 @@
+-- ces/spell_service.lua — Zero-VPS Social Web Service for `spell` on CES (`cesweb`)
+--
+-- Pure CES user service (zero changes to CES, cesweb, cesdk, or Shimu).
+-- Deployable directly via: `shimu -x ces service create spell --code ces/spell_service.lua`
+--
+-- Architecture (Micro-Tier 8 MiB RAM / 50 ms CPU slice safe):
+--   - Immutable browser runtime assets (`shimu.wasm`, `host/*.js`, `magic/app.*`,
+--     core DNA payload) live in CES `/c/<sha256>` (served cross-origin by `cesweb`
+--     `file_cache.js` at price 0). This service stores ONLY the small asset hash
+--     manifest (`sys:assets` in `ces.kv`) and serves a ~3 KiB Magic Glass boot shell.
+--   - Demultiplexes `cesweb` HTTP/1.1 (`service_proxy.js`) AND `[u32 BE len]`
+--     WebSocket frames (`progws.js`, first byte == 0x00) on one `ces.conn` listener.
+--   - Bankrolls public `#!` spell casts (`POST /r/<room>/cast`, bounded ring of 64
+--     blobs in `ces.kv`, one key per cast for per-key moderation & O(1) rent),
+--     serves `/blob/<sha256>`, `/sea`, `/agent.json`, and fans out live `chan`
+--     multiplayer frames + live `cast` events over `WSS /ws?room=<room>`.
+--   - Native Shimu / Lichen / owner plane via `on_l2call` (`ping`, `stat`, `sea`,
+--     `room`, plus owner-signed `pin-assets`, `cast`, `reset`, `purge`, `pause`).
+
+local bit = bit
+
+-- ---- Limits (Micro-Tier Safe) ----
+local MAX_CONNS          = 128
+local MAX_TOTAL_BUF      = 2 * 1024 * 1024
+local MAX_HEAD_BYTES     = 16384
+local MAX_BODY_BYTES     = 131072      -- 128 KiB max HTTP cast body
+local MAX_SPELL_BYTES    = 65536       -- 64 KiB max single spell source
+local MAX_EXTRA_SPELLS   = 8
+local MAX_WS_FRAME       = 16384       -- 16 KiB max WS message
+local MAX_ROOMS          = 32
+local MAX_PEERS_PER_ROOM = 32
+local MAX_SEA_RING       = 64          -- Bounded O(1) rent ring in ces.kv
+local HTTP_IDLE_US       = 30 * 1000000
+local WS_IDLE_US         = 180 * 1000000
+local KEY_DEPOSIT_RAW    = 2000000     -- 0.02 cr per new blob key (~days on lightly loaded store)
+local CAST_RATE_PER_MIN  = 24
+local CAST_BURST         = 12
+local WS_MSG_PER_SEC     = 30
+local BOOT_H_MAX         = 4096
+
+-- Default asset manifest (populated on build/deploy OR updated live via `on_l2call pin-assets <json>`)
+--SPELL_DEFAULT_ASSETS_BEGIN--
+local DEFAULT_ASSETS = {
+  engine    = "",
+  wasm_host = "",
+  wasm_b64  = "",
+  sha256    = "",
+  worker    = "",
+  runtime   = "",
+  payload   = "",
+  app_css   = "",
+  app_js    = "",
+}
+--SPELL_DEFAULT_ASSETS_END--
+
+-- ---- Byte & String Utilities (Zero ReDoS, LuaJIT 5.1 Safe) ----
+local function tohex(s)
+  if type(s) ~= "string" then return "" end
+  local out = {}
+  for i = 1, #s do
+    out[i] = string.format("%02x", s:byte(i))
+  end
+  return table.concat(out)
+end
+
+local function is_hex64(s)
+  if type(s) ~= "string" or #s ~= 64 then return false end
+  for i = 1, 64 do
+    local b = s:byte(i)
+    if not ((b >= 48 and b <= 57) or (b >= 97 and b <= 102)) then return false end
+  end
+  return true
+end
+
+local function is_valid_room(s)
+  if type(s) ~= "string" or #s < 1 or #s > 32 then return false end
+  for i = 1, #s do
+    local b = s:byte(i)
+    if not ((b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 45) then return false end
+  end
+  return true
+end
+
+local function trim(s)
+  if type(s) ~= "string" then return "" end
+  local a, b = 1, #s
+  while a <= b do
+    local c = s:byte(a)
+    if c == 32 or c == 9 or c == 13 or c == 10 then a = a + 1 else break end
+  end
+  while b >= a do
+    local c = s:byte(b)
+    if c == 32 or c == 9 or c == 13 or c == 10 then b = b - 1 else break end
+  end
+  return s:sub(a, b)
+end
+
+local function u32be(n)
+  local b1 = bit.band(bit.rshift(n, 24), 255)
+  local b2 = bit.band(bit.rshift(n, 16), 255)
+  local b3 = bit.band(bit.rshift(n, 8), 255)
+  local b4 = bit.band(n, 255)
+  return string.char(b1, b2, b3, b4)
+end
+
+local function rd_u32be(s, pos)
+  local b1, b2, b3, b4 = s:byte(pos, pos + 3)
+  return ((b1 * 256 + b2) * 256 + b3) * 256 + b4
+end
+
+local function now_us()
+  return (ces and ces.now) and ces.now() or 0
+end
+
+local function now_ms()
+  return math.floor(now_us() / 1000)
+end
+
+local function sha256_hex(s)
+  local raw = ces.sha256(s)
+  if type(raw) == "string" and #raw == 32 then return tohex(raw) end
+  return tostring(raw or "")
+end
+
+local function sanitize_prefix(p)
+  if type(p) ~= "string" or #p == 0 then return "" end
+  if #p > 128 then return "" end
+  local out = {}
+  for i = 1, #p do
+    local b = p:byte(i)
+    if (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+       or b == 47 or b == 45 or b == 95 or b == 46 or b == 64 then
+      out[#out + 1] = string.char(b)
+    else
+      return ""
+    end
+  end
+  local s = table.concat(out)
+  while #s > 1 and s:byte(#s) == 47 do s = s:sub(1, #s - 1) end
+  if s == "/" then return "" end
+  if s:byte(1) ~= 47 then s = "/" .. s end
+  return s
+end
+
+-- ---- Minimal Strict JSON Encoder / Decoder (Bounded Depth <= 16) ----
+local function json_esc_str(s)
+  local out = { '"' }
+  for i = 1, #s do
+    local b = s:byte(i)
+    if b == 34 then out[#out + 1] = '\\"'
+    elseif b == 92 then out[#out + 1] = '\\\\'
+    elseif b == 8 then out[#out + 1] = '\\b'
+    elseif b == 12 then out[#out + 1] = '\\f'
+    elseif b == 10 then out[#out + 1] = '\\n'
+    elseif b == 13 then out[#out + 1] = '\\r'
+    elseif b == 9 then out[#out + 1] = '\\t'
+    elseif b < 32 then out[#out + 1] = string.format('\\u%04x', b)
+    else out[#out + 1] = string.char(b) end
+  end
+  out[#out + 1] = '"'
+  return table.concat(out)
+end
+
+local function is_json_array(t)
+  local n = 0
+  for k, _ in pairs(t) do
+    if type(k) ~= "number" or k < 1 or math.floor(k) ~= k then return false end
+    if k > n then n = k end
+  end
+  for i = 1, n do
+    if t[i] == nil then return false end
+  end
+  return true, n
+end
+
+local function json_encode(v, depth)
+  depth = (depth or 0) + 1
+  if depth > 16 then return "null" end
+  local tv = type(v)
+  if v == nil then return "null"
+  elseif tv == "boolean" then return v and "true" or "false"
+  elseif tv == "number" then
+    if v ~= v or v == math.huge or v == -math.huge then return "null" end
+    if math.floor(v) == v and math.abs(v) < 9007199254740992 then
+      return string.format("%.0f", v)
+    end
+    return tostring(v)
+  elseif tv == "string" then
+    return json_esc_str(v)
+  elseif tv == "table" then
+    if v._empty_array then return "[]" end
+    local arr, n = is_json_array(v)
+    if arr and (n > 0 or v._array) then
+      local parts = {}
+      for i = 1, n do parts[i] = json_encode(v[i], depth) end
+      return "[" .. table.concat(parts, ",") .. "]"
+    end
+    local keys = {}
+    for k, _ in pairs(v) do
+      if type(k) == "string" and k ~= "_array" and k ~= "_empty_array" then
+        keys[#keys + 1] = k
+      end
+    end
+    table.sort(keys)
+    local parts = {}
+    for i = 1, #keys do
+      local k = keys[i]
+      parts[i] = json_esc_str(k) .. ":" .. json_encode(v[k], depth)
+    end
+    return "{" .. table.concat(parts, ",") .. "}"
+  end
+  return "null"
+end
+
+local function json_decode(s)
+  if type(s) ~= "string" then return nil, "not a string" end
+  local len, pos = #s, 1
+  local function skip_ws()
+    while pos <= len do
+      local b = s:byte(pos)
+      if b == 32 or b == 9 or b == 10 or b == 13 then pos = pos + 1 else break end
+    end
+  end
+  local parse_val
+  local function parse_str()
+    pos = pos + 1 -- skip '"'
+    local out = {}
+    while pos <= len do
+      local b = s:byte(pos)
+      if b == 34 then pos = pos + 1; return table.concat(out) end
+      if b < 32 then return nil, "control char in string" end
+      if b == 92 then
+        pos = pos + 1
+        if pos > len then return nil, "eof in escape" end
+        local e = s:byte(pos)
+        pos = pos + 1
+        if e == 34 then out[#out + 1] = '"'
+        elseif e == 92 then out[#out + 1] = '\\'
+        elseif e == 47 then out[#out + 1] = '/'
+        elseif e == 98 then out[#out + 1] = '\b'
+        elseif e == 102 then out[#out + 1] = '\f'
+        elseif e == 110 then out[#out + 1] = '\n'
+        elseif e == 114 then out[#out + 1] = '\r'
+        elseif e == 116 then out[#out + 1] = '\t'
+        elseif e == 117 then
+          local hx = s:sub(pos, pos + 3)
+          local cp = tonumber(hx, 16)
+          if not cp or #hx ~= 4 then return nil, "bad \\u escape" end
+          pos = pos + 4
+          if cp < 128 then
+            out[#out + 1] = string.char(cp)
+          elseif cp < 2048 then
+            out[#out + 1] = string.char(192 + math.floor(cp / 64), 128 + (cp % 64))
+          else
+            out[#out + 1] = string.char(224 + math.floor(cp / 4096), 128 + (math.floor(cp / 64) % 64), 128 + (cp % 64))
+          end
+        else
+          return nil, "bad escape"
+        end
+      else
+        local start = pos
+        while pos <= len do
+          local c = s:byte(pos)
+          if c == 34 or c == 92 or c < 32 then break end
+          pos = pos + 1
+        end
+        out[#out + 1] = s:sub(start, pos - 1)
+      end
+    end
+    return nil, "unterminated string"
+  end
+
+  parse_val = function(depth)
+    depth = (depth or 0) + 1
+    if depth > 16 then return nil, "json too deep" end
+    skip_ws()
+    if pos > len then return nil, "unexpected eof" end
+    local b = s:byte(pos)
+    if b == 34 then return parse_str() end
+    if b == 123 then -- '{'
+      pos = pos + 1
+      local obj = {}
+      skip_ws()
+      if pos <= len and s:byte(pos) == 125 then pos = pos + 1; return obj end
+      while pos <= len do
+        skip_ws()
+        if s:byte(pos) ~= 34 then return nil, "expected string key" end
+        local k, ke = parse_str()
+        if not k then return nil, ke end
+        skip_ws()
+        if s:byte(pos) ~= 58 then return nil, "expected ':'" end
+        pos = pos + 1
+        local v, ve = parse_val(depth)
+        if ve then return nil, ve end
+        obj[k] = v
+        skip_ws()
+        local sep = s:byte(pos)
+        if sep == 125 then pos = pos + 1; return obj end
+        if sep ~= 44 then return nil, "expected ',' or '}'" end
+        pos = pos + 1
+      end
+      return nil, "unterminated object"
+    end
+    if b == 91 then -- '['
+      pos = pos + 1
+      local arr = {}
+      skip_ws()
+      if pos <= len and s:byte(pos) == 93 then pos = pos + 1; return arr end
+      while pos <= len do
+        local v, ve = parse_val(depth)
+        if ve then return nil, ve end
+        arr[#arr + 1] = v
+        skip_ws()
+        local sep = s:byte(pos)
+        if sep == 93 then pos = pos + 1; return arr end
+        if sep ~= 44 then return nil, "expected ',' or ']'" end
+        pos = pos + 1
+      end
+      return nil, "unterminated array"
+    end
+    if s:sub(pos, pos + 3) == "true" then pos = pos + 4; return true end
+    if s:sub(pos, pos + 4) == "false" then pos = pos + 5; return false end
+    if s:sub(pos, pos + 3) == "null" then pos = pos + 4; return nil end
+    if b == 45 or (b >= 48 and b <= 57) then
+      local start = pos
+      if b == 45 then pos = pos + 1 end
+      while pos <= len do
+        local c = s:byte(pos)
+        if (c >= 48 and c <= 57) or c == 46 or c == 101 or c == 69 or c == 43 or c == 45 then
+          pos = pos + 1
+        else break end
+      end
+      local num = tonumber(s:sub(start, pos - 1))
+      if not num then return nil, "bad number" end
+      return num
+    end
+    return nil, "unexpected char"
+  end
+
+  local val, err = parse_val(0)
+  if err then return nil, err end
+  skip_ws()
+  if pos <= len then return nil, "trailing garbage" end
+  return val
+end
+
+-- ---- Normative SPELL/1 Line-0 Header Validation ----
+local function validate_spell(src)
+  if type(src) ~= "string" or #src == 0 then
+    return nil, "E_BAD_HEADER: spell source must be a non-empty string"
+  end
+  if #src > MAX_SPELL_BYTES then
+    return nil, "E_FUEL: spell source exceeds 64 KiB cap"
+  end
+  if src:find("\0", 1, true) then
+    return nil, "E_BAD_HEADER: spell source contains NUL byte"
+  end
+  if src:sub(1, 2) ~= "#!" then
+    return nil, "E_BAD_HEADER: spell source must begin with '#! <ref>'"
+  end
+  local nl = src:find("\n", 1, true)
+  local line0 = nl and src:sub(1, nl - 1) or src
+  if #line0 > BOOT_H_MAX then
+    return nil, "E_BAD_HEADER: header line exceeds 4096 B"
+  end
+  if #line0 > 0 and line0:byte(#line0) == 13 then line0 = line0:sub(1, #line0 - 1) end
+  for i = 1, #line0 do
+    local b = line0:byte(i)
+    if (b < 32 and b ~= 9) or b == 127 then
+      return nil, "E_BAD_HEADER: control char in line-0 header"
+    end
+  end
+  local rest = trim(line0:sub(3))
+  if #rest == 0 then
+    return nil, "E_BAD_HEADER: empty '#!' reference"
+  end
+  return true
+end
+
+local function extract_stack(src)
+  local stack = {}
+  local pos, len, lines = 1, #src, 0
+  while pos <= len and lines < 8 do
+    local nl = src:find("\n", pos, true)
+    local ln = trim(nl and src:sub(pos, nl - 1) or src:sub(pos))
+    if ln:sub(1, 2) ~= "#!" then break end
+    local rest = trim(ln:sub(3))
+    if #rest > 0 then
+      local sp = rest:find("[ \t]")
+      stack[#stack + 1] = sp and rest:sub(1, sp - 1) or rest
+    end
+    if not nl then break end
+    pos = nl + 1
+    lines = lines + 1
+  end
+  return stack
+end
+
+-- ---- Persistent State (`ces.kv`) + Live Room Registry ----
+local kv = ces and ces.kv or nil
+local state = {
+  assets        = {},
+  sea           = {},          -- newest-first array of Sea entry tables
+  rooms         = {},          -- room_name -> { seq, current = cast_meta }
+  public_paused = false,
+  cast_tokens   = CAST_BURST,
+  cast_last_us  = now_us(),
+  stats         = { http = 0, casts = 0, ws_opens = 0, ws_msgs = 0 },
+}
+
+for k, v in pairs(DEFAULT_ASSETS) do state.assets[k] = v end
+
+local function kv_get_json(key)
+  if not kv then return nil end
+  local raw = kv:get(key)
+  if type(raw) ~= "string" or #raw == 0 then return nil end
+  local val = json_decode(raw)
+  return val
+end
+
+local function kv_put_safe(key, val_str, deposit)
+  if not kv then return true end
+  local st = kv:stat(key)
+  local dep = 0
+  if (not st) or (not st.exists) then
+    dep = deposit or KEY_DEPOSIT_RAW
+  elseif st.ttl_s and st.ttl_s < 3 * 86400 then
+    dep = deposit or KEY_DEPOSIT_RAW
+  end
+  local ok, err
+  if dep > 0 then
+    ok, err = kv:put(key, val_str, dep)
+  else
+    ok, err = kv:put(key, val_str)
+  end
+  return ok, err
+end
+
+local function load_state()
+  local a = kv_get_json("sys:assets")
+  if type(a) == "table" then
+    for k, v in pairs(a) do
+      if type(v) == "string" then state.assets[k] = v end
+    end
+  end
+  local cfg = kv_get_json("sys:cfg")
+  if type(cfg) == "table" then
+    state.public_paused = (cfg.public_paused == true)
+  end
+  local idx = kv_get_json("sea:idx")
+  if type(idx) == "table" then
+    state.sea = idx
+  end
+end
+
+local function load_room_meta(room)
+  if state.rooms[room] then return state.rooms[room] end
+  local meta = kv_get_json("r:" .. room)
+  if type(meta) == "table" then
+    state.rooms[room] = { seq = tonumber(meta.seq) or 0, current = meta }
+    return state.rooms[room]
+  end
+  return nil
+end
+
+local function is_sha_referenced(sha)
+  for i = 1, #state.sea do
+    if state.sea[i].sha256 == sha then return true end
+  end
+  for _, rm in pairs(state.rooms) do
+    if rm.current and rm.current.sha256 == sha then return true end
+  end
+  return false
+end
+
+local function save_sea_index()
+  local ok, err = kv_put_safe("sea:idx", json_encode(state.sea), KEY_DEPOSIT_RAW)
+  return ok, err
+end
+
+local function consume_cast_token()
+  local now = now_us()
+  local elapsed_s = math.max(0, (now - state.cast_last_us) / 1000000)
+  state.cast_last_us = now
+  state.cast_tokens = math.min(CAST_BURST, state.cast_tokens + elapsed_s * (CAST_RATE_PER_MIN / 60))
+  if state.cast_tokens < 1 then return false end
+  state.cast_tokens = state.cast_tokens - 1
+  return true
+end
+
+-- ---- Live WebSocket Room Hub ----
+local ws_rooms = {}   -- room -> { [ws_id] = ws_obj }
+local ws_room_count = 0
+
+local function count_table(t)
+  local n = 0
+  for _ in pairs(t) do n = n + 1 end
+  return n
+end
+
+local function room_broadcast(room, obj, except_id)
+  local peers = ws_rooms[room]
+  if not peers then return 0 end
+  local payload = json_encode(obj)
+  local sent = 0
+  local dead = {}
+  for id, ws in pairs(peers) do
+    if id ~= except_id then
+      local ok, err = ws.send(payload)
+      if ok then
+        sent = sent + 1
+      elseif err ~= "tx_backpressure" then
+        dead[#dead + 1] = ws
+      end
+    end
+  end
+  for i = 1, #dead do dead[i].close() end
+  return sent
+end
+
+-- ---- Core Cast Transaction (Shared by HTTP POST & Owner `on_l2call`) ----
+local function perform_cast(room, body, is_owner_call)
+  if not is_valid_room(room) then
+    return nil, 400, "E_BAD_ROOM: room must match ^[a-z0-9-]{1,32}$"
+  end
+  if not is_owner_call then
+    if state.public_paused then
+      return nil, 503, "E_PAUSED: public casting is temporarily paused"
+    end
+    if not consume_cast_token() then
+      return nil, 429, "E_RATE_LIMIT: room cast rate limit reached; try again shortly"
+    end
+  end
+  if type(body) ~= "table" then
+    return nil, 400, "E_BAD_JSON: expected JSON object"
+  end
+  local src = body.source
+  local ok_v, err_v = validate_spell(src)
+  if not ok_v then return nil, 400, err_v end
+
+  local extra_sealed = {}
+  if type(body.extra_spells) == "table" then
+    local n_ex = 0
+    for ek, ev in pairs(body.extra_spells) do
+      n_ex = n_ex + 1
+      if n_ex > MAX_EXTRA_SPELLS then
+        return nil, 400, "E_FUEL: too many extra_spells (max 8)"
+      end
+      local esrc = (type(ev) == "table" and ev.source) or ev
+      local eok, eerr = validate_spell(esrc)
+      if not eok then return nil, 400, eerr end
+      local esha = sha256_hex(esrc)
+      local pok, perr = kv_put_safe("b:" .. esha, esrc, KEY_DEPOSIT_RAW)
+      if not pok then
+        return nil, 503, "E_FUEL: service storage unavailable (" .. tostring(perr) .. ")"
+      end
+      extra_sealed[tostring(ek)] = { sha256 = esha, true_name = "/c/" .. esha, ref = "blob/" .. esha }
+    end
+  end
+
+  local sha = sha256_hex(src)
+  local pok, perr = kv_put_safe("b:" .. sha, src, KEY_DEPOSIT_RAW)
+  if not pok then
+    return nil, 503, "E_FUEL: service storage unavailable (" .. tostring(perr) .. ")"
+  end
+
+  local rm = load_room_meta(room) or { seq = 0 }
+  local next_seq = (rm.seq or 0) + 1
+  local stack = extract_stack(src)
+  local name = tostring(body.name or "dream.spell"):sub(1, 64)
+  local title = tostring(body.title or name):sub(1, 96)
+  local caption = tostring(body.caption or ""):sub(1, 200)
+  local ts_ms = now_ms()
+
+  local meta = {
+    room = room,
+    seq = next_seq,
+    updated_ms = ts_ms,
+    name = name,
+    title = title,
+    caption = caption,
+    sha256 = sha,
+    true_name = "/c/" .. sha,
+    ref = "blob/" .. sha,
+    bytes = #src,
+    stack = stack,
+    extra_spells = extra_sealed,
+  }
+  state.rooms[room] = { seq = next_seq, current = meta }
+  kv_put_safe("r:" .. room, json_encode(meta), KEY_DEPOSIT_RAW)
+
+  -- Maintain bounded O(1)-rent Sea ring (evicting oldest unreferenced blobs)
+  table.insert(state.sea, 1, {
+    room = room,
+    seq = next_seq,
+    updated_ms = ts_ms,
+    name = name,
+    title = title,
+    sha256 = sha,
+    true_name = "/c/" .. sha,
+    ref = "blob/" .. sha,
+    bytes = #src,
+    stack = stack,
+  })
+  while #state.sea > MAX_SEA_RING do
+    local old = table.remove(state.sea)
+    if old and old.sha256 and kv and not is_sha_referenced(old.sha256) then
+      pcall(kv.erase, kv, "b:" .. old.sha256)
+    end
+  end
+  save_sea_index()
+
+  state.stats.casts = state.stats.casts + 1
+  local ws_msg = {
+    type = "cast",
+    room = room,
+    seq = next_seq,
+    sha256 = sha,
+    true_name = "/c/" .. sha,
+    ref = "blob/" .. sha,
+    name = name,
+    title = title,
+    caption = caption,
+    extra_spells = extra_sealed,
+  }
+  -- Inline small spells (<= 12 KiB) straight into the WS broadcast for instant 0-RTT morph;
+  -- larger spells fetch & SHA-256-verify from GET /blob/<sha256>.
+  if #src <= 12288 then ws_msg.source = src end
+  local notified = room_broadcast(room, ws_msg, nil)
+
+  return {
+    ok = true,
+    room = room,
+    seq = next_seq,
+    sha256 = sha,
+    true_name = "/c/" .. sha,
+    ref = "blob/" .. sha,
+    bytes = #src,
+    stack = stack,
+    notified_peers = notified,
+  }, 200
+end
+
+-- ---- ~3 KiB Magic Glass Remote Boot Shell (Loads Runtime from `/c/<sha256>`) ----
+local GLASS_CSP = table.concat({
+  "default-src 'none'",
+  "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:",
+  "worker-src blob:",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "connect-src 'self' wss: https://raw.githubusercontent.com https://fcecin.github.io https://ces.pubcom.org",
+  "base-uri 'none'",
+  "object-src 'none'",
+  "form-action 'none'",
+}, "; ")
+
+local function render_glass_shell(prefix, room)
+  local cfg_json = json_encode({
+    base = prefix,
+    room = room,
+    assets = state.assets,
+  }):gsub("<", "\\u003c")
+
+  return [[<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="]] .. GLASS_CSP .. [[">
+<title>magic</title>
+<style>html,body{margin:0;width:100%;height:100%;background:#05070b;overflow:hidden}</style>
+</head>
+<body>
+<div class="stage">
+  <div class="glass-shell" id="glass-shell">
+    <canvas id="crt-canvas" width="640" height="400" tabindex="0" aria-label="Magic Glass" style="touch-action:none"></canvas>
+  </div>
+  <div class="cloud-stage" id="cloud-stage"></div>
+</div>
+<div class="dock" id="dock">
+  <span class="dock-toast" id="dock-toast"></span>
+  <button class="dock-btn" id="btn-veil" title="Inspect source (Alt+V)">source</button>
+  <button class="dock-btn" id="btn-share" title="Copy room link">link</button>
+  <button class="dock-btn" id="btn-sound" title="Toggle audio">audio</button>
+</div>
+<div class="veil-backdrop" id="veil-backdrop">
+  <div class="veil-card" id="veil-card">
+    <div class="veil-head">
+      <div class="veil-title" id="veil-title">magic</div>
+      <span class="veil-badge ok" id="veil-perf">—</span>
+      <span class="veil-badge hash" id="veil-hash" title="Click to copy #! /c/<sha256>">sha256: …</span>
+      <div class="veil-spacer"></div>
+      <button class="veil-close" id="btn-veil-close">Close</button>
+      <div class="veil-caption" id="veil-caption"></div>
+    </div>
+    <div class="veil-spine" id="veil-spine"></div>
+    <pre class="veil-parchment" id="veil-parchment"></pre>
+    <div class="veil-foot" id="veil-foot"></div>
+  </div>
+</div>
+<div class="err-pill" id="err-pill" title="Click to dismiss"></div>
+<script>
+(async function(){
+  const CFG = ]] .. cfg_json .. [[;
+  const A = CFG.assets || {};
+  const errEl = document.getElementById('err-pill');
+  const fail = (m) => { errEl.style.display='block'; errEl.textContent=m; };
+  if (!A.sha256 || !A.worker || !A.runtime || !A.payload || !A.app_js) {
+    fail('E_ASSETS: runtime /c/ hashes not pinned yet (run deploy-ces)');
+    return;
+  }
+  const hex = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2,'0')).join('');
+  async function getCas(h) {
+    if (!h) return '';
+    const r = await fetch('/c/' + h);
+    if (!r.ok) throw new Error('E_NOT_FOUND: /c/' + h + ' (' + r.status + ')');
+    const buf = await r.arrayBuffer();
+    if (crypto && crypto.subtle) {
+      const got = hex(await crypto.subtle.digest('SHA-256', buf));
+      if (got !== h) throw new Error('E_INTEGRITY: /c/' + h);
+    }
+    return new TextDecoder('utf-8').decode(buf);
+  }
+  try {
+    const [engine, wasmHost, wasmB64, shaJs, workerJs, runtimeJs, payloadTxt, appCss, appJs] = await Promise.all([
+      getCas(A.engine), getCas(A.wasm_host), getCas(A.wasm_b64), getCas(A.sha256),
+      getCas(A.worker), getCas(A.runtime), getCas(A.payload), getCas(A.app_css), getCas(A.app_js),
+    ]);
+    const st = document.createElement('style'); st.textContent = appCss; document.head.appendChild(st);
+    const addTxt = (id, txt) => { const s = document.createElement('script'); s.type='text/plain'; s.id=id; s.textContent=txt; document.body.appendChild(s); };
+    const runJs = (txt) => { const s = document.createElement('script'); s.textContent = txt; document.body.appendChild(s); };
+    addTxt('spell-engine-src', engine);
+    addTxt('spell-wasm-host-src', wasmHost);
+    addTxt('spell-sha256-src', shaJs);
+    addTxt('spell-worker-src', workerJs);
+    runJs(shaJs);
+    runJs(runtimeJs);
+    window.__SPELL_REMOTE__ = { base: CFG.base, room: CFG.room };
+    window.__SPELL_PAYLOAD__ = JSON.parse(payloadTxt);
+    window.__SPELL_WASM_B64__ = wasmB64.trim();
+    runJs(appJs);
+  } catch (e) { fail(String(e && e.message || e)); }
+})();
+</script>
+</body>
+</html>]]
+end
+
+-- ---- HTTP Router ----
+local function make_resp(status, ctype, body, extra_hdrs)
+  local hdrs = {
+    ["Content-Type"] = ctype,
+    ["X-Content-Type-Options"] = "nosniff",
+    ["Referrer-Policy"] = "no-referrer",
+  }
+  if extra_hdrs then
+    for k, v in pairs(extra_hdrs) do hdrs[k] = v end
+  end
+  return { status = status, headers = hdrs, body = body or "" }
+end
+
+local function json_resp(status, tbl, extra_hdrs)
+  return make_resp(status, "application/json; charset=utf-8", json_encode(tbl), extra_hdrs)
+end
+
+local function parse_query(qs)
+  local out = {}
+  if type(qs) ~= "string" or #qs == 0 then return out end
+  local pos, len = 1, #qs
+  while pos <= len do
+    local amp = qs:find("&", pos, true)
+    local part = amp and qs:sub(pos, amp - 1) or qs:sub(pos)
+    local eq = part:find("=", 1, true)
+    if eq then
+      out[part:sub(1, eq - 1)] = part:sub(eq + 1)
+    elseif #part > 0 then
+      out[part] = ""
+    end
+    if not amp then break end
+    pos = amp + 1
+  end
+  return out
+end
+
+local function handle_http_request(req)
+  state.stats.http = state.stats.http + 1
+  local method = req.method
+  local path = req.path or "/"
+  local prefix = sanitize_prefix(req.headers["x-forwarded-prefix"] or "")
+  local host = req.headers["x-forwarded-host"] or req.headers["host"] or "ces.pubcom.org"
+  local proto = (req.headers["x-forwarded-proto"] == "http") and "http" or "https"
+  local origin_base = proto .. "://" .. host .. prefix
+
+  if (method == "GET" or method == "HEAD") and (path == "/" or path == "/index.html") then
+    return make_resp(200, "text/html; charset=utf-8", render_glass_shell(prefix, "commons"), {
+      ["Content-Security-Policy"] = GLASS_CSP,
+      ["Cache-Control"] = "no-store",
+    })
+  end
+
+  if (method == "GET" or method == "HEAD") and path:sub(1, 3) == "/r/" then
+    local rest = path:sub(4)
+    local slash = rest:find("/", 1, true)
+    local room = slash and rest:sub(1, slash - 1) or rest
+    local tail = slash and rest:sub(slash) or ""
+    if not is_valid_room(room) then
+      return json_resp(400, { ok = false, err = "E_BAD_ROOM: invalid room name" })
+    end
+    if tail == "" or tail == "/" then
+      return make_resp(200, "text/html; charset=utf-8", render_glass_shell(prefix, room), {
+        ["Content-Security-Policy"] = GLASS_CSP,
+        ["Cache-Control"] = "no-store",
+      })
+    elseif tail == "/state" then
+      local rm = load_room_meta(room)
+      local peers = ws_rooms[room] and count_table(ws_rooms[room]) or 0
+      if not rm or not rm.current then
+        return json_resp(200, { ok = true, empty = true, room = room, peers = peers }, { ["Cache-Control"] = "no-store" })
+      end
+      local out = {}
+      for k, v in pairs(rm.current) do out[k] = v end
+      out.ok = true
+      out.peers = peers
+      return json_resp(200, out, { ["Cache-Control"] = "no-store" })
+    end
+  end
+
+  if (method == "GET" or method == "HEAD") and path == "/agent.json" then
+    return json_resp(200, {
+      name = "spell",
+      spec = "SPELL/1 (1.0-rc.1)",
+      service_url = origin_base .. "/",
+      room_url_template = origin_base .. "/r/<room>",
+      room_cast = "POST " .. origin_base .. "/r/<room>/cast",
+      room_ws = (proto == "https" and "wss://" or "ws://") .. host .. prefix .. "/ws?room=<room>",
+      sea_url = origin_base .. "/sea",
+      blob_prefix = origin_base .. "/blob/",
+      cas_prefix = proto .. "://" .. host .. "/c/",
+      public_casting = not state.public_paused,
+      max_spell_bytes = MAX_SPELL_BYTES,
+      active_rooms = ws_room_count,
+      sea_entries = #state.sea,
+      honest_scope = "Zero-VPS client-side 60 FPS WASM32 SPELL/1 worlds + live WebSocket rooms + CES-bankrolled public Sea ring (ephemeral rent-funded storage, not a custodial database).",
+    }, { ["Cache-Control"] = "no-store" })
+  end
+
+  if (method == "GET" or method == "HEAD") and path == "/sea" then
+    local entries = state.sea
+    if #entries == 0 then entries = { _empty_array = true } end
+    return json_resp(200, { ok = true, count = #state.sea, entries = entries }, { ["Cache-Control"] = "no-store" })
+  end
+
+  if (method == "GET" or method == "HEAD") and path:sub(1, 6) == "/blob/" then
+    local sha = path:sub(7)
+    if not is_hex64(sha) then
+      return make_resp(400, "text/plain; charset=utf-8", "E_BAD_HEADER")
+    end
+    local raw = kv and kv:get("b:" .. sha) or nil
+    if type(raw) ~= "string" then
+      return make_resp(404, "text/plain; charset=utf-8", "E_NOT_FOUND")
+    end
+    return make_resp(200, "text/plain; charset=utf-8", raw, {
+      ["Cache-Control"] = "public, max-age=31536000, immutable",
+    })
+  end
+
+  if method == "POST" and (path == "/cast" or (path:sub(1, 3) == "/r/" and path:sub(-5) == "/cast")) then
+    local ct = (req.headers["content-type"] or ""):lower()
+    if not ct:find("application/json", 1, true) then
+      return json_resp(415, { ok = false, err = "E_UNSUPPORTED_MEDIA: require Content-Type: application/json" })
+    end
+    local room = "commons"
+    if path ~= "/cast" then
+      room = path:sub(4, #path - 5)
+    end
+    local parsed, perr = json_decode(req.body or "")
+    if not parsed then
+      return json_resp(400, { ok = false, err = "E_BAD_JSON: " .. tostring(perr) })
+    end
+    local res, status, err = perform_cast(room, parsed, false)
+    if not res then
+      return json_resp(status or 400, { ok = false, err = err })
+    end
+    return json_resp(200, res)
+  end
+
+  return make_resp(404, "text/plain; charset=utf-8", "Not found")
+end
+
+-- ---- WebSocket Handler (`progws.js` Over `ces.conn`) ----
+local function handle_ws_open(ws)
+  state.stats.ws_opens = state.stats.ws_opens + 1
+  local q = parse_query(ws.query)
+  local room = q.room or "commons"
+  if not is_valid_room(room) then
+    ws.send(json_encode({ type = "error", err = "E_BAD_ROOM" }))
+    ws.close()
+    return
+  end
+  local peers = ws_rooms[room]
+  if not peers then
+    if ws_room_count >= MAX_ROOMS then
+      ws.send(json_encode({ type = "error", err = "E_FUEL: max active rooms reached" }))
+      ws.close()
+      return
+    end
+    peers = {}
+    ws_rooms[room] = peers
+    ws_room_count = ws_room_count + 1
+  end
+  if count_table(peers) >= MAX_PEERS_PER_ROOM then
+    ws.send(json_encode({ type = "error", err = "E_FUEL: room full" }))
+    ws.close()
+    return
+  end
+  peers[ws.id] = ws
+
+  local skip_replay = (q.safe == "1")
+  local current = nil
+  if not skip_replay then
+    local rm = load_room_meta(room)
+    if rm and rm.current then
+      current = {}
+      for k, v in pairs(rm.current) do current[k] = v end
+      local raw = kv and kv:get("b:" .. current.sha256) or nil
+      if type(raw) == "string" and #raw <= 12288 then
+        current.source = raw
+      end
+    end
+  end
+  ws.send(json_encode({
+    type = "welcome",
+    room = room,
+    peers = count_table(peers),
+    current = current,
+  }))
+
+  local win_sec = math.floor(now_us() / 1000000)
+  local win_cnt = 0
+
+  ws.on_message = function(payload)
+    if type(payload) ~= "string" or #payload == 0 or #payload > MAX_WS_FRAME then return end
+    local sec = math.floor(now_us() / 1000000)
+    if sec ~= win_sec then win_sec = sec; win_cnt = 0 end
+    win_cnt = win_cnt + 1
+    if win_cnt > WS_MSG_PER_SEC then return end
+
+    local msg = json_decode(payload)
+    if type(msg) ~= "table" then return end
+    if msg.type == "chan" and type(msg.msg) == "string" then
+      state.stats.ws_msgs = state.stats.ws_msgs + 1
+      local topic = type(msg.topic) == "string" and msg.topic:sub(1, 64) or ""
+      room_broadcast(room, {
+        type = "chan",
+        topic = topic,
+        msg = msg.msg:sub(1, MAX_WS_FRAME - 128),
+      }, ws.id)
+    end
+  end
+
+  ws.on_close = function()
+    local cur = ws_rooms[room]
+    if cur and cur[ws.id] then
+      cur[ws.id] = nil
+      if count_table(cur) == 0 then
+        ws_rooms[room] = nil
+        ws_room_count = math.max(0, ws_room_count - 1)
+      end
+    end
+  end
+end
+
+-- ---- Minimal `ces.conn` HTTP/1.1 + `progws` Multiplexer ----
+local REASON = {
+  [200] = "OK", [304] = "Not Modified", [400] = "Bad Request",
+  [403] = "Forbidden", [404] = "Not Found", [413] = "Payload Too Large",
+  [415] = "Unsupported Media Type", [429] = "Too Many Requests",
+  [500] = "Internal Server Error", [503] = "Service Unavailable",
+}
+
+local function parse_http_head(head)
+  local first_end = head:find("\r\n", 1, true)
+  local req_line = first_end and head:sub(1, first_end - 1) or head
+  local sp1 = req_line:find(" ", 1, true)
+  if not sp1 then return nil end
+  local sp2 = req_line:find(" ", sp1 + 1, true)
+  if not sp2 then return nil end
+  local method = req_line:sub(1, sp1 - 1)
+  local target = req_line:sub(sp1 + 1, sp2 - 1)
+  local qpos = target:find("?", 1, true)
+  local path = qpos and target:sub(1, qpos - 1) or target
+  local query = qpos and target:sub(qpos + 1) or ""
+  local headers = {}
+  if first_end then
+    local pos = first_end + 2
+    while pos <= #head do
+      local nl = head:find("\r\n", pos, true)
+      local ln = nl and head:sub(pos, nl - 1) or head:sub(pos)
+      local col = ln:find(":", 1, true)
+      if col and col > 1 then
+        local k = trim(ln:sub(1, col - 1)):lower()
+        local v = trim(ln:sub(col + 1))
+        headers[k] = v
+      end
+      if not nl then break end
+      pos = nl + 2
+    end
+  end
+  return { method = method, path = path, query = query, headers = headers }
+end
+
+local function write_http_resp(conn, resp, is_head)
+  local status = resp.status or 200
+  local body = resp.body or ""
+  local lines = { "HTTP/1.1 " .. tostring(status) .. " " .. (REASON[status] or "OK") }
+  local hdrs = resp.headers or {}
+  for k, v in pairs(hdrs) do
+    lines[#lines + 1] = k .. ": " .. tostring(v)
+  end
+  lines[#lines + 1] = "Content-Length: " .. tostring(#body)
+  lines[#lines + 1] = "Connection: close"
+  local wire = table.concat(lines, "\r\n") .. "\r\n\r\n"
+  if not is_head and #body > 0 then wire = wire .. body end
+  local pos = 1
+  while pos <= #wire do
+    local chunk = wire:sub(pos, pos + 32767)
+    local ok, err = conn:write(chunk)
+    if not ok then
+      if err == "tx_backpressure" and ces and ces.sleep then
+        ces.sleep(10)
+      else
+        return false
+      end
+    else
+      pos = pos + #chunk
+    end
+  end
+  return true
+end
+
+local conns = {}
+local conn_count = 0
+local total_buf_bytes = 0
+
+local function set_buf_bytes(st, n)
+  if n < 0 then n = 0 end
+  total_buf_bytes = math.max(0, total_buf_bytes + (n - st.buf_bytes))
+  st.buf_bytes = n
+end
+
+local function cleanup_conn(id)
+  local st = conns[id]
+  if not st then return end
+  conns[id] = nil
+  conn_count = math.max(0, conn_count - 1)
+  set_buf_bytes(st, 0)
+  st.closed = true
+  if st.ws and not st.ws_closed then
+    st.ws_closed = true
+    if st.ws.on_close then pcall(st.ws.on_close) end
+  end
+end
+
+local function close_conn(conn)
+  cleanup_conn(conn.id)
+  pcall(conn.close, conn)
+end
+
+local function make_ws(conn, hs)
+  local ws = {
+    id = conn.id,
+    pubkey = conn.pubkey,
+    path = (hs and hs.path) or "/ws",
+    query = (hs and hs.query) or "",
+    headers = (hs and hs.headers) or {},
+    on_message = nil,
+    on_close = nil,
+  }
+  function ws.send(msg)
+    local st = conns[conn.id]
+    if not st or st.closed then return nil, "closed" end
+    msg = tostring(msg)
+    if #msg > MAX_WS_FRAME then return nil, "payload too large" end
+    local ok, err = conn:write(u32be(#msg) .. msg)
+    if not ok then
+      if err ~= "tx_backpressure" then close_conn(conn) end
+      return nil, err
+    end
+    return true
+  end
+  function ws.close() close_conn(conn) end
+  return ws
+end
+
+local function on_http_data(st, conn, data)
+  st.buf = (st.buf or "") .. data
+  set_buf_bytes(st, #st.buf)
+  if total_buf_bytes > MAX_TOTAL_BUF then close_conn(conn); return end
+  if not st.req then
+    if #st.buf > MAX_HEAD_BYTES and not st.buf:find("\r\n\r\n", 1, true) then
+      write_http_resp(conn, make_resp(413, "text/plain", "Header too large"), false)
+      close_conn(conn)
+      return
+    end
+    local sep = st.buf:find("\r\n\r\n", 1, true)
+    if not sep then return end
+    local req = parse_http_head(st.buf:sub(1, sep - 1))
+    if not req then
+      write_http_resp(conn, make_resp(400, "text/plain", "Bad Request"), false)
+      close_conn(conn)
+      return
+    end
+    local cl = tonumber(req.headers["content-length"] or "0") or 0
+    if cl < 0 or cl > MAX_BODY_BYTES then
+      write_http_resp(conn, json_resp(413, { ok = false, err = "E_PAYLOAD_TOO_LARGE: exceeds 128 KiB limit" }), false)
+      close_conn(conn)
+      return
+    end
+    st.req = req
+    st.need_body = cl
+    st.buf = st.buf:sub(sep + 4)
+    set_buf_bytes(st, #st.buf)
+  end
+  if #st.buf < st.need_body then return end
+  st.req.body = st.buf:sub(1, st.need_body)
+  st.buf = nil
+  set_buf_bytes(st, 0)
+  st.done = true
+  local ok, resp = pcall(handle_http_request, st.req)
+  if not ok then resp = make_resp(500, "text/plain", "Internal Server Error") end
+  write_http_resp(conn, resp, st.req.method == "HEAD")
+  close_conn(conn)
+end
+
+local function on_ws_data(st, conn, data)
+  st.buf = (st.buf or "") .. data
+  set_buf_bytes(st, #st.buf)
+  if total_buf_bytes > MAX_TOTAL_BUF then close_conn(conn); return end
+  local pos = 1
+  local blen = #st.buf
+  local frames = 0
+  while blen - pos + 1 >= 4 do
+    local flen = rd_u32be(st.buf, pos)
+    if flen > MAX_WS_FRAME then close_conn(conn); return end
+    if blen - pos + 1 < 4 + flen then break end
+    frames = frames + 1
+    if frames > 64 then close_conn(conn); return end
+    local payload = st.buf:sub(pos + 4, pos + 3 + flen)
+    pos = pos + 4 + flen
+    if not st.ws then
+      local sep = payload:find("\r\n\r\n", 1, true)
+      local hs = parse_http_head(sep and payload:sub(1, sep - 1) or payload)
+      st.ws = make_ws(conn, hs)
+      pcall(handle_ws_open, st.ws)
+    elseif st.ws.on_message then
+      pcall(st.ws.on_message, payload)
+    end
+    if st.closed then return end
+  end
+  st.buf = (pos <= blen) and st.buf:sub(pos) or ""
+  set_buf_bytes(st, #st.buf)
+end
+
+-- ---- Paid / Signed RPC Plane (`on_l2call`) ----
+local function is_owner(info)
+  return type(info) == "table" and info.payer ~= nil and ces.owner_pubkey and info.payer == ces.owner_pubkey()
+end
+
+local function split_first(s)
+  local sp = s:find(" ", 1, true)
+  if not sp then return s, "" end
+  return s:sub(1, sp - 1), trim(s:sub(sp + 1))
+end
+
+local function handle_l2call(memo, info)
+  if type(memo) ~= "string" then return json_encode({ ok = false, err = "bad_memo" }) end
+  local cmd, rest = split_first(trim(memo))
+  if cmd == "ping" then
+    local pk = ces.program_pubkey and tohex(ces.program_pubkey()):sub(1, 16) or "0000000000000000"
+    return "ok spell/ces/v1 " .. pk
+  elseif cmd == "stat" then
+    return json_encode({
+      ok = true,
+      service = "spell",
+      spec = "SPELL/1",
+      public_paused = state.public_paused,
+      active_rooms = ws_room_count,
+      conns = conn_count,
+      sea_entries = #state.sea,
+      assets_pinned = (#(state.assets.app_js or "") == 64),
+      stats = state.stats,
+    })
+  elseif cmd == "sea" then
+    local entries = #state.sea > 0 and state.sea or { _empty_array = true }
+    return json_encode({ ok = true, count = #state.sea, entries = entries })
+  elseif cmd == "room" then
+    local rm_name = #rest > 0 and rest or "commons"
+    if not is_valid_room(rm_name) then return json_encode({ ok = false, err = "E_BAD_ROOM" }) end
+    local rm = load_room_meta(rm_name)
+    return json_encode({ ok = true, room = rm_name, current = rm and rm.current or nil })
+  end
+
+  -- Owner-only administration & signed zero-rate-limit casts
+  if not is_owner(info) then
+    return json_encode({ ok = false, err = "E_FORBIDDEN: owner signature required" })
+  end
+
+  if cmd == "pin-assets" then
+    local tbl, err = json_decode(rest)
+    if type(tbl) ~= "table" then return json_encode({ ok = false, err = "E_BAD_JSON: " .. tostring(err) }) end
+    for k, v in pairs(tbl) do
+      if type(v) == "string" and (v == "" or is_hex64(v)) then
+        state.assets[k] = v
+      end
+    end
+    kv_put_safe("sys:assets", json_encode(state.assets), KEY_DEPOSIT_RAW * 2)
+    return json_encode({ ok = true, assets = state.assets })
+  elseif cmd == "cast" then
+    local rm_name, payload_json = split_first(rest)
+    local parsed, perr = json_decode(payload_json)
+    if not parsed then return json_encode({ ok = false, err = "E_BAD_JSON: " .. tostring(perr) }) end
+    local res, _, cerr = perform_cast(rm_name, parsed, true)
+    if not res then return json_encode({ ok = false, err = cerr }) end
+    return json_encode(res)
+  elseif cmd == "reset" then
+    local rm_name = #rest > 0 and rest or "commons"
+    if not is_valid_room(rm_name) then return json_encode({ ok = false, err = "E_BAD_ROOM" }) end
+    state.rooms[rm_name] = nil
+    if kv then pcall(kv.erase, kv, "r:" .. rm_name) end
+    room_broadcast(rm_name, { type = "reset", room = rm_name, ts_ms = now_ms() }, nil)
+    return json_encode({ ok = true, reset = rm_name })
+  elseif cmd == "purge" then
+    local sha = trim(rest)
+    if not is_hex64(sha) then return json_encode({ ok = false, err = "E_BAD_HEADER" }) end
+    if kv then pcall(kv.erase, kv, "b:" .. sha) end
+    local next_sea = {}
+    for i = 1, #state.sea do
+      if state.sea[i].sha256 ~= sha then next_sea[#next_sea + 1] = state.sea[i] end
+    end
+    state.sea = next_sea
+    save_sea_index()
+    return json_encode({ ok = true, purged = sha })
+  elseif cmd == "pause" then
+    state.public_paused = (trim(rest) == "1" or trim(rest) == "true")
+    kv_put_safe("sys:cfg", json_encode({ public_paused = state.public_paused }), KEY_DEPOSIT_RAW)
+    return json_encode({ ok = true, public_paused = state.public_paused })
+  end
+
+  return json_encode({ ok = false, err = "unknown_cmd" })
+end
+
+-- ---- Periodic Rent Upkeep (Keep Pinned Asset Manifest & Sea Index Alive) ----
+local function keep_keys()
+  if not kv then return end
+  local watch = { "sys:assets", "sys:cfg", "sea:idx" }
+  for i = 1, #watch do
+    local st = kv:stat(watch[i])
+    if st and st.exists and st.ttl_s and st.ttl_s < 5 * 86400 then
+      pcall(kv.deposit, kv, watch[i], KEY_DEPOSIT_RAW)
+    end
+  end
+end
+
+-- ---- Bootstrap Service Listener ----
+load_state()
+
+local listener = {
+  on_open = function(conn)
+    if conn_count >= MAX_CONNS then pcall(conn.close, conn); return end
+    conn_count = conn_count + 1
+    conns[conn.id] = { conn = conn, buf_bytes = 0, last_us = now_us(), done = false, closed = false }
+  end,
+  on_data = function(conn, data)
+    local st = conns[conn.id]
+    if not st then
+      if conn_count >= MAX_CONNS then pcall(conn.close, conn); return end
+      conn_count = conn_count + 1
+      st = { conn = conn, buf_bytes = 0, last_us = now_us(), done = false, closed = false }
+      conns[conn.id] = st
+    end
+    if st.done or st.closed or not data or #data == 0 then return end
+    st.last_us = now_us()
+    if not st.mode then
+      st.mode = (data:byte(1) == 0) and "ws" or "http"
+    end
+    if st.mode == "http" then on_http_data(st, conn, data) else on_ws_data(st, conn, data) end
+  end,
+  on_close = function(conn) cleanup_conn(conn.id) end,
+}
+
+if ces and ces.conn and ces.conn.set_listener then
+  ces.conn.set_listener(listener)
+end
+
+if ces and ces.every then
+  ces.every(15000, function()
+    local now = now_us()
+    local stale = {}
+    for _, st in pairs(conns) do
+      local lim = (st.mode == "ws") and WS_IDLE_US or HTTP_IDLE_US
+      if now - st.last_us >= lim then stale[#stale + 1] = st.conn end
+    end
+    for i = 1, #stale do close_conn(stale[i]) end
+  end)
+  ces.every(86400000, keep_keys)
+end
+
+function on_l2call(memo, info)
+  return handle_l2call(memo, info)
+end
+
+function on_sleep()
+  save_sea_index()
+end
+
+if _G._SPELL_TEST_MODE then
+  return {
+    listener = listener,
+    on_l2call = on_l2call,
+    on_sleep = on_sleep,
+    state = state,
+    u32be = u32be,
+    rd_u32be = rd_u32be,
+    json_encode = json_encode,
+    json_decode = json_decode,
+  }
+end
+
+ces.run()

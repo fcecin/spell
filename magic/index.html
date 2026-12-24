@@ -7331,7 +7331,14 @@ window.__SPELL_WASM_B64__ = "5L0NmGVXVSC6/87PvefeqlPVnaSqKz/7HqJWhvw0o1TzIpjeNdP
       const extras = opts.extra_spells || {};
       const neededCas = Object.create(null);
       for (const [ek, ev] of Object.entries(extras)) {
-        const esrc = typeof ev === 'string' ? ev : String(ev && ev.source || '');
+        let esrc = typeof ev === 'string' ? ev : String(ev && ev.source || '');
+        if (!esrc && ev && typeof ev === 'object') {
+          const eref = ev.ref || ev.true_name || (ev.sha256 ? '/c/' + ev.sha256 : '');
+          if (eref) {
+            const gotE = await fetchRef(eref, myOverlay);
+            esrc = gotE.raw;
+          }
+        }
         if (esrc && !isCoreSpellName(ek)) {
           myOverlay[ek] = esrc;
           const eh = H.sha256Str(esrc);

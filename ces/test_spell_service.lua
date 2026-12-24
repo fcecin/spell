@@ -1,0 +1,279 @@
+#!/usr/bin/env luajit
+-- ces/test_spell_service.lua — Offline LuaJIT Verification Suite for `ces/spell_service.lua`
+-- Mocks `ces.conn`, `ces.kv`, `ces.sha256`, `ces.now`, `ces.owner_pubkey`, `ces.program_pubkey`
+-- and exercises HTTP/1.1, `progws` [u32 BE] WebSockets, bankrolled casts, Sea ring eviction,
+-- rate limiting, wallet exhaustion (503), and owner-only `on_l2call` guards.
+
+local bit = require("bit")
+local pass, fail = 0, 0
+local function check(label, cond, detail)
+  if cond then
+    pass = pass + 1
+  else
+    fail = fail + 1
+    io.stderr:write("FAIL: " .. label .. (detail and (" -> " .. tostring(detail)) or "") .. "\n")
+  end
+end
+
+-- Pure-Lua FIPS 180-4 SHA-256 (for real deterministic digests in offline test!)
+local K = {
+  0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+  0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+  0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+  0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+  0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+  0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+  0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+  0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+}
+local function sha256_raw(msg)
+  local band, bor, bxor, ror, rsh = bit.band, bit.bor, bit.bxor, bit.ror, bit.rshift
+  local bitlen = #msg * 8
+  msg = msg .. "\128"
+  while (#msg % 64) ~= 56 do msg = msg .. "\0" end
+  local hi = math.floor(bitlen / 4294967296)
+  local lo = bitlen % 4294967296
+  msg = msg .. string.char(
+    band(rsh(hi, 24), 255), band(rsh(hi, 16), 255), band(rsh(hi, 8), 255), band(hi, 255),
+    band(rsh(lo, 24), 255), band(rsh(lo, 16), 255), band(rsh(lo, 8), 255), band(lo, 255)
+  )
+  local h0,h1,h2,h3,h4,h5,h6,h7 = 0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19
+  local w = {}
+  for c = 1, #msg, 64 do
+    for i = 0, 15 do
+      local b1,b2,b3,b4 = msg:byte(c + i*4, c + i*4 + 3)
+      w[i] = bor(bit.lshift(b1, 24), bit.lshift(b2, 16), bit.lshift(b3, 8), b4)
+    end
+    for i = 16, 63 do
+      local s0 = bxor(ror(w[i-15], 7), ror(w[i-15], 18), rsh(w[i-15], 3))
+      local s1 = bxor(ror(w[i-2], 17), ror(w[i-2], 19), rsh(w[i-2], 10))
+      w[i] = bit.tobit(w[i-16] + s0 + w[i-7] + s1)
+    end
+    local a,b,c0,d,e,f,g,h = h0,h1,h2,h3,h4,h5,h6,h7
+    for i = 0, 63 do
+      local S1 = bxor(ror(e, 6), ror(e, 11), ror(e, 25))
+      local ch = bxor(band(e, f), band(bit.bnot(e), g))
+      local t1 = bit.tobit(h + S1 + ch + K[i+1] + w[i])
+      local S0 = bxor(ror(a, 2), ror(a, 13), ror(a, 22))
+      local maj = bxor(band(a, b), band(a, c0), band(b, c0))
+      local t2 = bit.tobit(S0 + maj)
+      h,g,f,e,d,c0,b,a = g,f,e,bit.tobit(d + t1),c0,b,a,bit.tobit(t1 + t2)
+    end
+    h0=bit.tobit(h0+a); h1=bit.tobit(h1+b); h2=bit.tobit(h2+c0); h3=bit.tobit(h3+d)
+    h4=bit.tobit(h4+e); h5=bit.tobit(h5+f); h6=bit.tobit(h6+g); h7=bit.tobit(h7+h)
+  end
+  local hs = {h0,h1,h2,h3,h4,h5,h6,h7}
+  local out = {}
+  for i = 1, 8 do
+    local x = hs[i]
+    out[#out+1] = string.char(band(rsh(x,24),255), band(rsh(x,16),255), band(rsh(x,8),255), band(x,255))
+  end
+  return table.concat(out)
+end
+
+-- Mock CES environment
+local kv_store = {}
+local kv_fail_mode = false
+local mock_now_us = 1700000000 * 1000000
+local OWNER_PK = string.rep("\xaa", 32)
+local OTHER_PK = string.rep("\xbb", 32)
+local PROG_PK  = string.rep("\x12", 32)
+local active_listener = nil
+
+_G.ces = {
+  now = function() return mock_now_us end,
+  sha256 = sha256_raw,
+  owner_pubkey = function() return OWNER_PK end,
+  program_pubkey = function() return PROG_PK end,
+  every = function() return 1 end,
+  sleep = function() end,
+  run = function() end,
+  conn = {
+    set_listener = function(l) active_listener = l end,
+  },
+  kv = {
+    get = function(_, k) return kv_store[k] end,
+    put = function(_, k, v)
+      if kv_fail_mode then return nil, "INSUFFICIENT_BALANCE" end
+      kv_store[k] = v
+      return true, 2000000, #v
+    end,
+    stat = function(_, k)
+      if kv_store[k] ~= nil then return { exists = true, size = #kv_store[k], ttl_s = 864000 } end
+      return { exists = false }
+    end,
+    erase = function(_, k) kv_store[k] = nil; return true end,
+    deposit = function() return true end,
+  },
+}
+_G._SPELL_TEST_MODE = true
+
+local script_dir = (arg and arg[0] and arg[0]:match("^(.*)/[^/]+$")) or "ces"
+local svc = assert(loadfile(script_dir .. "/spell_service.lua"))()
+check("service loaded and registered ces.conn listener", active_listener ~= nil)
+
+local next_cid = 1
+local function new_conn()
+  local c = { id = next_cid, pubkey = OTHER_PK, out = {}, closed = false }
+  next_cid = next_cid + 1
+  function c:write(s)
+    if self.closed then return nil, "closed" end
+    self.out[#self.out + 1] = s
+    return true
+  end
+  function c:close() self.closed = true end
+  function c:output() return table.concat(self.out) end
+  return c
+end
+
+local function http_req(method, path, body, hdrs)
+  local c = new_conn()
+  local h = {
+    method .. " " .. path .. " HTTP/1.1",
+    "Host: ces.pubcom.org",
+    "X-Forwarded-Proto: https",
+    "X-Forwarded-Prefix: /@demo/spell",
+  }
+  if hdrs then
+    for k, v in pairs(hdrs) do h[#h + 1] = k .. ": " .. v end
+  end
+  if body then
+    h[#h + 1] = "Content-Length: " .. tostring(#body)
+  end
+  local wire = table.concat(h, "\r\n") .. "\r\n\r\n" .. (body or "")
+  active_listener.on_open(c)
+  active_listener.on_data(c, wire)
+  local raw = c:output()
+  local sep = raw:find("\r\n\r\n", 1, true)
+  local head = sep and raw:sub(1, sep - 1) or raw
+  local resp_body = sep and raw:sub(sep + 4) or ""
+  local status = tonumber(head:match("^HTTP/1%.1 (%d+)")) or 0
+  return status, head, resp_body
+end
+
+local function open_ws(path)
+  local c = new_conn()
+  active_listener.on_open(c)
+  local hs = "GET " .. path .. " HTTP/1.1\r\nHost: ces.pubcom.org\r\nX-Forwarded-Prefix: /@demo/spell\r\n\r\n"
+  active_listener.on_data(c, svc.u32be(#hs) .. hs)
+  return c
+end
+
+local function decode_ws_frames(c)
+  local raw = c:output()
+  local out, pos = {}, 1
+  while #raw - pos + 1 >= 4 do
+    local n = svc.rd_u32be(raw, pos)
+    if #raw - pos + 1 < 4 + n then break end
+    out[#out + 1] = svc.json_decode(raw:sub(pos + 4, pos + 3 + n))
+    pos = pos + 4 + n
+  end
+  return out
+end
+
+-- 1. on_l2call ping & owner pin-assets guard
+check("on_l2call ping returns service tag + prog prefix",
+  svc.on_l2call("ping", { payer = OTHER_PK }) == "ok spell/ces/v1 1212121212121212")
+
+local fake_h = string.rep("a", 64)
+local non_owner_pin = svc.json_decode(svc.on_l2call("pin-assets " .. svc.json_encode({ app_js = fake_h }), { payer = OTHER_PK }))
+check("non-owner pin-assets rejected with E_FORBIDDEN", non_owner_pin.ok == false and non_owner_pin.err:find("E_FORBIDDEN", 1, true) ~= nil)
+
+local owner_pin = svc.json_decode(svc.on_l2call("pin-assets " .. svc.json_encode({
+  engine = fake_h, wasm_host = fake_h, wasm_b64 = fake_h, sha256 = fake_h,
+  worker = fake_h, runtime = fake_h, payload = fake_h, app_css = fake_h, app_js = fake_h,
+}), { payer = OWNER_PK }))
+check("owner pin-assets persists manifest to ces.kv", owner_pin.ok == true and kv_store["sys:assets"] ~= nil)
+
+-- 2. GET / and GET /r/arcade serve tiny HTML boot shell with X-Forwarded-Prefix & CSP
+local st1, hd1, bd1 = http_req("GET", "/r/arcade")
+check("GET /r/arcade returns 200 HTML shell < 6 KiB with CSP + prefix",
+  st1 == 200 and #bd1 < 6144 and hd1:find("wasm-unsafe-eval", 1, true) ~= nil and bd1:find("/@demo/spell", 1, true) ~= nil and bd1:find('"room":"arcade"', 1, true) ~= nil,
+  "status=" .. st1 .. " len=" .. #bd1)
+
+local st_ag, _, bd_ag = http_req("GET", "/agent.json")
+local ag = svc.json_decode(bd_ag)
+check("GET /agent.json advertises room_cast, room_ws, and sea_url with prefix",
+  st_ag == 200 and ag.room_cast == "POST https://ces.pubcom.org/@demo/spell/r/<room>/cast" and ag.room_ws:find("wss://ces.pubcom.org/@demo/spell/ws", 1, true) ~= nil,
+  bd_ag)
+
+-- 3. WebSocket peers in room `arcade` + cross-client `chan` fan-out (zero self-echo!)
+local wsA = open_ws("/ws?room=arcade")
+local wsB = open_ws("/ws?room=arcade")
+local fA = decode_ws_frames(wsA)
+local fB = decode_ws_frames(wsB)
+check("progws WebSocket welcome sent to both peers with peer count",
+  fA[1] and fA[1].type == "welcome" and fA[1].room == "arcade" and fB[1] and fB[1].peers == 2)
+
+local chan_wire = svc.json_encode({ type = "chan", topic = "lobby", msg = "pixel:7,8,#fbbf24" })
+active_listener.on_data(wsA, svc.u32be(#chan_wire) .. chan_wire)
+fA = decode_ws_frames(wsA)
+fB = decode_ws_frames(wsB)
+check("WS chan fan-out delivers to wsB with ZERO self-echo on wsA",
+  #fA == 1 and #fB == 2 and fB[2].type == "chan" and fB[2].topic == "lobby" and fB[2].msg == "pixel:7,8,#fbbf24")
+
+-- 4. Bankrolled HTTP POST /r/arcade/cast validates #!, stores in ces.kv, broadcasts live to WS peers
+local bad_st = http_req("POST", "/r/arcade/cast", svc.json_encode({ source = "not a spell" }), { ["Content-Type"] = "application/json" })
+check("POST /r/arcade/cast rejects missing #! header with 400", bad_st == 400)
+
+local cast_src = "#! md\n# Zero-VPS CES World\n"
+local cst, _, cbd = http_req("POST", "/r/arcade/cast",
+  svc.json_encode({ source = cast_src, name = "ces.md.spell", title = "CES Live" }),
+  { ["Content-Type"] = "application/json" })
+local cj = svc.json_decode(cbd)
+check("POST /r/arcade/cast returns 200 with sha256 + notified_peers == 2",
+  cst == 200 and cj.ok == true and #cj.sha256 == 64 and cj.notified_peers == 2, cbd)
+
+fA = decode_ws_frames(wsA)
+fB = decode_ws_frames(wsB)
+check("POST /r/arcade/cast broadcasts live cast frame to both WS peers",
+  fA[2] and fA[2].type == "cast" and fA[2].sha256 == cj.sha256 and fA[2].source == cast_src and fB[3] and fB[3].type == "cast")
+
+-- 5. GET /blob/<sha256> and GET /sea serve stored spell & index
+local bst, _, bbd = http_req("GET", "/blob/" .. cj.sha256)
+check("GET /blob/<sha256> returns exact stored spell source", bst == 200 and bbd == cast_src)
+local sst, _, sbd = http_req("GET", "/sea")
+local sj = svc.json_decode(sbd)
+check("GET /sea lists the cast entry", sst == 200 and sj.count == 1 and sj.entries[1].sha256 == cj.sha256)
+
+-- 6. New peer joining gets welcome with `current`; `?safe=1` skips replay!
+local wsC = open_ws("/ws?room=arcade")
+local wsSafe = open_ws("/ws?room=arcade&safe=1")
+local fC = decode_ws_frames(wsC)
+local fSafe = decode_ws_frames(wsSafe)
+check("new WS peer receives current room cast in welcome; ?safe=1 skips replay",
+  fC[1].current ~= nil and fC[1].current.sha256 == cj.sha256 and fSafe[1].current == nil)
+
+-- 7. Wallet exhaustion returns 503 cleanly (never crashes service)
+kv_fail_mode = true
+local st503 = http_req("POST", "/r/arcade/cast", svc.json_encode({ source = "#! md\n# Fail\n" }), { ["Content-Type"] = "application/json" })
+kv_fail_mode = false
+check("INSUFFICIENT_BALANCE returns HTTP 503 cleanly", st503 == 503)
+
+-- 8. Owner `pause 1` blocks anonymous HTTP casts (503) while owner `on_l2call cast` still succeeds!
+svc.on_l2call("pause 1", { payer = OWNER_PK })
+local st_paused = http_req("POST", "/r/arcade/cast", svc.json_encode({ source = "#! md\n# Blocked\n" }), { ["Content-Type"] = "application/json" })
+local own_cast = svc.json_decode(svc.on_l2call("cast arcade " .. svc.json_encode({ source = "#! md\n# Owner Cast\n", name = "own.spell" }), { payer = OWNER_PK }))
+check("owner pause blocks public HTTP cast (503) while owner on_l2call cast succeeds",
+  st_paused == 503 and own_cast.ok == true and own_cast.notified_peers >= 3)
+
+-- 9. Owner `purge` removes blob + scrubs Sea; `reset` clears room and broadcasts reset
+svc.on_l2call("purge " .. cj.sha256, { payer = OWNER_PK })
+local st404 = http_req("GET", "/blob/" .. cj.sha256)
+check("owner purge deletes blob (404) and scrubs Sea index", st404 == 404)
+
+svc.on_l2call("reset arcade", { payer = OWNER_PK })
+local fA_after = decode_ws_frames(wsA)
+check("owner reset broadcasts reset frame to WS peers", fA_after[#fA_after].type == "reset")
+
+-- 10. Rate-limit returns 429 after burst exhausted
+svc.on_l2call("pause 0", { payer = OWNER_PK })
+local got_429 = false
+for i = 1, 20 do
+  local r = http_req("POST", "/r/rl/cast", svc.json_encode({ source = "#! md\n# RL " .. i .. "\n" }), { ["Content-Type"] = "application/json" })
+  if r == 429 then got_429 = true; break end
+end
+check("cast token bucket enforces HTTP 429 rate limit", got_429)
+
+print(string.format("ces/test_spell_service.lua: PASSED=%d FAILED=%d (LuaJIT micro-tier CES service)", pass, fail))
+if fail > 0 then os.exit(1) end
