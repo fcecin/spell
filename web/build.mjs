@@ -297,6 +297,7 @@ const html = `<!doctype html>
       <button data-spell="mode40.spell">F4: 40x25 @ Macro</button>
       <button data-spell="arcade.spell">Tongue: arcade</button>
       <button data-spell="forms.spell">Tongue: forms</button>
+      <button data-spell="crt.spell">Driver: crt</button>
     </div>
     <textarea id="tape" spellcheck="false" aria-label="UTF-8 Spell Tape"></textarea>
     <div class="ed-bar">
@@ -426,6 +427,8 @@ const html = `<!doctype html>
 
     (def HW (vmsdk/new (map "backend" "browser" "audio" false)))
     (def HW_REF (map "get" (fn () HW) "set" (fn (nh) (set! HW nh) nh)))
+    (def CRT_PIN (vmsdk/pin HW_REF))
+    (def CRT_OPTS (map "pins" (map "crt" CRT_PIN)))
     (def SLOTS (map))
     (def SLOT_MODES (map))
     (def ACTIVE_ID 1)
@@ -442,14 +445,14 @@ const html = `<!doctype html>
           (set! HW (vmsdk/set-mode! HW (nth md 0) (nth md 1) (nth md 2))))))
 
     (defn boot-slot-file! (id name)
-      (let ((m (spell-machine/new HW_REF "/spell/spells")))
+      (let ((m (spell-machine/new "/spell/spells" CRT_OPTS)))
         ((get m "load!") name)
         (set! SLOTS (assoc SLOTS (to-str id) m))
         (remember-mode! id)
         m))
 
     (defn boot-custom-str! (src name)
-      (let ((m (spell-machine/new HW_REF "/spell/spells")))
+      (let ((m (spell-machine/new "/spell/spells" CRT_OPTS)))
         ((get m "eval!") src name)
         (set! SLOTS (assoc SLOTS "5" m))
         (remember-mode! 5)
@@ -540,10 +543,10 @@ const html = `<!doctype html>
   function castString(src, label) {
     showErr('');
     try {
-      // Save tongue edits cleanly into VFS if user edited arcade.spell / forms.spell!
-      if (label === 'arcade.spell' || label === 'forms.spell') {
+      // Save tongue / driver edits cleanly into VFS if user edited crt.spell / arcade.spell / forms.spell!
+      if (label === 'crt.spell' || label === 'arcade.spell' || label === 'forms.spell') {
         vfs.set('/spell/spells/' + label, src);
-        castStatus.textContent = 'Updated tongue ' + label + ' in VFS — now cast a spell using #! ' + label.replace('.spell','');
+        castStatus.textContent = 'Updated ' + label + ' in VFS — now cast a spell using #! ' + label.replace('.spell','');
         return true;
       }
       const litSrc = JSON.stringify(src);

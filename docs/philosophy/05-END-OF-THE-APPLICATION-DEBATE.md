@@ -40,14 +40,18 @@ Handing an AI a bash shell or `npm install` to build an app on your computer is 
 
 ---
 
-## 4. Immediate Red-Flag Catch: Why `hw.*`, `net.*`, and `ai.*` Are Sus
+## 4. Immediate Red-Flag Catch & Resolution: `hw.*`, `net.*`, and `ai.*` Replaced by One Pin Header
 
-*Caught immediately on review:* Baking `hw.*`, `net.*`, and `ai.*` as hardcoded namespaces into the `spell` machine is the exact "kitchen-sink god-SDK" trap (reinventing PHP / B2B middleware):
+*Caught on review, refactored, and empirically verified (`32/32` headless CI + headless Chrome):* Baking `hw.*`, `net.*`, and `ai.*` as hardcoded namespaces into the `spell` machine was the exact "kitchen-sink god-SDK" trap (reinventing PHP / B2B middleware):
 
 1. **`ai.*` does not belong inside the VM at all.** The AI sits *outside* the machine (speaking to the workbench / writing UTF-8 cartridges into the slot), never as a privileged CPU instruction inside a spell.
-2. **`hw.*` and `net.*` should not be hardcoded into `spell`'s core.** A real minimal machine (like Plan 9's namespace, WASI imports, or a cartridge's hardware pin header) has **one single boundary**: host-mounted capability ports/pins.
-   - Plug in CRT + input pins → `arcade.spell` / `forms.spell` wrap them in userland.
-   - Plug in CES `/c/` + Lichen room pins → `mmo.spell` wraps them in userland.
-   - Plug in only `stdin`/`stdout` → the exact same `spell` machine runs as a Unix filter.
-   - The `spell` kernel itself stays **100% blind** to pixels, audio, networks, and AI.
+2. **`hw.*` and `net.*` are NOT hardcoded into `spell`'s core.** Like Plan 9's namespace, WASI imports, or a cartridge's hardware pin header, `ext/spell/machine.shimu` now exposes **one single host boundary**:
+   - `pin <port> <cmd> args...` (fails closed with `E_NO_PIN` if the host didn't mount `<port>`)
+   - `sys.pins` (live introspection of mounted ports in X-Ray)
+   - Host-side `mount!` / `unmount!` (instant capability revocation)
+3. **Userland `.spell` Device Drivers Compile Away at Read Time (`reader <prefix>.` + `tape.stmt`).**
+   - `ext/spell/spells/crt.spell` is an **8-line** pure UTF-8 `.spell` driver that rewrites `hw.<cmd> args...` straight into `pin "crt" "<cmd>" args...` at parse time — zero runtime wrapper frames (`19.3 ms/f` Invaders and `39.2 ms/f` Forms Sheet in Chrome JS; `6–13 ms/f` native C; 2.1×–2.7× faster than runtime wrapper opcodes!).
+   - With **0 pins**, the exact same `machine.shimu` runs sealed pure grammar spells in memory and blocks any hardware probe with `E_NO_PIN`.
+   - With a 3-line **`"stdio"`** pin, the exact same `machine.shimu` runs as a Unix text filter with zero `vmsdk.shimu`.
+   - When we wire CES `/c/`, signed `/k/`, and Lichen rooms next, they plug into the **exact same `pin` header** (`"cas"`, `"room"`) with 8-line userland `.spell` drivers — the `spell` kernel never grows a single domain opcode again.
 

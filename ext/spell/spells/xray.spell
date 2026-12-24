@@ -1,6 +1,7 @@
+#! crt
 ; spells/xray.spell — 80x25 IBM VGA Text Mode Live Machine X-Ray!
-; Introspects the ACTUAL loaded UTF-8 machine (vertical #! lineage, dynamically
-; installed character reader macros, invented opcodes, live registers, & tape).
+; Introspects the ACTUAL loaded UTF-8 machine (mounted hardware pins, vertical
+; #! lineage, character reader macros, invented opcodes, live registers & tape).
 
 hw.mode "text" 80 25
 hw.title "spell — Machine X-Ray (80x25 IBM VGA Text Mode)"
@@ -22,11 +23,13 @@ on draw () {
   hw.tclear "#d8e2ec" "#0a1020"
   local rname (sys.root_name)
   local lin (sys.lineage)
-  local lin_str (str (sjoin lin " -> ") " -> [Byte-0 Seed]")
+  local lin_str (str (sjoin lin " -> ") " -> [Seed]")
+  local pstr (sjoin (sys.pins) ", ")
+  if (= pstr "") { set pstr "(none - sealed)" }
 
   ; Header bar
   hw.tputs 0 0 " SPELL MACHINE X-RAY (80x25 IBM VGA)                                            " "#0a1020" "#5ce1e6"
-  hw.tputs 1 1 (str "Target: " rname "   |   Tab: Switch ISA / Raw Tape   |   F1/F2/F4: Return") "#ffe066" "#0a1020"
+  hw.tputs 1 1 (str "Target: " rname "  |  Pins: [" pstr "]  |  Tab: ISA/Tape") "#ffe066" "#0a1020"
   hw.tputs 1 2 (str "Lineage: " lin_str) "#7bf1a8" "#0a1020"
 
   if (= page 0) {

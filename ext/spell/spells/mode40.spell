@@ -1,3 +1,4 @@
+#! crt
 ; spells/mode40.spell — 40x25 Chunky Retro Mode + Single-Glyph `@` Reader Macro!
 ; Proves the machine can rewrite its parser down to a single UTF-8 character.
 

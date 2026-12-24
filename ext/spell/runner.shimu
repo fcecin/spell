@@ -37,6 +37,7 @@
     (defn cur-hw () hw)
     (defn put-hw! (h) (set! hw h) h)
     (def hw-ref (map "get" cur-hw "set" put-hw!))
+    (def crt-pin (vmsdk/pin hw-ref))
 
     (defn remember-mode! (id)
       (let ((h (cur-hw)))
@@ -50,7 +51,7 @@
           (put-hw! (vmsdk/set-mode! (cur-hw) (nth md 0) (nth md 1) (nth md 2))))))
 
     (defn boot-slot! (id spell-ref)
-      (let ((m (spell-machine/new hw-ref spells-dir)))
+      (let ((m (spell-machine/new spells-dir (map "pins" (map "crt" crt-pin)))))
         ((get m "load!") spell-ref)
         (set! slots (assoc slots (to-str id) m))
         (remember-mode! id)

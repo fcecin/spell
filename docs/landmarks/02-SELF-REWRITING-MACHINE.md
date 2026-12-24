@@ -33,21 +33,32 @@ Click the top 20px **Bezel** tabs or press **`F1`–`F4`** (`F12` or `[X]` to cl
 
 ## Honest Findings — What Building This Taught Us About `spell`
 
-1. **Zero domain leakage really works — and it is fast.**
-   Not a single line of Space Invaders, Forms, buttons, or Spreadsheet logic exists in [`ext/spell/machine.shimu`](../../ext/spell/machine.shimu) or [`ext/spell/vmsdk.shimu`](../../ext/spell/vmsdk.shimu). Measured headlessly on Shimu's native C runtime:
-   - `invaders.spell` (`320×200`): **`3 ms/frame`** (~330 FPS headroom)
-   - `sheet.spell` (`640×400` Forms): **`8 ms/frame`** (~125 FPS headroom)
-   - `xray.spell` (`80×25` IBM VGA): **`7 ms`** full redraw + present
-   - `test_machine.shimu`: **`24/24 PASSED`** (including laser-hits-invader gameplay, Forms button click recalculating `=SUM(D1:D4)` from `7300` → `9550`, live X-Ray introspection, `@` macro, and `E_FUEL` halting an infinite loop).
+1. **Zero domain AND host leakage really works (`pin` Header + 8-Line Userland `crt.spell` Driver).**
+   After cutting ALL 16 hardcoded `hw.*` opcodes out of [`ext/spell/machine.shimu`](../../ext/spell/machine.shimu) and replacing them with **one single capability pin boundary (`pin <port> <cmd> args...` + `sys.pins`)**, the machine kernel itself knows ZERO about pixels, fonts, audio, networks, or AI:
+   - **0-pin sealed VM:** `(spell-machine/new spells-dir)` runs custom self-rewriting `reader` + `opcode` spells purely in memory, reports `sys.pins == ()`, and fails closed with `E_NO_PIN` if a spell attempts `pin "crt" ...`.
+   - **Non-GUI `"stdio"` pin:** Mounting a 3-line Unix text-filter pin runs a custom `>` reader spell with zero `vmsdk.shimu`; calling `unmount! "stdio"` immediately revokes access (`E_NO_PIN`).
+   - **Pure `.spell` CRT device driver ([`ext/spell/spells/crt.spell`](../../ext/spell/spells/crt.spell)):** 8 lines of pure UTF-8 `.spell` (`reader hw.`) compile `hw.<cmd> args...` straight into `pin "crt" "<cmd>" args...` at read time!
+   - `test_machine.shimu`: **`32/32 PASSED`** (0-pin sealed VM, `stdio` pin + revocation, `#!` metamorphosis, Space Invaders gameplay, Forms Sheet `7300 -> 9550 -> 5800`, 80×25 X-Ray showing `Pins: [crt]` + `hw. [crt.spell]`, 40×25 `@` macro, and `E_FUEL` infinite-loop guard).
 
 2. **Empirical PL Discovery #1 — Phase Separation (`tape.emit`) Is Mandatory.**
-   Our first draft of `mode40.spell` mutated a machine register (`add_at`) directly inside `reader @ { ... }` at read time — and immediately crashed (`unbound register '_banner_ops'`) because `reg _banner_ops` had been parsed into AST to execute later at eval time! Switching `reader @` and `reader button` to emit source via **`tape.emit`** fixed it cleanly. This empirically proved why Lisp/Nim reader macros must distinguish **read-time expansion** from **eval-time execution**.
+   Our first draft of `mode40.spell` mutated a machine register (`add_at`) directly inside `reader @ { ... }` at read time — and immediately crashed (`unbound register '_banner_ops'`) because `reg _banner_ops` had been parsed into AST to execute later at eval time! Switching `reader @` and `reader button` to emit source via **`tape.emit`** fixed it cleanly.
 
-3. **Empirical PL Discovery #2 — The Exact Seam Between VM-SDK Silicon and `.spell` Tongues.**
-   Double-interpreting per-pixel `hw.pixel` loops every frame would crawl; letting `arcade.spell`'s `sprite` reader macro stamp ASCII art *once* into a VM-SDK hardware sprite framebuffer (`hw.sprite_new` / `hw.sprite_draw`) + batching contiguous `(fg, bg)` runs in `vmsdk/text` turned pure `.spell` rendering into 3–8 ms/frame. Hardware silicon owns fast blits, text-cell flushing, audio PCM, and the 20px unhijackable bezel; `.spell` owns syntax, sprites, widgets, formulas, and worlds.
+3. **Empirical PL Discovery #2 — Device Drivers Must Be Compile-Time Reader Macros, NOT Runtime Wrapper Opcodes (Real Benchmarks!).**
+   Moving `hw.*` out of `machine.shimu` into userland `crt.spell` immediately exposed two subtle traps when we measured real frame times:
 
-4. **Empirical PL Discovery #3 — What `spell` Still Needs Next.**
-   - **Live tape editing inside X-Ray (`F3`):** Right now `xray.spell` reads the live UTF-8 tape read-only. Making the 80×25 X-Ray buffer live-editable (tweak an alien sprite or a button coordinate right on the tape and re-cast the machine live!) closes the full self-bootstrapping loop on bare Shimu silicon.
+   | `crt.spell` Driver Strategy | Native C `invaders` | Native C `sheet` | Native C `xray` | Chrome JS `invaders` | Chrome JS `sheet` | What Happened |
+   |---|---|---|---|---|---|---|
+   | Hardcoded `hw.*` in kernel (before) | `3 ms/f` | `8–9 ms/f` | `7–8 ms` | — | — | Fast, but leaked graphics into the VM kernel |
+   | 16 runtime `opcode hw.*` wrappers | `4 ms/f` | `16 ms/f` | `13 ms` | `40.4 ms/f` | `105.7 ms/f` | 2×–2.7× slowdown from per-draw call frames + `nil` optional-arg trap + 16 boilerplate ops cluttering X-Ray |
+   | `reader hw.` char-by-char (`tape.peek`/`next`) | `17 ms/f` | `45 ms/f` | `43 ms` | — | — | **58,653 load steps** (`797 ms` load) bloated Shimu's C GC heap and dragged down later frames! |
+   | **8-line `reader hw.` + 1-step `tape.stmt`** | **`6 ms/f`** | **`13 ms/f`** | **`10 ms`** | **`19.3 ms/f`** | **`39.2 ms/f`** | **594 load steps (`28 ms`), 2.1×–2.7× faster in Chrome, 0 boilerplate opcodes in X-Ray, 0 `nil` padding bugs!** |
+
+   *Lesson:* Adding ONE domain-blind 1-step tape scanner primitive (`tape.stmt` — scan to `\n`, `;`, or `}` outside string quotes) gives userland device drivers (`crt.spell`, and later `ces.spell`, `room.spell`, `stdio.spell`) compile-time macro expansion directly into `pin` calls with zero runtime wrapper frames and zero GC bloat.
+
+4. **Empirical PL Discovery #3 — The Exact Seam Between Silicon Pins and `.spell` Tongues.**
+   Double-interpreting per-pixel `hw.pixel` loops every frame would crawl; letting `arcade.spell`'s `sprite` reader macro stamp ASCII art *once* into a VM-SDK hardware sprite framebuffer (`hw.sprite_new` / `hw.sprite_draw`) + batching contiguous `(fg, bg)` runs in `vmsdk/text` keeps pure `.spell` rendering fast (`6–13 ms/f` native C, `19–39 ms/f` browser JS) across both native Wayland and the zero-server `web/index.html` ("The URL Is the Machine").
+
+5. **What `spell` Still Needs Next.**
+   - **Live tape editing inside X-Ray (`F3`):** Right now `xray.spell` reads the live UTF-8 tape read-only. Making the 80×25 X-Ray buffer live-editable closes the full self-bootstrapping loop on bare Shimu silicon.
    - **First-class reflective records inside `.spell`:** Bring the generative `record/define` + `(fields ...)` reflection proved in Landmark #1 (`scratch_01_engine_v2.js`) into `machine.shimu` so spells can auto-derive Forms, spreadsheets, and binary codecs from one struct declaration.
-   - **Byte-0 `#! cas:<sha256>` sealing over CES/Lichen:** Right now `#! arcade` resolves from `spells/`; next step is resolving sealed `/c/<sha256>` tongues directly via Shimu's `base/lib/ces` and `base/lib/lichen`!
-   - **Hosting the exact same machine in `wasm32` / Browser `<canvas>` (The Grand Unification of Landmarks #1 and #2):** Because the entire machine talks ONLY to the bounded `640×420` VM-SDK (`gfx/*` + `audio/*` + `key`/`mouse`), compiling Shimu's C99 VM to `wasm32` (or running it on Shimu's existing `01_engine.js` `gfx/*` + WebAudio browser runtime!) puts this **exact pixel-for-pixel self-rewriting CRT** inside any browser Chalk Circle or standalone offline `.html` — zero HTML/CSS pollution, identical `.spell` cartridges across Linux Wayland, macOS, Windows, `wasm32` Web, and Headless CI!
+   - **CES `/c/` & Lichen room pins (`ces.spell` / `room.spell`):** Mount `"cas"` and `"room"` pins through the exact same `pin <port> <cmd>` header (never hardcoded into `machine.shimu`!) so `#! cas:<sha256>` sealing and multiplayer rooms follow the exact same 8-line compile-time driver pattern as `crt.spell`.

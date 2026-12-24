@@ -1,3 +1,4 @@
+#! crt
 ; spells/arcade.spell — Tongue 1: 320x200 Retro Sprite Arcade Console
 ; Rewrites the Byte-0 UTF-8 machine with a `sprite` character-level reader
 ; macro, pre-rendered hardware sprites, AABB collision, and synth SFX.

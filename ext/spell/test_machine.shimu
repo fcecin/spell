@@ -41,26 +41,64 @@
 (defn cur-hw () HW)
 (defn put-hw! (nh) (set! HW nh) nh)
 (def HW_REF (map "get" cur-hw "set" put-hw!))
+(def CRT_PIN (vmsdk/pin HW_REF))
+(def CRT_OPTS (map "pins" (map "crt" CRT_PIN)))
 
 (try
   (do
+    ; 0. Prove 0-Pin Sealed Machine: runs self-rewriting grammar with ZERO vmsdk,
+    ;    and fails closed with `E_NO_PIN` on any unmounted hardware port!
+    (let ((m-sealed (spell-machine/new SPELLS_DIR)))
+      ((get m-sealed "eval!")
+       "reader ~ { local s (tape.line)\n tape.emit (str \"set ans \" (slen s)) }\nreg ans 0\n~hello world\n"
+       "sealed.spell")
+      (check "0-pin sealed machine executes custom `~` reader macro with zero hardware"
+             ((get m-sealed "reg") "ans") 11)
+      (check "0-pin sealed machine reports empty (sys.pins)"
+             ((get m-sealed "pins")) (list))
+      (let ((ep (try ((get m-sealed "eval!") "pin \"crt\" \"clear\" \"#000\"\n" "escape.spell")
+                     (catch e (to-str e)))))
+        (check "0-pin sealed machine fails closed with E_NO_PIN on unmounted pin"
+               (str/contains? ep "E_NO_PIN") true)))
+
+    ; 0b. Prove Host-Blindness: mount a 3-line `"stdio"` Unix-filter pin (ZERO vmsdk!)
+    (let ((out-lines (list))
+          (stdio-pin (fn (cmd av)
+                       (cond
+                         ((= cmd "emit") (set! out-lines (push out-lines (to-str (nth av 0)))) true)
+                         (else (error (str "stdio: unknown cmd " cmd)))))))
+      (let ((m-io (spell-machine/new SPELLS_DIR (map "pins" (map "stdio" stdio-pin)))))
+        ((get m-io "eval!")
+         "reader > { local line (tape.line)\n tape.emit (str \"pin \\\"stdio\\\" \\\"emit\\\" \\\"\" (supper line) \"\\\"\") }\n>alpha\n>beta\n"
+         "filter.spell")
+        (check "custom `stdio` pin runs Unix text filter with zero graphics/vmsdk"
+               out-lines (list "ALPHA" "BETA"))
+        (check "custom `stdio` pin appears in machine pins list"
+               ((get m-io "pins")) (list "stdio"))
+        ; Dynamic capability revocation via unmount!
+        ((get m-io "unmount!") "stdio")
+        (let ((er (try ((get m-io "eval!") "pin \"stdio\" \"emit\" \"nope\"\n" "revoked.spell")
+                       (catch e (to-str e)))))
+          (check "unmount! immediately revokes pin with E_NO_PIN"
+                 (str/contains? er "E_NO_PIN") true))))
+
     ; 1. Prove Byte-0 `#!` actually transforms grammar: raw `sprite` fails without `#! arcade`!
-    (let ((m-raw (spell-machine/new HW_REF SPELLS_DIR)))
+    (let ((m-raw (spell-machine/new SPELLS_DIR CRT_OPTS)))
       (let ((err (try ((get m-raw "eval!") "sprite foo #fff\n##\nend\n" "no-shebang.spell")
                       (catch e (to-str e)))))
         (check "without #! arcade, `sprite` syntax is rejected (proves real grammar rewrite)"
                (or (str/contains? err "unknown opcode") (str/contains? err "unbound register/var")) true)))
 
-    ; 2. Space Invaders (`invaders.spell` -> `#! arcade` -> 320x200 Video Mode)
-    (let ((m-inv (spell-machine/new HW_REF SPELLS_DIR)))
+    ; 2. Space Invaders (`invaders.spell` -> `#! arcade` -> `#! crt` -> 320x200 Video Mode)
+    (let ((m-inv (spell-machine/new SPELLS_DIR CRT_OPTS)))
       ((get m-inv "load!") "invaders")
-      (check "invaders lineage records arcade.spell -> invaders.spell"
-             ((get m-inv "lineage")) (list "arcade.spell" "invaders.spell"))
+      (check "invaders lineage records crt.spell -> arcade.spell -> invaders.spell"
+             ((get m-inv "lineage")) (list "crt.spell" "arcade.spell" "invaders.spell"))
       (check "invaders switched VM-SDK to video 320x200"
              (list (get (cur-hw) "mode") (get (cur-hw) "vw") (get (cur-hw) "vh"))
              (list "video" 320 200))
-      (check "arcade installed `sprite` character reader macro"
-             ((get m-inv "readers")) (list (list "sprite" "arcade.spell")))
+      (check "crt + arcade installed `hw.` and `sprite` character reader macros"
+             ((get m-inv "readers")) (list (list "hw." "crt.spell") (list "sprite" "arcade.spell")))
       (check "invaders starts with 24 aliens, score 0, 3 lives"
              (list ((get m-inv "reg") "inv_left") ((get m-inv "reg") "score") ((get m-inv "reg") "lives"))
              (list 24 0 3))
@@ -85,16 +123,16 @@
       (let ((bmp-hash (hash/sha256-bytes (gfx/to-bmp (get (cur-hw) "crt_fb")))))
         (check "space invaders rendered valid 640x420 CRT BMP" (= (str/len bmp-hash) 64) true))
 
-      ; 3. Forms Spreadsheet (`sheet.spell` -> `#! forms` -> 640x400 VGA Forms Mode)
-      (let ((m-sh (spell-machine/new HW_REF SPELLS_DIR)))
+      ; 3. Forms Spreadsheet (`sheet.spell` -> `#! forms` -> `#! crt` -> 640x400 VGA Forms Mode)
+      (let ((m-sh (spell-machine/new SPELLS_DIR CRT_OPTS)))
         ((get m-sh "load!") "sheet")
-        (check "sheet lineage records forms.spell -> sheet.spell"
-               ((get m-sh "lineage")) (list "forms.spell" "sheet.spell"))
+        (check "sheet lineage records crt.spell -> forms.spell -> sheet.spell"
+               ((get m-sh "lineage")) (list "crt.spell" "forms.spell" "sheet.spell"))
         (check "sheet switched VM-SDK to video 640x400"
                (list (get (cur-hw) "mode") (get (cur-hw) "vw") (get (cur-hw) "vh"))
                (list "video" 640 400))
-        (check "forms installed `button` character reader macro"
-               ((get m-sh "readers")) (list (list "button" "forms.spell")))
+        (check "crt + forms installed `hw.` and `button` character reader macros"
+               ((get m-sh "readers")) (list (list "button" "forms.spell") (list "hw." "crt.spell")))
         (check "sheet initial =SUM(D1:D4) = 7300"
                (get ((get m-sh "reg") "vals") "D5") 7300)
         ; Simulate real mouse click on `+1 Qty` Forms button (x=240, y=40 in CRT coords)
@@ -122,7 +160,7 @@
             (println (str "BENCH sheet.spell (640x400 Forms): 10 frames in " dt " ms (" (/ dt 10) " ms/frame)"))))
 
         ; 4. X-Ray (`xray.spell`, 80x25 IBM VGA Text Mode) inspecting live Space Invaders & Sheet!
-        (let ((m-xr (spell-machine/new HW_REF SPELLS_DIR)))
+        (let ((m-xr (spell-machine/new SPELLS_DIR CRT_OPTS)))
           ((get m-xr "load!") "xray")
           (check "xray switched VM-SDK to text 80x25"
                  (list (get (cur-hw) "mode") (get (cur-hw) "tcols") (get (cur-hw) "trows"))
@@ -135,6 +173,10 @@
           (let ((joined (str/join (get (cur-hw) "tchars") "")))
             (check "xray displays invaders.spell lineage in 80x25 text buffer"
                    (str/contains? joined "invaders.spell") true)
+            (check "xray displays crt.spell userland driver in 80x25 text buffer"
+                   (str/contains? joined "crt.spell") true)
+            (check "xray displays mounted Pins: [crt] in 80x25 text buffer"
+                   (str/contains? joined "Pins: [crt]") true)
             (check "xray displays `sprite` reader macro in 80x25 text buffer"
                    (str/contains? joined "sprite") true))
           ; Toggle Tab to Raw Tape view
@@ -146,13 +188,13 @@
                    (str/contains? joined2 "#! arcade") true)))
 
         ; 5. Mode40 (`mode40.spell`, 40x25 Chunky Text Mode + single-glyph `@` reader macro)
-        (let ((m-40 (spell-machine/new HW_REF SPELLS_DIR)))
+        (let ((m-40 (spell-machine/new SPELLS_DIR CRT_OPTS)))
           ((get m-40 "load!") "mode40")
           (check "mode40 switched VM-SDK to text 40x25"
                  (list (get (cur-hw) "mode") (get (cur-hw) "tcols") (get (cur-hw) "trows"))
                  (list "text" 40 25))
-          (check "mode40 installed single-character `@` reader macro"
-                 ((get m-40 "readers")) (list (list "@" "mode40.spell")))
+          (check "crt + mode40 installed `hw.` and `@` character reader macros"
+                 ((get m-40 "readers")) (list (list "@" "mode40.spell") (list "hw." "crt.spell")))
           ((get m-40 "hook!") "key" (list "space" "down" " "))
           ((get m-40 "hook!") "draw" (list))
           (put-hw! (vmsdk/present! (cur-hw)))
@@ -163,7 +205,7 @@
                    (= (len ((get m-40 "reg") "trail")) 1) true)))
 
         ; 6. Fuel / Step Guard (`E_FUEL`) catches hostile infinite loop cleanly!
-        (let ((m-bomb (spell-machine/new HW_REF SPELLS_DIR (map "max_steps" 2000))))
+        (let ((m-bomb (spell-machine/new SPELLS_DIR (map "pins" (map "crt" CRT_PIN) "max_steps" 2000))))
           (let ((ef (try ((get m-bomb "eval!") "reg x 0\nwhile true {\n  set x (+ x 1)\n}\n" "bomb.spell")
                          (catch e (to-str e)))))
             (check "E_FUEL halts hostile infinite loop cleanly"

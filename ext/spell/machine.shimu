@@ -1,21 +1,19 @@
 ; ============================================================================
 ; ext/spell/machine.shimu — The `spell` Self-Rewriting UTF-8 Virtual Machine
 ;
-; 100% DOMAIN-BLIND: zero game, form, widget, or spreadsheet code lives here.
+; 100% HOST- & DOMAIN-BLIND:
+;   Zero graphics, zero audio, zero network, zero AI, zero game/form logic
+;   exists anywhere in this file. The ONLY boundary with the outside world is
+;   a Plan-9 / cartridge-style hardware pin header (`pin <port> <cmd> ...`),
+;   populated by whichever host mounts devices into the machine (`crt`,
+;   `stdio`, `room`, `cas`, or nothing at all!).
 ;
 ; Architecture:
-;   - Starts at Byte 0 with a minimal seed ISA (math, lists, maps, strings,
-;     control flow, hardware VM-SDK syscalls, and introspection).
-;   - Vertical `#! <tongue>` at Byte 0 boots the parent tongue FIRST, letting
-;     it rewrite the machine's character `readers`, `ops`, and `regs` before
-;     Byte 1 of the current spell is even scanned.
-;   - `reader <prefix> { ... }` installs live character-level reader macros
-;     (SGML SHORTREF / Lisp readtable / Nim macro) with raw tape cursors
-;     (`tape.line`, `tape.until`, `tape.peek`, `tape.next`, `tape.emit`).
-;   - `opcode <name> (params...) { ... }` invents or overrides ISA instructions
-;     with lexical local frames and return values.
-;   - Parses each spell ONCE into compact AST nodes; `on tick/draw/key/mouse`
-;     run directly on compiled AST with a hard step/fuel guard (`E_FUEL`).
+;   - Byte-0 seed ISA: arithmetic, strings, lists, maps, control flow,
+;     `#!` vertical tongues, `use`, `reader` macros (`tape.emit`), `opcode`,
+;     `reg`/`set`/`local`, `on <hook>`, `pin`, `sys.*`, and hard `E_FUEL`.
+;   - Parses each spell ONCE into compact AST nodes; hooks execute directly
+;     on compiled AST with strict step metering.
 ; ============================================================================
 
 (defn _sp-ident-char? (b)
@@ -53,17 +51,11 @@
               (set! i (+ i 1)))
             ok))))))
 
-(defn spell-machine/new (hw-ref spells-dir & opts-arg)
-  ; `hw-ref` is a shared hardware accessor `(map "get" (fn () hw) "set" (fn (nh) ...))`
-  ; or a direct vmsdk map (auto-wrapped in a local closure).
+(defn spell-machine/new (spells-dir & opts-arg)
+  ; Completely host-agnostic: plug in capabilities via `"pins"` map in opts or `mount!`.
+  ; Every pin is `(fn (cmd args-list) -> val)`. With no pins, runs as a sealed pure VM.
   (let ((o (if (and (> (len opts-arg) 0) (map? (nth opts-arg 0))) (nth opts-arg 0) (map)))
-        (local-hw (if (and (map? hw-ref) (fn? (get hw-ref "get" nil))) nil hw-ref))
-        (get-hw-fn (if (and (map? hw-ref) (fn? (get hw-ref "get" nil)))
-                     (get hw-ref "get")
-                     (fn () local-hw)))
-        (set-hw-fn (if (and (map? hw-ref) (fn? (get hw-ref "set" nil)))
-                     (get hw-ref "set")
-                     (fn (nh) (set! local-hw nh) nh)))
+        (pins (let ((pm (get o "pins" (map)))) (if (map? pm) pm (map))))
         (regs (map))
         (reg-origin (map))
         (user-ops (map))
@@ -84,8 +76,13 @@
         (emitted-ast (list))
         (inspect-target nil))
 
-    (defn get-hw () (get-hw-fn))
-    (defn set-hw! (nhw) (set-hw-fn nhw))
+    (defn mount-pin! (port-name handler-fn)
+      (set! pins (assoc pins (to-str port-name) handler-fn))
+      true)
+
+    (defn unmount-pin! (port-name)
+      (set! pins (dissoc pins (to-str port-name)))
+      true)
 
     (defn tick-step! ()
       (set! steps (+ steps 1))
@@ -137,6 +134,26 @@
         (let ((ln (str/slice s p0 p))
               (p2 (if (and (< p n) (= (nth bs p) 10)) (+ p 1) p)))
           (list ln (assoc t "pos" p2)))))
+
+    (defn _read-stmt-raw (t)
+      ; Reads up to newline, `;`, or `}` (outside string literals) without consuming the delimiter
+      (let ((s (get t "src")) (bs (get t "bs")) (n (get t "len")) (p0 (get t "pos")) (p (get t "pos"))
+            (in-str false) (esc false) (go true))
+        (while (and (< p n) go)
+          (let ((b (nth bs p)))
+            (cond
+              ((= b 10) (set! go false))
+              ((and (not in-str) (or (= b 59) (= b 125))) (set! go false))
+              (else
+               (if in-str
+                 (cond
+                   (esc (set! esc false))
+                   ((= b 92) (set! esc true))
+                   ((= b 34) (set! in-str false))
+                   (else nil))
+                 (when (= b 34) (set! in-str true)))
+               (set! p (+ p 1))))))
+        (list (str/slice s p0 p) (assoc t "pos" p))))
 
     (defn _read-until-delim-line (t delim)
       (let ((lines (list)) (cur t) (found false))
@@ -467,6 +484,11 @@
            (let ((r (_read-line-raw active-tape)))
              (set! active-tape (nth r 1))
              (nth r 0)))
+          ((= op "tape.stmt")
+           (when (nil? active-tape) (error "tape.stmt: only valid inside a reader macro"))
+           (let ((r (_read-stmt-raw active-tape)))
+             (set! active-tape (nth r 1))
+             (nth r 0)))
           ((= op "tape.until")
            (when (nil? active-tape) (error "tape.until: only valid inside a reader macro"))
            (let ((r (_read-until-delim-line active-tape (to-str a0))))
@@ -490,25 +512,16 @@
                (for (nd (nth pr 0)) (set! emitted-ast (push emitted-ast nd)))))
            true)
 
-          ; Hardware VM-SDK Syscalls (`hw.*`)
-          ((= op "hw.mode")        (set-hw! (vmsdk/set-mode! (get-hw) a0 (to-int a1) (to-int a2))) true)
-          ((= op "hw.clear")       (vmsdk/clear! (get-hw) a0) true)
-          ((= op "hw.pixel")       (vmsdk/pixel! (get-hw) a0 a1 a2) true)
-          ((= op "hw.rect")        (vmsdk/rect! (get-hw) a0 a1 a2 a3 a4 (if (> (len av) 5) (_truthy? a5) true)) true)
-          ((= op "hw.line")        (vmsdk/line! (get-hw) a0 a1 a2 a3 a4) true)
-          ((= op "hw.circle")      (vmsdk/circle! (get-hw) a0 a1 a2 a3 (if (> (len av) 4) (_truthy? a4) true)) true)
-          ((= op "hw.text")        (vmsdk/text! (get-hw) a0 a1 a2 a3 (if (> (len av) 4) a4 1) (if (> (len av) 5) a5 "8x8")) true)
-          ((= op "hw.sprite_new")  (set-hw! (vmsdk/sprite-new! (get-hw) (to-str a0) a1 a2)) true)
-          ((= op "hw.sprite_px")   (vmsdk/sprite-px! (get-hw) (to-str a0) a1 a2 a3) true)
-          ((= op "hw.sprite_draw") (vmsdk/sprite-draw! (get-hw) (to-str a0) a1 a2 (if (> (len av) 3) a3 1)) true)
-          ((= op "hw.tclear")      (set-hw! (vmsdk/tclear! (get-hw) a0 a1)) true)
-          ((= op "hw.tcell")       (set-hw! (vmsdk/tcell! (get-hw) a0 a1 a2 a3 a4)) true)
-          ((= op "hw.tputs")       (set-hw! (vmsdk/tputs! (get-hw) a0 a1 a2 a3 a4)) true)
-          ((= op "hw.tcursor")     (set-hw! (assoc (get-hw) "tcur_c" (to-int a0) "tcur_r" (to-int a1) "tdirty" true)) true)
-          ((= op "hw.beep")        (set-hw! (vmsdk/beep! (get-hw) a0 a1)) true)
-          ((= op "hw.title")       (try (gfx/set-title (get (get-hw) "win") (to-str a0)) (catch _ nil)) true)
+          ; SINGLE Universal Host Boundary: Mounted Capability Pin Header (`pin <port> <cmd> args...`)
+          ((= op "pin")
+           (when (< (len av) 2) (error "pin: expected (pin port cmd [args...])"))
+           (let ((pname (to-str a0)) (pcmd (to-str a1)))
+             (if (not (has? pins pname))
+               (error (str "E_NO_PIN: pin '" pname "' is not mounted in this chalk circle"))
+               ((get pins pname) pcmd (list/slice av 2 (len av))))))
 
           ; Live Machine Introspection (`sys.*` — reads inspect-target when X-Raying another machine!)
+          ((= op "sys.pins")      (if (not (nil? inspect-target)) ((get inspect-target "pins")) (list/sort (keys pins))))
           ((= op "sys.lineage")   (if (not (nil? inspect-target)) ((get inspect-target "lineage")) lineage))
           ((= op "sys.user_ops")  (if (not (nil? inspect-target)) ((get inspect-target "user_ops"))
                                     (let ((ks (list/sort (keys user-ops))) (out (list)))
@@ -525,10 +538,6 @@
           ((= op "sys.tape")      (if (not (nil? inspect-target)) ((get inspect-target "tape")) root-tape))
           ((= op "sys.root_name") (if (not (nil? inspect-target)) ((get inspect-target "root_name")) root-name))
           ((= op "sys.steps")     (if (not (nil? inspect-target)) ((get inspect-target "steps")) steps))
-          ((= op "sys.ticks")     (get (get-hw) "ticks" 0))
-          ((= op "sys.mode")      (get (get-hw) "mode" "video"))
-          ((= op "sys.vw")        (get (get-hw) "vw" 640))
-          ((= op "sys.vh")        (get (get-hw) "vh" 400))
           ((= op "sys.eval")      (parse-and-run-str! (to-str a0) (str cur-spell ":eval")))
 
           (else (error (str "spell runtime: unknown opcode '" op "'"))))))
@@ -687,6 +696,9 @@
       "load!"      load-root-file!
       "eval!"      (fn (src nm) (set! steps 0) (parse-and-run-str! src nm))
       "hook!"      dispatch-hook!
+      "mount!"     mount-pin!
+      "unmount!"   unmount-pin!
+      "pins"       (fn () (list/sort (keys pins)))
       "set-inspect!" (fn (other) (set! inspect-target other) nil)
       "reg"        (fn (k) (get regs k nil))
       "regs"       (fn () regs)
@@ -703,5 +715,4 @@
       "tape"       (fn () root-tape)
       "root_name"  (fn () root-name)
       "steps"      (fn () steps)
-      "last_err"   (fn () last-err)
-      "hw"         get-hw)))
+      "last_err"   (fn () last-err))))
