@@ -18,6 +18,9 @@ Software engineering's inherited vocabulary ("dependencies", "frameworks", "micr
 | **for a spell** | *"stay a spell"* | A bounded CES TTL / storage lease — acknowledging that digital permanence requires honest energy. |
 | **veil** | curtain / theatre | The boundary between effortless lived experience and inspectable machinery. **Lift the Veil** reveals how a page is spelled, its live heat/TTL, and lets you fork it. |
 | **inert stream** (`~ref`) | raw clay / passive bytes | A mutable data source (e.g. an AI resident's CSV or `/k/` head) piped sideways into an immutable spell. Strictly data — never executable code. |
+| **bezel** | CRT monitor casing / hardware switch | The razor-thin fixed outer frame (cartridge slot + `Pause` / `Veil` / `Eject` / `Save`). The *only* unprogrammable visual ground truth. |
+| **screen** | phosphor / emulator window | The live sandboxed viewport where a cast spell manifests — paired beside **Text** in Workbench mode, or full-bleed when the Veil is dropped. |
+| **workbench** *(Cartridge #0)* | craftsman's table | The default programmable two-pane shell (**Left = Text + vertical `#!` lens stack**, **Right = Living Screen**). Replaceable like any other spell. |
 
 ---
 

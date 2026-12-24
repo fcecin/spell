@@ -7,7 +7,8 @@ Everything in this repository is tracked publicly in git as the idea evolves. St
 - [**`landmarks/01-FIRST-FIRE-SHOWCASE.md`**](landmarks/01-FIRST-FIRE-SHOWCASE.md) — **Landmark #1 ("First Fire").** Exact 1-command reproduction instructions (for humans & cold AIs) for the four-exhibit live browser showcase, plain-English guide to what each exhibit proves, and threads to pull.
 - [**`philosophy/00-GENESIS-SPELL.md`**](philosophy/00-GENESIS-SPELL.md) — **Start here for the soul.** How a blog post turned into the anatomy of magic, why the name is *spell*, vertical vs. horizontal links, glass vs. mud, painting with an alien brain, Spell + Lichen, and our founding UX lesson.
 - [**`philosophy/01-DECOUPLED-GROWTH-STRATEGY.md`**](philosophy/01-DECOUPLED-GROWTH-STRATEGY.md) — Why `spell` stays decoupled from Shimu Blog, builds directly on Shimu's programmable primitives (`websrv`/`webapp`/CES/Lichen), and keeps three future convergence horizons open (open web, Blog, and Lichen Text Nodes).
-- [**`LEXICON.md`**](LEXICON.md) — Living dictionary of ordinary English words appropriated to describe exploded `#!` layers and how they flow (*spell*, *sealed*, *spelled in*, *chalk circle*, *hearth*, *reef*, *glass*, *mud*, *veil*, *for a spell*).
+- [**`philosophy/02-VISUAL-GROUND-TRUTH-WORKBENCH.md`**](philosophy/02-VISUAL-GROUND-TRUTH-WORKBENCH.md) — Solving the programmable-workbench paradox: the fixed 32px **Bezel** (physical ground truth) + Cartridge #0 Two-Pane **Text | Screen** Workbench with clickable vertical `#!` lens stack.
+- [**`LEXICON.md`**](LEXICON.md) — Living dictionary of ordinary English words appropriated to describe exploded `#!` layers and how they flow (*spell*, *sealed*, *spelled in*, *chalk circle*, *hearth*, *reef*, *glass*, *mud*, *veil*, *for a spell*, *bezel*, *screen*).
 
 ## 2. Converged Architecture & Design Trail (`architecture/`)
 
