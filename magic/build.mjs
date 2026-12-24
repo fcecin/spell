@@ -52,10 +52,22 @@ const wasmDeflateB64 = hasWasm
   ? zlib.deflateRawSync(fs.readFileSync(wasmPath), { level: 9 }).toString('base64')
   : '';
 
+// Separate substrate tongues from Spike-1 demo worlds!
+// `magic` ships ONLY core SPELL/1 tongues + `magic-home.spell` — ZERO demo cartridges!
+const catalogSrc = fs.readFileSync(path.join(SPELLS_DIR, 'catalog.spell'), 'utf8');
+const demoWorlds = new Set();
+for (const rawLn of catalogSrc.split('\n')) {
+  const ln = rawLn.trim();
+  if (!ln || ln.startsWith(';') || ln.startsWith('@shelf ') || ln.startsWith('@tool ')) continue;
+  const fname = ln.split('|')[0].trim();
+  if (fname) demoWorlds.add(fname);
+}
+demoWorlds.add('catalog.spell');
+
 const spells = {};
 const hashes = {};
 for (const f of fs.readdirSync(SPELLS_DIR).sort()) {
-  if (f.endsWith('.spell')) {
+  if (f.endsWith('.spell') && !demoWorlds.has(f)) {
     const txt = fs.readFileSync(path.join(SPELLS_DIR, f), 'utf8');
     spells[f] = txt;
     hashes[f] = sha256Hex(txt);
@@ -142,75 +154,7 @@ const html = `<!doctype html>
     height: 100%;
     image-rendering: pixelated;
     outline: none;
-  }
-
-  /* ---- Calm Empty Room ("Before the First Dream") ---- */
-  .dream-screen {
-    position: absolute;
-    inset: 0;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 16px;
-    background: radial-gradient(circle at 50% 45%, rgba(28, 45, 74, 0.34) 0%, rgba(5, 7, 11, 0.96) 72%);
-    z-index: 4;
-    transition: opacity 0.35s ease;
-  }
-  .dream-screen.hidden { opacity: 0; pointer-events: none; }
-  .dream-mark {
-    font-size: 40px;
-    font-weight: 300;
-    letter-spacing: 0.22em;
-    color: rgba(255, 255, 255, 0.9);
-    margin-left: 0.22em;
-  }
-  .dream-sub {
-    font-size: 15px;
-    font-weight: 400;
-    color: var(--muted);
-    letter-spacing: 0.02em;
-  }
-  .dream-pulse {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    font: 11.5px var(--mono);
-    color: rgba(127, 141, 166, 0.78);
-    margin-top: 4px;
-  }
-  .pulse-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--muted);
-  }
-  .pulse-dot.live {
-    background: var(--ok);
-    box-shadow: 0 0 10px var(--ok);
-  }
-  .pebbles {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: center;
-    gap: 8px;
-    margin-top: 22px;
-  }
-  .pebble {
-    border: 1px solid rgba(255, 255, 255, 0.11);
-    background: rgba(255, 255, 255, 0.035);
-    color: rgba(238, 243, 251, 0.78);
-    padding: 7px 14px;
-    border-radius: 999px;
-    font: 500 12px/1 var(--sans);
-    cursor: pointer;
-    transition: background 0.18s, border-color 0.18s, color 0.18s, transform 0.18s;
-  }
-  .pebble:hover {
-    background: rgba(255, 255, 255, 0.09);
-    border-color: rgba(103, 232, 249, 0.45);
-    color: #fff;
-    transform: translateY(-1px);
+    cursor: default;
   }
 
   /* ---- Multi-Surface Local Cloud Stage (Pure Glass Tiles + Event Horizon Pin Badge) ---- */
@@ -445,17 +389,6 @@ const html = `<!doctype html>
 <div class="stage">
   <div class="glass-shell" id="glass-shell">
     <canvas id="crt-canvas" width="640" height="400" tabindex="0"></canvas>
-    <div class="dream-screen" id="dream-screen">
-      <div class="dream-mark">magic</div>
-      <div class="dream-sub">Tell your AI what you dream of.</div>
-      <div class="dream-pulse"><span class="pulse-dot" id="pulse-dot"></span><span id="pulse-label">waking glass…</span></div>
-      <div class="pebbles">
-        <button class="pebble" data-sample="mandelbrot_hd.c.spell">Mandelbrot</button>
-        <button class="pebble" data-sample="life_hd.lua.spell">Life</button>
-        <button class="pebble" data-sample="cloud-demo.spell">Local Cloud</button>
-        <button class="pebble" data-sample="amber-jit-mandelbrot.c.spell">Amber Fractal</button>
-      </div>
-    </div>
   </div>
   <div class="cloud-stage" id="cloud-stage"></div>
 </div>
@@ -510,9 +443,6 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
   const WASM_DEFLATE_B64 = ${JSON.stringify(wasmDeflateB64)};
 
   const glassShell = document.getElementById('glass-shell');
-  const dreamScreen = document.getElementById('dream-screen');
-  const pulseDot = document.getElementById('pulse-dot');
-  const pulseLabel = document.getElementById('pulse-label');
   const cloudStage = document.getElementById('cloud-stage');
   const canvas = document.getElementById('crt-canvas');
   const ctx = canvas.getContext('2d');
@@ -664,6 +594,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
   let dirty = true, paused = false, hasTickLoop = false, pendingMove = null;
   let curWorld = null; // { name, title, caption, source, trueName, publishedUrl, meta }
   let veilOpen = false, veilSelected = null, lastFpsText = '—';
+  let sseConnected = false;
 
   function indexCas(txt, prefName) {
     const h = sha256Str(txt);
@@ -750,6 +681,14 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
   }
 
   const hostPorts = {
+    glass(cmd) {
+      if (cmd === 'status') {
+        return sseConnected
+          ? ('listening for MCP | ' + activeRuntime)
+          : ('empty glass | ' + activeRuntime);
+      }
+      return null;
+    },
     surface(cmd, arg) {
       const args = Array.isArray(arg) ? arg : [];
       if (cmd === 'open' && args.length >= 4) {
@@ -971,6 +910,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     (def CRT_PIN   (vmsdk/pin HW_REF))
     (def ROOM_PIN  (fn (c a) (host/call "room" c a)))
     (def WASM_PIN  (fn (c a) (host/call "wasm" c a)))
+    (def GLASS_PIN (fn (c a) (host/call "glass" c a)))
     (def CLOCK_PIN (fn (c _a) (if (= c "mono-ms") (sys/mono-ms) 0)))
     (def CUR_M nil)
 
@@ -1017,17 +957,18 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
           (assoc base "cc" (fn (c a) (if (= c "compile-wasm") (cc/compile (to-str (nth a 0)) (map "target" "wasm32" "preamble" false)) nil)))
           base)))
 
-    (defn magic/boot! (src name)
+    (defn magic/boot! (src name grant-glass?)
       (when (and (map? CUR_M) (fn? (get CUR_M "dispose!" nil)))
         (try ((get CUR_M "dispose!")) (catch _ nil)))
       ((get CLOUD_PROC_MGR "kill-all!"))
-      (let ((m (boot/run src name PINS "/spell/spells" (map "resolve" CLOUD_RESOLVE))))
-        (set! CUR_M m)
-        (map "tick"    ((get m "has-hook?") "tick")
-             "fps"     (get m "fps" 30)
-             "clocks"  (get m "clocks" "event-driven")
-             "lineage" ((get m "lineage"))
-             "pins"    ((get m "pins")))))
+      (let ((eff-pins (if grant-glass? (assoc PINS "glass" GLASS_PIN) PINS)))
+        (let ((m (boot/run src name eff-pins "/spell/spells" (map "resolve" CLOUD_RESOLVE))))
+          (set! CUR_M m)
+          (map "tick"    ((get m "has-hook?") "tick")
+               "fps"     (get m "fps" 30)
+               "clocks"  (get m "clocks" "event-driven")
+               "lineage" ((get m "lineage"))
+               "pins"    ((get m "pins"))))))
 
     (defn magic/key! (k act txt) (when (not (nil? CUR_M)) ((get CUR_M "hook!") "key" (list k act txt))))
     (defn magic/mouse! (act btn wx wy)
@@ -1139,10 +1080,10 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
       vfsSetFn('/spell/spells/' + name, src);
       const h = indexCas(src, name);
       await warmChain(src);
-      const meta = runJson(\`(magic/boot! \${JSON.stringify(src)} \${JSON.stringify(name)})\`);
+      const grantGlass = Boolean(opts.grantGlass);
+      const meta = runJson(\`(magic/boot! \${JSON.stringify(src)} \${JSON.stringify(name)} \${grantGlass ? 'true' : 'false'})\`);
       curWorld = { name, title, caption, source: src, trueName: h, publishedUrl: opts.published_url || '', meta };
       hasTickLoop = Boolean(meta && meta.tick);
-      dreamScreen.classList.add('hidden');
       const dt = stepOnce(false);
       lastFpsText = (meta.clocks || 'live') + ' · ' + dt.toFixed(1) + ' ms';
       // Soft bloom pulse on glass arrival!
@@ -1262,12 +1203,17 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
     flashToast(soundOn ? 'Sound on' : 'Muted');
   });
 
-  // 4 quiet sample pebbles on the empty Dream Screen
-  for (const btn of document.querySelectorAll('.pebble')) {
-    btn.addEventListener('click', () => {
-      const fn = btn.dataset.sample;
-      if (spellFiles[fn]) manifestSpell({ name: fn, title: btn.textContent, source: spellFiles[fn] });
-    });
+  function bootHomeSpell() {
+    if (spellFiles['magic-home.spell']) {
+      return manifestSpell({
+        name: 'magic-home.spell',
+        title: 'magic',
+        caption: 'Empty glass — itself a 3-line #! magic-room spell. Zero preloaded demos.',
+        source: spellFiles['magic-home.spell'],
+        grantGlass: true,
+      });
+    }
+    return Promise.resolve(false);
   }
 
   // ---- Input Routing ----
@@ -1297,33 +1243,32 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
 
   // ---- Live SSE Hot-Bloom from Local magic/mcp.shimu + URL Hash Boot ----
   let lastCastSeq = -1;
-  let sseConnected = false;
+  let bootedInitial = false;
   const h = location.hash || '';
   if (h.startsWith('#play=')) {
     try {
       const dec = await decompressSpell(h.slice(6));
-      await manifestSpell({ name: 'shared.spell', title: 'Shared Spell', source: dec });
+      bootedInitial = await manifestSpell({ name: 'shared.spell', title: 'Shared Spell', source: dec });
     } catch (e) { showErr(String(e)); }
   } else if (h.startsWith('#c=')) {
     try {
       const got = await fetchRef('/c/' + decodeURIComponent(h.slice(3)).replace(/^\\/c\\//, ''));
-      await manifestSpell({ name: got.name, title: got.name, source: got.raw });
+      bootedInitial = await manifestSpell({ name: got.name, title: got.name, source: got.raw });
     } catch (e) { showErr(String(e)); }
   } else if (h.startsWith('#gh=')) {
     try {
       const got = await fetchRef('gh:' + decodeURIComponent(h.slice(4)));
-      await manifestSpell({ name: got.name, title: got.name, source: got.raw });
+      bootedInitial = await manifestSpell({ name: got.name, title: got.name, source: got.raw });
     } catch (e) { showErr(String(e)); }
+  }
+  if (!bootedInitial) {
+    await bootHomeSpell();
   }
 
   const isLocalHost = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
   if (isLocalHost && location.protocol.startsWith('http') && typeof EventSource !== 'undefined') {
     const es = new EventSource('/events');
-    es.onopen = () => {
-      sseConnected = true;
-      pulseDot.classList.add('live');
-      pulseLabel.textContent = 'listening for MCP · ' + activeRuntime;
-    };
+    es.onopen = () => { sseConnected = true; dirty = true; };
     es.addEventListener('cast', async (ev) => {
       try {
         const data = JSON.parse(ev.data);
@@ -1333,13 +1278,7 @@ ${hasWasm ? `<script id="shimu-wasm-host-src">${wasmHostJs.replace(/<\/script>/g
         }
       } catch (_) {}
     });
-    es.onerror = () => {
-      pulseDot.classList.remove('live');
-      pulseLabel.textContent = 'standalone glass · ' + activeRuntime;
-    };
-  } else {
-    pulseDot.classList.add('live');
-    pulseLabel.textContent = 'pure client-side glass · ' + activeRuntime;
+    es.onerror = () => { sseConnected = false; dirty = true; };
   }
 
   // ---- Clean 60 Hz Loop ----

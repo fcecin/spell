@@ -1,0 +1,68 @@
+; ============================================================================
+; spells/magic-room.spell — Empty Glass Waiting Room (`#! magic-room`)
+;
+; Zero buttons. Zero demos. Just calm obsidian glass waiting for an AI cast.
+; Even this empty room is itself a 3-line SPELL/1 tape (tap Veil to see it).
+; ============================================================================
+
+(fn (ctx)
+  (let ((pins  (get ctx "pins"))
+        (crt   (get pins "crt" nil))
+        (glass (get pins "glass" nil))
+        (body  (get ctx "body" ""))
+        (name  (get ctx "name" "magic-home.spell"))
+        (raw   (get ctx "raw" ""))
+        (title "magic")
+        (prompt "Empty glass. Tell your AI what you want to see.")
+        (ticks 0))
+
+    (when (nil? crt) (error "E_NO_PIN: magic-room.spell requires pin 'crt'"))
+    (crt "mode" (list "video" 640 400))
+
+    (for (raw-ln (str/split body "\n"))
+      (let ((ln (str/trim raw-ln)))
+        (cond
+          ((str/starts-with? ln "title ")  (set! title  (str/trim (str/slice ln 6))))
+          ((str/starts-with? ln "prompt ") (set! prompt (str/trim (str/slice ln 7))))
+          (else nil))))
+
+    (defn draw! ()
+      (crt "clear" (list "#060911"))
+      (let ((phase (% ticks 90)))
+        (let ((pulse (if (< phase 45) phase (- 90 phase))))
+          (crt "circle" (list 320 192 (+ 114 (/ pulse 4)) "#0b1120" true))
+          (crt "circle" (list 320 192 (+ 124 (/ pulse 3)) "#111b30" false))
+          (crt "circle" (list 320 192 (+ 164 (/ pulse 2)) "#0c1322" false))))
+
+      (let ((chars (list)) (n (str/len title)) (i 0))
+        (while (< i n)
+          (set! chars (push chars (str/slice title i (+ i 1))))
+          (set! i (+ i 1)))
+        (let ((spaced (str/join chars " ")))
+          (crt "text" (list (/ (- 640 (* (str/len spaced) 16)) 2) 152 spaced "#eef4fc" 2 "8x8"))))
+
+      (crt "text" (list (/ (- 640 (* (str/len prompt) 8)) 2) 196 prompt "#7f8ea8" 1 "8x8"))
+
+      (let ((st (if (fn? glass) (try (glass "status" (list)) (catch _ "pure spell glass")) "pure spell glass")))
+        (let ((sw (* (str/len st) 6))
+              (live (str/contains? st "MCP")))
+          (let ((sx (/ (- 640 (+ sw 14)) 2)))
+            (crt "circle" (list (+ sx 3) 228 3 (if live "#7bf1a8" "#67e8f9") true))
+            (crt "text"   (list (+ sx 12) 225 st "#6c7c96" 1 "5x7"))))))
+
+    (map
+      "clocks"    "Empty Glass"
+      "fps"       30
+      "has-hook?" (fn (h) (or (= h "tick") (= h "draw")))
+      "hook!"     (fn (h _args)
+                    (cond ((= h "tick") (set! ticks (+ ticks 1)))
+                          ((= h "draw") (draw!))
+                          (else nil)))
+      "root_name" (fn () name)
+      "tape"      (fn () raw)
+      "lineage"   (fn () (list "magic-room.spell" name))
+      "pins"      (fn () (list/sort (keys pins)))
+      "readers"   (fn () (list (list "title/prompt" "magic-room.spell")))
+      "user_ops"  (fn () (list))
+      "reg_list"  (fn () (list))
+      "reg"       (fn (_k) nil))))
