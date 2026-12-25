@@ -52,10 +52,11 @@ int last_ch_tick=-1,last_ch_win=-1,last_ch_val=0,last_ch_prev_dirty=0;
 
 char p_ref[1792],p_src[28672],p_title[448],p_err[1120],p_ev[256];
 int p_is_src[7],p_file_idx[7],p_caps[7],p_muted[7],p_stat[7],p_placed[7],p_load_tick[7];
-int p_birth[7],p_veil[7],p_veil_scr[7],p_wrap_mask[7],p_wrap_extra[7];
+int p_birth[7],p_veil[7],p_veil_scr[7],p_wrap_mask[7],p_wrap_extra[7],p_boot_tick[7];
 char veil_src[65536],veil_lin[256],veil_keys[192],beam_from[24],beam_sha[72],beam_title[64];
 int veil_loff[2560],veil_lcnt=1,veil_cache_slot=0,veil_cache_len=0,veil_raw_len=0,veil_cache_tick=-999;
 int p_capture_slot=0,p_hover_slot=0,p_last_mx=-1,p_last_my=-1,beam_active=0;
+int last_beam_tick=-999,last_clr_tick=-999,last_msg_tick=-999,last_hb_reply_tick=-999;
 
 char fs_data[262144],fs_name[128],big_tmp[65536];
 int fs_used[4],fs_len[4],fs_dirty[4];
@@ -850,7 +851,7 @@ int peer_touch_rich(const char *pid,int up_s,const char *hdl,const char *pub8,co
     if(peer_sha[idx*68]&&!s_eq(prev,peer_sha+idx*68))wc=1;
   }
   if(w_in){if(!w_in[0]||s_eq(w_in,"-"))peer_world[idx*48]=0;else s_cpy(peer_world+idx*48,48,w_in);}
-  if(is_new){if(tick_cnt-last_hb_tick>=30)send_hb();vessel_shock_ink(140,peer_ink_idx(idx),64+((idx*53)&127),64+((idx*89)&127));}
+  if(is_new){if(tick_cnt-last_hb_tick>=30&&tick_cnt-last_hb_reply_tick>=30){last_hb_reply_tick=tick_cnt;send_hb();}vessel_shock_ink(140,peer_ink_idx(idx),64+((idx*53)&127),64+((idx*89)&127));}
   else if(wc)vessel_shock_ink(160,peer_ink_idx(idx),64+((idx*53)&127),64+((idx*89)&127));
   return idx;
 }
@@ -861,6 +862,7 @@ int beam_send(const char *sha,const char *title){
   chan_send(sb);tp2("beamed ",title[0]?title:sh,3);tap_snd(36);return vessel_shock(175,1);
 }
 int chan_pump(void){
+  int m_cnt=0,m_ok=((tick_cnt-last_msg_tick)>=6);
   for(int it=0;it<16;it++){
     int n=chan_recv(ch_buf,511);if(n<0)break;if(n<3)continue;
     if(ch_buf[0]=='H'&&ch_buf[1]=='|'){
@@ -874,25 +876,39 @@ int chan_pump(void){
       const char *sh=s_starts(bs,"/c/")?(bs+3):bs;
       if(bf[0]&&!s_eq(bf,my_pid_s)&&!s_eq(bf,my_handle)&&s_len(sh)==64&&is_hex_str(sh,64)){
         char ps[8];s_cpy(ps,8,bf);int pi=peer_touch_rich(ps,0,bf,bf,sh,bt);
-        s_cpy(beam_from,24,bf);s_cpy(beam_sha,72,sh);s_cpy(beam_title,64,bt[0]?bt:sh);beam_active=1;
-        tp2("BEAM: ",beam_title,3);play_spell_chime(beam_sha);
-        vessel_shock_ink(220,(pi>=0)?peer_ink_idx(pi):(hash_str(bf)&3),128,128);
+        if((tick_cnt-last_beam_tick)>=180){
+          last_beam_tick=tick_cnt;
+          s_cpy(beam_from,24,bf);s_cpy(beam_sha,72,sh);s_cpy(beam_title,64,bt[0]?bt:sh);beam_active=1;
+          tp2("BEAM: ",beam_title,3);play_spell_chime(beam_sha);
+          vessel_shock_ink(220,(pi>=0)?peer_ink_idx(pi):(hash_str(bf)&3),128,128);
+        }
       }
       continue;
     }
     char pid[8];int p=2,k=0;while(ch_buf[p]&&ch_buf[p]!=' '&&k<7)pid[k++]=ch_buf[p++];pid[k]=0;
     if(ch_buf[0]=='H'&&ch_buf[1]==' ')peer_touch_rich(pid,s_atoi(ch_buf+p),0,0,0,0);
     else if(ch_buf[0]=='M'&&ch_buf[1]==' '){
-      int pi=peer_touch_rich(pid,0,0,0,0,0);while(ch_buf[p]==' ')p++;
-      sb_rst();sb_c('[');sb_s((pi>=0&&peer_handle[pi*24])?(peer_handle+pi*24):pid);sb_s("] ");sb_s(ch_buf+p);term_push(sb,3);tap_snd(26);
-      vessel_shock_ink(145,(pi>=0)?peer_ink_idx(pi):(hash_str(pid)&3),96,112);
+      int pi=peer_touch_rich(pid,0,0,0,0,0);
+      if(m_ok&&m_cnt<2){
+        m_cnt++;while(ch_buf[p]==' ')p++;
+        sb_rst();sb_c('[');sb_s((pi>=0&&peer_handle[pi*24])?(peer_handle+pi*24):pid);sb_s("] ");sb_s(ch_buf+p);term_push(sb,3);
+        if(m_cnt==1)tap_snd(26);
+        vessel_shock_ink(145,(pi>=0)?peer_ink_idx(pi):(hash_str(pid)&3),96,112);
+      }
     }else if(ch_buf[0]=='D'&&ch_buf[1]==' '){
       int pi=peer_touch_rich(pid,0,0,0,0,0),pos=p;
       int x0=next_int(ch_buf,&pos),y0=next_int(ch_buf,&pos),x1=next_int(ch_buf,&pos),y1=next_int(ch_buf,&pos);
       pnt_stroke(x0,y0,x1,y1,iclamp(next_int(ch_buf,&pos),0,12),iclamp(next_int(ch_buf,&pos),1,4));
       vessel_shock_ink(75,(pi>=0)?peer_ink_idx(pi):(hash_str(pid)&3),(x1*256)/PNT_W,(y1*256)/PNT_H);
-    }else if(ch_buf[0]=='C'&&ch_buf[1]==' '){int pi=peer_touch_rich(pid,0,0,0,0,0);for(int i=0;i<PNT_PX;i++)paint_buf[i]=0;vessel_shock_ink(120,pi>=0?peer_ink_idx(pi):0,128,128);}
+    }else if(ch_buf[0]=='C'&&ch_buf[1]==' '){
+      int pi=peer_touch_rich(pid,0,0,0,0,0);
+      if((tick_cnt-last_clr_tick)>=60){
+        last_clr_tick=tick_cnt;for(int i=0;i<PNT_PX;i++)paint_buf[i]=0;
+        vessel_shock_ink(120,pi>=0?peer_ink_idx(pi):0,128,128);
+      }
+    }
   }
+  if(m_cnt>0)last_msg_tick=tick_cnt;
   return 0;
 }
 
@@ -952,7 +968,7 @@ int wm_close(int w){
   wm_open[w]=0;wm_min[w]=0;wm_max[w]=0;
   if(is_portal(w)){
     int p=w-WIN_PORTAL_BASE,s=p+1;win_place(s,0,0,0,0,0);win_kill(s);
-    p_placed[p]=0;p_stat[p]=WIN_EMPTY;p_muted[p]=0;p_birth[p]=-1;p_veil[p]=0;p_veil_scr[p]=0;p_wrap_mask[p]=0;p_wrap_extra[p]=0;p_file_idx[p]=-1;
+    p_placed[p]=0;p_stat[p]=WIN_EMPTY;p_muted[p]=0;p_birth[p]=-1;p_veil[p]=0;p_veil_scr[p]=0;p_wrap_mask[p]=0;p_wrap_extra[p]=0;p_file_idx[p]=-1;p_boot_tick[p]=-999;
     if(veil_cache_slot==s){veil_cache_slot=0;veil_cache_len=0;}if(p_capture_slot==s)p_capture_slot=0;if(p_hover_slot==s)p_hover_slot=0;
     if(last_portal_win==w)last_portal_win=-1;send_hb();
   }
@@ -976,7 +992,7 @@ int portal_spawn_core(const char *ref_or_src,const char *title,int is_src,int pa
   else{s_cpy(p_ref_ptr(p),P_REF_CAP,ref_or_src);p_src[p*P_SRC_SMALL]=0;}
   s_cpy(p_title_ptr(p),P_TITLE_CAP,(title&&title[0])?title:ref_or_src);
   p_err[p*P_ERR_CAP]=0;p_caps[p]=caps&127;p_muted[p]=0;p_stat[p]=WIN_LOADING;p_placed[p]=0;
-  p_load_tick[p]=tick_cnt;p_birth[p]=-1;p_veil[p]=0;p_veil_scr[p]=0;p_wrap_mask[p]=0;p_wrap_extra[p]=0;
+  p_load_tick[p]=tick_cnt;p_birth[p]=-1;p_veil[p]=0;p_veil_scr[p]=0;p_wrap_mask[p]=0;p_wrap_extra[p]=0;p_boot_tick[p]=-999;
   portal_place_initial(w,p,parent_w,want_w,want_h);wm_open[w]=1;wm_min[w]=0;wm_max[w]=0;layout_custom=1;wm_raise(w);
   int cw=p_cw(w),ch=p_ch(w),rc=win_spawn(slot,is_src?ref_or_src:p_ref_ptr(p),cw,ch,p_caps[p]);
   win_place(slot,p_cx(w),p_cy(w),cw,ch,1);p_placed[p]=1;int st=win_stat(slot);p_stat[p]=st;
@@ -1053,15 +1069,20 @@ int portal_pump(void){
     for(int k=0;k<4;k++){
       p_ev[0]=0;int ev=win_poll_event(slot,p_ev,P_EV_CAP);if(ev==WIN_EV_NONE)break;
       if(ev==WIN_EV_BOOT&&p_ev[0]){
-        if(s_starts(p_ev,"/c/")&&s_len(p_ev+3)==64&&is_hex_str(p_ev+3,64)){
-          const char *sh=p_ev+3,*bt=0;
-          for(int j=0;j<g_count&&!bt;j++)if(s_eqi(g_sha+j*68,sh))bt=g_title[j*48]?(g_title+j*48):(g_name+j*40);
-          for(int j=0;j<pet_count&&!bt;j++)if(s_eqi(pet_sha+j*68,sh))bt=pet_title[j*48]?(pet_title+j*48):(pet_alias+j*24);
-          char sf[16];if(!bt){sb_rst();sb_s("/c/");for(int k=0;k<8&&sh[k];k++)sb_c(sh[k]);s_cpy(sf,16,sb);bt=sf;}
-          portal_spawn_sha(sh,bt,w,P_CAPS_DEF);
-        }else if(!s_starts(p_ev,"#!"))portal_spawn_core(p_ev,p_ev,0,w,520,376,P_CAPS_DEF,-1);
+        if(w==focus_win&&(tick_cnt-p_boot_tick[p])>=30){
+          int bcaps=p_caps[p]&P_CAPS_DEF,ns=-1;
+          p_boot_tick[p]=tick_cnt;
+          if(s_starts(p_ev,"/c/")&&s_len(p_ev+3)==64&&is_hex_str(p_ev+3,64)){
+            const char *sh=p_ev+3,*bt=0;
+            for(int j=0;j<g_count&&!bt;j++)if(s_eqi(g_sha+j*68,sh))bt=g_title[j*48]?(g_title+j*48):(g_name+j*40);
+            for(int j=0;j<pet_count&&!bt;j++)if(s_eqi(pet_sha+j*68,sh))bt=pet_title[j*48]?(pet_title+j*48):(pet_alias+j*24);
+            char sf[16];if(!bt){sb_rst();sb_s("/c/");for(int m=0;m<8&&sh[m];m++)sb_c(sh[m]);s_cpy(sf,16,sb);bt=sf;}
+            ns=portal_spawn_sha(sh,bt,w,bcaps);
+          }else if(!s_starts(p_ev,"#!"))ns=portal_spawn_core(p_ev,p_ev,0,w,520,376,bcaps,-1);
+          if(ns>=1&&ns<=N_PORTAL)p_boot_tick[ns-1]=tick_cnt;
+        }
       }
-      else if(ev==WIN_EV_TITLE&&p_ev[0]){s_cpy(p_title_ptr(p),P_TITLE_CAP,p_ev);send_hb();}else if(ev==WIN_EV_BACK){wm_close(w);break;}
+      else if(ev==WIN_EV_TITLE&&p_ev[0]){s_cpy(p_title_ptr(p),P_TITLE_CAP,p_ev);if(tick_cnt-last_hb_tick>=30)send_hb();}else if(ev==WIN_EV_BACK){wm_close(w);break;}
     }
   }
   return 0;
@@ -1570,9 +1591,8 @@ int render_beam_toast(int click){
   if(!beam_active)return 0;
   clip_reset();int tw=beam_toast_w(),tx=beam_toast_x(),ty=TOPBAR_H+8,th=26;
   draw_win_shadow(tx,ty,tw,th,1,c_ink1);fill_rect(tx,ty,tw,th,c_win_bg);stroke_rect(tx,ty,tw,th,c_bd_foc);fill_rect(tx+1,ty+1,4,th-2,c_ink1);
-  int bxx=tx+tw-25,bxf=bxx-43,bxw=bxf-49,occ=client_clicked;client_clicked=click;
+  int bxx=tx+tw-25,bxw=bxx-49,occ=client_clicked;client_clicked=click;
   if(c_btn(bxw,ty+4,46,18,"PORTAL",2|8)){beam_active=0;portal_spawn_sha(beam_sha,beam_title,-1,P_CAPS_DEF);}
-  if(c_btn(bxf,ty+4,40,18,"FULL",8)){sb_rst();sb_s("/c/");sb_s(beam_sha);beam_active=0;tap_snd(26);sys_boot(sb);}
   if(c_btn(bxx,ty+4,20,18,"X",8)){beam_active=0;tap_snd(-20);}
   client_clicked=occ;
   sb_rst();sb_s("BEAM ");sb_s(beam_from);sb_s(": ");sb_s(beam_title);
@@ -1714,8 +1734,8 @@ int init(void){
   if(hl<=0||!my_handle[0]||s_eqi(my_handle,my_pid_s)||s_startsi(my_handle,"id-"))make_sovereign_callsign(my_handle,24,id_pub,my_pid_s);
   for(int i=0;i<MAX_PEERS;i++){peer_id[i*8]=0;peer_handle[i*24]=0;peer_pub[i*16]=0;peer_sha[i*68]=0;peer_world[i*48]=0;peer_seen[i]=-9999;}
   for(int i=0;i<N_WIN;i++){z_order[i]=i;wm_min[i]=0;wm_max[i]=0;wm_open[i]=(i<3);}
-  for(int p=0;p<N_PORTAL;p++){p_is_src[p]=0;p_file_idx[p]=-1;p_caps[p]=0;p_muted[p]=0;p_stat[p]=WIN_EMPTY;p_placed[p]=0;p_birth[p]=-1;p_veil[p]=0;p_veil_scr[p]=0;p_wrap_mask[p]=0;p_wrap_extra[p]=0;p_ref[p*P_REF_CAP]=0;p_title[p*P_TITLE_CAP]=0;p_err[p*P_ERR_CAP]=0;}
-  p_capture_slot=0;p_hover_slot=0;beam_active=0;last_win_focus=-1;last_portal_win=-1;veil_cache_slot=0;veil_cache_len=0;veil_cache_tick=-999;
+  for(int p=0;p<N_PORTAL;p++){p_is_src[p]=0;p_file_idx[p]=-1;p_caps[p]=0;p_muted[p]=0;p_stat[p]=WIN_EMPTY;p_placed[p]=0;p_birth[p]=-1;p_veil[p]=0;p_veil_scr[p]=0;p_wrap_mask[p]=0;p_wrap_extra[p]=0;p_boot_tick[p]=-999;p_ref[p*P_REF_CAP]=0;p_title[p*P_TITLE_CAP]=0;p_err[p*P_ERR_CAP]=0;}
+  p_capture_slot=0;p_hover_slot=0;beam_active=0;last_beam_tick=-999;last_clr_tick=-999;last_msg_tick=-999;last_hb_reply_tick=-999;last_hb_tick=-999;last_win_focus=-1;last_portal_win=-1;veil_cache_slot=0;veil_cache_len=0;veil_cache_tick=-999;
   still_mode=0;still_pending=0;still_alpha=0;idle_ticks=0;
   layout_default();wm_raise(W_SH);last_vp_w=CK_W;last_vp_h=CK_H;
   layers_init_canonical();fs_init_defaults();pet_load();ed_file=0;ed_cur=0;ed_scroll=0;ed_rebuild_lines();

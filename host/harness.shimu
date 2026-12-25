@@ -1,8 +1,8 @@
 ; ============================================================================
-; host/harness.shimu — Sealed Browser-Worker 7-Pin Runtime Harness
+; host/harness.shimu — Sealed Browser-Worker 8-Pin Runtime Harness
 ;
 ; Invariants:
-;   - Role: wires the 7 OCap pins + root `crt` hardware pin inside a fresh
+;   - Role: wires the 8 OCap pins + root `crt` hardware pin inside a fresh
 ;     per-cast Shimu VM and exposes ONE rolling-MAC entrypoint `__host_dispatch`.
 ;   - One-shot init: `__host_init_harness` clears itself to `nil` immediately on
 ;     invocation and seals ALL ambient side-effecting globals before any guest
@@ -20,11 +20,17 @@
   (let ((_seq 0)
         (_sha hash/sha256)
         (_eq =)
+        (_neq !=)
         (_lte <=)
         (_not not)
         (_error error)
         (_str str)
         (_str? str?)
+        (_str-len str/len)
+        (_str-trim str/trim)
+        (_str-slice str/slice)
+        (_str-starts? str/starts-with?)
+        (_str-contains? str/contains?)
         (_str-bytes str/to-bytes)
         (_str-from-bytes str/from-bytes)
         (_to-str to-str)
@@ -33,18 +39,26 @@
         (_min min)
         (_push push)
         (_assoc assoc)
+        (_dissoc dissoc)
+        (_keys keys)
         (_get get)
         (_add +)
+        (_sub -)
         (_gte >=)
         (_gt >)
         (_lt <)
         (_has? has?)
+        (_nil? nil?)
         (_map map)
+        (_map? map?)
         (_list list)
         (_list? list?)
         (_fn? fn?)
         (_len len)
         (_nth nth)
+        (_cas-hex boot/cas-hex)
+        (_boot-run boot/run)
+        (_boot-load boot/load)
         (_hc host/call)
         (_cc (if (defined? cc/compile) cc/compile nil))
         (_mono (if (defined? sys/mono-ms) sys/mono-ms (fn () 0)))
@@ -62,18 +76,18 @@
         (xray-m nil)
         (xray-on false))
 
-    (let ((hw (_v-new (map "backend" "browser" "audio" false
-                           "on_beep" (fn (f d)
-                                       (when (_lt (_len _beeps) 16)
-                                         (set! _beeps (_push _beeps (_list (_to-int f) (_to-int d)))))))))
+    (let ((hw (_v-new (_map "backend" "browser" "audio" false
+                            "on_beep" (fn (f d)
+                                        (when (_lt (_len _beeps) 16)
+                                          (set! _beeps (_push _beeps (_list (_to-int f) (_to-int d)))))))))
           (drain-beeps! (fn () (let ((o _beeps)) (set! _beeps (_list)) o)))
-          (hw-ref    (map "get" (fn () hw) "set" (fn (nh) (set! hw nh) nh)))
+          (hw-ref    (_map "get" (fn () hw) "set" (fn (nh) (set! hw nh) nh)))
           (clock-pin (fn (c _a)
                        (cond ((or (_eq c "mono-ms") (_eq c "now")) (_mono))
                              ((_eq c "seed") (try (_hc "clock" "seed" (_list)) (catch _ (_mono))))
                              (else (_error (_str "clock pin: unknown command '" c "'"))))))
           (cas-obj   (cloud/new-cas))
-          (chan-obj  (cloud/new-chan (map "host_call" _hc)))
+          (chan-obj  (cloud/new-chan (_map "host_call" _hc)))
           (raw-crt-pin (_v-pin hw-ref))
           (crt-pin   (fn (cmd av)
                        (cond
@@ -87,7 +101,7 @@
                             (set! hw (_assoc hw "beeps" (_add (_get hw "beeps" 0) 1)))
                             true))
                          (else (raw-crt-pin cmd av)))))
-          (raw-chan-pin (get chan-obj "pin"))
+          (raw-chan-pin (_get chan-obj "pin"))
           (chan-pin  (fn (cmd av)
                        (cond
                          ((and (_eq cmd "send") (_eq (_len av) 1)) (_hc "chan" "bcast_send" av))
@@ -98,43 +112,45 @@
                          ((and (_eq cmd "topic-poll") (_eq (_len av) 1)) (_hc "chan" "bcast_poll" (_list (_to-str (_nth av 0)))))
                          ((and (_eq cmd "topic-leave") (_eq (_len av) 1)) (_hc "chan" "topic_leave" (_list (_to-str (_nth av 0)))))
                          (else (raw-chan-pin cmd av)))))
-          (net-obj   (cloud/new-net raw-chan-pin (map "async_host" true "host_call" _hc)))
-          (surf-mgr  (cloud/new-surface-manager (map "backend" "browser-host" "max_surfaces" 8 "host_call" _hc
-                                                     "on_beep" (fn (av) (crt-pin "beep" av)))))
+          (net-obj   (cloud/new-net raw-chan-pin (_map "async_host" true "host_call" _hc)))
+          (surf-mgr  (cloud/new-surface-manager (_map "backend" "browser-host" "max_surfaces" 8 "host_call" _hc
+                                                      "on_beep" (fn (av) (crt-pin "beep" av)))))
           (base-res  (fn (ref)
-                       (let ((clean (str/trim (_to-str ref)))
-                             (cas-h (boot/cas-hex clean)))
+                       (let ((clean (_str-trim (_to-str ref)))
+                             (cas-h (_cas-hex clean)))
                          (cond
-                           ((_not (nil? cas-h))
+                           ((_not (_nil? cas-h))
                             (if (_fs-exists? (_str "/spell/cas/" cas-h))
-                              (_list (_str "/c/" (str/slice cas-h 0 12)) (_fs-read (_str "/spell/cas/" cas-h)))
+                              (_list (_str "/c/" (_str-slice cas-h 0 12)) (_fs-read (_str "/spell/cas/" cas-h)))
                               (_error (_str "E_NOT_FOUND: '" clean "' not in Sea CAS"))))
-                           ((or (_eq (str/len clean) 0) (str/starts-with? clean "/") (str/contains? clean ".."))
+                           ((or (_eq (_str-len clean) 0) (_str-starts? clean "/") (_str-contains? clean ".."))
                             (_error (_str "E_NOT_FOUND: unconfined ref '" clean "'")))
                            ((_fs-exists? (_str "/spell/spells/" clean))
                             (_list clean (_fs-read (_str "/spell/spells/" clean))))
                            ((_fs-exists? (_str "/spell/spells/" clean ".spell"))
                             (_list (_str clean ".spell") (_fs-read (_str "/spell/spells/" clean ".spell"))))
                            (else (_error (_str "E_NOT_FOUND: '" clean "' not resolved in Sea VFS")))))))
-          (cloud-resolve ((get cas-obj "resolver") base-res))
+          (cloud-resolve ((_get cas-obj "resolver") base-res))
+          (cas-put!  (_get cas-obj "put!"))
+          (cas-inner (_get cas-obj "pin"))
           (cas-pin   (fn (cmd av)
                        (cond
-                         ((and (_eq cmd "put") (> (_len av) 0))
-                          (let ((ref ((get cas-obj "put!") (_nth av 0))))
+                         ((and (_eq cmd "put") (_gt (_len av) 0))
+                          (let ((ref (cas-put! (_nth av 0))))
                             (try (_hc "cas" "put" (_list (_nth av 0))) (catch _ nil))
                             ref))
-                         ((and (_eq cmd "get") (> (_len av) 0))
-                          (let ((hit ((get cas-obj "pin") "get" av)))
-                            (if (nil? hit)
+                         ((and (_eq cmd "get") (_gt (_len av) 0))
+                          (let ((hit (cas-inner "get" av)))
+                            (if (_nil? hit)
                               (let ((raw (try (_hc "cas" "get" av) (catch _ nil))))
-                                (if (nil? raw)
+                                (if (_nil? raw)
                                   nil
-                                  (let ((want (boot/cas-hex (str/trim (_to-str (_nth av 0))))))
-                                    (if (and (_not (nil? want)) (_eq (_sha (_to-str raw)) want))
+                                  (let ((want (_cas-hex (_str-trim (_to-str (_nth av 0))))))
+                                    (if (and (_not (_nil? want)) (_eq (_sha (_to-str raw)) want))
                                       raw
                                       (_error (_str "E_INTEGRITY: CAS digest mismatch on " (_nth av 0)))))))
                               hit)))
-                         (else ((get cas-obj "pin") cmd av)))))
+                         (else (cas-inner cmd av)))))
           (compute-pin
             (if (_fn? _cc)
               (fn (cmd av)
@@ -153,11 +169,12 @@
                    (_hc "compute" cmd av))
                   (else (_error (_str "E_NO_PIN: compute command '" cmd "' not permitted")))))
               nil))
-          (proc-mgr  (cloud/new-proc-manager (map "resolve" cloud-resolve
-                                                  "cas" cas-obj
-                                                  "surf_mgr" surf-mgr
-                                                  "clock" clock-pin)))
-          (raw-root-surf ((get surf-mgr "open!") (map "w" 640 "h" 400 "title" "Root" "root" true) true))
+          (proc-mgr  (cloud/new-proc-manager (_map "resolve" cloud-resolve
+                                                   "cas" cas-obj
+                                                   "surf_mgr" surf-mgr
+                                                   "clock" clock-pin)))
+          (proc-kill-all! (_get proc-mgr "kill-all!"))
+          (raw-root-surf ((_get surf-mgr "open!") (_map "w" 640 "h" 400 "title" "Root" "root" true) true))
           (root-surf (fn (cmd av)
                        (cond
                          ((_eq cmd "blit")
@@ -174,84 +191,84 @@
                           (_hc "surface" "back" (_list "s0"))
                           true)
                          (else (raw-root-surf cmd av)))))
-          (proc-pin  ((get proc-mgr "make-pin") false))
+          (proc-pin  ((_get proc-mgr "make-pin") false))
           (store-pin (fn (cmd av)
                        (cond
                          ((or (_eq cmd "get") (_eq cmd "put") (_eq cmd "del") (_eq cmd "list") (_eq cmd "pack"))
                           (_hc "store" cmd av))
                          (else (_error (_str "store pin: unknown command '" cmd "'"))))))
-          (base-pins (map "surface" root-surf
-                          "crt"     crt-pin
-                          "chan"    chan-pin
-                          "cas"     cas-pin
-                          "store"   store-pin
-                          "net"     (get net-obj "pin")
-                          "clock"   clock-pin))
-          (pins      (let ((p1 (assoc base-pins "proc" proc-pin)))
-                       (if (_fn? compute-pin) (assoc p1 "compute" compute-pin) p1))))
+          (base-pins (_map "surface" root-surf
+                           "crt"     crt-pin
+                           "chan"    chan-pin
+                           "cas"     cas-pin
+                           "store"   store-pin
+                           "net"     (_get net-obj "pin")
+                           "clock"   clock-pin))
+          (pins      (let ((p1 (_assoc base-pins "proc" proc-pin)))
+                       (if (_fn? compute-pin) (_assoc p1 "compute" compute-pin) p1))))
 
       (defn capture-mode ()
-        (if (_eq (get hw "mode") "text")
-          (_list "text" (get hw "tcols") (get hw "trows"))
-          (_list "video" (get hw "vw") (get hw "vh"))))
+        (if (_eq (_get hw "mode") "text")
+          (_list "text" (_get hw "tcols") (_get hw "trows"))
+          (_list "video" (_get hw "vw") (_get hw "vh"))))
 
       (defn apply-mode! (md)
-        (when (_not (nil? md))
+        (when (_not (_nil? md))
           (set! hw (_v-set-mode! hw (_nth md 0) (_nth md 1) (_nth md 2)))))
 
       (defn active-machine () (if xray-on xray-m cur-m))
 
       (defn do-net! (reply-ch rid url status body err)
         (try
-          (raw-chan-pin "send" (_list reply-ch (map "id" rid "url" url "status" status "body" body "err" err)))
+          (raw-chan-pin "send" (_list reply-ch (_map "id" rid "url" url "status" status "body" body "err" err)))
           (catch _
-            (let ((b2 (if (> (str/len body) 65535) (str/slice body 0 65535) "")))
-              (try (raw-chan-pin "send" (_list reply-ch (map "id" rid "url" url "status" status "body" b2 "err" err))) (catch _ nil))))))
+            (let ((b2 (if (_gt (_str-len body) 65535) (_str-slice body 0 65535) "")))
+              (try (raw-chan-pin "send" (_list reply-ch (_map "id" rid "url" url "status" status "body" b2 "err" err))) (catch _ nil))))))
 
       (defn do-boot! (src name)
-        (when (and (map? cur-m) (_fn? (get cur-m "dispose!" nil)))
-          (try ((get cur-m "dispose!")) (catch _ nil)))
-        ((get proc-mgr "kill-all!"))
-        (let ((m (boot/run src name pins "/spell/spells" (map "resolve" cloud-resolve))))
+        (when (and (_map? cur-m) (_fn? (_get cur-m "dispose!" nil)))
+          (try ((_get cur-m "dispose!")) (catch _ nil)))
+        (proc-kill-all!)
+        (let ((m (_boot-run src name pins "/spell/spells" (_map "resolve" cloud-resolve))))
           (set! cur-m m)
           (set! cur-mode (capture-mode))
           (set! xray-on false)
-          (let ((m-errs (try (let ((r (get m "reg" nil)))
+          (let ((m-errs (try (let ((r (_get m "reg" nil)))
                                (if (_fn? r) (let ((es (r "errors"))) (if (_list? es) es (_list))) (_list)))
                           (catch _ (_list)))))
-            (map "tick"    ((get m "has-hook?") "tick")
-                 "fps"     (get m "fps" 30)
-                 "clocks"  (get m "clocks" "event-driven")
-                 "lineage" ((get m "lineage"))
-                 "pins"    ((get m "pins"))
-                 "readers" ((get m "readers"))
-                 "ops"     ((get m "user_ops"))
-                 "errors"  m-errs))))
+            (_map "tick"    ((_get m "has-hook?") "tick")
+                  "fps"     (_get m "fps" 30)
+                  "clocks"  (_get m "clocks" "event-driven")
+                  "lineage" ((_get m "lineage"))
+                  "pins"    ((_get m "pins"))
+                  "readers" ((_get m "readers"))
+                  "ops"     ((_get m "user_ops"))
+                  "errors"  m-errs))))
 
       (defn do-xray! ()
         (if xray-on
           (do
             (set! xray-on false)
             (apply-mode! cur-mode)
-            (_list false ((get cur-m "has-hook?") "tick")))
+            (_list false ((_get cur-m "has-hook?") "tick")))
           (do
-            (when (nil? xray-m)
-              (set! xray-m (boot/load "xray" pins "/spell/spells" (map "resolve" base-res))))
+            (when (_nil? xray-m)
+              (set! xray-m (_boot-load "xray" pins "/spell/spells" (_map "resolve" base-res))))
             (set! hw (_v-set-mode! hw "text" 80 25))
-            ((get xray-m "set-inspect!") cur-m)
+            ((_get xray-m "set-inspect!") cur-m)
             (set! xray-on true)
             (_list true false))))
 
       (defn do-key! (k act txt mods)
         (let ((m (active-machine)))
-          (when (_not (nil? m))
-            ((get m "hook!") "key" (_list k act txt mods)))))
+          (when (_not (_nil? m))
+            ((_get m "hook!") "key" (_list k act txt mods)))))
 
       (defn do-paste! (txt)
         (let ((m (active-machine)))
-          (when (and (_not (nil? m)) (_str? txt))
+          (when (and (_not (_nil? m)) (_str? txt))
             (let ((bs (_str-bytes txt))
-                  (hook (get m "hook!")))
+                  (hook (_get m "hook!")))
               (let ((n (_min 4096 (_len bs))) (i 0))
                 (while (_lt i n)
                   (let ((b (_nth bs i)))
@@ -276,24 +293,24 @@
 
       (defn do-sync-store! ()
         (let ((m (active-machine)))
-          (when (and (_not (nil? m)) ((get m "has-hook?") "sync_store"))
-            (try ((get m "hook!") "sync_store" (_list)) (catch _ nil)))))
+          (when (and (_not (_nil? m)) ((_get m "has-hook?") "sync_store"))
+            (try ((_get m "hook!") "sync_store" (_list)) (catch _ nil)))))
 
       (defn do-mouse! (act btn wx wy)
         (let ((m (active-machine)))
-          (when (_not (nil? m))
-            (let ((tev (_v-translate hw (map "type" "mouse" "action" act "button" btn "x" wx "y" wy))))
-              ((get m "hook!") "mouse" (_list act btn (get tev "vx" 0) (get tev "vy" 0)))))))
+          (when (_not (_nil? m))
+            (let ((tev (_v-translate hw (_map "type" "mouse" "action" act "button" btn "x" wx "y" wy))))
+              ((_get m "hook!") "mouse" (_list act btn (_get tev "vx" 0) (_get tev "vy" 0)))))))
 
       (defn do-resize! (w h)
         (let ((m (active-machine)))
-          (when (_not (nil? m))
-            (try ((get m "hook!") "resize" (_list w h)) (catch _ nil)))))
+          (when (_not (_nil? m))
+            (try ((_get m "hook!") "resize" (_list w h)) (catch _ nil)))))
 
       (defn do-step! (do-tick)
         (set! hw (_assoc hw "ticks" (_add (_get hw "ticks" 0) 1)))
         (let ((m (active-machine)))
-          (when (_not (nil? m))
+          (when (_not (_nil? m))
             (when do-tick ((_get m "hook!") "tick" (_list)))
             (set! _root-blitted false)
             ((_get m "hook!") "draw" (_list))
@@ -301,23 +318,24 @@
               (set! hw (_v-present! hw)))))
         (drain-beeps!))
 
-      (set! __host_dispatch
-        (fn (mac seq op & av)
-          (when (or (_lte seq _seq)
-                    (_not (_eq mac (_sha (_str _secret ":" seq ":" op)))))
-            (_error "E_NO_PIN: host dispatch sealed"))
-          (set! _seq seq)
-          (cond
-            ((_eq op "boot")       (do-boot! (_nth av 0) (_nth av 1)))
-            ((_eq op "step")       (do-step! (_nth av 0)))
-            ((_eq op "key")        (do-key! (_nth av 0) (_nth av 1) (_nth av 2) (if (_gte (_len av) 4) (_to-int (_nth av 3)) 0)))
-            ((_eq op "paste")      (do-paste! (_nth av 0)))
-            ((_eq op "sync_store") (do-sync-store!))
-            ((_eq op "mouse")      (do-mouse! (_nth av 0) (_nth av 1) (_nth av 2) (_nth av 3)))
-            ((_eq op "resize")     (do-resize! (_nth av 0) (_nth av 1)))
-            ((_eq op "xray")       (do-xray!))
-            ((_eq op "net")        (do-net! (_nth av 0) (_nth av 1) (_nth av 2) (_nth av 3) (_nth av 4) (_nth av 5)))
-            (else (_error "E_NO_PIN: unknown host op"))))))
+      (let ((_dispatch
+              (fn (mac seq op & av)
+                (when (or (_lte seq _seq)
+                          (_not (_eq mac (_sha (_str _secret ":" seq ":" op)))))
+                  (_error "E_NO_PIN: host dispatch sealed"))
+                (set! _seq seq)
+                (cond
+                  ((_eq op "boot")       (do-boot! (_nth av 0) (_nth av 1)))
+                  ((_eq op "step")       (do-step! (_nth av 0)))
+                  ((_eq op "key")        (do-key! (_nth av 0) (_nth av 1) (_nth av 2) (if (_gte (_len av) 4) (_to-int (_nth av 3)) 0)))
+                  ((_eq op "paste")      (do-paste! (_nth av 0)))
+                  ((_eq op "sync_store") (do-sync-store!))
+                  ((_eq op "mouse")      (do-mouse! (_nth av 0) (_nth av 1) (_nth av 2) (_nth av 3)))
+                  ((_eq op "resize")     (do-resize! (_nth av 0) (_nth av 1)))
+                  ((_eq op "xray")       (do-xray!))
+                  ((_eq op "net")        (do-net! (_nth av 0) (_nth av 1) (_nth av 2) (_nth av 3) (_nth av 4) (_nth av 5)))
+                  (else (_error "E_NO_PIN: unknown host op"))))))
+        (set! __host_dispatch _dispatch)))
 
     ; Seal ALL ambient side-effecting globals before any guest tape can execute.
     (let ((_seal (fn (lbl) (fn (& _) (_error (_str "E_NO_PIN: ambient " lbl " is sealed"))))))

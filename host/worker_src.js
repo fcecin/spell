@@ -1,5 +1,5 @@
 /* ============================================================================
- * host/worker_src.js — Shared 7-Pin SPELL/1 Worker Engine
+ * host/worker_src.js — Shared 8-Pin SPELL/1 Worker Engine
  *
  * Invariants:
  *   - Role: runs Shimu (`shimu.wasm` Tier-1 or `01_engine.js` Tier-0) and
@@ -513,8 +513,8 @@
     let machineStore = new Map();
     let machineStoreBytes = 0;
     const MAX_STORE_KEYS = 256;
-    const MAX_STORE_VAL_BYTES = 65536;
-    const MAX_STORE_TOTAL_BYTES = 2 * 1024 * 1024;
+    const MAX_STORE_VAL_BYTES = 4095;
+    const MAX_STORE_TOTAL_BYTES = 65536;
     let viewport = { w: 1280, h: 800 };
     let wasmInstances = new Map();
 
@@ -863,66 +863,80 @@
             const maxBw = Math.max(36, ecw - 8);
             const bw = Math.min(Math.max(36, rawLbl.length * 6 + 10), maxBw);
             const label = rawLbl.slice(0, Math.max(4, Math.floor((bw - 10) / 6)));
-            const isPriv = /\b(net|proc)\b/.test(rawLbl);
+            const isPriv = /\b(net|proc|store)\b/.test(rawLbl);
             const fgBase = isPriv ? '#e8a830' : '#ece5d8';
             const bdBase = isPriv ? '#b88220' : '#4a433d';
             const fgCol = hasRamp ? applyCssRamp(fgBase, ramp) : fgBase;
             const bdCol = hasRamp ? applyCssRamp(bdBase, ramp) : bdBase;
-            const rectOwned = (bx, by, rw, rh) => {
-              if (bx < 0 || by < 0 || bx + rw > w || by + rh > h) return false;
-              const mx = bx + (rw >> 1), my = by + (rh >> 1);
-              const q1 = bx + (rw >> 2), q3 = bx + ((rw * 3) >> 2);
-              const pts = [
-                bx, by,
-                bx + rw - 1, by,
-                bx, by + rh - 1,
-                bx + rw - 1, by + rh - 1,
-                mx, my,
-                mx, by,
-                mx, by + rh - 1,
-                q1, my,
-                q3, my,
-              ];
-              for (let k = 0; k < pts.length; k += 2) {
-                const tidx = pts[k + 1] * w + pts[k];
-                const t = src32 ? (src32[tidx] >>> 24) : srcView[(tidx << 2) + 3];
-                if (t !== s) return false;
+            // Full-area ownership coverage (eliminates 9-point probe bypass via 1-px parent dot poking)
+            const rectOwnRatio = (bx, by, rw, rh) => {
+              const rx0 = Math.max(0, bx | 0);
+              const ry0 = Math.max(0, by | 0);
+              const rx1 = Math.min(w, (bx + rw) | 0);
+              const ry1 = Math.min(h, (by + rh) | 0);
+              if (rx0 >= rx1 || ry0 >= ry1) return 0;
+              let own = 0;
+              for (let py = ry0; py < ry1; py++) {
+                const row = py * w;
+                for (let px = rx0; px < rx1; px++) {
+                  const tidx = row + px;
+                  const t = src32 ? (src32[tidx] >>> 24) : srcView[(tidx << 2) + 3];
+                  if (t === s) own++;
+                }
               }
-              return true;
+              return own / (rw * rh);
             };
             const railBh = 13;
-            const trX = ecx + ecw - bw - 4;
-            const tlX = ecx + 4;
+            const trX = Math.max(0, Math.min(w - bw, ecx + ecw - bw - 4));
+            const tlX = Math.max(0, Math.min(w - bw, ecx + 4));
+            const railY = Math.max(0, Math.min(h - railBh, ecy));
             const railBgCss = hasRamp ? applyCssRamp('#1c1917', ramp) : '#1c1917';
-            if (hasRail && rectOwned(trX, ecy, bw, railBh)) {
+            const rTr = hasRail ? rectOwnRatio(trX, railY, bw, railBh) : 0;
+            const rTl = hasRail ? rectOwnRatio(tlX, railY, bw, railBh) : 0;
+            if (hasRail && rTr >= 0.5) {
               pendingHostBadges.push(
-                ['rect', trX, ecy, bw, railBh, railBgCss, true],
-                ['text', trX + 5, ecy + 2, label, fgCol, 1, '5x7'],
+                ['rect', trX, railY, bw, railBh, railBgCss, true],
+                ['text', trX + 5, railY + 2, label, fgCol, 1, '5x7'],
               );
-            } else if (hasRail && rectOwned(tlX, ecy, bw, railBh)) {
+            } else if (hasRail && rTl >= 0.5) {
               pendingHostBadges.push(
-                ['rect', tlX, ecy, bw, railBh, railBgCss, true],
-                ['text', tlX + 5, ecy + 2, label, fgCol, 1, '5x7'],
+                ['rect', tlX, railY, bw, railBh, railBgCss, true],
+                ['text', tlX + 5, railY + 2, label, fgCol, 1, '5x7'],
               );
             } else {
               const fbBh = 14;
+              const bgCol = hasRamp ? applyCssRamp('rgba(28,25,23,0.90)', ramp) : 'rgba(28,25,23,0.90)';
               let bx = -1, by = -1;
-              if (!hasRail && rectOwned(trX, ecy + 2, bw, fbBh)) {
+              if (!hasRail && rectOwnRatio(trX, ecy + 2, bw, fbBh) >= 0.5) {
                 bx = trX; by = ecy + 2;
-              } else if (!hasRail && rectOwned(tlX, ecy + 2, bw, fbBh)) {
+              } else if (!hasRail && rectOwnRatio(tlX, ecy + 2, bw, fbBh) >= 0.5) {
                 bx = tlX; by = ecy + 2;
               } else if ((visMaxX - visMinX + 1) >= bw + 6 && (visMaxY - visMinY + 1) >= fbBh + 6) {
-                const fbX = visMinX + 4, fbY = visMinY + 4;
-                if (rectOwned(fbX, fbY, bw, fbBh)) {
+                const fbX = Math.max(0, Math.min(w - bw, visMinX + 4));
+                const fbY = Math.max(0, Math.min(h - fbBh, visMinY + 4));
+                if (rectOwnRatio(fbX, fbY, bw, fbBh) >= 0.5) {
                   bx = fbX; by = fbY;
                 }
               }
               if (bx >= 0 && by >= 0) {
-                const bgCol = hasRamp ? applyCssRamp('rgba(28,25,23,0.90)', ramp) : 'rgba(28,25,23,0.90)';
                 pendingHostBadges.push(
                   ['rect', bx, by, bw, fbBh, bgCol, true],
                   ['rect', bx, by, bw, fbBh, bdCol, false],
                   ['text', bx + 5, by + 2, label, fgCol, 1, '5x7'],
+                );
+              } else if (hasRail && (rTr > 0 || rTl > 0)) {
+                const rx = (rTr >= rTl) ? trX : tlX;
+                pendingHostBadges.push(
+                  ['rect', rx, railY, bw, railBh, railBgCss, true],
+                  ['text', rx + 5, railY + 2, label, fgCol, 1, '5x7'],
+                );
+              } else {
+                const fx = Math.max(0, Math.min(w - bw, visMinX + 4));
+                const fy = Math.max(0, Math.min(h - fbBh, visMinY + 4));
+                pendingHostBadges.push(
+                  ['rect', fx, fy, bw, fbBh, bgCol, true],
+                  ['rect', fx, fy, bw, fbBh, bdCol, false],
+                  ['text', fx + 5, fy + 2, label, fgCol, 1, '5x7'],
                 );
               }
             }
@@ -997,6 +1011,9 @@
     }
 
     function compileWasmModule(srcArg) {
+      if (wasmInstances.size >= 32) {
+        throw new Error('E_FUEL: max live WASM instances (32) reached');
+      }
       const u8 = validateWasmBinary(decodeWasmBytes(srcArg));
       const sha = sha256U8(u8);
       let entry = wasmModCache.get(sha);
@@ -1028,9 +1045,6 @@
       });
       if (inst.exports.memory && inst.exports.memory.buffer.byteLength > MAX_WASM_LIVE_BYTES) {
         throw new Error('E_FUEL: wasm linear memory exceeds 16 MiB cap');
-      }
-      if (wasmInstances.size >= 32) {
-        wasmInstances.delete(wasmInstances.keys().next().value);
       }
       const id = 'w' + (wasmNextId++);
       wasmInstances.set(id, { inst });
@@ -1188,8 +1202,10 @@
           return true;
         }
         if (cmd === 'copy' && args.length >= 2) {
+          const sid = String(args[0] || '');
+          if (sid !== 's0') return false;
           const txt = String(args[1] || '').replace(/[\r\n\x00-\x1f\x7f]/g, '').slice(0, 256);
-          if (txt) pushOp({ kind: 'surface_copy', sid: String(args[0]), text: txt });
+          if (txt) pushOp({ kind: 'surface_copy', sid, text: txt });
           return true;
         }
         if (cmd === 'viewport') {
@@ -1346,7 +1362,7 @@
         if (cmd === 'put' && args.length >= 2) {
           const k = String(args[0] || '').slice(0, 128);
           const v = String(args[1] ?? '');
-          if (!k || k.indexOf('\x00') >= 0 || v.indexOf('\x00') >= 0) return false;
+          if (!k || k === '__id_pub' || k.indexOf('\x00') >= 0 || v.indexOf('\x00') >= 0) return false;
           const vBytes = enc.encode(v).length;
           if (vBytes > MAX_STORE_VAL_BYTES) return false;
           const prev = machineStore.has(k) ? enc.encode(machineStore.get(k)).length : 0;
@@ -1359,6 +1375,7 @@
         }
         if (cmd === 'del' && args.length >= 1) {
           const k = String(args[0] || '');
+          if (k === '__id_pub') return false;
           if (machineStore.has(k)) {
             machineStoreBytes = Math.max(0, machineStoreBytes - enc.encode(machineStore.get(k)).length);
             machineStore.delete(k);
