@@ -1,0 +1,102 @@
+#!/usr/bin/env shimu
+; ext/spell/desktop_win.shimu — Zero-Chrome Native Wayland/X11/Headless Display & Audio
+; Blits double-buffered RGB24 frames from host/desktop.mjs over capability IPC (--ipc-fds 3,4).
+
+(defn _wave (w)
+  (cond ((= w 1) "sine") ((= w 2) "triangle") ((= w 3) "saw") ((= w 4) "noise") (else "square")))
+
+(defn _play-beeps! (aud beeps)
+  (when (and (map? aud) (list? beeps))
+    (for (b beeps)
+      (when (and (list? b) (>= (len b) 2))
+        (try
+          (audio/write aud (audio/synth (map
+            "wave" (_wave (if (>= (len b) 3) (to-int (nth b 2)) 0))
+            "freq_hz" (max 30 (min 8000 (to-int (nth b 0))))
+            "duration_ms" (max 5 (min 200 (to-int (nth b 1))))
+            "sample_rate" 22050
+            "amp" (min 400 (* (if (>= (len b) 4) (max 1 (min 100 (to-int (nth b 3)))) 50) 4))
+            "attack_ms" 2 "decay_ms" 10 "sustain" 600 "release_ms" 10)))
+          (catch _ nil))))))
+
+(defn _send! (obj)
+  (try (ipc/write (str (json/encode obj) "\n")) (catch _ false)))
+
+(let ((args (sys/args))
+      (win-w 1280) (win-h 684) (title "SPELL") (backend "auto") (want-audio true) (i 0))
+  (while (< i (len args))
+    (let ((a (nth args i)))
+      (cond
+        ((= a "--w")        (set! win-w (max 64 (min 2048 (to-int (nth args (+ i 1)))))) (set! i (+ i 2)))
+        ((= a "--h")        (set! win-h (max 64 (min 1600 (to-int (nth args (+ i 1)))))) (set! i (+ i 2)))
+        ((= a "--title")    (set! title (to-str (nth args (+ i 1)))) (set! i (+ i 2)))
+        ((= a "--backend")  (set! backend (to-str (nth args (+ i 1)))) (set! i (+ i 2)))
+        ((= a "--no-audio") (set! want-audio false) (set! i (+ i 1)))
+        (else (set! i (+ i 1))))))
+
+  (when (not (ipc/available?))
+    (error "desktop_win: requires --ipc-fds <rfd,wfd>"))
+
+  (let ((win (gfx/open win-w win-h (map "title" title "backend" backend)))
+        (fb  (gfx/fb win-w win-h "#0d0c0b"))
+        (fb-w win-w) (fb-h win-h) (cur-title title)
+        (is-headless (= (get win "backend" "") "headless"))
+        (aud nil) (running true) (presented 0))
+    (when (and want-audio (not is-headless))
+      (set! aud (try (audio/open (map "rate" 22050 "channels" 1 "backend" "auto")) (catch _ nil))))
+    (try
+      (do
+        (_send! (map "type" "ready" "backend" (get win "backend" backend)
+                     "w" (get win "w" win-w) "h" (get win "h" win-h)
+                     "audio" (if (map? aud) (get aud "backend" "none") "none")))
+        (while running
+          (let ((ev (gfx/poll-event win 0)))
+            (while (and (not (nil? ev)) running)
+              (when (not (_send! ev)) (set! running false))
+              (when (= (get ev "type" "") "close") (set! running false))
+              (when running (set! ev (gfx/poll-event win 0)))))
+          (when running
+            (let ((res (try (list "ok" (ipc/read-line (if is-headless 20 4)))
+                         (catch e (if (str/contains? (to-str e) "timeout")
+                                    (list "timeout" nil) (list "err" (to-str e)))))))
+              (cond
+                ((= (nth res 0) "timeout") nil)
+                ((or (= (nth res 0) "err") (nil? (nth res 1))) (set! running false))
+                (else
+                  (let ((msg (try (json/parse (nth res 1)) (catch _ nil))))
+                    (when (map? msg)
+                      (let ((op (get msg "op" "")))
+                        (cond
+                          ((= op "quit") (set! running false))
+                          ((= op "title")
+                           (let ((nt (to-str (get msg "title" "SPELL"))))
+                             (when (and (> (str/len nt) 0) (not (= nt cur-title)))
+                               (set! cur-title nt)
+                               (try (gfx/set-title win nt) (catch _ nil)))))
+                          ((= op "frame")
+                           (let ((fpath (to-str (get msg "path" "")))
+                                 (fw    (max 1 (min 2048 (to-int (get msg "w" fb-w)))))
+                                 (fh    (max 1 (min 1600 (to-int (get msg "h" fb-h)))))
+                                 (nt    (to-str (get msg "title" "")))
+                                 (beeps (get msg "beeps" nil))
+                                 (seq   (to-int (get msg "seq" 0))))
+                             (when (or (not (= fw fb-w)) (not (= fh fb-h)))
+                               (gfx/fb-free fb)
+                               (set! fb (gfx/fb fw fh "#0d0c0b"))
+                               (set! fb-w fw) (set! fb-h fh))
+                             (when (> (str/len fpath) 0)
+                               (try (do (gfx/blit-rgb fb fpath) (gfx/present win fb)
+                                        (set! presented (+ presented 1)))
+                                    (catch _ nil)))
+                             (when (and (> (str/len nt) 0) (not (= nt cur-title)))
+                               (set! cur-title nt)
+                               (try (gfx/set-title win nt) (catch _ nil)))
+                             (when (and (list? beeps) (> (len beeps) 0))
+                               (_play-beeps! aud beeps))
+                             (_send! (map "type" "ack" "seq" seq "presented" presented))))
+                          (else nil)))))))))))
+      (finally
+        (when (map? aud) (try (audio/close aud) (catch _ nil)))
+        (try (gfx/fb-free fb) (catch _ nil))
+        (try (gfx/close win) (catch _ nil))
+        (try (ipc/close) (catch _ nil))))))

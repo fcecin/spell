@@ -67,6 +67,11 @@ case "$cmd" in
     require_shimu
     exec "$SHIMU" "$ROOT/ext/spell/cloud_runner.shimu" "$@"
     ;;
+  desktop)
+    require_shimu
+    export SHIMU_BIN="$SHIMU"
+    exec node "$ROOT/host/desktop.mjs" "$@"
+    ;;
   web)
     node "$ROOT/web/build.mjs" "$@"
     echo "Built: $ROOT/web/index.html (serve over http://127.0.0.1 for Web Worker isolation; file:// uses in-process fallback)"
@@ -115,6 +120,16 @@ case "$cmd" in
   test)
     require_shimu
     export SHIMU_BIN="$SHIMU"
+    if [ -z "${SHIMU_ENGINE_JS:-}" ]; then
+      for _sd in "$DEPS_SHIMU" "$ROOT/../shimu" "$(dirname "$SHIMU")" "$HOME/shimu"; do
+        if [ -f "$_sd/src/web/01_engine.js" ]; then
+          export SHIMU_ENGINE_JS="$_sd/src/web/01_engine.js"
+          [ -z "${SHIMU_WASM:-}" ] && [ -f "$_sd/dist/shimu.wasm" ] && export SHIMU_WASM="$_sd/dist/shimu.wasm"
+          [ -z "${SHIMU_WASM_HOST_JS:-}" ] && [ -f "$_sd/src/web/03_wasm_host.js" ] && export SHIMU_WASM_HOST_JS="$_sd/src/web/03_wasm_host.js"
+          break
+        fi
+      done
+    fi
     echo "=== Checking Shimu extension syntax & discovery ==="
     "$SHIMU" --check "$ROOT/ext/spell/vmsdk.shimu"
     "$SHIMU" --check "$ROOT/ext/spell/machine.shimu"
@@ -123,6 +138,7 @@ case "$cmd" in
     "$SHIMU" --check "$ROOT/ext/spell/cloud.shimu"
     "$SHIMU" --check "$ROOT/ext/spell/iso_worker.shimu"
     "$SHIMU" --check "$ROOT/ext/spell/cloud_runner.shimu"
+    "$SHIMU" --check "$ROOT/ext/spell/desktop_win.shimu"
     "$SHIMU" --check "$ROOT/ext/spell/runner.shimu"
     "$SHIMU" --check "$ROOT/host/harness.shimu"
     "$SHIMU" --check "$ROOT/magic/mcp.shimu"
@@ -156,6 +172,10 @@ case "$cmd" in
       echo "=== Running host/ spell-atlas/1 & spell-pack/1 DAG suite ==="
       node "$ROOT/host/test_atlas.mjs"
     fi
+    if [ -f "$ROOT/host/test_desktop.mjs" ]; then
+      echo "=== Running host/ Native Desktop Host suite ==="
+      node "$ROOT/host/test_desktop.mjs"
+    fi
     if [ -f "$ROOT/magic/test_serve.mjs" ]; then
       echo "=== Running magic/serve.mjs security & closed-loop suite ==="
       node "$ROOT/magic/test_serve.mjs"
@@ -179,6 +199,7 @@ case "$cmd" in
 spell self-contained dev & demo harness (./dev.sh)
 
 Usage:
+  ./dev.sh desktop [args]   Launch zero-chrome native Linux desktop host (Wayland/X11/Headless)
   ./dev.sh magic            Start zero-chrome Magic Glass (http://127.0.0.1:4319/) + live WS rooms & MCP
   ./dev.sh atlas <cmd>      Build, search, inspect, verify, pack, or merge spell-atlas/1 catalogs
   ./dev.sh deploy-ces       Package /c/ runtime blobs & deploy zero-VPS CES service (default: --build-only)
