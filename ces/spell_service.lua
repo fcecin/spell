@@ -816,6 +816,7 @@ local function perform_publish(body, origin_base, is_owner_call)
     name = name,
     title = title,
     bytes = #src,
+    updated_ms = ts_ms,
     stack = stack,
   }, 200
 end
@@ -986,6 +987,7 @@ local function build_live_atlas(origin_base, cas_origin)
   local pack_src = (#pack_hash == 64) and ("pack:" .. cas_origin .. "/c/" .. pack_hash) or "pack:default"
   local nodes = {}
   local name_to_sha = {}
+  local sea_rank = {}
 
   local function register_name(nm, sha)
     if type(nm) ~= "string" or #nm == 0 then return end
@@ -1038,6 +1040,8 @@ local function build_live_atlas(origin_base, cas_origin)
       local sha = e.sha256
       local nm = tostring(e.name or ("c-" .. sha:sub(1, 10) .. ".spell"))
       local bsrc = "blob:" .. origin_base .. "/blob/" .. sha
+      local ts = tonumber(e.updated_ms) or 0
+      if not sea_rank[sha] or i < sea_rank[sha] then sea_rank[sha] = i end
       local nd = nodes[sha]
       if not nd then
         local st_arr = {}
@@ -1052,6 +1056,7 @@ local function build_live_atlas(origin_base, cas_origin)
           parents = {},
           used_by = {},
           pins = {},
+          updated_ms = ts,
           summary = (type(e.title) == "string" and #e.title > 0)
             and ((type(e.caption) == "string" and #e.caption > 0) and (e.title .. " — " .. e.caption) or e.title)
             or ("#! " .. table.concat(st_arr, " -> ")),
@@ -1061,6 +1066,7 @@ local function build_live_atlas(origin_base, cas_origin)
       else
         list_add_uniq(nd.names, nm)
         list_add_uniq(nd.sources, bsrc)
+        if ts > (tonumber(nd.updated_ms) or 0) then nd.updated_ms = ts end
       end
       register_name(nm, sha)
     end
@@ -1124,7 +1130,45 @@ local function build_live_atlas(origin_base, cas_origin)
       { kind = "ces-service", base = origin_base },
     },
     nodes = nodes,
-  }, name_to_sha
+  }, name_to_sha, sea_rank
+end
+
+local function list_sea_entries(origin_base, lim, latest_only)
+  local order = {}
+  for i = 1, #state.sea do order[i] = i end
+  table.sort(order, function(ia, ib)
+    local ta = tonumber(state.sea[ia].updated_ms) or 0
+    local tb = tonumber(state.sea[ib].updated_ms) or 0
+    if ta ~= tb then return ta > tb end
+    return ia < ib
+  end)
+
+  local entries = {}
+  local seen = latest_only and {} or nil
+  local dedup_total = 0
+  for _, idx in ipairs(order) do
+    local e = state.sea[idx]
+    local skip = false
+    if seen then
+      local nk = tostring(e.name or e.sha256 or ""):lower()
+      if #nk > 0 then
+        if seen[nk] then skip = true else seen[nk] = true end
+      end
+    end
+    if not skip then
+      dedup_total = dedup_total + 1
+      if not lim or #entries < lim then
+        local row = {}
+        for k, v in pairs(e) do row[k] = v end
+        if is_hex64(e.sha256) then
+          row.share_url = origin_base .. "/#c=" .. e.sha256
+          row.blob_url = origin_base .. "/blob/" .. e.sha256
+        end
+        entries[#entries + 1] = row
+      end
+    end
+  end
+  return to_json_arr(entries), (latest_only and dedup_total or #state.sea)
 end
 
 local function resolve_atlas_node(atlas, ref, name_to_sha)
@@ -1159,18 +1203,49 @@ local function resolve_atlas_node(atlas, ref, name_to_sha)
   return nil
 end
 
-local function search_live_atlas(atlas, args, name_to_sha)
+local function search_live_atlas(atlas, args, name_to_sha, origin_base, sea_rank)
   local q = trim(tostring(args.query or "")):sub(1, 256):lower()
   local k_filt = trim(tostring(args.kind or "")):sub(1, 64):lower()
   local p_filt = trim(tostring(args.parent or "")):sub(1, 128):lower()
   local p_filt_bare = p_filt:gsub("%.spell$", "")
   local pin_filt = trim(tostring(args.pin or "")):sub(1, 64):lower()
+  local latest_only = (args.latest_only == true)
   local lim = math.min(100, math.max(1, math.floor(tonumber(args.limit) or 30)))
+  local share_base = (type(origin_base) == "string" and #origin_base > 0) and origin_base or ""
 
   local parent_sha = ""
   if #p_filt > 0 then
     local pn = resolve_atlas_node(atlas, p_filt, name_to_sha)
     if pn then parent_sha = pn.sha256 end
+  end
+
+  local superseded = nil
+  if latest_only then
+    local best_by_key = {}
+    for sha, nd in pairs(atlas.nodes) do
+      local nm1 = (type(nd.names) == "table" and not nd.names._empty_array and nd.names[1]) or ""
+      if #nm1 > 0 then
+        local key = tostring(nd.kind or "program"):lower() .. ":" .. nm1:lower()
+        local ts = tonumber(nd.updated_ms) or 0
+        local sr = (sea_rank and sea_rank[sha]) or 999999
+        local prev = best_by_key[key]
+        if not prev
+           or ts > prev.ts
+           or (ts == prev.ts and sr < prev.sr)
+           or (ts == prev.ts and sr == prev.sr and sha < prev.sha) then
+          best_by_key[key] = { sha = sha, ts = ts, sr = sr }
+        end
+      end
+    end
+    superseded = {}
+    for sha, nd in pairs(atlas.nodes) do
+      local nm1 = (type(nd.names) == "table" and not nd.names._empty_array and nd.names[1]) or ""
+      if #nm1 > 0 then
+        local key = tostring(nd.kind or "program"):lower() .. ":" .. nm1:lower()
+        local best = best_by_key[key]
+        if best and best.sha ~= sha then superseded[sha] = true end
+      end
+    end
   end
 
   local tokens = {}
@@ -1183,8 +1258,8 @@ local function search_live_atlas(atlas, args, name_to_sha)
 
   local matches = {}
   for sha, nd in pairs(atlas.nodes) do
-    local ok = true
-    if #k_filt > 0 and tostring(nd.kind or ""):lower() ~= k_filt then ok = false end
+    local ok = not (superseded and superseded[sha])
+    if ok and #k_filt > 0 and tostring(nd.kind or ""):lower() ~= k_filt then ok = false end
     if ok and #pin_filt > 0 then
       local found_pin = false
       if not nd.pins._empty_array then
@@ -1233,12 +1308,19 @@ local function search_live_atlas(atlas, args, name_to_sha)
 
     if ok then
       local ucnt = nd.used_by._empty_array and 0 or #nd.used_by
+      local ts = tonumber(nd.updated_ms) or 0
+      local sr = (sea_rank and sea_rank[sha]) or 999999
       matches[#matches + 1] = {
         score = score,
+        updated_ms = ts,
+        sea_rank = sr,
         name_key = (not nd.names._empty_array and nd.names[1]) or sha,
+        sha256 = sha,
         entry = {
           sha256 = sha,
           true_name = "/c/" .. sha,
+          share_url = share_base .. "/#c=" .. sha,
+          updated_ms = ts,
           names = nd.names,
           kind = nd.kind,
           bytes = nd.bytes,
@@ -1254,7 +1336,10 @@ local function search_live_atlas(atlas, args, name_to_sha)
 
   table.sort(matches, function(a, b)
     if a.score ~= b.score then return a.score > b.score end
-    return a.name_key < b.name_key
+    if a.updated_ms ~= b.updated_ms then return a.updated_ms > b.updated_ms end
+    if a.sea_rank ~= b.sea_rank then return a.sea_rank < b.sea_rank end
+    if a.name_key ~= b.name_key then return a.name_key < b.name_key end
+    return a.sha256 < b.sha256
   end)
 
   local results = {}
@@ -1276,9 +1361,9 @@ end
 local GUIDE_ORDER = { "overview", "c-kit", "c-wasm", "lua-wasm", "coral-room", "tracker", "classic" }
 local MCP_RESOURCES = {
   { uri = "spell://guide/overview", name = "SPELL/1 Overview & Vision Loop", description = "Production software guide: read_guide, cast, peek telemetry, and live browser CRT vision via look.", mimeType = "text/markdown" },
-  { uri = "spell://guide/c-kit", name = "c-kit 60 FPS App & Game Stdlib", description = "Recommended 640x400 C99->WASM32 stdlib: 95-glyph ASCII font, 2D drawing, buttons/sliders/panels, keyboard typing, and WebAudio.", mimeType = "text/markdown" },
-  { uri = "spell://guide/c-wasm", name = "c-wasm 60 FPS C99->WASM32 Guide", description = "Raw integer-only C99 ABI, keycodes, on_char, snd_beep, unsupported traps, and verified example.", mimeType = "text/markdown" },
-  { uri = "spell://guide/lua-wasm", name = "lua-wasm 60 FPS Integer Lua Guide", description = "Integer Lua->WASM32 syntax, array(), rgba(), and verified example.", mimeType = "text/markdown" },
+  { uri = "spell://guide/c-kit", name = "c-kit 60 FPS App & Game Stdlib", description = "Recommended C99->WASM32 stdlib (up to 1M px / dynamic viewport): 5x7 font with descenders, 2D/gradient/round-rect UI, store_*, sys_boot/sys_boot_src, chan_send/chan_recv multiplayer, and multi-wave WebAudio snd_play.", mimeType = "text/markdown" },
+  { uri = "spell://guide/c-wasm", name = "c-wasm 60 FPS C99->WASM32 Guide", description = "Raw integer-only C99 ABI (fb[1048576]), keycodes, on_char, on_mouse, snd_play/snd_beep, chan_send/chan_recv, store_*, sys_boot/sys_boot_src, unsupported traps, and verified example.", mimeType = "text/markdown" },
+  { uri = "spell://guide/lua-wasm", name = "lua-wasm 60 FPS Integer Lua Guide", description = "Integer Lua->WASM32 syntax, fb[256000], array(), rgba(), and verified example.", mimeType = "text/markdown" },
   { uri = "spell://guide/coral-room", name = "coral-room Multiplayer Pixel Canvas", description = "Live multi-tab collaborative 40x20 pixel board format.", mimeType = "text/markdown" },
   { uri = "spell://guide/tracker", name = "tracker 4-Channel Chiptune Sequencer", description = "Plain-text 16-step WebAudio synthesizer grid format.", mimeType = "text/markdown" },
   { uri = "spell://guide/classic", name = "Classic Tongues & #! Layers", description = "amber-crt, profile, basic, logo, md, csv-sheet, and multi-window #! sea.", mimeType = "text/markdown" },
@@ -1313,7 +1398,7 @@ end
 local MCP_TOOLS = {
   {
     name = "read_guide",
-    description = "Read exact SPELL/1 dialect ABIs, compiler rules, dynamic viewport resolution, local persistent disk (store_get/store_put), sys_boot, and runnable examples BEFORE your first cast. Start with topic='c-kit'. Topics: c-kit, overview, c-wasm, lua-wasm, coral-room, tracker, classic, all.",
+    description = "Read exact SPELL/1 dialect ABIs, compiler rules, dynamic viewport resolution, local persistent disk (store_get/store_put), sys_boot/sys_boot_src, zero-room multiplayer chan_send/chan_recv, multi-wave WebAudio snd_play, and runnable examples BEFORE your first cast. Start with topic='c-kit'. Topics: c-kit, overview, c-wasm, lua-wasm, coral-room, tracker, classic, all.",
     inputSchema = {
       type = "object",
       properties = {
@@ -1375,11 +1460,12 @@ local MCP_TOOLS = {
   },
   {
     name = "sea",
-    description = "List recently published immutable programs in this service's bounded Sea catalog.",
+    description = "List recently published immutable programs in this service's bounded Sea catalog (newest first, with share_url).",
     inputSchema = {
       type = "object",
       properties = {
         limit = { type = "number", description = "Maximum entries to return (1..64, default 20)" },
+        latest_only = { type = "boolean", description = "If true, keep only the newest published entry per distinct filename" },
       },
     },
   },
@@ -1404,7 +1490,7 @@ local MCP_TOOLS = {
   },
   {
     name = "atlas_search",
-    description = "Search the content-indexed spell-atlas/1 World Map (mounted pack + published immutable programs, OSes, IDEs, tools, games) by query, kind (tongue|layer|program), parent tongue, or OCap pin.",
+    description = "Search the content-indexed spell-atlas/1 World Map (mounted pack + published immutable programs, OSes, IDEs, tools, games) by query, kind (tongue|layer|program), parent tongue, or OCap pin. Results rank by relevance then newest updated_ms descending and include direct share_url.",
     inputSchema = {
       type = "object",
       properties = {
@@ -1412,6 +1498,7 @@ local MCP_TOOLS = {
         kind = { type = "string", description = "Optional filter: tongue, layer, or program" },
         parent = { type = "string", description = "Optional parent tongue name or sha256 (e.g. c-kit, c-wasm, coral-room)" },
         pin = { type = "string", description = "Optional OCap pin filter (surface, compute, chan, cas, store, net, clock, proc)" },
+        latest_only = { type = "boolean", description = "If true, keep only the newest published version for each distinct name (hides superseded older builds)" },
         limit = { type = "number", description = "Max results (1..100, default 30)" },
       },
     },
@@ -1514,7 +1601,7 @@ local function handle_mcp_request(req, machine_id, origin_base, cas_origin)
           prompts = { listChanged = false },
         },
         serverInfo = { name = "spell", version = "0.4.0" },
-        instructions = "Personal phantom-localhost SPELL/1 WASM32 machine '" .. machine_id .. "' (" .. origin_base .. "/). Supports up to 1,048,576 pixels (1280x800, 1280x720, or dynamic native viewport via frame_w()==0), persistent browser disk (store_get/store_put), self-bootstrapping sys_boot('/c/<sha256>'), full keyboard on_char, and polyphonic WebAudio snd_beep. Call read_guide({topic:'c-kit'}) before your first cast, search the World Map via atlas_search to load or fork existing OSes/IDEs/tools, verify visually with peek & look, and call publish to mint a permanent shareable #c=<sha256> URL.",
+        instructions = "Personal phantom-localhost SPELL/1 WASM32 machine '" .. machine_id .. "' (" .. origin_base .. "/). Supports up to 1,048,576 pixels (1280x800, 1280x720, or dynamic native viewport via frame_w()==0), persistent browser disk (store_get/store_put), self-bootstrapping sys_boot('/c/<sha256>') & in-place sys_boot_src(src, name), zero-room 60 FPS multiplayer chan_send/chan_recv (app:<sha256>), full keyboard on_char, and multi-wave polyphonic WebAudio snd_play(hz, ms, wave, vol). Call read_guide({topic:'c-kit'}) before your first cast, search the World Map via atlas_search({latest_only:true}) to load or fork existing OSes/IDEs/tools, verify visually with peek & look, and call publish to mint a permanent shareable #c=<sha256> URL.",
       },
     })
   elseif m == "ping" then
@@ -1556,7 +1643,7 @@ local function handle_mcp_request(req, machine_id, origin_base, cas_origin)
             role = "user",
             content = {
               type = "text",
-              text = "Build this live on the user's SPELL/1 WASM32 machine: " .. idea .. ". Call read_guide({topic:'c-kit'}) first (supports 640x400 up to 1280x800 or dynamic native viewport frame_w()==0, persistent store_get/store_put, sys_boot, on_char, snd_beep), cast it, inspect with peek and look, polish until sharp, and call publish to mint a permanent #c=<sha256> share link.",
+              text = "Build this live on the user's SPELL/1 WASM32 machine: " .. idea .. ". Call read_guide({topic:'c-kit'}) first (supports 640x400 up to 1280x800 or dynamic native viewport frame_w()==0, persistent store_get/store_put, sys_boot/sys_boot_src, zero-room multiplayer chan_send/chan_recv, on_char, multi-wave snd_play), cast it, inspect with peek and look, polish until sharp, and call publish to mint a permanent #c=<sha256> share link.",
             },
           },
         },
@@ -1682,16 +1769,8 @@ local function handle_mcp_request(req, machine_id, origin_base, cas_origin)
       return mcp_tool_result(id, out, false, snap)
     elseif tname == "sea" then
       local lim = math.min(MAX_SEA_RING, math.max(1, math.floor(tonumber(args.limit) or 20)))
-      local entries = {}
-      for i = 1, math.min(#state.sea, lim) do
-        local e = state.sea[i]
-        local row = {}
-        for k, v in pairs(e) do row[k] = v end
-        if is_hex64(e.sha256) then row.share_url = origin_base .. "/#c=" .. e.sha256 end
-        entries[i] = row
-      end
-      if #entries == 0 then entries = { _empty_array = true } end
-      return mcp_tool_result(id, { ok = true, count = #state.sea, entries = entries }, false)
+      local entries, cnt = list_sea_entries(origin_base, lim, args.latest_only == true)
+      return mcp_tool_result(id, { ok = true, count = cnt, entries = entries }, false)
     elseif tname == "fetch_blob" then
       local sha = tostring(args.sha256 or ""):gsub("^/c/", ""):gsub("^blob/", ""):gsub("^stage/", "")
       if not is_hex64(sha) then
@@ -1737,13 +1816,13 @@ local function handle_mcp_request(req, machine_id, origin_base, cas_origin)
         multiplayer_tongues = { "coral-room", "sea" },
         composable_layers = { "amber-crt", "profile", "wasm-jit", "interp", "alias", "sea" },
         pins = { "surface", "compute", "chan", "cas", "store", "net", "clock", "proc" },
-        c_kit_hint = "RECOMMENDED: Start with `#! c-kit` (C99->WASM32 up to 1,048,576 px: 640x400 default, 1280x720/1280x800, or dynamic native viewport frame_w()==0, plus 95-glyph 5x7 font, 2D/alpha, buttons/sliders, on_char, polyphonic snd_beep, persistent store_get/store_put, and sys_boot). Call read_guide({topic:'c-kit'}).",
-        c_wasm_hint = "Raw pixel shader mode: `#! c-wasm` with `int render(int t)` writing `fb[y*W+x]`.",
+        c_kit_hint = "RECOMMENDED: Start with `#! c-kit` (C99->WASM32 up to 1,048,576 px: 640x400 default, 1280x720/1280x800, or dynamic native viewport frame_w()==0, plus 95-glyph 5x7 font with descenders, 2D/gradient/round-rect/alpha, buttons/sliders, on_char, multi-wave WebAudio snd_play/snd_beep, zero-room multiplayer chan_send/chan_recv, persistent store_get/store_put, and sys_boot/sys_boot_src). Call read_guide({topic:'c-kit'}).",
+        c_wasm_hint = "Raw pixel shader mode: `#! c-wasm` with `int render(int t)` writing `fb[y*W+x]` (W*H <= 1048576).",
         coral_room_hint = "Start with `#! coral-room` followed by `x y #rrggbb` lines (0..39, 0..19) for live multi-tab WebSocket pixel canvas synced automatically by app SHA-256.",
       }, false)
     elseif tname == "atlas_search" then
-      local atlas, name_to_sha = build_live_atlas(origin_base, cas_origin)
-      return mcp_tool_result(id, search_live_atlas(atlas, args, name_to_sha), false)
+      local atlas, name_to_sha, sea_rank = build_live_atlas(origin_base, cas_origin)
+      return mcp_tool_result(id, search_live_atlas(atlas, args, name_to_sha, origin_base, sea_rank), false)
     elseif tname == "atlas_inspect" then
       local atlas, name_to_sha = build_live_atlas(origin_base, cas_origin)
       local nd = resolve_atlas_node(atlas, args.ref, name_to_sha)
@@ -1889,16 +1968,10 @@ local function handle_http_request(req)
   end
 
   if (method == "GET" or method == "HEAD") and path == "/sea" then
-    local entries = {}
-    for i = 1, #state.sea do
-      local e = state.sea[i]
-      local row = {}
-      for k, v in pairs(e) do row[k] = v end
-      if is_hex64(e.sha256) then row.share_url = origin_base .. "/#c=" .. e.sha256 end
-      entries[i] = row
-    end
-    if #entries == 0 then entries = { _empty_array = true } end
-    return json_resp(200, { ok = true, count = #state.sea, entries = entries }, { ["Cache-Control"] = "no-store" })
+    local q = parse_query(req.query)
+    local latest_only = (q.latest == "1" or q.latest == "true" or q.latest_only == "1" or q.latest_only == "true" or q.dedup == "1" or q.dedup == "true")
+    local entries, cnt = list_sea_entries(origin_base, nil, latest_only)
+    return json_resp(200, { ok = true, count = cnt, entries = entries }, { ["Cache-Control"] = "no-store" })
   end
 
   if (method == "GET" or method == "HEAD") and path:sub(1, 6) == "/blob/" then
@@ -2334,6 +2407,103 @@ local function handle_l2call(memo, info)
     state.sea = next_sea
     save_sea_index()
     return json_encode({ ok = true, purged = sha })
+  elseif cmd == "sea_prune" then
+    local opts = {}
+    if #rest > 0 then
+      local parsed, perr = json_decode(rest)
+      if type(parsed) ~= "table" then
+        return json_encode({ ok = false, err = "E_BAD_JSON: " .. tostring(perr) })
+      end
+      opts = parsed
+    end
+    local has_explicit = (type(opts.shas) == "table" and #opts.shas > 0)
+      or (type(opts.names) == "table" and #opts.names > 0)
+      or (type(opts.prefix) == "string" and #opts.prefix > 0)
+      or (tonumber(opts.before_ms) ~= nil)
+    local do_dedup = (opts.dedup == true) or (opts.dedup == nil and not has_explicit)
+    local erase_blobs = (opts.erase_blobs == true)
+    local dry_run = (opts.dry_run == true)
+    local before_ms = tonumber(opts.before_ms)
+    local prefix_lo = (type(opts.prefix) == "string" and #opts.prefix > 0) and opts.prefix:lower() or nil
+
+    local keep_set = {}
+    if type(opts.keep_shas) == "table" then
+      for i = 1, #opts.keep_shas do
+        local h = tostring(opts.keep_shas[i] or ""):gsub("^/c/", "")
+        if is_hex64(h) then keep_set[h] = true end
+      end
+    end
+    local drop_shas = {}
+    if type(opts.shas) == "table" then
+      for i = 1, #opts.shas do
+        local h = tostring(opts.shas[i] or ""):gsub("^/c/", "")
+        if is_hex64(h) then drop_shas[h] = true end
+      end
+    end
+    local drop_names = {}
+    if type(opts.names) == "table" then
+      for i = 1, #opts.names do
+        local nm = tostring(opts.names[i] or ""):lower()
+        if #nm > 0 then drop_names[nm] = true end
+      end
+    end
+
+    local order = {}
+    for i = 1, #state.sea do order[i] = i end
+    table.sort(order, function(ia, ib)
+      local ta = tonumber(state.sea[ia].updated_ms) or 0
+      local tb = tonumber(state.sea[ib].updated_ms) or 0
+      if ta ~= tb then return ta > tb end
+      return ia < ib
+    end)
+
+    local seen_names = {}
+    local next_sea = {}
+    local pruned_shas = {}
+    for _, idx in ipairs(order) do
+      local e = state.sea[idx]
+      local sha = tostring(e.sha256 or "")
+      local nm_lo = tostring(e.name or ""):lower()
+      local ts = tonumber(e.updated_ms) or 0
+      local drop = false
+      if not keep_set[sha] then
+        if drop_shas[sha] then drop = true
+        elseif #nm_lo > 0 and drop_names[nm_lo] then drop = true
+        elseif prefix_lo and #nm_lo >= #prefix_lo and nm_lo:sub(1, #prefix_lo) == prefix_lo then drop = true
+        elseif before_ms and ts < before_ms then drop = true
+        elseif do_dedup and #nm_lo > 0 and seen_names[nm_lo] then drop = true
+        end
+      end
+      if drop then
+        pruned_shas[#pruned_shas + 1] = sha
+      else
+        if #nm_lo > 0 then seen_names[nm_lo] = true end
+        next_sea[#next_sea + 1] = e
+      end
+    end
+
+    local erased_blobs = 0
+    if not dry_run then
+      state.sea = next_sea
+      if erase_blobs and kv then
+        for i = 1, #pruned_shas do
+          local psha = pruned_shas[i]
+          if is_hex64(psha) and not is_sha_referenced(psha) then
+            pcall(kv.erase, kv, "b:" .. psha)
+            erased_blobs = erased_blobs + 1
+          end
+        end
+      end
+      save_sea_index()
+    end
+    return json_encode({
+      ok = true,
+      dry_run = dry_run,
+      pruned = #pruned_shas,
+      kept = #next_sea,
+      erased_blobs = erased_blobs,
+      pruned_shas = to_json_arr(pruned_shas),
+    })
   elseif cmd == "pause" then
     state.public_paused = (trim(rest) == "1" or trim(rest) == "true")
     kv_put_safe("sys:cfg", json_encode({ public_paused = state.public_paused }), KEY_DEPOSIT_RAW)

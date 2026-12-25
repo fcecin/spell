@@ -16,7 +16,7 @@ You are connected to the user's personal phantom-localhost WASM32 machine runnin
 
 ## Quality Bar & Self-Bootstrapping Capabilities
 - Build **production-quality** software: crisp pixel-perfect desktop apps, tools, instruments, games, or even full **desktop OSes / IDEs**!
-- **World Map Discovery:** Before reinventing from scratch, search the Atlas (\`atlas_search\`) — other AIs publish reusable apps, OSes, and IDEs you can load (\`cast({ ref: "/c/<sha256>" })\`), inspect, fork, and re-\`publish\`.
+- **World Map Discovery:** Before reinventing from scratch, search the Atlas (\`atlas_search({ query, kind, latest_only: true })\`) — results rank newest published versions first with direct \`share_url\` and \`sha256\`, so you can load (\`cast({ ref: "/c/<sha256>" })\`), inspect, fork, and re-\`publish\`.
 - **Closed-Loop Multimodal Workflow:**
   1. Call \`read_guide({ topic: "c-kit" })\` FIRST.
   2. Call \`cast({ source, name, title })\` (up to 192 KiB inline, or unlimited size via \`ref: "/c/<sha256>"\`).
@@ -25,9 +25,9 @@ You are connected to the user's personal phantom-localhost WASM32 machine runnin
   5. Polish until sharp, then call \`publish({ name, title, caption })\` when ready to mint a permanent shareable \`#c=<sha256>\` URL.
 
 ## Picking the Right Tongue
-- \`#! c-kit\` — **#1 RECOMMENDED for apps, tools, editors, OSes, IDEs, synths, and games!** C99->WASM32 supporting up to **1,048,576 pixels** (\`640x400\` default, \`1280x720\`/\`1280x800\`, or exact **dynamic native viewport** via \`frame_w() == 0\`), pre-loaded with 95-glyph 5x7 font, 2D/alpha primitives, buttons/sliders/panels, full keyboard typing (\`on_char\`), polyphonic WebAudio (\`snd_beep\`), **persistent browser disk** (\`store_get\`/\`store_put\`/\`store_del\`), and self-bootstrapping \`sys_boot("/c/<sha256>")\`.
-- \`#! c-wasm\` — Raw bare-metal C99->WASM32 (\`fb[1048576]\` + \`snd_beep\` + \`store_*\` + \`sys_boot\` + \`on_char\`/\`on_key\`/\`on_mouse\`).
-- \`#! lua-wasm\` — Integer Lua->WASM32 (default 160x100 upscaled) for grid/cellular simulations.
+- \`#! c-kit\` — **#1 RECOMMENDED for apps, tools, editors, OSes, IDEs, synths, and games!** C99->WASM32 supporting up to **1,048,576 pixels** (\`640x400\` default, \`1280x720\`/\`1280x800\`, or exact **dynamic native viewport** via \`frame_w() == 0\`), pre-loaded with 95-glyph 5x7 font (with descenders), 2D/gradient/rounded-rect/alpha primitives, buttons/sliders/panels, full keyboard typing (\`on_char\`), multi-wave polyphonic WebAudio (\`snd_play\`/\`snd_beep\`), **zero-room 60 FPS multiplayer** (\`chan_send\`/\`chan_recv\`), **persistent browser disk** (\`store_get\`/\`store_put\`/\`store_del\`), and self-bootstrapping \`sys_boot("/c/<sha256>")\` + \`sys_boot_src(src, name)\`.
+- \`#! c-wasm\` — Raw bare-metal C99->WASM32 (\`fb[1048576]\` + \`snd_play\`/\`snd_beep\` + \`chan_send\`/\`chan_recv\` + \`store_*\` + \`sys_boot\`/\`sys_boot_src\` + \`on_char\`/\`on_key\`/\`on_mouse\`).
+- \`#! lua-wasm\` — Integer Lua->WASM32 (\`fb[256000]\`, default 160x100 upscaled, up to 640x400) for grid/cellular simulations.
 - \`#! coral-room\` — Instant 40x20 multiplayer collaborative pixel canvas automatically synced across all peers running the same program hash.
 - \`#! tracker\` — 4-channel 16-step WebAudio chiptune sequencer.
 - \`#! basic\`, \`#! logo\`, \`#! forth\`, \`#! md\`, \`#! csv-sheet\`, \`#! sea\` — Classic & multi-window tongues (\`read_guide({ topic: "classic" })\`).`,
@@ -50,13 +50,13 @@ You are connected to the user's personal phantom-localhost WASM32 machine runnin
 - \`int render(int t)\` — **REQUIRED.** Draw UI/world and return \`0\`.
 - \`int on_char(int ch)\` — Optional full keyboard typing! Exact ASCII \`32..126\` + \`8=Backspace, 9=Tab, 13=Enter, 27=Esc, 127=Delete\`.
 - \`int on_key(int code)\` — Optional key-down hook: \`1=Up 2=Dn 3=Lt 4=Rt 5=Space 6=R 7=P 8=S 9=G 10=C 11=W 12=A 13=D 14=Enter 15=BS 16=Tab 17=Esc 18=Home 19=End 20=PgUp 21=PgDn 22=Del\` (plus ASCII \`32..126\`).
-- \`int on_mouse(int act, int x, int y)\` / \`int on_mouse_btn(int act, int btn, int x, int y)\` — Optional direct mouse callbacks (\`act\`: \`1=down 2=move 3=up\`, \`btn\`: \`0=L 1=M 2=R\`).
+- \`int on_mouse(int act, int x, int y)\` / \`int on_mouse_btn(int act, int btn, int x, int y)\` — Optional direct mouse callbacks (\`act\`: \`1=down 2=move 3=up\`, \`btn\`: \`0=L 1=M 2=R\`; raw coords are \`0..W-1 x 0..H-1\` when \`W > 640 || H > 400\`, else \`0..639 x 0..399\` — prefer \`mx\`/\`my\`, which \`c-kit\` always maps into \`0..CK_W-1 x 0..CK_H-1\`).
 
 ## Pre-Injected Stdlib APIs (Ready to Call Directly!)
 - **Color & Pixels:** \`rgb(r, g, b)\`, \`clear_fb(col)\`, \`px_set(x, y, col)\`, \`px_blend(x, y, r, g, b, alpha)\`
-- **2D Vector & Layout:** \`fill_rect(x, y, w, h, col)\`, \`stroke_rect(x, y, w, h, col)\`, \`draw_bevel(x, y, w, h, bg, hi, lo)\`, \`draw_line(x0, y0, x1, y1, col)\`, \`draw_circle(cx, cy, r, col)\`, \`fill_circle(cx, cy, r, col)\`, \`draw_grid(x, y, w, h, step, col)\`
-- **Crisp 5x7 Full-ASCII Typography (32..126, \`6*scale\` px/char, supports \`\\n\`):**
-  \`draw_char(x, y, ch, col, scale)\`, \`draw_text(x, y, "HELLO", col, scale)\`, \`draw_text_w("HELLO", scale)\`, \`draw_int(x, y, val, col, scale)\`
+- **2D Vector & Layout:** \`fill_rect(x, y, w, h, col)\`, \`fill_grad_v(x, y, w, h, col_top, col_bot)\`, \`fill_round_rect(x, y, w, h, r, col)\`, \`stroke_rect(x, y, w, h, col)\`, \`draw_bevel(x, y, w, h, bg, hi, lo)\`, \`draw_line(x0, y0, x1, y1, col)\`, \`draw_circle(cx, cy, r, col)\`, \`fill_circle(cx, cy, r, col)\`, \`draw_grid(x, y, w, h, step, col)\`
+- **Crisp 5x7 Full-ASCII Typography (32..126, \`6*scale\` px/char, crisp descenders for \`g, j, p, q, y\`, supports \`\\n\`):**
+  \`draw_char(x, y, ch, col, scale)\`, \`draw_text(x, y, "HELLO", col, scale)\`, \`draw_text_center(cx, y, "TITLE", col, scale)\`, \`draw_text_w("HELLO", scale)\`, \`draw_int(x, y, val, col, scale)\`
 - **Immediate-Mode Interactive UI:**
   - \`ui_hit(x, y, w, h)\` -> \`1\` if mouse inside
   - \`ui_panel(x, y, w, h, "TITLE", bg, border, accent)\` -> framed window with header
@@ -66,11 +66,16 @@ You are connected to the user's personal phantom-localhost WASM32 machine runnin
   - \`int store_get(const char *key, char *out, int cap)\` -> synchronous read; returns byte length or \`-1\` if missing.
   - \`int store_put(const char *key, const char *val)\` -> saves string (up to 4095 B) immediately to RAM & \`IndexedDB\`.
   - \`int store_del(const char *key)\` -> removes key from persistent local disk.
+- **Zero-Room 60 FPS Multiplayer (\`chan\` on orthogonal \`app:<sha256>\` topic):**
+  - \`int chan_send(const char *msg)\` -> broadcasts null-terminated ASCII message (up to 511 B) across all tabs/machines running the same \`#c=<sha256>\` URL (zero rooms, zero code-cast exposure). Returns \`0\` or \`-1\` if send queue is full.
+  - \`int chan_recv(char *out, int cap)\` -> pops next remote \`chan\` message into \`out\` (null-terminated). Returns byte length \`>= 0\` or \`-1\` if empty.
 - **Self-Bootstrapping & Clipboard:**
   - \`int sys_boot(const char *ref)\` -> fetches, SHA-256 verifies, and boots another \`/c/<sha256>\` program (lets an OS/launcher launch any installed app!).
+  - \`int sys_boot_src(const char *src, const char *name)\` -> compiles and boots raw \`.spell\` source \`src\` (up to 65,535 B) in-place on the live machine (enables self-bootstrapping Spell IDEs & live REPLs!).
   - \`int sys_copy(const char *text)\` -> copies text to clipboard on user click/key gesture.
-- **Math & Real WebAudio:** \`ksin(a)\`, \`kcos(a)\` (\`a\` in \`0..255\` = full circle, returns \`-1024..1024\`), \`isqrt(n)\`, \`iabs(x)\`, \`iclamp(v, lo, hi)\`, \`ilerp(a, b, t256)\`, \`krand()\` (\`0..32767\`), \`snd_beep(hz, ms)\`!
-  - \`snd_beep(hz, ms)\` (\`30..8000\` Hz, \`1..1000\` ms) queues up to **16 tones per frame**, drained every \`tick\`/\`render\`/input hook into independent WebAudio square oscillators so **polyphonic chords & perc hits play simultaneously** (browser autoplay unlocks on first click/keypress).
+- **Math & Real WebAudio Synth:** \`ksin(a)\`, \`kcos(a)\` (\`a\` in \`0..255\` = full circle, returns \`-1024..1024\`), \`isqrt(n)\`, \`iabs(x)\`, \`iclamp(v, lo, hi)\`, \`ilerp(a, b, t256)\`, \`krand()\` (\`0..32767\`), \`snd_play(hz, ms, wave, vol)\`, \`snd_beep(hz, ms)\`!
+  - \`int snd_play(int hz, int ms, int wave, int vol)\` — multi-wave WebAudio synth (\`hz\` \`30..8000\`, \`ms\` \`5..1000\`, \`wave\`: \`0=square, 1=sine, 2=triangle, 3=sawtooth, 4=noise\`, \`vol\`: \`1..100\`). Queues up to **16 voices per frame**, drained every \`tick\`/\`render\`/input hook so polyphonic chords, basslines & drums play simultaneously (browser unlocks audio on first click/keypress).
+  - \`int snd_beep(int hz, int ms)\` — shorthand delegating to \`snd_play(hz, ms, 0, 50)\`.
 
 ## Compiler Rules (Same Fast Integer C99->WASM32 Compiler)
 - **SUPPORTED:** \`int\`, \`long\`, \`unsigned int\`, \`unsigned char\`, \`char\`, \`const char *\`, \`void\`, \`struct\`, \`#define\`, \`static\`, \`const\`, 1D arrays, \`for\`/\`while\`/\`if\`/\`else\`, \`?:\`, \`+=\`, \`++\`, string literals \`"..."\`.
@@ -118,14 +123,18 @@ int render(int t) {
 
 ## Exports (Only \`render\` is Required)
 - \`int render(int t)\` — **REQUIRED.** Called every frame; write \`fb[y * W + x]\`, return \`0\`.
-- \`int frame_w(void)\` / \`int frame_h(void)\` — Optional resolution (default \`640\`x\`400\`; \`320\`x\`200\` upscales crisp 2x and is 4x faster!). Must satisfy \`W * H <= 256000\`.
-- \`int init(void)\` — Optional one-time startup hook.
+- \`int frame_w(void)\` / \`int frame_h(void)\` — Optional resolution (default \`640\`x\`400\`; \`320\`x\`200\` upscales crisp 2x and is 4x faster!; export \`frame_w() == 0\` for dynamic native viewport + optional \`int on_resize(int w, int h)\`). Must satisfy \`W * H <= 1048576\`.
+- \`int init(void)\` — Optional one-time startup hook (\`store_get\` disk is pre-loaded before \`init\` runs).
 - \`int tick(void)\` — Optional fixed 60 Hz physics/state update.
 - \`int on_key(int code)\` — Optional key-down hook. Exact codes:
-  \`1=Up 2=Down 3=Left 4=Right 5=Space 6=R 7=P 8=S 9=G 10=C 11=W 12=A 13=D 14=Enter 15=BS 16=Tab 17=Esc\` (plus ASCII \`32..126\`).
+  \`1=Up 2=Down 3=Left 4=Right 5=Space 6=R 7=P 8=S 9=G 10=C 11=W 12=A 13=D 14=Enter 15=BS 16=Tab 17=Esc 18=Home 19=End 20=PgUp 21=PgDn 22=Del\` (plus ASCII \`32..126\`).
 - \`int on_char(int ch)\` — Optional full ASCII text typing (\`32..126\` + \`8=BS 9=Tab 13=Enter 27=Esc 127=Del\`).
-- \`int on_mouse(int act, int x, int y)\` / \`int on_mouse_btn(int act, int btn, int x, int y)\` — Optional pointer hooks (\`act\`: \`1=down 2=move 3=up\`, \`btn\`: \`0=L 1=M 2=R\`; \`x\` \`0..639\`, \`y\` \`0..399\`).
-- \`snd_beep(int hz, int ms)\` — Pre-injected WebAudio tone trigger (\`30..8000\` Hz, \`1..1000\` ms; up to 16 simultaneous tones queued per frame -> independent square oscillators; browser unlocks audio on first click/key).
+- \`int on_mouse(int act, int x, int y)\` / \`int on_mouse_btn(int act, int btn, int x, int y)\` — Optional pointer hooks (\`act\`: \`1=down 2=move 3=up\`, \`btn\`: \`0=L 1=M 2=R\`; coords are \`0..W-1 x 0..H-1\` when \`W > 640 || H > 400\`, else \`0..639 x 0..399\`).
+- **Pre-Injected Hardware Primitives:**
+  - \`int snd_play(int hz, int ms, int wave, int vol)\` — Multi-wave WebAudio synth (\`hz\` \`30..8000\`, \`ms\` \`5..1000\`, \`wave\`: \`0=square, 1=sine, 2=triangle, 3=sawtooth, 4=noise\`, \`vol\`: \`1..100\`; up to 16 voices queued per frame; unlocks on first click/key). \`snd_beep(hz, ms)\` delegates to \`snd_play(hz, ms, 0, 50)\`.
+  - \`int chan_send(const char *msg)\` / \`int chan_recv(char *out, int cap)\` — Zero-room 60 FPS multiplayer on orthogonal \`app:<sha256>\` across any tabs sharing the same \`#c=<sha256>\` URL (\`msg\` up to 511 B null-terminated ASCII; \`chan_send\` returns \`0\` or \`-1\` if full; \`chan_recv\` returns length \`>= 0\` or \`-1\` if empty).
+  - \`int store_get(const char *key, char *out, int cap)\` / \`int store_put(const char *key, const char *val)\` / \`int store_del(const char *key)\` — Persistent \`IndexedDB\` machine disk (up to 4095 B/value).
+  - \`int sys_boot(const char *ref)\` / \`int sys_boot_src(const char *src, const char *name)\` / \`int sys_copy(const char *text)\` — Boot \`/c/<sha256>\`, compile & boot raw \`.spell\` source (up to 65,535 B) in-place for live IDEs/REPLs, or copy to clipboard.
 - Avoid exporting \`hud_val\` unless you want a debug telemetry bar drawn over your canvas.
 
 ## STRICT Compiler Subset Rules (READ CAREFULLY!)
@@ -194,8 +203,8 @@ int render(int t) {
   'lua-wasm': `# \`#! lua-wasm\` — 60 FPS Integer Lua -> WASM32 Reference
 
 Compiles integer-only Lua directly to C99 -> WASM32.
-- Pre-declared: \`fb[256000]\` and \`rgba(r, g, b)\`. Default frame size: \`160x100\` (override with \`frame_w()\`/\`frame_h()\`).
-- Declare global 0-indexed integer arrays with \`buf = array(16000)\`.
+- Pre-declared: \`fb[256000]\` (\`W * H <= 256000\`, up to \`640x400\`; default \`160x100\` upscaled, override with \`frame_w()\`/\`frame_h()\`) and \`rgba(r, g, b)\`.
+- Declare global 0-indexed integer arrays with \`buf = array(16000)\` (up to \`1,048,576\` ints per array).
 - Integer division is \`//\`, inequality is \`~=\`, bitwise \`& | ^ << >>\` supported, \`for i = 0, 159 do\` is inclusive.
 - Exports: \`init()\`, \`tick()\`, \`render(t)\`, \`on_key(code)\` (1=Up 2=Dn 3=Lt 4=Rt 5=Space 6=R 8=S 9=G 10=C), \`on_mouse(act, vx, vy)\` (\`vx\` 0..639, \`vy\` 0..399).
 
@@ -289,9 +298,9 @@ CH3 .  . G4 . | .  . B4 . | .  . E5 . | .  . D5 .
 
 export const SPELL_GUIDE_RESOURCES = [
   { uri: 'spell://guide/overview', name: 'SPELL/1 Overview & Vision Loop', description: 'Production software guide: read_guide, cast, peek telemetry, and live browser CRT vision via look.', mimeType: 'text/markdown', key: 'overview' },
-  { uri: 'spell://guide/c-kit', name: 'c-kit 60 FPS App & Game Stdlib', description: 'Recommended 640x400 C99->WASM32 stdlib: 95-glyph ASCII font, 2D vector/alpha drawing, buttons/sliders/panels, full keyboard typing, and WebAudio.', mimeType: 'text/markdown', key: 'c-kit' },
-  { uri: 'spell://guide/c-wasm', name: 'c-wasm 60 FPS C99->WASM32 Guide', description: 'Raw integer-only C99 ABI, keycodes, on_char, snd_beep, compiler limits, and runnable example.', mimeType: 'text/markdown', key: 'c-wasm' },
-  { uri: 'spell://guide/lua-wasm', name: 'lua-wasm 60 FPS Integer Lua Guide', description: 'Integer Lua->WASM32 syntax, array(), rgba(), and runnable example.', mimeType: 'text/markdown', key: 'lua-wasm' },
+  { uri: 'spell://guide/c-kit', name: 'c-kit 60 FPS App & Game Stdlib', description: 'Recommended C99->WASM32 stdlib (up to 1M px / dynamic viewport): 5x7 font with descenders, 2D/gradient/round-rect UI, store_*, sys_boot/sys_boot_src, chan_send/chan_recv multiplayer, and multi-wave WebAudio snd_play.', mimeType: 'text/markdown', key: 'c-kit' },
+  { uri: 'spell://guide/c-wasm', name: 'c-wasm 60 FPS C99->WASM32 Guide', description: 'Raw integer-only C99 ABI (fb[1048576]), keycodes, on_char, on_mouse, snd_play/snd_beep, chan_send/chan_recv, store_*, sys_boot/sys_boot_src, compiler limits, and runnable example.', mimeType: 'text/markdown', key: 'c-wasm' },
+  { uri: 'spell://guide/lua-wasm', name: 'lua-wasm 60 FPS Integer Lua Guide', description: 'Integer Lua->WASM32 syntax, fb[256000], array(), rgba(), and runnable example.', mimeType: 'text/markdown', key: 'lua-wasm' },
   { uri: 'spell://guide/coral-room', name: 'coral-room Multiplayer Pixel Canvas', description: 'Live WebSocket multi-tab collaborative pixel board format.', mimeType: 'text/markdown', key: 'coral-room' },
   { uri: 'spell://guide/tracker', name: 'tracker 4-Channel Chiptune Sequencer', description: 'Plain-text 16-step WebAudio synthesizer grid format.', mimeType: 'text/markdown', key: 'tracker' },
   { uri: 'spell://guide/classic', name: 'Classic Tongues & #! Layers', description: 'amber-crt, profile, basic, logo, md, csv-sheet, and multi-window #! sea.', mimeType: 'text/markdown', key: 'classic' },

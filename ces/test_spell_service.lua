@@ -241,8 +241,12 @@ local pst, _, pbd = http_req("POST", "/publish",
   svc.json_encode({ source = cast_src, name = "ces.md.spell", title = "CES Published", caption = "Immutable demo" }),
   { ["Content-Type"] = "application/json" })
 local pj = svc.json_decode(pbd)
-check("POST /publish seals immutable blob in ces.kv and returns share_url /#c=<sha256>",
-  pst == 200 and pj.ok == true and pj.sha256 == cj.sha256 and pj.share_url == "https://ces.pubcom.org/@demo/spell/#c=" .. cj.sha256, pbd)
+check("POST /publish seals immutable blob in ces.kv and returns share_url, blob_url, sha256, true_name, name, title, bytes",
+  pst == 200 and pj.ok == true and pj.sha256 == cj.sha256 and
+  pj.true_name == "/c/" .. cj.sha256 and
+  pj.blob_url == "https://ces.pubcom.org/@demo/spell/blob/" .. cj.sha256 and
+  pj.share_url == "https://ces.pubcom.org/@demo/spell/#c=" .. cj.sha256 and
+  pj.name == "ces.md.spell" and pj.title == "CES Published" and pj.bytes == #cast_src, pbd)
 
 local bst, _, bbd = http_req("GET", "/blob/" .. pj.sha256)
 check("GET /blob/<sha256> returns exact published spell source", bst == 200 and bbd == cast_src)
@@ -277,8 +281,12 @@ local st_init, hd_init, bd_init = http_req("POST", "/m/" .. MID_A .. "/mcp",
   svc.json_encode({ jsonrpc = "2.0", id = 1, method = "initialize", params = {} }),
   { ["Content-Type"] = "application/json" })
 local j_init = svc.json_decode(bd_init)
-check("POST /m/<id>/mcp initialize returns 200 + MCP 2025-03-26",
-  st_init == 200 and hd_init:find("2025-03-26", 1, true) ~= nil and j_init.result.protocolVersion == "2025-03-26", bd_init)
+check("POST /m/<id>/mcp initialize returns 200 + MCP 2025-03-26 + 2026 ABI instructions",
+  st_init == 200 and hd_init:find("2025-03-26", 1, true) ~= nil and j_init.result.protocolVersion == "2025-03-26" and
+  j_init.result.instructions:find("chan_send", 1, true) ~= nil and
+  j_init.result.instructions:find("chan_recv", 1, true) ~= nil and
+  j_init.result.instructions:find("sys_boot_src", 1, true) ~= nil and
+  j_init.result.instructions:find("snd_play", 1, true) ~= nil, bd_init)
 
 local st_notif = http_req("POST", "/m/" .. MID_A .. "/mcp",
   svc.json_encode({ jsonrpc = "2.0", method = "notifications/initialized" }),
@@ -329,8 +337,12 @@ local _, _, bd_mpub = http_req("POST", "/m/" .. MID_A .. "/mcp",
     params = { name = "publish", arguments = { title = "MCP Coral Board" } } }),
   { ["Content-Type"] = "application/json" })
 local mpub_inner = svc.json_decode(svc.json_decode(bd_mpub).result.content[1].text)
-check("MCP tools/call publish seals current machine program to immutable /#c=<sha256> share_url",
-  mpub_inner.ok == true and mpub_inner.sha256 == mcast_inner.sha256 and mpub_inner.share_url:find("/#c=" .. mcast_inner.sha256, 1, true) ~= nil, bd_mpub)
+check("MCP tools/call publish returns share_url, blob_url, sha256, true_name, name, title, bytes",
+  mpub_inner.ok == true and mpub_inner.sha256 == mcast_inner.sha256 and
+  mpub_inner.true_name == "/c/" .. mcast_inner.sha256 and
+  mpub_inner.blob_url == "https://ces.pubcom.org/@demo/spell/blob/" .. mcast_inner.sha256 and
+  mpub_inner.share_url == "https://ces.pubcom.org/@demo/spell/#c=" .. mcast_inner.sha256 and
+  mpub_inner.name == "mcp-coral.spell" and mpub_inner.title == "MCP Coral Board" and mpub_inner.bytes == #mcp_src, bd_mpub)
 
 -- Simulate browser WS sending real boot `ack` back up the socket -> MCP `peek` reads it!
 local ack_wire = svc.json_encode({
@@ -394,8 +406,104 @@ local _, _, bd_as = http_req("POST", "/m/" .. MID_A .. "/mcp",
     params = { name = "atlas_search", arguments = { parent = "coral-room" } } }),
   { ["Content-Type"] = "application/json" })
 local as_inner = svc.json_decode(svc.json_decode(bd_as).result.content[1].text)
-check("MCP atlas_search finds published program by parent tongue",
-  as_inner.ok == true and as_inner.total >= 1 and as_inner.results[1].sha256 == mcast_inner.sha256, bd_as)
+check("MCP atlas_search finds published program by parent tongue with share_url and updated_ms",
+  as_inner.ok == true and as_inner.total >= 1 and as_inner.results[1].sha256 == mcast_inner.sha256 and
+  as_inner.results[1].share_url == "https://ces.pubcom.org/@demo/spell/#c=" .. mcast_inner.sha256 and
+  tonumber(as_inner.results[1].updated_ms) > 0, bd_as)
+
+-- 9.7 World Map Atlas newest-first ranking, latest_only dedup, GET /sea?latest=1 & owner-only sea_prune!
+mock_now_us = mock_now_us + 10 * 1000000
+local v1_pub = svc.json_decode(svc.on_l2call("publish " .. svc.json_encode({
+  source = "#! c-kit\n// sprite studio v1\nint render(int t){return 0;}\n",
+  name = "sprite-studio.c.spell", title = "Sprite Studio v1", caption = "old draft",
+}), { payer = OWNER_PK }))
+mock_now_us = mock_now_us + 10 * 1000000
+local dbg_pub = svc.json_decode(svc.on_l2call("publish " .. svc.json_encode({
+  source = "#! c-kit\n// debug probe\nint render(int t){return 0;}\n",
+  name = "debug-probe.c.spell", title = "Debug Probe",
+}), { payer = OWNER_PK }))
+mock_now_us = mock_now_us + 10 * 1000000
+local v2_pub = svc.json_decode(svc.on_l2call("publish " .. svc.json_encode({
+  source = "#! c-kit\n// sprite studio v2\nint render(int t){return 1;}\n",
+  name = "sprite-studio.c.spell", title = "Sprite Studio Flagship", caption = "polished release",
+}), { payer = OWNER_PK }))
+
+local _, _, bd_rank = http_req("POST", "/m/" .. MID_A .. "/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 51, method = "tools/call",
+    params = { name = "atlas_search", arguments = { query = "sprite-studio" } } }),
+  { ["Content-Type"] = "application/json" })
+local rank_inner = svc.json_decode(svc.json_decode(bd_rank).result.content[1].text)
+check("atlas_search ranks newest updated_ms first on tied relevance and attaches share_url",
+  rank_inner.ok == true and rank_inner.total == 2 and
+  rank_inner.results[1].sha256 == v2_pub.sha256 and rank_inner.results[2].sha256 == v1_pub.sha256 and
+  rank_inner.results[1].updated_ms > rank_inner.results[2].updated_ms and
+  rank_inner.results[1].share_url == "https://ces.pubcom.org/@demo/spell/#c=" .. v2_pub.sha256, bd_rank)
+
+local _, _, bd_dedup = http_req("POST", "/m/" .. MID_A .. "/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 52, method = "tools/call",
+    params = { name = "atlas_search", arguments = { query = "sprite-studio", latest_only = true } } }),
+  { ["Content-Type"] = "application/json" })
+local dedup_inner = svc.json_decode(svc.json_decode(bd_dedup).result.content[1].text)
+check("atlas_search latest_only=true keeps only newest version per distinct name",
+  dedup_inner.ok == true and dedup_inner.total == 1 and dedup_inner.results[1].sha256 == v2_pub.sha256, bd_dedup)
+
+local st_sea_lat, _, bd_sea_lat = http_req("GET", "/sea?latest=1")
+local sea_lat = svc.json_decode(bd_sea_lat)
+local sprite_hits = 0
+local sprite_sha = ""
+for i = 1, #sea_lat.entries do
+  if sea_lat.entries[i].name == "sprite-studio.c.spell" then
+    sprite_hits = sprite_hits + 1
+    sprite_sha = sea_lat.entries[i].sha256
+  end
+end
+check("GET /sea?latest=1 deduplicates stale versions keeping newest sprite-studio",
+  st_sea_lat == 200 and sprite_hits == 1 and sprite_sha == v2_pub.sha256, bd_sea_lat)
+
+local non_owner_prune = svc.json_decode(svc.on_l2call("sea_prune", { payer = OTHER_PK }))
+check("non-owner sea_prune rejected with E_FORBIDDEN",
+  non_owner_prune.ok == false and non_owner_prune.err:find("E_FORBIDDEN", 1, true) ~= nil)
+
+local bad_prune = svc.json_decode(svc.on_l2call("sea_prune {bad", { payer = OWNER_PK }))
+check("owner sea_prune rejects malformed JSON cleanly",
+  bad_prune.ok == false and bad_prune.err:find("E_BAD_JSON", 1, true) ~= nil)
+
+local dry_prune = svc.json_decode(svc.on_l2call("sea_prune " .. svc.json_encode({
+  dedup = true, prefix = "debug-", dry_run = true,
+}), { payer = OWNER_PK }))
+check("owner sea_prune dry_run reports stale duplicates + debug entries without mutating state",
+  dry_prune.ok == true and dry_prune.dry_run == true and dry_prune.pruned == 2 and kv_store["b:" .. v1_pub.sha256] ~= nil,
+  svc.json_encode(dry_prune))
+
+local live_prune = svc.json_decode(svc.on_l2call("sea_prune " .. svc.json_encode({
+  dedup = true, prefix = "debug-",
+}), { payer = OWNER_PK }))
+local st_v1_kept_blob = http_req("GET", "/blob/" .. v1_pub.sha256)
+local _, _, bd_after_prune = http_req("POST", "/m/" .. MID_A .. "/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 53, method = "tools/call",
+    params = { name = "atlas_search", arguments = { query = "sprite-studio" } } }),
+  { ["Content-Type"] = "application/json" })
+local after_prune = svc.json_decode(svc.json_decode(bd_after_prune).result.content[1].text)
+check("owner sea_prune removes stale v1 & debug-probe from sea:idx while preserving v2 and default permalink blob",
+  live_prune.ok == true and live_prune.pruned == 2 and live_prune.erased_blobs == 0 and
+  st_v1_kept_blob == 200 and after_prune.total == 1 and after_prune.results[1].sha256 == v2_pub.sha256,
+  svc.json_encode(live_prune))
+
+mock_now_us = mock_now_us + 10 * 1000000
+local tmp_a = svc.json_decode(svc.on_l2call("publish " .. svc.json_encode({
+  source = "#! md\n# Keep Protected\n", name = "tmp-keep.md.spell", title = "Keep",
+}), { payer = OWNER_PK }))
+local tmp_b = svc.json_decode(svc.on_l2call("publish " .. svc.json_encode({
+  source = "#! md\n# Drop Erase\n", name = "tmp-drop.md.spell", title = "Drop",
+}), { payer = OWNER_PK }))
+local erase_prune = svc.json_decode(svc.on_l2call("sea_prune " .. svc.json_encode({
+  prefix = "tmp-", keep_shas = { tmp_a.sha256 }, erase_blobs = true,
+}), { payer = OWNER_PK }))
+local st_tmp_a = http_req("GET", "/blob/" .. tmp_a.sha256)
+local st_tmp_b = http_req("GET", "/blob/" .. tmp_b.sha256)
+check("owner sea_prune respects keep_shas protection and erases dropped blobs when erase_blobs=true",
+  erase_prune.ok == true and erase_prune.pruned == 1 and erase_prune.erased_blobs == 1 and
+  st_tmp_a == 200 and st_tmp_b == 404, svc.json_encode(erase_prune))
 
 local _, _, bd_ai = http_req("POST", "/m/" .. MID_A .. "/mcp",
   svc.json_encode({ jsonrpc = "2.0", id = 6, method = "tools/call",

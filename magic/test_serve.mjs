@@ -286,14 +286,22 @@ try {
   check('POST /m/<id>/cast pushes live ONLY to Machine A (Machine B isolated!)', Boolean(castA && !castB));
 
   // Immutable publish -> populates /sea, /blob/<sha256>, and /atlas with #c=<sha256> share_url
+  const pubSrc = '#! md\n# Machine A Live\n';
   const rPub = await rawReq({
     port, method: 'POST', reqPath: '/publish',
     headers: { Host: validHost, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ source: '#! md\n# Machine A Live\n', name: 'machine-a.md.spell', title: 'Machine A' }),
+    body: JSON.stringify({ source: pubSrc, name: 'machine-a.md.spell', title: 'Machine A' }),
   });
   const pubJson = JSON.parse(rPub.body);
-  check('POST /publish returns immutable share_url /#c=<sha256>',
-    rPub.status === 200 && pubJson.ok === true && pubJson.share_url.endsWith('/#c=' + rcJson.sha256), rPub.body);
+  check('POST /publish returns share_url, blob_url, sha256, true_name, name, title, bytes',
+    rPub.status === 200 && pubJson.ok === true &&
+    pubJson.sha256 === rcJson.sha256 &&
+    pubJson.true_name === '/c/' + rcJson.sha256 &&
+    pubJson.blob_url === `http://${validHost}/blob/${rcJson.sha256}` &&
+    pubJson.share_url === `http://${validHost}/#c=${rcJson.sha256}` &&
+    pubJson.name === 'machine-a.md.spell' &&
+    pubJson.title === 'Machine A' &&
+    pubJson.bytes === Buffer.byteLength(pubSrc, 'utf8'), rPub.body);
 
   const rSea = await rawReq({ port, reqPath: '/sea', headers: { Host: validHost } });
   const seaJson = JSON.parse(rSea.body);
@@ -317,8 +325,13 @@ try {
     headers: { Host: validHost, 'Content-Type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
   });
-  check('POST /m/<id>/mcp initialize returns 200 + protocolVersion 2025-03-26',
-    rMcpInit.status === 200 && JSON.parse(rMcpInit.body).result?.protocolVersion === '2025-03-26', rMcpInit.body);
+  const initJson = JSON.parse(rMcpInit.body);
+  check('POST /m/<id>/mcp initialize returns 200 + protocolVersion 2025-03-26 + 2026 ABI instructions',
+    rMcpInit.status === 200 && initJson.result?.protocolVersion === '2025-03-26' &&
+    initJson.result?.instructions?.includes('chan_send') &&
+    initJson.result?.instructions?.includes('chan_recv') &&
+    initJson.result?.instructions?.includes('sys_boot_src') &&
+    initJson.result?.instructions?.includes('snd_play'), rMcpInit.body);
 
   const rMcpNotif = await rawReq({
     port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
@@ -354,8 +367,66 @@ try {
     body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'atlas_search', arguments: { query: 'mandelbrot' } } }),
   });
   const asTxt = JSON.parse(JSON.parse(rAS.body).result.content[0].text);
-  check('MCP atlas_search finds mandelbrot programs in merged atlas',
-    asTxt.ok === true && asTxt.total >= 2, rAS.body);
+  check('MCP atlas_search finds mandelbrot programs in merged atlas with share_url',
+    asTxt.ok === true && asTxt.total >= 2 && typeof asTxt.results[0].share_url === 'string' && asTxt.results[0].share_url.includes('/#c='), rAS.body);
+
+  // 10b. MCP publish returns all 7 required fields + newest-first atlas_search ranking & latest_only dedup!
+  const v1Src = '#! c-kit\n// studio v1\nint render(int t){return 0;}\n';
+  const rPubV1 = await rawReq({
+    port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0', id: 31, method: 'tools/call',
+      params: { name: 'publish', arguments: { source: v1Src, name: 'sprite-studio.c.spell', title: 'Sprite Studio v1' } },
+    }),
+  });
+  const pubV1 = JSON.parse(JSON.parse(rPubV1.body).result.content[0].text);
+  check('MCP tools/call publish returns share_url, blob_url, sha256, true_name, name, title, bytes',
+    pubV1.ok === true && pubV1.sha256.length === 64 &&
+    pubV1.true_name === '/c/' + pubV1.sha256 &&
+    pubV1.blob_url === `http://${validHost}/blob/${pubV1.sha256}` &&
+    pubV1.share_url === `http://${validHost}/#c=${pubV1.sha256}` &&
+    pubV1.name === 'sprite-studio.c.spell' && pubV1.title === 'Sprite Studio v1' &&
+    pubV1.bytes === Buffer.byteLength(v1Src, 'utf8'), rPubV1.body);
+
+  await new Promise((r) => setTimeout(r, 15));
+  const v2Src = '#! c-kit\n// studio v2\nint render(int t){return 1;}\n';
+  const rPubV2 = await rawReq({
+    port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0', id: 32, method: 'tools/call',
+      params: { name: 'publish', arguments: { source: v2Src, name: 'sprite-studio.c.spell', title: 'Sprite Studio Flagship' } },
+    }),
+  });
+  const pubV2 = JSON.parse(JSON.parse(rPubV2.body).result.content[0].text);
+
+  const rRank = await rawReq({
+    port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 33, method: 'tools/call', params: { name: 'atlas_search', arguments: { query: 'sprite-studio' } } }),
+  });
+  const rankTxt = JSON.parse(JSON.parse(rRank.body).result.content[0].text);
+  check('MCP atlas_search ranks newest updated_ms first with direct share_url',
+    rankTxt.ok === true && rankTxt.total === 2 &&
+    rankTxt.results[0].sha256 === pubV2.sha256 && rankTxt.results[1].sha256 === pubV1.sha256 &&
+    rankTxt.results[0].updated_ms >= rankTxt.results[1].updated_ms &&
+    rankTxt.results[0].share_url === `http://${validHost}/#c=${pubV2.sha256}`, rRank.body);
+
+  const rDedup = await rawReq({
+    port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 34, method: 'tools/call', params: { name: 'atlas_search', arguments: { query: 'sprite-studio', latest_only: true } } }),
+  });
+  const dedupTxt = JSON.parse(JSON.parse(rDedup.body).result.content[0].text);
+  check('MCP atlas_search latest_only=true keeps only newest version per distinct name',
+    dedupTxt.ok === true && dedupTxt.total === 1 && dedupTxt.results[0].sha256 === pubV2.sha256, rDedup.body);
+
+  const rSeaLatest = await rawReq({ port, reqPath: '/sea?latest=1', headers: { Host: validHost } });
+  const seaLatest = JSON.parse(rSeaLatest.body);
+  const spriteSea = seaLatest.entries.filter((e) => e.name === 'sprite-studio.c.spell');
+  check('GET /sea?latest=1 keeps only newest sprite-studio entry',
+    rSeaLatest.status === 200 && spriteSea.length === 1 && spriteSea[0].sha256 === pubV2.sha256, rSeaLatest.body);
 
   const rAI = await rawReq({
     port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
@@ -382,8 +453,34 @@ try {
     body: JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'read_guide', arguments: { topic: 'c-wasm' } } }),
   });
   const rgTxt = JSON.parse(rRG.body).result.content[0].text;
-  check('MCP read_guide(c-wasm) returns exact integer-only compiler rules & 1M-pixel fb',
-    rgTxt.includes('NO `float`') && rgTxt.includes('on_key') && rgTxt.includes('int fb[1048576]'));
+  check('MCP read_guide(c-wasm) returns exact 1M-pixel limit (no stale 256000) & 2026 WASM32 ABI',
+    rgTxt.includes('NO `float`') && rgTxt.includes('on_key') && rgTxt.includes('int fb[1048576]') &&
+    rgTxt.includes('W * H <= 1048576') && !rgTxt.includes('256000') &&
+    rgTxt.includes('chan_send') && rgTxt.includes('chan_recv') &&
+    rgTxt.includes('sys_boot_src') && rgTxt.includes('snd_play') &&
+    rgTxt.includes('W > 640 || H > 400'));
+
+  const rRGKit = await rawReq({
+    port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 61, method: 'tools/call', params: { name: 'read_guide', arguments: { topic: 'c-kit' } } }),
+  });
+  const rgKitTxt = JSON.parse(rRGKit.body).result.content[0].text;
+  check('MCP read_guide(c-kit) documents chan_send/chan_recv, sys_boot_src, snd_play, 2D additions & on_mouse coords',
+    rgKitTxt.includes('chan_send') && rgKitTxt.includes('chan_recv') &&
+    rgKitTxt.includes('sys_boot_src') && rgKitTxt.includes('snd_play') &&
+    rgKitTxt.includes('fill_grad_v') && rgKitTxt.includes('fill_round_rect') &&
+    rgKitTxt.includes('draw_text_center') && rgKitTxt.includes('g, j, p, q, y') &&
+    rgKitTxt.includes('W > 640 || H > 400'));
+
+  const rRGLua = await rawReq({
+    port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 62, method: 'tools/call', params: { name: 'read_guide', arguments: { topic: 'lua-wasm' } } }),
+  });
+  const rgLuaTxt = JSON.parse(rRGLua.body).result.content[0].text;
+  check('MCP read_guide(lua-wasm) accurately matches lua-wasm.spell fb[256000] & 1M array limit',
+    rgLuaTxt.includes('fb[256000]') && rgLuaTxt.includes('W * H <= 256000') && rgLuaTxt.includes('1,048,576'));
 
   const rRes = await rawReq({
     port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,

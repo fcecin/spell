@@ -22,7 +22,7 @@ import {
   buildRepoAtlas,
   inspectNode,
   mergeAtlases,
-  searchAtlas,
+  resolveAtlasRef,
   sha256Text,
 } from '../host/atlas.mjs';
 import {
@@ -44,9 +44,157 @@ function getRepoAtlasBundle() {
   }
   return cachedRepoAtlas;
 }
-function buildLiveLocalAtlas(baseUrl) {
+function buildLiveLocalAtlasBundle(baseUrl) {
   const b = getRepoAtlasBundle();
-  return mergeAtlases(b.atlas, atlasFromSea({ entries: seaRing }, baseUrl));
+  const atlas = mergeAtlases(b.atlas, atlasFromSea({ entries: seaRing }, baseUrl));
+  const seaRank = new Map();
+  for (let i = 0; i < seaRing.length; i++) {
+    const e = seaRing[i];
+    const nd = atlas.nodes[e.sha256];
+    if (!nd) continue;
+    const ts = Number(e.updated_ms) || 0;
+    if (!seaRank.has(e.sha256)) seaRank.set(e.sha256, i + 1);
+    if (ts > (Number(nd.updated_ms) || 0)) nd.updated_ms = ts;
+    if (e.title && (!nd.summary || nd.summary.includes('(room:'))) {
+      nd.summary = e.caption ? `${e.title} — ${e.caption}` : String(e.title);
+    }
+  }
+  return { atlas, seaRank };
+}
+function buildLiveLocalAtlas(baseUrl) {
+  return buildLiveLocalAtlasBundle(baseUrl).atlas;
+}
+function listLocalSeaEntries(limit = null, latestOnly = false) {
+  const ordered = seaRing
+    .map((e, idx) => ({ e, idx, ts: Number(e.updated_ms) || 0 }))
+    .sort((a, b) => (b.ts !== a.ts ? b.ts - a.ts : a.idx - b.idx));
+  const seen = latestOnly ? new Set() : null;
+  const out = [];
+  let dedupTotal = 0;
+  for (const { e } of ordered) {
+    if (seen) {
+      const nk = String(e.name || e.sha256 || '').toLowerCase();
+      if (nk) {
+        if (seen.has(nk)) continue;
+        seen.add(nk);
+      }
+    }
+    dedupTotal += 1;
+    if (limit === null || out.length < limit) out.push(e);
+  }
+  return { count: latestOnly ? dedupTotal : seaRing.length, entries: out };
+}
+function searchLocalAtlas(atlas, args = {}, baseUrl = '', seaRank = null) {
+  const nodes = (atlas && atlas.nodes) || {};
+  const q = String(args.query || '').trim().toLowerCase();
+  const qTokens = q ? q.split(/\s+/).filter(Boolean).slice(0, 16) : [];
+  const kFilter = String(args.kind || '').trim().toLowerCase();
+  const pFilter = String(args.parent || '').trim().toLowerCase();
+  const pBare = pFilter.replace(/\.spell$/, '');
+  const pinFilter = String(args.pin || '').trim().toLowerCase();
+  const latestOnly = args.latest_only === true;
+  const cap = Math.min(100, Math.max(1, Math.floor(Number(args.limit) || 30)));
+  const shareBase = String(baseUrl || '').replace(/\/+$/, '');
+
+  let parentSha = '';
+  if (pFilter) {
+    const pNode = resolveAtlasRef(atlas, pFilter);
+    if (pNode) parentSha = pNode.sha256;
+  }
+
+  let superseded = null;
+  if (latestOnly) {
+    const bestByKey = new Map();
+    for (const [sha, nd] of Object.entries(nodes)) {
+      const nm1 = (nd.names && nd.names[0]) || '';
+      if (!nm1) continue;
+      const key = `${String(nd.kind || 'program').toLowerCase()}:${nm1.toLowerCase()}`;
+      const ts = Number(nd.updated_ms) || 0;
+      const sr = (seaRank && seaRank.get(sha)) || 999999;
+      const prev = bestByKey.get(key);
+      if (!prev || ts > prev.ts || (ts === prev.ts && sr < prev.sr) || (ts === prev.ts && sr === prev.sr && sha < prev.sha)) {
+        bestByKey.set(key, { sha, ts, sr });
+      }
+    }
+    superseded = new Set();
+    for (const [sha, nd] of Object.entries(nodes)) {
+      const nm1 = (nd.names && nd.names[0]) || '';
+      if (!nm1) continue;
+      const key = `${String(nd.kind || 'program').toLowerCase()}:${nm1.toLowerCase()}`;
+      const best = bestByKey.get(key);
+      if (best && best.sha !== sha) superseded.add(sha);
+    }
+  }
+
+  const scored = [];
+  for (const [sha, nd] of Object.entries(nodes)) {
+    if (superseded && superseded.has(sha)) continue;
+    if (kFilter && String(nd.kind || '').toLowerCase() !== kFilter) continue;
+    if (pinFilter && !(nd.pins || []).some((x) => String(x).toLowerCase() === pinFilter)) continue;
+    if (pFilter) {
+      const hitParent = (parentSha && (nd.parents || []).includes(parentSha)) ||
+        (nd.parents || []).some((x) => String(x).toLowerCase() === pFilter) ||
+        (nd.stack || []).some((x) => {
+          const sv = String(x).toLowerCase();
+          return sv === pFilter || `${sv}.spell` === pFilter || sv === pBare;
+        });
+      if (!hitParent) continue;
+    }
+
+    let score = 10;
+    if (qTokens.length > 0) {
+      const hay = [
+        sha,
+        ...(nd.names || []),
+        nd.kind || '',
+        nd.summary || '',
+        ...(nd.stack || []),
+        ...(nd.pins || []),
+      ].join(' ').toLowerCase();
+      if (!qTokens.every((t) => hay.includes(t))) continue;
+      if (sha.startsWith(q) || (nd.names || []).some((n) => n.toLowerCase() === q || n.toLowerCase() === `${q}.spell`)) {
+        score = 100;
+      } else if ((nd.names || []).some((n) => n.toLowerCase().includes(q))) {
+        score = 60;
+      } else {
+        score = 20;
+      }
+    }
+    scored.push({
+      score,
+      updated_ms: Number(nd.updated_ms) || 0,
+      sea_rank: (seaRank && seaRank.get(sha)) || 999999,
+      name_key: (nd.names && nd.names[0]) || sha,
+      sha256: sha,
+      nd,
+    });
+  }
+
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    if (b.updated_ms !== a.updated_ms) return b.updated_ms - a.updated_ms;
+    if (a.sea_rank !== b.sea_rank) return a.sea_rank - b.sea_rank;
+    if (a.name_key !== b.name_key) return a.name_key.localeCompare(b.name_key);
+    return a.sha256.localeCompare(b.sha256);
+  });
+
+  return {
+    total: scored.length,
+    results: scored.slice(0, cap).map(({ nd, updated_ms }) => ({
+      sha256: nd.sha256,
+      true_name: '/c/' + nd.sha256,
+      share_url: `${shareBase}/#c=${nd.sha256}`,
+      updated_ms,
+      names: nd.names,
+      kind: nd.kind,
+      bytes: nd.bytes,
+      stack: nd.stack,
+      pins: nd.pins,
+      used_by_count: (nd.used_by || []).length,
+      summary: nd.summary,
+      sources: nd.sources,
+    })),
+  };
 }
 const PORT = Number(process.env.MAGIC_PORT || 4319);
 const HOST = process.env.MAGIC_HOST || '127.0.0.1';
@@ -113,7 +261,7 @@ const MCP_PROMPTS = [
 const MCP_TOOLS = [
   {
     name: 'read_guide',
-    description: 'Read exact SPELL/1 tongue ABIs and verified runnable examples. Start with topic="c-kit" for production 640x400 apps/tools/games (95-glyph font, 2D, buttons/sliders, keyboard typing, WebAudio). Topics: c-kit, overview, c-wasm, lua-wasm, coral-room, tracker, classic, all.',
+    description: 'Read exact SPELL/1 tongue ABIs and verified runnable examples. Start with topic="c-kit" for production apps/tools/OSes/IDEs/games (up to 1M px / dynamic viewport, 95-glyph font, 2D/gradient/round-rect, buttons/sliders, keyboard typing, store_*, sys_boot/sys_boot_src, chan_send/chan_recv multiplayer, multi-wave WebAudio snd_play). Topics: c-kit, overview, c-wasm, lua-wasm, coral-room, tracker, classic, all.',
     inputSchema: { type: 'object', properties: { topic: { type: 'string' } } },
   },
   {
@@ -165,8 +313,14 @@ const MCP_TOOLS = [
   },
   {
     name: 'sea',
-    description: 'List recent spells cast into the bounded Sea ring.',
-    inputSchema: { type: 'object', properties: { limit: { type: 'number' } } },
+    description: 'List recent spells published into the bounded Sea ring (newest first, with share_url).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'number' },
+        latest_only: { type: 'boolean', description: 'If true, keep only the newest published entry per distinct filename' },
+      },
+    },
   },
   {
     name: 'fetch_blob',
@@ -180,7 +334,7 @@ const MCP_TOOLS = [
   },
   {
     name: 'atlas_search',
-    description: 'Search the content-indexed spell-atlas/1 World Map (repo + live room casts) by query, kind, parent tongue, or OCap pin.',
+    description: 'Search the content-indexed spell-atlas/1 World Map (repo + live published programs) by query, kind, parent tongue, or OCap pin. Results rank by relevance then newest updated_ms descending and include direct share_url.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -188,6 +342,7 @@ const MCP_TOOLS = [
         kind: { type: 'string' },
         parent: { type: 'string' },
         pin: { type: 'string' },
+        latest_only: { type: 'boolean', description: 'If true, keep only the newest published version for each distinct name' },
         limit: { type: 'number' },
       },
     },
@@ -248,7 +403,7 @@ function handleMcpHttp(req, res, machineId, port) {
             prompts: { listChanged: false },
           },
           serverInfo: { name: 'spell', version: '0.4.0' },
-          instructions: `Personal SPELL/1 WASM32 machine '${machineId}' at ${baseUrl}/. Call read_guide({topic:'c-kit'}) before your first cast, verify with peek and look, and call publish to mint a shareable #c=<sha256> link.`,
+          instructions: `Personal SPELL/1 WASM32 machine '${machineId}' at ${baseUrl}/. Supports up to 1,048,576 px (or dynamic viewport frame_w()==0), persistent store_get/store_put, self-bootstrapping sys_boot/sys_boot_src, zero-room multiplayer chan_send/chan_recv (app:<sha256>), and multi-wave WebAudio snd_play. Call read_guide({topic:'c-kit'}) before your first cast, search the World Map via atlas_search({latest_only:true}), verify with peek and look, and call publish to mint a shareable #c=<sha256> link.`,
         },
       });
       return;
@@ -375,7 +530,8 @@ function handleMcpHttp(req, res, machineId, port) {
       }
       if (tname === 'sea') {
         const lim = Math.min(MAX_SEA_RING, Math.max(1, Math.floor(Number(args.limit) || 20)));
-        toolRes({ ok: true, count: seaRing.length, entries: seaRing.slice(0, lim) }, false);
+        const listed = listLocalSeaEntries(lim, args.latest_only === true);
+        toolRes({ ok: true, count: listed.count, entries: listed.entries }, false);
         return;
       }
       if (tname === 'fetch_blob') {
@@ -404,8 +560,8 @@ function handleMcpHttp(req, res, machineId, port) {
         return;
       }
       if (tname === 'atlas_search') {
-        const atlas = buildLiveLocalAtlas(baseUrl);
-        toolRes(Object.assign({ ok: true }, searchAtlas(atlas, args)), false);
+        const { atlas, seaRank } = buildLiveLocalAtlasBundle(baseUrl);
+        toolRes(Object.assign({ ok: true }, searchLocalAtlas(atlas, args, baseUrl, seaRank)), false);
         return;
       }
       if (tname === 'atlas_inspect') {
@@ -530,6 +686,7 @@ function recordSeaEntry(next, baseUrl) {
     sha256: sha,
     true_name: next.true_name,
     ref: 'blob/' + sha,
+    blob_url: `${baseUrl}/blob/${sha}`,
     share_url: `${baseUrl}/#c=${sha}`,
     name: next.name,
     title: next.title,
@@ -976,8 +1133,11 @@ const server = http.createServer((req, res) => {
   }
 
   if (u.pathname === '/sea' && req.method === 'GET') {
+    const latestParam = u.searchParams.get('latest') || u.searchParams.get('latest_only') || u.searchParams.get('dedup') || '';
+    const latestOnly = latestParam === '1' || latestParam === 'true';
+    const listed = listLocalSeaEntries(null, latestOnly);
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify({ ok: true, count: seaRing.length, entries: seaRing }));
+    res.end(JSON.stringify({ ok: true, count: listed.count, entries: listed.entries }));
     return;
   }
 
