@@ -1,28 +1,36 @@
+#! rio
 #! c-kit
 /* spells/magic-home.spell -- SPELL/OS (Multics-WASM32 Operating Environment)
- * Pure integer C99->WASM32 60Hz overlapping multi-window OS booted on contact. */
+ * Pure integer C99->WASM32 60Hz overlapping multi-window OS with live #! rio portals. */
 
-#define TOPBAR_H  26
-#define TITLE_H   22
-#define N_WIN     6
-#define W_SH      0
-#define W_GRIM    1
-#define W_3D      2
-#define W_SYN     3
-#define W_EDIT    4
-#define W_PNT     5
-#define MAX_FILES 8
-#define FILE_CAP  3584
-#define FNAME_CAP 32
-#define TERM_MAX  64
-#define TERM_COLS 120
-#define HIST_MAX  8
-#define MAX_GRIM  24
-#define MAX_PEERS 16
-#define PEER_TTL  720
-#define PNT_W     160
-#define PNT_H     100
-#define PNT_PX    16000
+#define TOPBAR_H        26
+#define TITLE_H         22
+#define N_BUILTIN        6
+#define WIN_PORTAL_BASE  6
+#define N_PORTAL         7
+#define N_WIN           13
+#define W_SH             0
+#define W_GRIM           1
+#define W_3D             2
+#define W_SYN            3
+#define W_EDIT           4
+#define W_PNT            5
+#define P_REF_CAP      256
+#define P_TITLE_CAP     64
+#define P_ERR_CAP      160
+#define P_EV_CAP       256
+#define MAX_FILES        8
+#define FILE_CAP      3584
+#define FNAME_CAP       32
+#define TERM_MAX        64
+#define TERM_COLS      120
+#define HIST_MAX         8
+#define MAX_GRIM        24
+#define MAX_PEERS       16
+#define PEER_TTL       720
+#define PNT_W          160
+#define PNT_H          100
+#define PNT_PX       16000
 
 /* Theme palette (NeXTSTEP x Plan 9 Rio x Hardware Darkroom) */
 int c_desk_top, c_desk_bot, c_desk_dot, c_bar_bg, c_bar_hi, c_bar_lo;
@@ -37,13 +45,20 @@ int tick_cnt = 0, layout_custom = 0, last_vp_w = 0, last_vp_h = 0;
 char my_pid_s[8], sb[256];
 int sp = 0;
 
-/* Window manager */
-int win_x[6], win_y[6], win_w[6], win_h[6];
-int win_ox[6], win_oy[6], win_ow[6], win_oh[6];
-int win_open[6], win_min[6], win_max[6], z_order[6];
-int focus_win = 0, top_hover_win = -1, active_hit_win = -1, client_clicked = 0;
+/* Window manager (6 built-in + 7 live #! rio portal slots = 13 Z-ordered windows) */
+int wm_x[13], wm_y[13], wm_w[13], wm_h[13];
+int wm_ox[13], wm_oy[13], wm_ow[13], wm_oh[13];
+int wm_open[13], wm_min[13], wm_max[13], z_order[13];
+int focus_win = 0, last_win_focus = -1, top_hover_win = -1, active_hit_win = -1, client_clicked = 0;
 int drag_win = -1, drag_mode = 0, drag_ox = 0, drag_oy = 0, drag_sw = 0, drag_sh = 0;
 int top_bw[6] = { 26, 60, 48, 44, 38, 44 };
+
+/* Live external spell portals (slots 1..7) & Multics P2P incoming beam toast */
+char p_ref[1792], p_src[25088], p_title[448], p_err[1120], p_ev[256];
+int p_is_src[7], p_caps[7], p_muted[7], p_stat[7], p_placed[7], p_load_tick[7];
+int p_capture_slot = 0, p_hover_slot = 0, p_last_mx = -1, p_last_my = -1;
+int beam_active = 0;
+char beam_from[16], beam_sha[72], beam_title[64];
 
 /* Virtual IndexedDB filesystem */
 char fs_data[28672], fs_name[256];
@@ -157,7 +172,7 @@ int c_px(int x, int y, int col) { if (x >= cl_x0 && x < cl_x1 && y >= cl_y0 && y
 int c_rect(int x, int y, int w, int h, int col) {
   int x0 = iclamp(x, cl_x0, cl_x1), y0 = iclamp(y, cl_y0, cl_y1);
   int x1 = iclamp(x + w, cl_x0, cl_x1), y1 = iclamp(y + h, cl_y0, cl_y1);
-  for (int py = y0; py < y1; py++) { int row = py * CK_W; for (int px = x0; px < x1; px++) fb[row + px] = col; }
+  if (x1 > x0 && y1 > y0) fill_rect(x0, y0, x1 - x0, y1 - y0, col);
   return 0;
 }
 int c_grad(int x, int y, int w, int h, int c0, int c1) {
@@ -166,9 +181,10 @@ int c_grad(int x, int y, int w, int h, int c0, int c1) {
   if (w <= 0 || h <= 0 || x0 >= x1 || y0 >= y1) return 0;
   int r0 = c0 & 255, g0 = (c0 >> 8) & 255, b0 = (c0 >> 16) & 255;
   int r1 = c1 & 255, g1 = (c1 >> 8) & 255, b1 = (c1 >> 16) & 255, den = (h > 1) ? (h - 1) : 1;
+  int span = x1 - x0;
   for (int py = y0; py < y1; py++) {
-    int t = py - y, col = rgb(r0 + ((r1 - r0) * t) / den, g0 + ((g1 - g0) * t) / den, b0 + ((b1 - b0) * t) / den), row = py * CK_W;
-    for (int px = x0; px < x1; px++) fb[row + px] = col;
+    int t = py - y, col = rgb(r0 + ((r1 - r0) * t) / den, g0 + ((g1 - g0) * t) / den, b0 + ((b1 - b0) * t) / den);
+    fill_rect(x0, py, span, 1, col);
   }
   return 0;
 }
@@ -187,14 +203,31 @@ int c_line(int x0, int y0, int x1, int y1, int col) {
   return 0;
 }
 int c_char(int x, int y, int ch, int col) {
+  if (ch == 32) return 6;
   if (x + 5 <= cl_x0 || x >= cl_x1 || y + 9 <= cl_y0 || y >= cl_y1) return 6;
   if (ch < 32 || ch > 126) ch = 63;
-  int dy = (ch == 103 || ch == 106 || ch == 112 || ch == 113 || ch == 121) ? 2 : 0;
-  if (ch == 106) c_px(x + 3, y, col);
+  int dy = (ch >= 103 && (ch == 103 || ch == 106 || ch == 112 || ch == 113 || ch == 121)) ? 2 : 0;
   int base = (ch - 32) * 5;
+  if (x >= cl_x0 && x + 5 <= cl_x1 && y >= cl_y0 && y + dy + 7 <= cl_y1) {
+    int w = CK_W, w2 = w + w, w3 = w2 + w, w4 = w2 + w2, w5 = w4 + w, w6 = w4 + w2;
+    if (ch == 106) fb[y * w + x + 3] = col;
+    int *p = fb + (y + dy) * w + x;
+    unsigned char *g = _f5x7 + base;
+    for (int c = 0; c < 5; c++) {
+      int bits = g[c];
+      if (bits) {
+        if (bits & 1) p[0] = col; if (bits & 2) p[w] = col; if (bits & 4) p[w2] = col;
+        if (bits & 8) p[w3] = col; if (bits & 16) p[w4] = col; if (bits & 32) p[w5] = col;
+        if (bits & 64) p[w6] = col;
+      }
+      p++;
+    }
+    return 6;
+  }
+  if (ch == 106) c_px(x + 3, y, col);
   for (int c = 0; c < 5; c++) {
     int bits = _f5x7[base + c], px = x + c;
-    if (px >= cl_x0 && px < cl_x1)
+    if (bits && px >= cl_x0 && px < cl_x1)
       for (int r = 0; r < 7; r++) if ((bits >> r) & 1) {
         int py = y + dy + r; if (py >= cl_y0 && py < cl_y1) fb[py * CK_W + px] = col;
       }
@@ -218,6 +251,7 @@ int darken_strip(int x, int y, int w, int h, int mul) {
     int row = py * CK_W;
     for (int px = x0; px < x1; px++) {
       int d = fb[row + px];
+      if (((d >> 24) & 255) != 255) { if (mul < 150) fb[row + px] = rgb(6, 8, 13); continue; }
       fb[row + px] = (-16777216) | (((d & 255) * mul) >> 8) | (((((d >> 8) & 255) * mul) >> 8) << 8) | (((((d >> 16) & 255) * mul) >> 8) << 16);
     }
   }
@@ -332,6 +366,7 @@ int fs_init_defaults(void) {
     "COMMANDS:\n  help  clear  uname  uptime  ps  tile  cascade\n"
     "  ls  cat <f>  edit <f>  run <f>  rm <f>\n"
     "  open <sh|grimoire|3d|synth|edit|paint>\n"
+    "  spawn <ref|n|f>  kill <p1..p7>  beam <n|sha>\n"
     "  who  say <msg>  atlas  search <q>  boot <n>  calc <a op b>\n");
 
   char idx_s[320]; int n = store_get("os_fs_idx", idx_s, 320);
@@ -355,10 +390,15 @@ int fs_init_defaults(void) {
 
 /* -- 4. Terminal & Multics Shell -- */
 int ed_rebuild_lines(void);
-int win_open_focus(int w);
+int wm_open_focus(int w);
+int wm_close(int w);
+int wm_sync_focus(void);
 int layout_tile(void);
 int layout_cascade(void);
 int grim_refresh(void);
+int portal_spawn_core(const char *ref_or_src, const char *title, int is_src, int parent_w, int want_w, int want_h, int caps);
+int portal_spawn_file(int idx, int parent_w, int want_w, int want_h);
+int beam_send(const char *sha, const char *title);
 
 int term_push(const char *s, int col) {
   int slot = (term_head + term_cnt) % TERM_MAX;
@@ -392,18 +432,39 @@ int run_file_slot(int idx) {
   }
   fs_save_store(idx); sys_boot_src(run_buf, nm); return 0;
 }
-const char *win_short(int w) {
+int is_portal(int w) { return (w >= WIN_PORTAL_BASE && w < N_WIN) ? 1 : 0; }
+int portal_slot(int w) { return w - WIN_PORTAL_BASE + 1; }
+int slot_to_win(int s) { return WIN_PORTAL_BASE + s - 1; }
+char *p_ref_ptr(int p) { return p_ref + p * P_REF_CAP; }
+char *p_src_ptr(int p) { return p_src + p * FILE_CAP; }
+char *p_title_ptr(int p) { return p_title + p * P_TITLE_CAP; }
+char *p_err_ptr(int p) { return p_err + p * P_ERR_CAP; }
+int is_digits(const char *s) {
+  if (!s[0]) return 0;
+  for (int i = 0; s[i]; i++) if (s[i] < '0' || s[i] > '9') return 0;
+  return 1;
+}
+const char *wm_short(int w) {
   if (w == W_SH) return "SH"; if (w == W_GRIM) return "GRIMOIRE";
   if (w == W_3D) return "3D/SYS"; if (w == W_SYN) return "SYNTH";
-  if (w == W_EDIT) return "EDIT"; return "PAINT";
+  if (w == W_EDIT) return "EDIT"; if (w == W_PNT) return "PAINT";
+  if (w == WIN_PORTAL_BASE + 0) return "P1"; if (w == WIN_PORTAL_BASE + 1) return "P2";
+  if (w == WIN_PORTAL_BASE + 2) return "P3"; if (w == WIN_PORTAL_BASE + 3) return "P4";
+  if (w == WIN_PORTAL_BASE + 4) return "P5"; if (w == WIN_PORTAL_BASE + 5) return "P6";
+  return "P7";
 }
-const char *win_title(int w) {
+const char *wm_title(int w) {
   if (w == W_SH) return "sh  //  multics terminal";
   if (w == W_GRIM) return "grimoire  //  live ces world sea";
   if (w == W_3D) return "3d/sys  //  3d engine & telemetry";
   if (w == W_SYN) return "synth  //  4-wave synth & scope";
   if (w == W_EDIT) return "edit  //  c99/spell ide & publisher";
-  return "paint  //  multics p2p canvas";
+  if (w == W_PNT) return "paint  //  multics p2p canvas";
+  if (is_portal(w)) {
+    int p = w - WIN_PORTAL_BASE;
+    return p_title[p * P_TITLE_CAP] ? p_title_ptr(p) : p_ref_ptr(p);
+  }
+  return "portal";
 }
 int cmd_exec(const char *raw) {
   sb_rst(); sb_s("spell$ "); sb_s(raw); term_push(sb, c_cyan);
@@ -420,13 +481,14 @@ int cmd_exec(const char *raw) {
   if (s_eqi(verb, "help") || s_eqi(verb, "?")) {
     term_push("SYSTEM : help  clear  uname  uptime  ps  tile  cascade", c_fg_mid);
     term_push("APPS   : open <sh|grimoire|3d|synth|edit|paint>", c_fg_mid);
+    term_push("PORTALS: spawn <ref|n|f>  kill <p1..p7|all>  beam <n|sha>", c_fg_mid);
     term_push("FILES  : ls  cat <f>  edit <f>  run <f>  rm <f>", c_fg_mid);
     term_push("NET/P2P: who  say <msg>  atlas  search <q>  boot <n|/c/..>", c_fg_mid);
     return term_push("MATH   : calc <a +|-|*|/|% b>", c_fg_mid);
   }
   if (s_eqi(verb, "clear") || s_eqi(verb, "cls")) { term_cnt = 0; term_head = 0; term_scroll = 0; return 0; }
   if (s_eqi(verb, "uname")) {
-    sb_rst(); sb_s("SPELL/OS 1.0 multics-wasm32 shimu-c99 "); sb_i(CK_W); sb_c('x'); sb_i(CK_H); sb_s(" 60Hz");
+    sb_rst(); sb_s("SPELL/OS 1.1 rio+multics-wasm32 shimu-c99 "); sb_i(CK_W); sb_c('x'); sb_i(CK_H); sb_s(" 60Hz");
     return term_push(sb, c_green);
   }
   if (s_eqi(verb, "uptime")) {
@@ -436,14 +498,89 @@ int cmd_exec(const char *raw) {
     return term_push(sb, c_fg_hi);
   }
   if (s_eqi(verb, "ps")) {
-    term_push("PID  NAME       STATE   GEOMETRY", c_amber);
-    for (int w = 0; w < N_WIN; w++) {
-      sb_rst(); sb_c('0'); sb_i(w + 1); sb_s("   "); sb_s(win_short(w)); sb_pad(16);
-      sb_s(!win_open[w] ? "STOP    " : (win_min[w] ? "MIN     " : (w == focus_win ? "FOCUS   " : "RUN     ")));
-      sb_i(win_w[w]); sb_c('x'); sb_i(win_h[w]); sb_c('@'); sb_i(win_x[w]); sb_c(','); sb_i(win_y[w]);
-      term_push(sb, (w == focus_win) ? c_cyan : (win_open[w] ? c_fg_mid : c_fg_dim));
+    term_push("PID  NAME       STATE   INFO", c_amber);
+    for (int w = 0; w < N_BUILTIN; w++) {
+      sb_rst(); sb_c('0'); sb_i(w + 1); sb_s("   "); sb_s(wm_short(w)); sb_pad(16);
+      sb_s(!wm_open[w] ? "STOP    " : (wm_min[w] ? "MIN     " : (w == focus_win ? "FOCUS   " : "RUN     ")));
+      sb_i(wm_w[w]); sb_c('x'); sb_i(wm_h[w]); sb_c('@'); sb_i(wm_x[w]); sb_c(','); sb_i(wm_y[w]);
+      term_push(sb, (w == focus_win) ? c_cyan : (wm_open[w] ? c_fg_mid : c_fg_dim));
+    }
+    int pc = 0;
+    for (int p = 0; p < N_PORTAL; p++) {
+      int w = WIN_PORTAL_BASE + p, slot = p + 1;
+      if (!wm_open[w]) continue;
+      int st = win_stat(slot); p_stat[p] = st;
+      sb_rst(); sb_c('P'); sb_i(slot); sb_s("   PORTAL     ");
+      if (wm_min[w]) sb_s("MIN     ");
+      else if (st == WIN_ALIVE) sb_s((w == focus_win) ? "FOCUS   " : "ALIVE   ");
+      else if (st == WIN_CRASHED) sb_s("CRASH   ");
+      else sb_s("LOAD    ");
+      sb_i(win_frames(slot)); sb_s("f  "); sb_s(p_title_ptr(p));
+      if (p_caps[p] & WIN_CAP_AMBER) sb_s(" [P3]");
+      if (p_muted[p]) sb_s(" [M]");
+      term_push(sb, (st == WIN_CRASHED) ? c_coral : ((w == focus_win) ? c_cyan : (st == WIN_ALIVE ? c_green : c_amber)));
+      pc++;
+    }
+    if (!pc) term_push("  (no portal slots active -- try 'spawn mandelbrot_hd.c.spell')", c_fg_dim);
+    return 0;
+  }
+  if (s_eqi(verb, "spawn")) {
+    char tok[256]; int tl = s_cpy(tok, 256, arg);
+    while (tl > 0 && (tok[tl - 1] == ' ' || tok[tl - 1] == '\t')) tok[--tl] = 0;
+    if (!tl) return term_push("usage: spawn <ref|n|file> (e.g. spawn mandelbrot_hd.c.spell | spawn 1)", c_amber);
+    int caps = WIN_CAP_COMPUTE | WIN_CAP_CAS | WIN_CAP_CHAN | WIN_CAP_CLOCK;
+    int slot = -1;
+    if (is_digits(tok)) {
+      int n = s_atoi(tok);
+      if (n < 1 || n > g_count) return term_push("spawn: index out of range (see 'atlas')", c_coral);
+      sb_rst(); sb_s("/c/"); sb_s(g_sha + (n - 1) * 68);
+      char ref_b[80]; s_cpy(ref_b, 80, sb);
+      const char *gt = g_title + (n - 1) * 48;
+      slot = portal_spawn_core(ref_b, gt[0] ? gt : (g_name + (n - 1) * 40), 0, W_SH, 580, 380, caps);
+    } else {
+      int fidx = fs_find(tok);
+      if (fidx >= 0) slot = portal_spawn_file(fidx, W_SH, 520, 360);
+      else slot = portal_spawn_core(tok, tok, 0, W_SH, 580, 380, caps);
+    }
+    if (slot > 0) {
+      sb_rst(); sb_s("spawned P"); sb_i(slot); sb_s(": "); sb_s(p_title_ptr(slot - 1));
+      term_push(sb, c_green); snd_play(660, 40, 1, 24);
     }
     return 0;
+  }
+  if (s_eqi(verb, "kill")) {
+    char tok[32]; int tl = s_cpy(tok, 32, arg);
+    while (tl > 0 && (tok[tl - 1] == ' ' || tok[tl - 1] == '\t')) tok[--tl] = 0;
+    if (!tl) return term_push("usage: kill <p1..p7|all>", c_amber);
+    if (s_eqi(tok, "all")) {
+      int k = 0;
+      for (int p = 0; p < N_PORTAL; p++) if (wm_open[WIN_PORTAL_BASE + p]) { wm_close(WIN_PORTAL_BASE + p); k++; }
+      sb_rst(); sb_s("killed "); sb_i(k); sb_s(" portal(s)");
+      return term_push(sb, c_amber);
+    }
+    int slot = 0;
+    if ((tok[0] == 'p' || tok[0] == 'P') && tok[1] >= '1' && tok[1] <= '7' && !tok[2]) slot = tok[1] - '0';
+    else if (tok[0] >= '1' && tok[0] <= '7' && !tok[1]) slot = tok[0] - '0';
+    if (slot < 1 || slot > N_PORTAL) return term_push("kill: specify p1..p7 or all", c_coral);
+    int w = slot_to_win(slot);
+    if (!wm_open[w]) { sb_rst(); sb_s("kill: P"); sb_i(slot); sb_s(" is not active"); return term_push(sb, c_coral); }
+    wm_close(w); snd_play(310, 26, 1, 18);
+    sb_rst(); sb_s("killed portal P"); sb_i(slot); return term_push(sb, c_amber);
+  }
+  if (s_eqi(verb, "beam")) {
+    char tok[96]; int ti = 0, ap = 0;
+    while (arg[ap] && arg[ap] != ' ' && arg[ap] != '\t' && ti < 95) tok[ti++] = arg[ap++];
+    tok[ti] = 0; while (arg[ap] == ' ' || arg[ap] == '\t') ap++;
+    if (!ti) return term_push("usage: beam <n|sha|/c/sha> [title]", c_amber);
+    if (is_digits(tok)) {
+      int n = s_atoi(tok);
+      if (n < 1 || n > g_count) return term_push("beam: index out of range (see 'atlas')", c_coral);
+      const char *gt = g_title + (n - 1) * 48;
+      return beam_send(g_sha + (n - 1) * 68, gt[0] ? gt : (g_name + (n - 1) * 40));
+    }
+    const char *sh = s_starts(tok, "/c/") ? (tok + 3) : tok;
+    if (s_len(sh) < 16) return term_push("beam: provide Grimoire index or /c/<sha256>", c_coral);
+    return beam_send(sh, arg[ap] ? (arg + ap) : sh);
   }
   if (s_eqi(verb, "ls")) {
     int cnt = 0;
@@ -471,7 +608,7 @@ int cmd_exec(const char *raw) {
     return term_push(sb, c_amber);
   }
   if (s_eqi(verb, "edit")) {
-    if (!arg[0]) return win_open_focus(W_EDIT);
+    if (!arg[0]) return wm_open_focus(W_EDIT);
     int idx = fs_find(arg);
     if (idx < 0) {
       idx = fs_alloc(arg, "#! c-kit\nint render(int t) {\n  clear_fb(rgb(12, 16, 22));\n  draw_text(20, 20, \"NEW SPELL\", rgb(98, 214, 232), 2);\n  return 0;\n}\n");
@@ -479,7 +616,7 @@ int cmd_exec(const char *raw) {
       fs_save_store(idx); term_push("created new file in IDB disk", c_green);
     }
     ed_file = idx; ed_cur = 0; ed_scroll = 0; ed_rebuild_lines();
-    return win_open_focus(W_EDIT);
+    return wm_open_focus(W_EDIT);
   }
   if (s_eqi(verb, "run")) {
     int idx = arg[0] ? fs_find(arg) : -1;
@@ -495,7 +632,7 @@ int cmd_exec(const char *raw) {
     else if (s_eqi(arg, "synth") || s_eqi(arg, "audio")) tw = W_SYN;
     else if (s_eqi(arg, "edit") || s_eqi(arg, "ide")) tw = W_EDIT;
     else if (s_eqi(arg, "paint") || s_eqi(arg, "draw")) tw = W_PNT;
-    return (tw < 0) ? term_push("open: sh | grimoire | 3d | synth | edit | paint", c_amber) : win_open_focus(tw);
+    return (tw < 0) ? term_push("open: sh | grimoire | 3d | synth | edit | paint", c_amber) : wm_open_focus(tw);
   }
   if (s_eqi(verb, "tile")) { layout_tile(); return term_push("tiled active windows", c_green); }
   if (s_eqi(verb, "cascade")) { layout_cascade(); return term_push("cascaded active windows", c_green); }
@@ -528,7 +665,7 @@ int cmd_exec(const char *raw) {
       for (int h = 0; h < 8 && gs[h]; h++) sb_c(gs[h]);
       term_push(sb, c_fg_hi); shown++;
     }
-    return term_push(shown ? "tip: run 'boot <n>' or click BOOT in Grimoire" : "atlas: no matching spells", c_fg_mut);
+    return term_push(shown ? "tip: 'spawn <n>' (portal), 'boot <n>' (full), or 'beam <n>' (P2P)" : "atlas: no matching spells", c_fg_mut);
   }
   if (s_eqi(verb, "boot")) {
     if (!arg[0]) return term_push("usage: boot <n> or boot /c/<sha256>", c_amber);
@@ -684,7 +821,7 @@ int net_pump(void) {
         if (!grim_logged) {
           grim_logged = 1;
           sb_rst(); sb_s("sea     : synced "); sb_i(g_count);
-          sb_s(" live spells from CES World Sea ('atlas' or click BOOT)");
+          sb_s(" live spells from CES World Sea ('atlas' or Grimoire WIN)");
           term_push(sb, c_green);
         }
       } else { grim_state = 3; grim_err_st = st; }
@@ -748,10 +885,41 @@ int peer_touch(const char *pid, int up_s) {
   if (fi >= 0) { s_cpy(peer_id + fi * 8, 8, pid); peer_up[fi] = up_s; peer_seen[fi] = tick_cnt; send_hb(); }
   return 1;
 }
+int beam_send(const char *sha, const char *title) {
+  const char *sh = s_starts(sha, "/c/") ? (sha + 3) : sha;
+  sb_rst(); sb_s("B|"); sb_s(my_pid_s); sb_c('|'); sb_s(sh); sb_c('|');
+  for (int i = 0; title[i] && i < 60 && sp < 252; i++) sb_c(title[i] == '|' ? '/' : title[i]);
+  chan_send(sb);
+  sb_rst(); sb_s("beamed "); sb_s(title[0] ? title : sh); sb_s(" (/c/");
+  for (int k = 0; k < 8 && sh[k]; k++) sb_c(sh[k]);
+  sb_s(") over P2P chan");
+  term_push(sb, c_amber); snd_play(784, 45, 1, 24); tel_pulse = 32; return 0;
+}
 int chan_pump(void) {
   for (int it = 0; it < 16; it++) {
     int n = chan_recv(ch_buf, 511); if (n < 0) break; if (n < 3) continue;
     tel_pulse = 36;
+    if (ch_buf[0] == 'B' && ch_buf[1] == '|') {
+      char b_from[16], b_sha[72], b_ttl[64];
+      int p = 2, k = 0;
+      while (ch_buf[p] && ch_buf[p] != '|' && k < 15) b_from[k++] = ch_buf[p++]; b_from[k] = 0;
+      if (ch_buf[p] == '|') p++;
+      k = 0; while (ch_buf[p] && ch_buf[p] != '|' && k < 71) b_sha[k++] = ch_buf[p++]; b_sha[k] = 0;
+      if (ch_buf[p] == '|') p++;
+      k = 0; while (ch_buf[p] && k < 63) b_ttl[k++] = ch_buf[p++]; b_ttl[k] = 0;
+      const char *sh = s_starts(b_sha, "/c/") ? (b_sha + 3) : b_sha;
+      if (b_from[0] && !s_eq(b_from, my_pid_s) && s_len(sh) >= 16) {
+        peer_touch(b_from, 0);
+        s_cpy(beam_from, 16, b_from); s_cpy(beam_sha, 72, sh);
+        if (b_ttl[0]) s_cpy(beam_title, 64, b_ttl);
+        else { sb_rst(); for (int h = 0; h < 12 && sh[h]; h++) sb_c(sh[h]); s_cpy(beam_title, 64, sb); }
+        beam_active = 1;
+        sb_rst(); sb_s("BEAM from "); sb_s(beam_from); sb_s(": "); sb_s(beam_title); sb_s(" (/c/");
+        for (int h = 0; h < 8 && beam_sha[h]; h++) sb_c(beam_sha[h]); sb_c(')');
+        term_push(sb, c_amber); snd_play(587, 55, 1, 22); snd_play(880, 90, 1, 24);
+      }
+      continue;
+    }
     char pid[8]; int p = 2, k = 0;
     while (ch_buf[p] && ch_buf[p] != ' ' && k < 7) pid[k++] = ch_buf[p++]; pid[k] = 0;
     if (ch_buf[0] == 'H' && ch_buf[1] == ' ') peer_touch(pid, s_atoi(ch_buf + p));
@@ -770,35 +938,196 @@ int chan_pump(void) {
   return 0;
 }
 
-/* -- 7. Window Manager Layout & Z-Order -- */
-int win_raise(int w) {
+/* -- 7. Window Manager Layout, Z-Order & 7-Slot #! rio Portal Manager -- */
+int p_cx(int w) { return wm_x[w] + 1; }
+int p_cy(int w) { return wm_y[w] + TITLE_H + 1; }
+int p_cw(int w) { int v = wm_w[w] - 2; return (v > 16) ? v : 16; }
+int p_ch(int w) { int v = wm_h[w] - TITLE_H - 2; return (v > 16) ? v : 16; }
+
+int wm_sync_focus(void) {
+  int target = (focus_win >= WIN_PORTAL_BASE && focus_win < N_WIN && wm_open[focus_win] && !wm_min[focus_win])
+    ? portal_slot(focus_win) : 0;
+  if (target != last_win_focus) { last_win_focus = target; win_focus(target); }
+  return target;
+}
+int wm_raise(int w) {
   int idx = -1; for (int i = 0; i < N_WIN; i++) if (z_order[i] == w) idx = i;
   if (idx >= 0) { for (int i = idx; i < N_WIN - 1; i++) z_order[i] = z_order[i + 1]; z_order[N_WIN - 1] = w; }
-  focus_win = w; return 0;
+  focus_win = w; wm_sync_focus(); return 0;
 }
-int win_pick_focus(void) {
+int wm_pick_focus(void) {
   focus_win = -1;
-  for (int i = N_WIN - 1; i >= 0; i--) { int w = z_order[i]; if (win_open[w] && !win_min[w]) { focus_win = w; return w; } }
-  return -1;
+  for (int i = N_WIN - 1; i >= 0; i--) { int w = z_order[i]; if (wm_open[w] && !wm_min[w]) { focus_win = w; break; } }
+  wm_sync_focus(); return focus_win;
 }
-int win_open_focus(int w) { win_open[w] = 1; win_min[w] = 0; return win_raise(w); }
-int win_toggle_min(int w) {
-  if (!win_open[w]) return win_open_focus(w);
-  if (win_min[w]) { win_min[w] = 0; win_raise(w); }
-  else { win_min[w] = 1; if (focus_win == w) win_pick_focus(); }
+int wm_open_focus(int w) { wm_open[w] = 1; wm_min[w] = 0; return wm_raise(w); }
+int wm_toggle_min(int w) {
+  if (!wm_open[w]) return wm_open_focus(w);
+  if (wm_min[w]) { wm_min[w] = 0; wm_raise(w); }
+  else {
+    wm_min[w] = 1;
+    if (is_portal(w)) {
+      int p = w - WIN_PORTAL_BASE, slot = p + 1;
+      win_place(slot, 0, 0, 0, 0, 0); p_placed[p] = 0;
+      if (p_capture_slot == slot) p_capture_slot = 0;
+    }
+    if (focus_win == w) wm_pick_focus(); else wm_sync_focus();
+  }
   return 0;
 }
-int win_toggle_max(int w) {
-  if (win_max[w]) {
-    win_x[w] = win_ox[w]; win_y[w] = win_oy[w]; win_w[w] = win_ow[w]; win_h[w] = win_oh[w]; win_max[w] = 0;
+int wm_toggle_max(int w) {
+  if (wm_max[w]) {
+    wm_x[w] = wm_ox[w]; wm_y[w] = wm_oy[w]; wm_w[w] = wm_ow[w]; wm_h[w] = wm_oh[w]; wm_max[w] = 0;
   } else {
-    win_ox[w] = win_x[w]; win_oy[w] = win_y[w]; win_ow[w] = win_w[w]; win_oh[w] = win_h[w];
-    win_x[w] = 6; win_y[w] = TOPBAR_H + 6; win_w[w] = CK_W - 12; win_h[w] = CK_H - TOPBAR_H - 12; win_max[w] = 1;
+    wm_ox[w] = wm_x[w]; wm_oy[w] = wm_y[w]; wm_ow[w] = wm_w[w]; wm_oh[w] = wm_h[w];
+    wm_x[w] = 6; wm_y[w] = TOPBAR_H + 6; wm_w[w] = CK_W - 12; wm_h[w] = CK_H - TOPBAR_H - 12; wm_max[w] = 1;
   }
   layout_custom = 1; return 0;
 }
-int win_close(int w) { win_open[w] = 0; win_min[w] = 0; win_max[w] = 0; if (focus_win == w) win_pick_focus(); return 0; }
-int set_rect(int w, int x, int y, int ww, int hh) { win_x[w] = x; win_y[w] = y; win_w[w] = ww; win_h[w] = hh; win_max[w] = 0; return 0; }
+int wm_close(int w) {
+  wm_open[w] = 0; wm_min[w] = 0; wm_max[w] = 0;
+  if (is_portal(w)) {
+    int p = w - WIN_PORTAL_BASE, slot = p + 1;
+    win_place(slot, 0, 0, 0, 0, 0); win_kill(slot);
+    p_placed[p] = 0; p_stat[p] = WIN_EMPTY; p_muted[p] = 0;
+    if (p_capture_slot == slot) p_capture_slot = 0;
+    if (p_hover_slot == slot) p_hover_slot = 0;
+  }
+  if (focus_win == w) wm_pick_focus(); else wm_sync_focus();
+  return 0;
+}
+int set_rect(int w, int x, int y, int ww, int hh) { wm_x[w] = x; wm_y[w] = y; wm_w[w] = ww; wm_h[w] = hh; wm_max[w] = 0; return 0; }
+
+int portal_find_free(void) {
+  for (int p = 0; p < N_PORTAL; p++) if (!wm_open[WIN_PORTAL_BASE + p]) return p;
+  return -1;
+}
+int portal_place_initial(int w, int p, int parent_w, int want_w, int want_h) {
+  int max_w = CK_W - 20; if (max_w < 280) max_w = 280;
+  int max_h = CK_H - TOPBAR_H - 20; if (max_h < 180) max_h = 180;
+  int pw = iclamp(want_w, 280, max_w), ph = iclamp(want_h, 180, max_h);
+  int px = 110 + p * 34, py = TOPBAR_H + 34 + p * 26;
+  if (parent_w >= 0 && parent_w < N_WIN && wm_open[parent_w] && !wm_min[parent_w]) {
+    int rx = wm_x[parent_w] + wm_w[parent_w] + 10;
+    if (rx + pw <= CK_W - 8) { px = rx; py = wm_y[parent_w]; }
+    else if (wm_x[parent_w] - pw - 10 >= 8) { px = wm_x[parent_w] - pw - 10; py = wm_y[parent_w]; }
+    else { px = CK_W - pw - 14 - (p & 3) * 18; py = wm_y[parent_w] + 24 + (p & 3) * 18; }
+  }
+  px = iclamp(px, 8, (CK_W - pw - 8 > 8) ? (CK_W - pw - 8) : 8);
+  py = iclamp(py, TOPBAR_H + 8, (CK_H - ph - 8 > TOPBAR_H + 8) ? (CK_H - ph - 8) : (TOPBAR_H + 8));
+  return set_rect(w, px, py, pw, ph);
+}
+int portal_spawn_core(const char *ref_or_src, const char *title, int is_src, int parent_w, int want_w, int want_h, int caps) {
+  int p = portal_find_free();
+  if (p < 0) { term_push("portal: all 7 slots (P1..P7) active - close one first", c_amber); snd_play(220, 45, 0, 20); return -1; }
+  int w = WIN_PORTAL_BASE + p, slot = p + 1;
+  p_is_src[p] = is_src;
+  if (is_src) {
+    s_cpy(p_src_ptr(p), FILE_CAP, ref_or_src);
+    s_cpy(p_ref_ptr(p), P_REF_CAP, (title && title[0]) ? title : "sketch.spell");
+  } else {
+    s_cpy(p_ref_ptr(p), P_REF_CAP, ref_or_src);
+    p_src[p * FILE_CAP] = 0;
+  }
+  s_cpy(p_title_ptr(p), P_TITLE_CAP, (title && title[0]) ? title : ref_or_src);
+  p_err[p * P_ERR_CAP] = 0; p_caps[p] = caps; p_muted[p] = 0; p_stat[p] = WIN_LOADING;
+  p_placed[p] = 0; p_load_tick[p] = tick_cnt;
+  portal_place_initial(w, p, parent_w, want_w, want_h);
+  wm_open[w] = 1; wm_min[w] = 0; wm_max[w] = 0; layout_custom = 1;
+  wm_raise(w);
+  int cw = p_cw(w), ch = p_ch(w);
+  int rc = win_spawn(slot, is_src ? p_src_ptr(p) : p_ref_ptr(p), cw, ch, caps);
+  win_place(slot, p_cx(w), p_cy(w), cw, ch, 1); p_placed[p] = 1;
+  int st = win_stat(slot); p_stat[p] = st;
+  if (st == WIN_CRASHED) win_err(slot, p_err_ptr(p), P_ERR_CAP);
+  else if (st == WIN_EMPTY && rc < 0) { p_stat[p] = WIN_CRASHED; s_cpy(p_err_ptr(p), P_ERR_CAP, "win_spawn failed"); }
+  tel_pulse = 34; return slot;
+}
+int portal_spawn_file(int idx, int parent_w, int want_w, int want_h) {
+  if (idx < 0 || idx >= MAX_FILES || !fs_used[idx]) return -1;
+  fs_save_store(idx);
+  const char *src = fs_data_ptr(idx), *nm = fs_name_ptr(idx);
+  int caps = WIN_CAP_COMPUTE | WIN_CAP_CAS | WIN_CAP_CHAN | WIN_CAP_CLOCK;
+  if (s_starts(src, "#!")) return portal_spawn_core(src, nm, 1, parent_w, want_w, want_h, caps);
+  int p = s_cpy(run_buf, 4096, "#! md\n");
+  int i = 0; while (src[i] && p < 4095) run_buf[p++] = src[i++]; run_buf[p] = 0;
+  return portal_spawn_core(run_buf, nm, 1, parent_w, want_w, want_h, caps);
+}
+int portal_respawn(int w) {
+  int p = w - WIN_PORTAL_BASE, slot = p + 1;
+  win_kill(slot);
+  p_err[p * P_ERR_CAP] = 0; p_stat[p] = WIN_LOADING; p_load_tick[p] = tick_cnt;
+  int cw = p_cw(w), ch = p_ch(w);
+  int rc = win_spawn(slot, p_is_src[p] ? p_src_ptr(p) : p_ref_ptr(p), cw, ch, p_caps[p]);
+  if (p_muted[p]) win_mute(slot, 1);
+  win_place(slot, p_cx(w), p_cy(w), cw, ch, 1); p_placed[p] = 1;
+  int st = win_stat(slot); p_stat[p] = st;
+  if (st == WIN_CRASHED) win_err(slot, p_err_ptr(p), P_ERR_CAP);
+  else if (st == WIN_EMPTY && rc < 0) { p_stat[p] = WIN_CRASHED; s_cpy(p_err_ptr(p), P_ERR_CAP, "win_spawn failed"); }
+  return 0;
+}
+int portal_toggle_amber(int w) {
+  int p = w - WIN_PORTAL_BASE, slot = p + 1;
+  p_caps[p] ^= WIN_CAP_AMBER; portal_respawn(w);
+  snd_play((p_caps[p] & WIN_CAP_AMBER) ? 620 : 480, 28, 1, 20);
+  sb_rst(); sb_s("portal P"); sb_i(slot);
+  sb_s((p_caps[p] & WIN_CAP_AMBER) ? ": P3 amber phosphor ON" : ": P3 amber phosphor OFF");
+  return term_push(sb, c_amber);
+}
+int portal_toggle_mute(int w) {
+  int p = w - WIN_PORTAL_BASE, slot = p + 1;
+  p_muted[p] = !p_muted[p]; win_mute(slot, p_muted[p]);
+  return snd_play(p_muted[p] ? 330 : 520, 22, 1, 16);
+}
+int portal_promote(int w) {
+  int p = w - WIN_PORTAL_BASE;
+  snd_play(660, 45, 1, 28);
+  if (p_is_src[p]) {
+    const char *src = p_src_ptr(p);
+    if (s_starts(src, "#! frame")) s_cpy(run_buf, 4096, src);
+    else {
+      int k = s_cpy(run_buf, 4096, "#! frame\n");
+      int i = 0; while (src[i] && k < 4095) run_buf[k++] = src[i++]; run_buf[k] = 0;
+    }
+    return sys_boot_src(run_buf, p_ref_ptr(p));
+  }
+  return sys_boot(p_ref_ptr(p));
+}
+int portal_pump(void) {
+  for (int p = 0; p < N_PORTAL; p++) {
+    int w = WIN_PORTAL_BASE + p, slot = p + 1;
+    if (!wm_open[w]) continue;
+    int st = win_stat(slot);
+    if (st != p_stat[p]) {
+      p_stat[p] = st;
+      if (st == WIN_ALIVE) {
+        char tb[64];
+        if (win_title(slot, tb, 64) > 0 && tb[0]) s_cpy(p_title_ptr(p), P_TITLE_CAP, tb);
+        tel_pulse = 34;
+      } else if (st == WIN_CRASHED) {
+        if (win_err(slot, p_err_ptr(p), P_ERR_CAP) <= 0 || !p_err[p * P_ERR_CAP])
+          s_cpy(p_err_ptr(p), P_ERR_CAP, "portal terminated abnormally");
+        sb_rst(); sb_s("portal P"); sb_i(slot); sb_s(" fault: "); sb_s(p_err_ptr(p));
+        term_push(sb, c_coral);
+      }
+    }
+    for (int k = 0; k < 4; k++) {
+      p_ev[0] = 0;
+      int ev = win_poll_event(slot, p_ev, P_EV_CAP);
+      if (ev == WIN_EV_NONE) break;
+      if (ev == WIN_EV_BOOT && p_ev[0]) {
+        int is_s = s_starts(p_ev, "#!") ? 1 : 0;
+        portal_spawn_core(p_ev, is_s ? "child.spell" : p_ev, is_s, w, 520, 360,
+                          WIN_CAP_COMPUTE | WIN_CAP_CAS | WIN_CAP_CHAN | WIN_CAP_CLOCK);
+      } else if (ev == WIN_EV_TITLE && p_ev[0]) {
+        s_cpy(p_title_ptr(p), P_TITLE_CAP, p_ev);
+      } else if (ev == WIN_EV_BACK) {
+        wm_close(w); break;
+      }
+    }
+  }
+  return 0;
+}
 
 int layout_default(void) {
   int m = (CK_W < 920) ? 6 : 10, g = m, aw = CK_W - m * 2, ah = CK_H - TOPBAR_H - m * 2;
@@ -814,8 +1143,8 @@ int layout_default(void) {
   return 0;
 }
 int layout_tile(void) {
-  int vis[6], n = 0;
-  for (int i = 0; i < N_WIN; i++) if (win_open[i] && !win_min[i]) vis[n++] = i;
+  int vis[13], n = 0;
+  for (int i = 0; i < N_WIN; i++) if (wm_open[i] && !wm_min[i]) vis[n++] = i;
   if (!n) return 0;
   int m = 10, g = 10, aw = CK_W - m * 2, ah = CK_H - TOPBAR_H - m * 2;
   if (n == 4) {
@@ -823,7 +1152,7 @@ int layout_tile(void) {
     set_rect(vis[0], m, TOPBAR_H + m, lw, th); set_rect(vis[1], m, TOPBAR_H + m + th + g, lw, bh);
     set_rect(vis[2], m + lw + g, TOPBAR_H + m, rw, th); set_rect(vis[3], m + lw + g, TOPBAR_H + m + th + g, rw, bh);
   } else {
-    int cols = (n <= 2) ? n : ((n <= 4) ? 2 : 3), rows = (n + cols - 1) / cols;
+    int cols = (n <= 2) ? n : ((n <= 4) ? 2 : ((n <= 9) ? 3 : 4)), rows = (n + cols - 1) / cols;
     int cw = (aw - g * (cols - 1)) / cols, ch = (ah - g * (rows - 1)) / rows;
     for (int i = 0; i < n; i++) set_rect(vis[i], m + (i % cols) * (cw + g), TOPBAR_H + m + (i / cols) * (ch + g), cw, ch);
   }
@@ -832,7 +1161,7 @@ int layout_tile(void) {
 int layout_cascade(void) {
   int n = 0, bw = iclamp((CK_W * 58) / 100, 380, 760), bh = iclamp((CK_H * 64) / 100, 260, 440);
   for (int i = 0; i < N_WIN; i++) {
-    int w = z_order[i]; if (!win_open[w] || win_min[w]) continue;
+    int w = z_order[i]; if (!wm_open[w] || wm_min[w]) continue;
     set_rect(w, iclamp(24 + n * 34, 8, CK_W - bw - 12), iclamp(TOPBAR_H + 18 + n * 28, TOPBAR_H + 8, CK_H - bh - 12), bw, bh);
     n++;
   }
@@ -842,7 +1171,7 @@ int hit_top_window(int x, int y) {
   if (y < TOPBAR_H) return -1;
   for (int i = N_WIN - 1; i >= 0; i--) {
     int w = z_order[i];
-    if (win_open[w] && !win_min[w] && x >= win_x[w] && x < win_x[w] + win_w[w] && y >= win_y[w] && y < win_y[w] + win_h[w]) return w;
+    if (wm_open[w] && !wm_min[w] && x >= wm_x[w] && x < wm_x[w] + wm_w[w] && y >= wm_y[w] && y < wm_y[w] + wm_h[w]) return w;
   }
   return -1;
 }
@@ -955,14 +1284,21 @@ int render_win_3d(int wx, int wy, int ww, int wh, int ena) {
     px0 = px; py0 = py;
   }
 
-  int open_n = 0; for (int w = 0; w < N_WIN; w++) if (win_open[w]) open_n++;
+  int open_b = 0, open_p = 0;
+  for (int w = 0; w < N_BUILTIN; w++) if (wm_open[w]) open_b++;
+  for (int p = 0; p < N_PORTAL; p++) if (wm_open[WIN_PORTAL_BASE + p]) open_p++;
   int tw2 = (mt_w - 4) / 2, th2 = (tel_h - 4) / 2;
   for (int m = 0; m < 4; m++) {
     int bx = mt_x + (m & 1) * (tw2 + 4), by = ty + (m >> 1) * (th2 + 4), mc = (tw2 - 8) / 6;
     c_rect(bx, by, tw2, th2, rgb(15, 20, 28)); c_stroke(bx, by, tw2, th2, rgb(34, 44, 60));
     sb_rst();
     int col = c_amber;
-    if (m == 0) { c_text_n(bx + 6, by + 4, "PROCS", mc, c_fg_mut); sb_i(open_n); sb_s("/6 LIVE"); col = c_green; }
+    if (m == 0) {
+      c_text_n(bx + 6, by + 4, "PROCS", mc, c_fg_mut);
+      if (open_p > 0) { sb_i(open_b); sb_c('+'); sb_i(open_p); sb_s("P LIVE"); }
+      else { sb_i(open_b); sb_s("/6 LIVE"); }
+      col = c_green;
+    }
     else if (m == 1) { c_text_n(bx + 6, by + 4, "PEERS", mc, c_fg_mut); sb_i(count_online_peers()); sb_s(" ONLINE"); col = c_cyan; }
     else if (m == 2) { c_text_n(bx + 6, by + 4, "VIEW", mc, c_fg_mut); sb_i(CK_W); sb_c('x'); sb_i(CK_H); col = c_fg_hi; }
     else { c_text_n(bx + 6, by + 4, "NODE", mc, c_fg_mut); sb_s(my_pid_s); }
@@ -1085,12 +1421,14 @@ int render_win_grimoire(int wx, int wy, int ww, int wh, int ena) {
   else sb_s("SEA OFFLINE");
   c_text(cx + cw - sp * 6, cy + 5, sb, stc);
 
-  int hy = cy + 24, col_boot = cx + cw - 48, col_sz = col_boot - 54, col_tg = col_sz - 68, col_nm = cx + 26;
+  int hy = cy + 24, col_beam = cx + cw - 38, col_full = col_beam - 39, col_win = col_full - 35;
+  int col_sz = col_win - 48, col_tg = col_sz - 66, col_nm = cx + 26;
+  int show_tg = (cw >= 460) ? 1 : 0, show_sz = (cw >= 390) ? 1 : 0;
   c_rect(cx, hy, cw, 17, rgb(18, 23, 33)); c_rect(cx, hy + 16, cw, 1, rgb(40, 50, 68));
   c_text(cx + 8, hy + 5, "#", c_fg_mut); c_text(col_nm, hy + 5, "SPELL / TITLE", c_fg_mut);
-  if (cw > 340) c_text(col_tg, hy + 5, "TONGUE", c_fg_mut);
-  if (cw > 280) c_text(col_sz, hy + 5, "SIZE", c_fg_mut);
-  c_text(col_boot + 13, hy + 5, "RUN", c_fg_mut);
+  if (show_tg) c_text(col_tg, hy + 5, "TONGUE", c_fg_mut);
+  if (show_sz) c_text(col_sz, hy + 5, "SIZE", c_fg_mut);
+  c_text(col_win + 20, hy + 5, "LAUNCH / P2P", c_fg_mut);
 
   int fidx[24], fn = 0;
   for (int i = 0; i < g_count; i++)
@@ -1104,26 +1442,37 @@ int render_win_grimoire(int wx, int wy, int ww, int wh, int ena) {
     c_rect(cx, ry0, cw, list_h, c_well_bg);
     c_text_n(cx + 12, ry0 + 16, grim_state == 1 ? "Querying live CES World Sea..." : (grim_state == 3 ? "CES World Sea unreachable - press REFRESH or publish from EDIT." : "No spells match filter."), (cw - 24) / 6, c_fg_mut);
   } else {
+    int nm_lim = show_tg ? col_tg : (show_sz ? col_sz : col_win);
     for (int r = 0; r < vis_rows; r++) {
       int k = grim_scroll + r, ry = ry0 + r * row_h;
       if (k >= fn) { c_rect(cx, ry, cw, row_h, c_well_bg); continue; }
       int gi = fidx[k], hov = (ena && ui_hit(cx, ry, cw, row_h)) ? 1 : 0;
       c_rect(cx, ry, cw, row_h, hov ? rgb(22, 30, 44) : ((r & 1) ? rgb(10, 13, 19) : rgb(13, 17, 24)));
       c_rect(cx, ry + row_h - 1, cw, 1, rgb(20, 26, 36));
-      const char *tg = g_tongue + gi * 20;
+      const char *tg = g_tongue + gi * 20, *gt = g_title + gi * 48, *gs = g_sha + gi * 68;
       int tc = s_eqi(tg, "c-kit") ? c_cyan : (s_eqi(tg, "c-wasm") ? c_amber : (s_eqi(tg, "lua-wasm") ? c_green : c_violet));
       c_rect(cx, ry + 3, 2, row_h - 7, tc); c_int(cx + 7, ry + 7, gi + 1, c_fg_dim);
-      c_text_n(col_nm, ry + 7, g_title + gi * 48, ((cw > 340 ? col_tg : col_boot) - col_nm - 8) / 6, hov ? c_fg_hi : c_fg_mid);
-      if (cw > 340) c_text_n(col_tg, ry + 7, tg, 10, tc);
-      if (cw > 280) { sb_rst(); sb_sz(g_bytes[gi]); c_text_n(col_sz, ry + 7, sb, 8, c_fg_mut); }
-      if (c_btn(col_boot, ry + 2, 44, 16, "BOOT", 2 | bfl)) {
-        sb_rst(); sb_s("/c/"); sb_s(g_sha + gi * 68); snd_play(660, 45, 1, 30); sys_boot(sb);
+      c_text_n(col_nm, ry + 7, gt, (nm_lim - col_nm - 8) / 6, hov ? c_fg_hi : c_fg_mid);
+      if (show_tg) c_text_n(col_tg, ry + 7, tg, 10, tc);
+      if (show_sz) { sb_rst(); sb_sz(g_bytes[gi]); c_text_n(col_sz, ry + 7, sb, 7, c_fg_mut); }
+      if (c_btn(col_win, ry + 2, 32, 16, "WIN", 2 | bfl)) {
+        sb_rst(); sb_s("/c/"); sb_s(gs);
+        char ref_b[80]; s_cpy(ref_b, 80, sb);
+        if (portal_spawn_core(ref_b, gt[0] ? gt : (g_name + gi * 40), 0, W_GRIM, 580, 380,
+                              WIN_CAP_COMPUTE | WIN_CAP_CAS | WIN_CAP_CHAN | WIN_CAP_CLOCK) > 0)
+          snd_play(660, 45, 1, 28);
+      }
+      if (c_btn(col_full, ry + 2, 36, 16, "FULL", bfl)) {
+        sb_rst(); sb_s("/c/"); sb_s(gs); snd_play(660, 45, 1, 30); sys_boot(sb);
+      }
+      if (c_btn(col_beam, ry + 2, 38, 16, "BEAM", 4 | bfl)) {
+        beam_send(gs, gt[0] ? gt : (g_name + gi * 40));
       }
     }
   }
   int fy = cy + ch - 18; c_rect(cx, fy, cw, 18, rgb(15, 19, 27));
   sb_rst(); sb_i(fn > 0 ? (grim_scroll + 1) : 0); sb_c('-'); sb_i((grim_scroll + vis_rows < fn) ? (grim_scroll + vis_rows) : fn);
-  sb_s(" OF "); sb_i(fn); sb_s("  //  CLICK BOOT TO LAUNCH /c/<sha256>");
+  sb_s(" OF "); sb_i(fn); sb_s("  //  WIN=PORTAL  FULL=BOOT  BEAM=P2P");
   c_text_n(cx + 6, fy + 5, sb, (cw - 60) / 6, c_fg_mut);
   if (c_btn(cx + cw - 44, fy + 1, 20, 16, "^", bfl)) grim_scroll = iclamp(grim_scroll - 3, 0, max_scr);
   if (c_btn(cx + cw - 22, fy + 1, 20, 16, "v", bfl)) grim_scroll = iclamp(grim_scroll + 3, 0, max_scr);
@@ -1229,9 +1578,9 @@ int ed_del_at(int pos) {
 }
 int render_win_edit(int wx, int wy, int ww, int wh, int ena) {
   int cx = wx + 8, cy = wy + TITLE_H + 6, cw = ww - 16, ch = wh - TITLE_H - 12, bfl = ena ? 8 : 0;
-  int tight = (cw < 360) ? 1 : 0;
-  int w_sv = tight ? 34 : 46, w_rn = tight ? 30 : 44, w_pb = tight ? 46 : 64, w_cp = tight ? 34 : 48;
-  int act_w = w_sv + w_rn + w_pb + (pub_state == 2 ? (w_cp + 12) : 8);
+  int tight = (cw < 400) ? 1 : 0;
+  int w_sv = tight ? 30 : 40, w_wn = tight ? 28 : 34, w_fl = tight ? 30 : 38, w_pb = tight ? 30 : 36, w_cp = tight ? 30 : 40;
+  int act_w = w_sv + w_wn + w_fl + w_pb + 9 + (pub_state == 2 ? (w_cp + 3) : 0);
   int fx = cx, lim = cx + cw - act_w - 6;
   for (int f = 0; f < MAX_FILES; f++) {
     if (!fs_used[f]) continue;
@@ -1243,11 +1592,19 @@ int render_win_edit(int wx, int wy, int ww, int wh, int ena) {
   }
   int ax = cx + cw - act_w;
   if (c_btn(ax, cy, w_sv, 18, tight ? "SAV" : "SAVE", bfl)) { fs_save_store(ed_file); s_cpy(pub_msg, 96, "saved to IndexedDB disk"); pub_state = 0; snd_play(523, 35, 1, 24); }
-  ax += w_sv + 4;
-  if (c_btn(ax, cy, w_rn, 18, "RUN", 2 | bfl)) { snd_play(659, 45, 1, 28); run_file_slot(ed_file); }
-  ax += w_rn + 4;
-  if (c_btn(ax, cy, w_pb, 18, tight ? "PUB" : "PUBLISH", 4 | bfl)) { ed_publish_cur(); snd_play(587, 45, 1, 26); }
-  ax += w_pb + 4;
+  ax += w_sv + 3;
+  if (c_btn(ax, cy, w_wn, 18, "WIN", 2 | bfl)) {
+    int slot = portal_spawn_file(ed_file, W_EDIT, 520, 360);
+    if (slot > 0) {
+      sb_rst(); sb_s("live in portal P"); sb_i(slot); s_cpy(pub_msg, 96, sb); pub_state = 0;
+      snd_play(659, 45, 1, 28);
+    }
+  }
+  ax += w_wn + 3;
+  if (c_btn(ax, cy, w_fl, 18, tight ? "FUL" : "FULL", bfl)) { snd_play(659, 45, 1, 28); run_file_slot(ed_file); }
+  ax += w_fl + 3;
+  if (c_btn(ax, cy, w_pb, 18, "PUB", 4 | bfl)) { ed_publish_cur(); snd_play(587, 45, 1, 26); }
+  ax += w_pb + 3;
   if (pub_state == 2 && c_btn(ax, cy, w_cp, 18, tight ? "CPY" : "COPY", 2 | bfl)) {
     sb_rst(); sb_s("#c="); sb_s(pub_sha); sys_copy(sb); snd_play(880, 40, 1, 22);
   }
@@ -1283,7 +1640,7 @@ int render_win_edit(int wx, int wy, int ww, int wh, int ena) {
   int rx = cx + 150, rmax = (cw - 156) / 6;
   if (ed_err[0]) c_text_n(rx, fy + 5, ed_err, rmax, c_coral);
   else if (pub_msg[0]) c_text_n(rx, fy + 5, pub_msg, rmax, pub_state == 2 ? c_green : (pub_state == 3 ? c_coral : c_amber));
-  else c_text_n(rx, fy + 5, "RUN compiles live (#! frame)  |  PUBLISH -> CES /c/", rmax, c_fg_dim);
+  else c_text_n(rx, fy + 5, "WIN=live portal  |  FULL=#! frame  |  PUB=CES /c/", rmax, c_fg_dim);
   return 0;
 }
 
@@ -1346,7 +1703,113 @@ int render_win_paint(int wx, int wy, int ww, int wh, int ena) {
   return 0;
 }
 
-/* -- 14. Top 26px OS Menu Bar & Clipped Window Frame -- */
+/* -- 14. Top 26px OS Menu Bar, Beam Toast, Portal Pane & Clipped Window Frame -- */
+int beam_toast_w(void) { return iclamp(CK_W - 36, 320, 620); }
+int beam_toast_x(void) { return (CK_W - beam_toast_w()) / 2; }
+
+int render_beam_toast(int click) {
+  if (!beam_active) return 0;
+  clip_reset();
+  int tw = beam_toast_w(), tx = beam_toast_x(), ty = TOPBAR_H + 6, th = 26;
+  draw_shadow(tx, ty, tw, th);
+  fill_rect(tx, ty, tw, th, rgb(20, 24, 34));
+  stroke_rect(tx, ty, tw, th, c_amber);
+  fill_rect(tx + 1, ty + 1, 3, th - 2, c_amber);
+
+  int bx_x = tx + tw - 25, bx_full = bx_x - 43, bx_win = bx_full - 39;
+  int old_cc = client_clicked; client_clicked = click;
+  if (c_btn(bx_win, ty + 4, 36, 18, "WIN", 2 | 8)) {
+    sb_rst(); sb_s("/c/"); sb_s(beam_sha);
+    char ref_b[80]; s_cpy(ref_b, 80, sb);
+    beam_active = 0;
+    if (portal_spawn_core(ref_b, beam_title, 0, -1, 580, 380,
+                          WIN_CAP_COMPUTE | WIN_CAP_CAS | WIN_CAP_CHAN | WIN_CAP_CLOCK) > 0)
+      snd_play(660, 45, 1, 28);
+  }
+  if (c_btn(bx_full, ty + 4, 40, 18, "FULL", 8)) {
+    sb_rst(); sb_s("/c/"); sb_s(beam_sha);
+    beam_active = 0; snd_play(660, 45, 1, 30); sys_boot(sb);
+  }
+  if (c_btn(bx_x, ty + 4, 20, 18, "X", 8)) { beam_active = 0; snd_play(310, 22, 1, 16); }
+  client_clicked = old_cc;
+
+  int lx = tx + 10, max_w = bx_win - lx - 8;
+  sb_rst(); sb_s("BEAM from "); sb_s(beam_from); sb_s(": ");
+  int pre_w = sp * 6;
+  clip_set(lx, ty + 2, max_w, th - 4);
+  c_text(lx, ty + 9, sb, c_amber);
+  if (max_w > pre_w + 12) c_text_n(lx + pre_w, ty + 9, beam_title, (max_w - pre_w) / 6, c_fg_hi);
+  clip_reset();
+  return 0;
+}
+
+int render_win_portal(int w, int wx, int wy, int ww, int wh, int ena) {
+  int p = w - WIN_PORTAL_BASE, slot = p + 1;
+  int cx = wx + 1, cy = wy + TITLE_H + 1, cw = ww - 2, ch = wh - TITLE_H - 2, bfl = ena ? 8 : 0;
+  win_place(slot, cx, cy, cw, ch, 1); p_placed[p] = 1;
+  int st = win_stat(slot); p_stat[p] = st;
+
+  if (st == WIN_ALIVE) {
+    fill_rect(cx, cy, cw, ch, win_portal(slot));
+    return 0;
+  }
+  if (st == WIN_CRASHED) {
+    if (!p_err[p * P_ERR_CAP]) {
+      if (win_err(slot, p_err_ptr(p), P_ERR_CAP) <= 0 || !p_err[p * P_ERR_CAP])
+        s_cpy(p_err_ptr(p), P_ERR_CAP, "portal crashed");
+    }
+    c_rect(cx, cy, cw, ch, rgb(14, 13, 19));
+    c_rect(cx, cy, cw, 20, rgb(112, 34, 42));
+    c_rect(cx, cy + 20, cw, 1, rgb(186, 72, 80));
+    sb_rst(); sb_s("PORTAL FAULT  //  SLOT P"); sb_i(slot);
+    c_text_n(cx + 10, cy + 6, sb, (cw - 20) / 6, c_fg_hi);
+
+    int ex = cx + 12, ey = cy + 30, ew = cw - 24, eh = ch - 72;
+    if (eh < 44) eh = 44;
+    c_rect(ex, ey, ew, eh, rgb(9, 10, 15));
+    c_stroke(ex, ey, ew, eh, rgb(78, 38, 46));
+    const char *es = p_err_ptr(p); int elen = s_len(es), maxc = (ew - 16) / 6;
+    if (maxc < 10) maxc = 10;
+    int pos = 0, ly = ey + 8;
+    for (int ln = 0; ln < 4 && pos < elen && ly + 9 < ey + eh - 4; ln++) {
+      int take = elen - pos; if (take > maxc) take = maxc;
+      char seg[96]; int k = 0;
+      while (k < take && k < 94 && es[pos + k] != '\n') { seg[k] = es[pos + k]; k++; }
+      seg[k] = 0; pos += k; if (pos < elen && es[pos] == '\n') pos++;
+      c_text(ex + 8, ly, seg, (ln == 0) ? c_coral : c_fg_mid);
+      ly += 12;
+    }
+
+    int by = ey + eh + 10;
+    if (c_btn(ex, by, 66, 20, "RELOAD", 4 | bfl)) { portal_respawn(w); snd_play(520, 35, 1, 24); }
+    if (c_btn(ex + 74, by, 56, 20, "CLOSE", bfl)) { wm_close(w); snd_play(310, 26, 1, 18); }
+    if (ew > 180) c_text_n(ex + 140, by + 6, p_ref_ptr(p), (ew - 144) / 6, c_fg_dim);
+    return 0;
+  }
+
+  /* WIN_LOADING (or WIN_EMPTY while booting): crisp #0b1018 pane, ZERO win_portal pixels */
+  c_rect(cx, cy, cw, ch, rgb(11, 16, 24));
+  int mid_y = cy + ch / 2;
+  int bw = iclamp(cw - 64, 120, 240), bx = cx + (cw - bw) / 2, by = mid_y - 4;
+  sb_rst(); sb_s("LOADING "); sb_s(p_ref_ptr(p)); sb_s("...");
+  int mc = (cw - 24) / 6, sl = sp; if (sl > mc) sl = mc;
+  c_text_n(cx + (cw - sl * 6) / 2, by - 16, sb, mc, c_fg_hi);
+
+  c_rect(bx, by, bw, 8, rgb(7, 10, 16));
+  c_stroke(bx, by, bw, 8, rgb(36, 48, 66));
+  int seg_w = bw / 3, travel = bw - 4 - seg_w; if (travel < 4) travel = 4;
+  int ph = ((tick_cnt - p_load_tick[p]) * 3) % (travel * 2);
+  if (ph > travel) ph = travel * 2 - ph;
+  int bar_col = (p_caps[p] & WIN_CAP_AMBER) ? c_amber : c_cyan;
+  c_rect(bx + 2 + ph, by + 2, seg_w, 4, bar_col);
+
+  sb_rst(); sb_c('P'); sb_i(slot); sb_s("  //  "); sb_i(cw); sb_c('x'); sb_i(ch);
+  if (p_caps[p] & WIN_CAP_AMBER) sb_s("  //  P3 AMBER");
+  int sl2 = sp; if (sl2 > mc) sl2 = mc;
+  c_text_n(cx + (cw - sl2 * 6) / 2, by + 16, sb, mc, c_fg_mut);
+  return 0;
+}
+
 int render_topbar(void) {
   clip_reset();
   fill_rect(0, 0, CK_W, TOPBAR_H, c_bar_bg); fill_rect(0, 0, CK_W, 1, c_bar_hi); fill_rect(0, TOPBAR_H - 1, CK_W, 1, c_bar_lo);
@@ -1354,14 +1817,14 @@ int render_topbar(void) {
   fill_rect(10, 8, 4, 10, c_amber); c_text(19, 9, "SPELL/OS", c_fg_hi);
 
   int x = 84, top_click = (mclicked && my < TOPBAR_H) ? 1 : 0;
-  for (int w = 0; w < N_WIN; w++) {
-    int bw = top_bw[w], hov = ui_hit(x, 4, bw, 18), foc = (w == focus_win && win_open[w] && !win_min[w]) ? 1 : 0, op = win_open[w];
+  for (int w = 0; w < N_BUILTIN; w++) {
+    int bw = top_bw[w], hov = ui_hit(x, 4, bw, 18), foc = (w == focus_win && wm_open[w] && !wm_min[w]) ? 1 : 0, op = wm_open[w];
     fill_rect(x, 4, bw, 18, foc ? rgb(26, 68, 88) : (hov ? rgb(34, 42, 56) : (op ? rgb(22, 27, 37) : rgb(16, 20, 28))));
     stroke_rect(x, 4, bw, 18, foc ? c_cyan : (hov ? rgb(86, 120, 146) : rgb(38, 46, 62)));
-    if (op) fill_rect(x + 2, 20, bw - 4, 2, win_min[w] ? c_amber : (foc ? c_cyan : rgb(68, 92, 118)));
-    const char *lbl = win_short(w); c_text(x + (bw - s_len(lbl) * 6) / 2, 9, lbl, foc ? c_fg_hi : (op ? c_fg_mid : c_fg_mut));
+    if (op) fill_rect(x + 2, 20, bw - 4, 2, wm_min[w] ? c_amber : (foc ? c_cyan : rgb(68, 92, 118)));
+    const char *lbl = wm_short(w); c_text(x + (bw - s_len(lbl) * 6) / 2, 9, lbl, foc ? c_fg_hi : (op ? c_fg_mid : c_fg_mut));
     if (hov && top_click) {
-      if (op && !win_min[w] && w == focus_win) win_toggle_min(w); else win_open_focus(w);
+      if (op && !wm_min[w] && w == focus_win) wm_toggle_min(w); else wm_open_focus(w);
       snd_play(480 + w * 40, 22, 1, 16);
     }
     x += bw + 3;
@@ -1372,7 +1835,7 @@ int render_topbar(void) {
   if (c_btn(x, 4, 38, 18, "TILE", 8)) { layout_tile(); snd_play(520, 24, 1, 18); }
   x += 41;
   if (c_btn(x, 4, 54, 18, "CASCADE", 8)) { layout_cascade(); snd_play(440, 24, 1, 18); }
-  x += 62; client_clicked = old_cc;
+  x += 60; client_clicked = old_cc;
 
   int rx = CK_W - 6;
   rx -= 68; fill_rect(rx, 4, 68, 18, rgb(14, 18, 25)); stroke_rect(rx, 4, 68, 18, rgb(32, 42, 56));
@@ -1386,41 +1849,85 @@ int render_topbar(void) {
   fill_rect(rx, 4, pw, 18, phov ? rgb(24, 46, 40) : rgb(16, 30, 28));
   stroke_rect(rx, 4, pw, 18, (peers > 1 || phov) ? c_green : rgb(42, 84, 68));
   fill_rect(rx + 6, 10, 5, 5, c_green); c_text(rx + 15, 9, sb, c_green);
-  if (phov && top_click) { win_open_focus(W_SH); cmd_exec("who"); }
+  if (phov && top_click) { wm_open_focus(W_SH); cmd_exec("who"); }
 
-  int px = x, mc = 0;
-  for (int w = 0; w < N_WIN; w++) {
-    if (!win_open[w] || !win_min[w]) continue;
-    sb_rst(); sb_c('^'); sb_s(win_short(w)); int tw = sp * 6 + 14; if (px + tw > rx - 10) break;
+  int px = x, chips = 0;
+  for (int p = 0; p < N_PORTAL; p++) {
+    int w = WIN_PORTAL_BASE + p;
+    if (!wm_open[w]) continue;
+    if (px + 22 > rx - 6) break;
+    int hov = ui_hit(px, 4, 22, 18), foc = (w == focus_win && !wm_min[w]) ? 1 : 0;
+    int cr = (p_stat[p] == WIN_CRASHED) ? 1 : 0, amb = (p_caps[p] & WIN_CAP_AMBER) ? 1 : 0;
+    int bg = foc ? (amb ? rgb(82, 58, 20) : rgb(24, 72, 92)) : (cr ? rgb(72, 24, 30) : (wm_min[w] ? rgb(42, 34, 20) : (hov ? rgb(32, 46, 58) : rgb(18, 28, 38))));
+    int bd = cr ? c_coral : (wm_min[w] ? c_amber : (foc ? (amb ? c_amber : c_cyan) : (hov ? c_cyan : (amb ? rgb(146, 108, 44) : rgb(56, 98, 118)))));
+    int fg = cr ? c_coral : (wm_min[w] ? c_amber : (foc ? c_fg_hi : (amb ? c_amber : c_cyan)));
+    fill_rect(px, 4, 22, 18, bg); stroke_rect(px, 4, 22, 18, bd);
+    fill_rect(px + 2, 20, 18, 2, wm_min[w] ? c_amber : (cr ? c_coral : (amb ? c_amber : c_cyan)));
+    c_text(px + 5, 9, wm_short(w), fg);
+    if (hov && top_click) {
+      if (!wm_min[w] && w == focus_win) wm_toggle_min(w); else wm_open_focus(w);
+      snd_play(560 + p * 35, 22, 1, 16);
+    }
+    px += 25; chips++;
+  }
+  for (int w = 0; w < N_BUILTIN; w++) {
+    if (!wm_open[w] || !wm_min[w]) continue;
+    sb_rst(); sb_c('^'); sb_s(wm_short(w)); int tw = sp * 6 + 14; if (px + tw > rx - 8) break;
     int hov = ui_hit(px, 5, tw, 16);
     fill_rect(px, 5, tw, 16, hov ? rgb(56, 44, 24) : rgb(34, 28, 18)); stroke_rect(px, 5, tw, 16, c_amber);
     c_text(px + 7, 9, sb, c_amber);
-    if (hov && top_click) { win_min[w] = 0; win_raise(w); }
-    px += tw + 4; mc++;
+    if (hov && top_click) { wm_min[w] = 0; wm_raise(w); }
+    px += tw + 4; chips++;
   }
-  if (!mc && focus_win >= 0 && (rx - px) > 130) {
-    int on = 0; for (int w = 0; w < N_WIN; w++) if (win_open[w]) on++;
-    sb_rst(); sb_s("ACTIVE: "); sb_s(win_short(focus_win)); sb_s("  //  "); sb_i(on); sb_s("/6 PROCS");
+  if (!chips && focus_win >= 0 && (rx - px) > 130) {
+    int on = 0; for (int w = 0; w < N_BUILTIN; w++) if (wm_open[w]) on++;
+    sb_rst(); sb_s("ACTIVE: "); sb_s(wm_short(focus_win)); sb_s("  //  "); sb_i(on); sb_s("/6 PROCS");
     c_text_n(px + 6, 9, sb, (rx - px - 14) / 6, c_fg_dim);
   }
   return 0;
 }
 
 int render_window(int w) {
-  int wx = win_x[w], wy = win_y[w], ww = win_w[w], wh = win_h[w], foc = (w == focus_win) ? 1 : 0;
+  int wx = wm_x[w], wy = wm_y[w], ww = wm_w[w], wh = wm_h[w], foc = (w == focus_win) ? 1 : 0, port = is_portal(w);
+  int p = port ? (w - WIN_PORTAL_BASE) : 0, amb = (port && (p_caps[p] & WIN_CAP_AMBER)) ? 1 : 0;
+  int cr = (port && p_stat[p] == WIN_CRASHED) ? 1 : 0;
   clip_reset(); draw_shadow(wx, wy, ww, wh);
-  fill_rect(wx, wy, ww, wh, c_win_bg); stroke_rect(wx, wy, ww, wh, foc ? c_bd_foc : c_bd_unfoc);
+  if (!port) fill_rect(wx, wy, ww, wh, c_win_bg);
+  stroke_rect(wx, wy, ww, wh, foc ? (cr ? c_coral : (amb ? c_amber : c_bd_foc)) : (cr ? rgb(120, 48, 56) : c_bd_unfoc));
   fill_grad_v(wx + 1, wy + 1, ww - 2, TITLE_H - 1, foc ? c_tb_f0 : c_tb_u0, foc ? c_tb_f1 : c_tb_u1);
-  fill_rect(wx + 1, wy + TITLE_H, ww - 2, 1, foc ? rgb(56, 86, 108) : rgb(32, 40, 54));
-  fill_rect(wx + 2, wy + 4, 3, TITLE_H - 8, foc ? c_amber : rgb(62, 74, 96));
+  fill_rect(wx + 1, wy + TITLE_H, ww - 2, 1, foc ? (amb ? rgb(146, 108, 44) : rgb(56, 86, 108)) : rgb(32, 40, 54));
+  fill_rect(wx + 2, wy + 4, 3, TITLE_H - 8, port ? (cr ? c_coral : (amb ? c_amber : (foc ? c_cyan : rgb(52, 92, 108)))) : (foc ? c_amber : rgb(62, 74, 96)));
 
-  clip_set(wx + 10, wy + 2, ww - 72, TITLE_H - 3);
-  c_text_n(wx + 10, wy + 8, win_title(w), (ww - 74) / 6, foc ? c_fg_hi : c_fg_mid);
+  if (port) {
+    fill_rect(wx + 8, wy + 4, 18, 14, amb ? rgb(62, 44, 16) : rgb(18, 36, 48));
+    stroke_rect(wx + 8, wy + 4, 18, 14, cr ? c_coral : (amb ? c_amber : (foc ? c_cyan : rgb(56, 94, 114))));
+    c_text(wx + 11, wy + 8, wm_short(w), cr ? c_coral : (amb ? c_amber : c_cyan));
+    clip_set(wx + 30, wy + 2, ww - 156, TITLE_H - 3);
+    c_text_n(wx + 30, wy + 8, wm_title(w), (ww - 158) / 6, foc ? c_fg_hi : c_fg_mid);
+  } else {
+    clip_set(wx + 10, wy + 2, ww - 72, TITLE_H - 3);
+    c_text_n(wx + 10, wy + 8, wm_title(w), (ww - 74) / 6, foc ? c_fg_hi : c_fg_mid);
+  }
 
   clip_reset();
   int by = wy + 4, bx_x = wx + ww - 20, bx_m = bx_x - 19, bx_n = bx_m - 19;
   int top = (w == top_hover_win && !drag_mode) ? 1 : 0;
   int hn = (top && ui_hit(bx_n, by, 16, 14)) ? 1 : 0, hm = (top && ui_hit(bx_m, by, 16, 14)) ? 1 : 0, hx = (top && ui_hit(bx_x, by, 16, 14)) ? 1 : 0;
+  if (port) {
+    int bx_up = bx_n - 21, bx_mu = bx_up - 19, bx_p3 = bx_mu - 24;
+    int hp3 = (top && ui_hit(bx_p3, by, 21, 14)) ? 1 : 0;
+    int hmu = (top && ui_hit(bx_mu, by, 16, 14)) ? 1 : 0;
+    int hup = (top && ui_hit(bx_up, by, 16, 14)) ? 1 : 0;
+    fill_rect(bx_p3, by, 21, 14, amb ? rgb(82, 56, 18) : (hp3 ? rgb(46, 56, 72) : rgb(22, 28, 38)));
+    stroke_rect(bx_p3, by, 21, 14, amb ? c_amber : (hp3 ? c_amber : rgb(48, 58, 74)));
+    c_text(bx_p3 + 5, by + 4, "P3", amb ? c_amber : (hp3 ? c_fg_hi : c_fg_mid));
+    fill_rect(bx_mu, by, 16, 14, p_muted[p] ? rgb(98, 34, 42) : (hmu ? rgb(46, 56, 72) : rgb(22, 28, 38)));
+    stroke_rect(bx_mu, by, 16, 14, p_muted[p] ? c_coral : (hmu ? c_coral : rgb(48, 58, 74)));
+    c_text(bx_mu + 6, by + 4, "M", p_muted[p] ? c_fg_hi : (hmu ? c_coral : c_fg_mid));
+    fill_rect(bx_up, by, 16, 14, hup ? rgb(30, 74, 94) : rgb(22, 28, 38));
+    stroke_rect(bx_up, by, 16, 14, hup ? c_cyan : rgb(48, 58, 74));
+    c_text(bx_up + 6, by + 4, "^", hup ? c_fg_hi : c_fg_mid);
+  }
   fill_rect(bx_n, by, 16, 14, hn ? rgb(54, 68, 88) : rgb(24, 30, 42)); stroke_rect(bx_n, by, 16, 14, hn ? c_amber : rgb(48, 58, 74)); fill_rect(bx_n + 4, by + 9, 8, 2, hn ? c_amber : c_fg_mid);
   fill_rect(bx_m, by, 16, 14, hm ? rgb(54, 68, 88) : rgb(24, 30, 42)); stroke_rect(bx_m, by, 16, 14, hm ? c_cyan : rgb(48, 58, 74)); stroke_rect(bx_m + 4, by + 3, 8, 8, hm ? c_cyan : c_fg_mid);
   fill_rect(bx_x, by, 16, 14, hx ? rgb(156, 48, 56) : rgb(24, 30, 42)); stroke_rect(bx_x, by, 16, 14, hx ? c_coral : rgb(48, 58, 74));
@@ -1434,9 +1941,13 @@ int render_window(int w) {
   else if (w == W_SYN) render_win_synth(wx, wy, ww, wh, ena);
   else if (w == W_EDIT) render_win_edit(wx, wy, ww, wh, ena);
   else if (w == W_PNT) render_win_paint(wx, wy, ww, wh, ena);
+  else if (port) render_win_portal(w, wx, wy, ww, wh, ena);
 
   clip_reset();
-  int gx = wx + ww - 3, gy = wy + wh - 3, gc = foc ? rgb(82, 128, 148) : rgb(50, 60, 76);
+  if (port) {
+    for (int dy = 0; dy < 11; dy++) fill_rect(wx + ww - 2 - dy, wy + wh - 12 + dy, dy + 1, 1, rgb(12, 16, 24));
+  }
+  int gx = wx + ww - 3, gy = wy + wh - 3, gc = foc ? (amb ? c_amber : rgb(82, 128, 148)) : rgb(50, 60, 76);
   draw_line(gx - 9, gy, gx, gy - 9, gc); draw_line(gx - 5, gy, gx, gy - 5, gc); draw_line(gx - 2, gy, gx, gy - 2, gc);
   return 0;
 }
@@ -1447,11 +1958,12 @@ int frame_w(void) { return 0; }
 int on_resize(int w, int h) {
   if (!layout_custom) layout_default();
   else for (int i = 0; i < N_WIN; i++) {
-    if (win_max[i]) set_rect(i, 6, TOPBAR_H + 6, CK_W - 12, CK_H - TOPBAR_H - 12);
+    int mw = is_portal(i) ? 280 : 240, mh = is_portal(i) ? 180 : 160;
+    if (wm_max[i]) set_rect(i, 6, TOPBAR_H + 6, CK_W - 12, CK_H - TOPBAR_H - 12);
     else {
-      if (win_w[i] > CK_W - 16) win_w[i] = iclamp(CK_W - 16, 240, CK_W);
-      if (win_h[i] > CK_H - TOPBAR_H - 16) win_h[i] = iclamp(CK_H - TOPBAR_H - 16, 160, CK_H);
-      win_x[i] = iclamp(win_x[i], 4, CK_W - 80); win_y[i] = iclamp(win_y[i], TOPBAR_H + 4, CK_H - 60);
+      if (wm_w[i] > CK_W - 16) wm_w[i] = iclamp(CK_W - 16, mw, CK_W);
+      if (wm_h[i] > CK_H - TOPBAR_H - 16) wm_h[i] = iclamp(CK_H - TOPBAR_H - 16, mh, CK_H);
+      wm_x[i] = iclamp(wm_x[i], 4, CK_W - 80); wm_y[i] = iclamp(wm_y[i], TOPBAR_H + 4, CK_H - 60);
     }
   }
   last_vp_w = w; last_vp_h = h; return 0;
@@ -1478,20 +1990,25 @@ int init(void) {
   my_pid_s[2] = hex[(r >> 4) & 15];  my_pid_s[3] = hex[r & 15]; my_pid_s[4] = 0;
   for (int i = 0; i < MAX_PEERS; i++) { peer_id[i * 8] = 0; peer_seen[i] = -9999; }
 
-  for (int i = 0; i < N_WIN; i++) { z_order[i] = i; win_min[i] = 0; win_max[i] = 0; win_open[i] = (i <= W_SYN) ? 1 : 0; }
-  layout_default(); win_raise(W_SH); last_vp_w = CK_W; last_vp_h = CK_H;
+  for (int i = 0; i < N_WIN; i++) { z_order[i] = i; wm_min[i] = 0; wm_max[i] = 0; wm_open[i] = (i <= W_SYN) ? 1 : 0; }
+  for (int p = 0; p < N_PORTAL; p++) {
+    p_is_src[p] = 0; p_caps[p] = 0; p_muted[p] = 0; p_stat[p] = WIN_EMPTY; p_placed[p] = 0; p_load_tick[p] = 0;
+    p_ref[p * P_REF_CAP] = 0; p_src[p * FILE_CAP] = 0; p_title[p * P_TITLE_CAP] = 0; p_err[p * P_ERR_CAP] = 0;
+  }
+  p_capture_slot = 0; p_hover_slot = 0; beam_active = 0; last_win_focus = -1;
+  layout_default(); wm_raise(W_SH); last_vp_w = CK_W; last_vp_h = CK_H;
 
   fs_init_defaults(); ed_file = 0; ed_cur = 0; ed_scroll = 0; ed_rebuild_lines();
   d3_build(0);
   for (int i = 0; i < 64; i++) tel_hist[i] = 28 + ((ksin(i * 10) + 1024) >> 6);
 
-  sb_rst(); sb_s("SPELL/OS // MULTICS-WASM32  ["); sb_i(CK_W); sb_c('x'); sb_i(CK_H); sb_s("  60Hz  CES TIME-SHARE]"); term_push(sb, c_cyan);
-  sb_rst(); sb_s("kernel  : shimu-c99 -> wasm32 AOT  |  node: "); sb_s(my_pid_s); sb_s("  |  chan: live P2P"); term_push(sb, c_fg_mid);
+  sb_rst(); sb_s("SPELL/OS // RIO+MULTICS-WASM32  ["); sb_i(CK_W); sb_c('x'); sb_i(CK_H); sb_s("  60Hz  CES]"); term_push(sb, c_cyan);
+  sb_rst(); sb_s("kernel  : shimu-c99 -> wasm32 AOT  |  node: "); sb_s(my_pid_s); sb_s("  |  rio: 7 live portals"); term_push(sb, c_fg_mid);
   sb_rst(); sb_s("surface : "); sb_i(CK_W); sb_c('x'); sb_i(CK_H); sb_s(" 1:1 RGBA32  |  audio: 4-wave 16-voice WebAudio"); term_push(sb, c_fg_mut);
   term_push("disk    : IndexedDB mounted (hello.c.spell, ripple.c.spell, README.txt)", c_fg_mut);
-  term_push("procs   : [01 sh] [02 grimoire] [03 3d/sys] [04 synth]  (+edit, +paint)", c_fg_mut);
+  term_push("procs   : [01 sh] [02 grimoire] [03 3d/sys] [04 synth] (+edit +paint P1..P7)", c_fg_mut);
   term_push("------------------------------------------------------------------------", c_fg_dim);
-  term_push("ready. try: help | ps | ls | who | say <msg> | edit hello.c | open paint", c_amber);
+  term_push("ready. try: help | ps | spawn mandelbrot_hd.c.spell | beam 1 | edit hello.c", c_amber);
 
   ed_err[0] = 0;
   if (store_get("__last_err", ed_err, 128) > 0) {
@@ -1517,32 +2034,32 @@ int tick(void) {
     }
   }
   if ((tick_cnt % 3) == 0) {
-    int on = 0; for (int w = 0; w < N_WIN; w++) if (win_open[w] && !win_min[w]) on++;
+    int on = 0; for (int w = 0; w < N_WIN; w++) if (wm_open[w] && !wm_min[w]) on++;
     int wave = ((ksin(tick_cnt * 4) + 1024) >> 6) + ((kcos(tick_cnt * 7) + 1024) >> 7);
     tel_hist[tel_idx] = iclamp(16 + on * 5 + wave + (syn_env >> 2) + tel_pulse, 12, 96);
     tel_idx = (tel_idx + 1) & 63;
   }
   if (++hb_timer >= 180) { hb_timer = 0; send_hb(); }
-  chan_pump(); net_pump();
+  chan_pump(); net_pump(); portal_pump();
   return 0;
 }
 
 int on_char(int ch) {
-  if (focus_win == W_SH && win_open[W_SH] && !win_min[W_SH]) {
+  if (focus_win == W_SH && wm_open[W_SH] && !wm_min[W_SH]) {
     if (ch == 13) { cmd_buf[cmd_len] = 0; cmd_exec(cmd_buf); cmd_len = 0; cmd_buf[0] = 0; }
     else if (ch == 8 || ch == 127) { if (cmd_len > 0) cmd_buf[--cmd_len] = 0; }
     else if (ch >= 32 && ch <= 126 && cmd_len < 114) { cmd_buf[cmd_len++] = (char)ch; cmd_buf[cmd_len] = 0; }
-  } else if (focus_win == W_GRIM && grim_filt_foc && win_open[W_GRIM] && !win_min[W_GRIM]) {
+  } else if (focus_win == W_GRIM && grim_filt_foc && wm_open[W_GRIM] && !wm_min[W_GRIM]) {
     if (ch == 8 || ch == 127) { if (grim_filt_len > 0) { grim_filt[--grim_filt_len] = 0; grim_scroll = 0; } }
     else if (ch == 27 || ch == 13) grim_filt_foc = 0;
     else if (ch >= 32 && ch <= 126 && grim_filt_len < 28) { grim_filt[grim_filt_len++] = (char)ch; grim_filt[grim_filt_len] = 0; grim_scroll = 0; }
-  } else if (focus_win == W_EDIT && win_open[W_EDIT] && !win_min[W_EDIT]) {
+  } else if (focus_win == W_EDIT && wm_open[W_EDIT] && !wm_min[W_EDIT]) {
     if (ch == 13) ed_ins('\n'); else if (ch == 8 && ed_cur > 0) { ed_cur--; ed_del_at(ed_cur); }
     else if (ch == 127) ed_del_at(ed_cur);
     else if (ch == 9) { ed_ins(' '); ed_ins(' '); }
     else if (ch >= 32 && ch <= 126) ed_ins(ch);
     ed_ensure_vis(18);
-  } else if (focus_win == W_SYN && win_open[W_SYN] && !win_min[W_SYN]) {
+  } else if (focus_win == W_SYN && wm_open[W_SYN] && !wm_min[W_SYN]) {
     const char *km = "zsxdcvgbhnjmq2w3e";
     for (int i = 0; i < 17; i++) if (s_low(ch) == km[i]) { syn_active_key = i; syn_trig(i, 180, 42); break; }
   }
@@ -1550,7 +2067,7 @@ int on_char(int ch) {
 }
 
 int on_key(int code) {
-  if (focus_win == W_SH && win_open[W_SH] && !win_min[W_SH]) {
+  if (focus_win == W_SH && wm_open[W_SH] && !wm_min[W_SH]) {
     if (code == 1 && hist_cnt > 0) {
       int lim = (hist_cnt < HIST_MAX) ? hist_cnt : HIST_MAX;
       if (hist_pos < lim - 1) hist_pos++;
@@ -1560,9 +2077,9 @@ int on_key(int code) {
       else { hist_pos = -1; cmd_len = 0; cmd_buf[0] = 0; }
     } else if (code == 20) term_scroll += 6;
     else if (code == 21) { term_scroll -= 6; if (term_scroll < 0) term_scroll = 0; }
-  } else if (focus_win == W_GRIM && win_open[W_GRIM] && !win_min[W_GRIM]) {
+  } else if (focus_win == W_GRIM && wm_open[W_GRIM] && !wm_min[W_GRIM]) {
     if (code == 1) grim_scroll--; else if (code == 2) grim_scroll++;
-  } else if (focus_win == W_EDIT && win_open[W_EDIT] && !win_min[W_EDIT]) {
+  } else if (focus_win == W_EDIT && wm_open[W_EDIT] && !wm_min[W_EDIT]) {
     int ln = 0, col = 0; ed_pos_to_lc(ed_cur, &ln, &col); int n = fs_len[ed_file];
     if (code == 3 && ed_cur > 0) ed_cur--;
     else if (code == 4 && ed_cur < n) ed_cur++;
@@ -1585,33 +2102,83 @@ int render(int t) {
     int row = y * CK_W; for (int x = 14; x < CK_W - 4; x += 24) fb[row + x] = c_desk_dot;
   }
 
+  if (p_capture_slot > 0 && (!mdown || mreleased) && !mclicked) {
+    int cw_w = slot_to_win(p_capture_slot);
+    if (wm_open[cw_w] && !wm_min[cw_w] && win_stat(p_capture_slot) == WIN_ALIVE) {
+      int lx = iclamp(mx - p_cx(cw_w), 0, p_cw(cw_w) - 1), ly = iclamp(my - p_cy(cw_w), 0, p_ch(cw_w) - 1);
+      win_mouse(p_capture_slot, 3, mbtn, lx, ly); p_last_mx = lx; p_last_my = ly;
+    }
+    p_capture_slot = 0;
+  }
   if (!mdown || mreleased) { drag_mode = 0; drag_win = -1; }
-  top_hover_win = hit_top_window(mx, my);
-  active_hit_win = (!drag_mode) ? top_hover_win : -1;
-  client_clicked = 0;
 
-  if (mclicked && my >= TOPBAR_H && top_hover_win >= 0) {
-    int w = top_hover_win; win_raise(w);
-    int wx = win_x[w], wy = win_y[w], ww = win_w[w], wh = win_h[w];
+  int over_toast = (beam_active && ui_hit(beam_toast_x(), TOPBAR_H + 6, beam_toast_w(), 26)) ? 1 : 0;
+  int toast_click = (mclicked && over_toast) ? 1 : 0;
+  top_hover_win = over_toast ? -1 : hit_top_window(mx, my);
+  active_hit_win = (!drag_mode && !over_toast) ? top_hover_win : -1;
+  client_clicked = 0;
+  int p_sent_down = 0;
+
+  if (mclicked && my >= TOPBAR_H && !over_toast && top_hover_win >= 0) {
+    int w = top_hover_win; wm_raise(w);
+    int wx = wm_x[w], wy = wm_y[w], ww = wm_w[w], wh = wm_h[w], port = is_portal(w);
     int by = wy + 4, bx_x = wx + ww - 20, bx_m = bx_x - 19, bx_n = bx_m - 19;
-    if (ui_hit(bx_x, by, 16, 14)) { win_close(w); snd_play(310, 26, 1, 18); }
-    else if (ui_hit(bx_m, by, 16, 14)) { win_toggle_max(w); snd_play(560, 26, 1, 18); }
-    else if (ui_hit(bx_n, by, 16, 14)) { win_toggle_min(w); snd_play(380, 26, 1, 18); }
+    int bx_up = bx_n - 21, bx_mu = bx_up - 19, bx_p3 = bx_mu - 24;
+    if (ui_hit(bx_x, by, 16, 14)) { wm_close(w); snd_play(310, 26, 1, 18); }
+    else if (ui_hit(bx_m, by, 16, 14)) { wm_toggle_max(w); snd_play(560, 26, 1, 18); }
+    else if (ui_hit(bx_n, by, 16, 14)) { wm_toggle_min(w); snd_play(380, 26, 1, 18); }
+    else if (port && ui_hit(bx_up, by, 16, 14)) { portal_promote(w); }
+    else if (port && ui_hit(bx_mu, by, 16, 14)) { portal_toggle_mute(w); }
+    else if (port && ui_hit(bx_p3, by, 21, 14)) { portal_toggle_amber(w); }
     else if (my < wy + TITLE_H) {
-      if (win_max[w]) win_toggle_max(w);
-      drag_win = w; drag_mode = 1; drag_ox = mx - win_x[w]; drag_oy = my - win_y[w]; layout_custom = 1;
+      if (wm_max[w]) wm_toggle_max(w);
+      drag_win = w; drag_mode = 1; drag_ox = mx - wm_x[w]; drag_oy = my - wm_y[w]; layout_custom = 1;
     } else if (mx >= wx + ww - 14 && my >= wy + wh - 14) {
-      drag_win = w; drag_mode = 2; drag_ox = mx; drag_oy = my; drag_sw = ww; drag_sh = wh; win_max[w] = 0; layout_custom = 1;
+      drag_win = w; drag_mode = 2; drag_ox = mx; drag_oy = my; drag_sw = ww; drag_sh = wh; wm_max[w] = 0; layout_custom = 1;
+    } else if (port && win_stat(portal_slot(w)) == WIN_ALIVE) {
+      int slot = portal_slot(w);
+      int lx = iclamp(mx - p_cx(w), 0, p_cw(w) - 1), ly = iclamp(my - p_cy(w), 0, p_ch(w) - 1);
+      win_mouse(slot, 1, mbtn, lx, ly);
+      p_capture_slot = slot; p_hover_slot = slot; p_last_mx = lx; p_last_my = ly; p_sent_down = 1;
+      if (mreleased || !mdown) { win_mouse(slot, 3, mbtn, lx, ly); p_capture_slot = 0; }
     } else { active_hit_win = w; client_clicked = 1; }
   }
 
   if (drag_win >= 0 && mdown) {
-    int w = drag_win;
-    if (drag_mode == 1) { win_x[w] = iclamp(mx - drag_ox, 40 - win_w[w], CK_W - 40); win_y[w] = iclamp(my - drag_oy, TOPBAR_H, CK_H - 28); }
-    else if (drag_mode == 2) { win_w[w] = iclamp(drag_sw + (mx - drag_ox), 240, CK_W - 8); win_h[w] = iclamp(drag_sh + (my - drag_oy), 160, CK_H - TOPBAR_H - 4); }
+    int w = drag_win, min_w = is_portal(w) ? 280 : 240, min_h = is_portal(w) ? 180 : 160;
+    if (drag_mode == 1) { wm_x[w] = iclamp(mx - drag_ox, 40 - wm_w[w], CK_W - 40); wm_y[w] = iclamp(my - drag_oy, TOPBAR_H, CK_H - 28); }
+    else if (drag_mode == 2) { wm_w[w] = iclamp(drag_sw + (mx - drag_ox), min_w, CK_W - 8); wm_h[w] = iclamp(drag_sh + (my - drag_oy), min_h, CK_H - TOPBAR_H - 4); }
   }
 
-  for (int i = 0; i < N_WIN; i++) { int w = z_order[i]; if (win_open[w] && !win_min[w]) render_window(w); }
+  if (!p_sent_down && p_capture_slot > 0 && mdown) {
+    int cw_w = slot_to_win(p_capture_slot);
+    if (!wm_open[cw_w] || wm_min[cw_w] || win_stat(p_capture_slot) != WIN_ALIVE) p_capture_slot = 0;
+    else {
+      int lx = iclamp(mx - p_cx(cw_w), 0, p_cw(cw_w) - 1), ly = iclamp(my - p_cy(cw_w), 0, p_ch(cw_w) - 1);
+      if (lx != p_last_mx || ly != p_last_my) { win_mouse(p_capture_slot, 2, mbtn, lx, ly); p_last_mx = lx; p_last_my = ly; }
+    }
+  } else if (!p_sent_down && p_capture_slot == 0 && !drag_mode && top_hover_win >= WIN_PORTAL_BASE) {
+    int w = top_hover_win, slot = portal_slot(w);
+    int cx = p_cx(w), cy = p_cy(w), cw = p_cw(w), ch = p_ch(w);
+    int in_grip = (mx >= wm_x[w] + wm_w[w] - 14 && my >= wm_y[w] + wm_h[w] - 14) ? 1 : 0;
+    if (!in_grip && ui_hit(cx, cy, cw, ch) && win_stat(slot) == WIN_ALIVE) {
+      int lx = mx - cx, ly = my - cy;
+      if (slot != p_hover_slot || lx != p_last_mx || ly != p_last_my) {
+        win_mouse(slot, 2, 0, lx, ly); p_hover_slot = slot; p_last_mx = lx; p_last_my = ly;
+      }
+    } else p_hover_slot = 0;
+  } else if (p_capture_slot == 0) p_hover_slot = 0;
+
+  for (int p = 0; p < N_PORTAL; p++) {
+    int w = WIN_PORTAL_BASE + p, slot = p + 1;
+    if ((!wm_open[w] || wm_min[w]) && (p_placed[p] || wm_open[w])) {
+      win_place(slot, 0, 0, 0, 0, 0); p_placed[p] = 0;
+    }
+  }
+  wm_sync_focus();
+
+  for (int i = 0; i < N_WIN; i++) { int w = z_order[i]; if (wm_open[w] && !wm_min[w]) render_window(w); }
+  render_beam_toast(toast_click);
   render_topbar();
   return 0;
 }

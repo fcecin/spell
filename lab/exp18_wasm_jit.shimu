@@ -163,7 +163,7 @@
          (str/contains? (to-str ((get m "lineage"))) "amber-crt.spell")
          (str/contains? (to-str ((get m "lineage"))) "wasm-jit.spell"))))
 
-; 10. Bare-metal empty machine screen (`magic-home.spell` -> `#! c-kit` -> `#! c-wasm`) compiles & executes cleanly!
+; 10. SPELL/OS (`magic-home.spell` -> `#! rio` -> `#! c-kit` -> `#! c-wasm`) compiles & executes cleanly!
 (let ((h-wasm nil)
       (exec-comp (fn (cmd args)
                    (cond ((= cmd "has-exec?") true)
@@ -171,16 +171,28 @@
                          ((= cmd "compile") (map "id" "h1" "bytes" (len (nth args 0)) "exports" (list "get_fb" "fb_bytes" "frame_w" "render" "ckit_set_dim" "ckit_mouse" "ckit_end_frame")))
                          ((= cmd "call") (if (= (nth args 1) "fb_bytes") 4194304 0))
                          (else nil)))))
-  (let ((src (str "#! c-kit\n#define MACHINE_MCP_URL \"https://ces.pubcom.org/service/spell/m/0123456789abcdef/mcp\"\n"
-                  (str/slice (fs/read (path/join SPELLS "magic-home.spell")) 9 (str/len (fs/read (path/join SPELLS "magic-home.spell"))))))
-        (mh (boot/run src "magic-home.spell" (map "crt" (vmsdk/pin HW_REF) "compute" exec-comp "clock" CLOCK_PIN) SPELLS)))
-    (check "magic-home compiles bare-metal machine screen to valid \\x00asm" (valid-wasm? h-wasm))
-    (check "magic-home lineage is c-wasm -> c-kit -> magic-home"
-           (= ((get mh "lineage")) (list "c-wasm.spell" "c-kit.spell" "magic-home.spell")))
-    (let ((r (node-exec-wasm h-wasm
-               "const fs=require('fs');const b=fs.readFileSync(process.argv[1]);const inst=new WebAssembly.Instance(new WebAssembly.Module(b),{wasi_snapshot_preview1:{proc_exit:()=>{},fd_write:()=>0,fd_read:()=>0,fd_close:()=>0,fd_seek:()=>0}});const e=inst.exports;e.ckit_set_dim(640,400);e.render(0);const p=e.get_fb();const fb=new Uint32Array(e.memory.buffer,p,640*400);let diff=0;for(let i=0;i<fb.length;i++)if(fb[i]!==fb[0])diff++;console.log(diff>100?'OK':'BAD:'+diff);")))
-      (check (str "magic-home bare-metal machine screen executes in real WebAssembly and draws MCP URL (" r ")")
-             (or (= r "OK") (= r "SKIP"))))))
+  (let ((raw (fs/read (path/join SPELLS "magic-home.spell")))
+        (pos 0)
+        (n 0))
+    (set! n (str/len raw))
+    (while (and (< pos n) (str/starts-with? (str/slice raw pos n) "#!"))
+      (let ((nl (str/index-of (str/slice raw pos n) "\n")))
+        (set! pos (if (< nl 0) n (+ pos nl 1)))))
+    (let ((src (str (str/slice raw 0 pos)
+                    "#define MACHINE_MCP_URL \"https://ces.pubcom.org/service/spell/m/0123456789abcdef/mcp\"\n"
+                    (str/slice raw pos n)))
+          (mh (boot/run src "magic-home.spell" (map "crt" (vmsdk/pin HW_REF) "compute" exec-comp "clock" CLOCK_PIN) SPELLS)))
+      (let ((lin (to-str ((get mh "lineage")))))
+        (check "magic-home compiles SPELL/OS (#! rio -> #! c-kit) to valid \\x00asm" (valid-wasm? h-wasm))
+        (check "magic-home lineage includes c-wasm, c-kit, rio, magic-home"
+               (and (str/contains? lin "c-wasm.spell")
+                    (str/contains? lin "c-kit.spell")
+                    (str/contains? lin "rio.spell")
+                    (str/contains? lin "magic-home.spell"))))
+      (let ((r (node-exec-wasm h-wasm
+                 "const fs=require('fs');const b=fs.readFileSync(process.argv[1]);const inst=new WebAssembly.Instance(new WebAssembly.Module(b),{wasi_snapshot_preview1:{proc_exit:()=>{},fd_write:()=>0,fd_read:()=>0,fd_close:()=>0,fd_seek:()=>0}});const e=inst.exports;e.ckit_set_dim(640,400);if(e.init)e.init();e.render(0);const p=e.get_fb();const fb=new Uint32Array(e.memory.buffer,p,640*400);let diff=0;for(let i=0;i<fb.length;i++)if(fb[i]!==fb[0])diff++;console.log(diff>100?'OK':'BAD:'+diff);")))
+        (check (str "magic-home SPELL/OS executes in real WebAssembly and paints UI (" r ")")
+               (or (= r "OK") (= r "SKIP")))))))
 
 (vmsdk/close! HW)
 (println (str "exp18_wasm_jit.shimu: PASSED=" PASS " FAILED=" FAIL " (Spell->Shimu->C99->WASM32, runtime=" (sys/runtime) ")"))
