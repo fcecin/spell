@@ -490,8 +490,15 @@ int render(int t) {
   clear_fb(bg);
   fill_rect(pad, 10, CK_W - pad * 2, 24, card); stroke_rect(pad, 10, CK_W - pad * 2, 24, rule);
   fill_rect(pad + 1, 11, 4, 22, vcol[3]); draw_text(pad + 12, 18, "${title}", paper, 1);
-  draw_text(CK_W - pad - 116, 18, playing ? "RUN  BPM" : "HOLD BPM", playing ? vcol[1] : mut, 1);
-  draw_int(CK_W - pad - 42, 18, bpm, paper, 1);
+  int rx_p = CK_W - pad - 156, rx_m = CK_W - pad - 96, rx_pl = CK_W - pad - 24;
+  fill_rect(rx_p, 13, 52, 18, playing ? vcol[1] : bg); stroke_rect(rx_p, 13, 52, 18, playing ? paper : rule);
+  draw_text(rx_p + 7, 18, playing ? "> RUN" : "|| OFF", playing ? bg : mut, 1);
+  if (mclicked && ui_hit(rx_p, 13, 52, 18)) { playing = !playing; snd_beep(playing ? 523 : 262, 24); }
+  fill_rect(rx_m, 13, 18, 18, bg); stroke_rect(rx_m, 13, 18, 18, rule); draw_text(rx_m + 6, 18, "-", paper, 1);
+  if (mclicked && ui_hit(rx_m, 13, 18, 18)) { bpm = iclamp(bpm - 6, 60, 220); snd_beep(220, 18); }
+  draw_text(rx_m + 22, 18, "BPM", mut, 1); draw_int(rx_m + 44, 18, bpm, paper, 1);
+  fill_rect(rx_pl, 13, 18, 18, bg); stroke_rect(rx_pl, 13, 18, 18, rule); draw_text(rx_pl + 6, 18, "+", paper, 1);
+  if (mclicked && ui_hit(rx_pl, 13, 18, 18)) { bpm = iclamp(bpm + 6, 60, 220); snd_beep(440, 18); }
 
   int gy = 48, gh = (CK_H - 134) / NVOICES; if (gh < 34) gh = 34;
   int gx0 = pad + 54, gw = CK_W - gx0 - pad;
@@ -500,9 +507,14 @@ int render(int t) {
     int col = vmute[v] ? rule : vcol[v];
     fill_rect(pad, ry, 46, rh, card); stroke_rect(pad, ry, 46, rh, vflash[v] > 0 ? paper : col);
     fill_rect(pad + 1, ry + 1, 4, rh - 2, col);
-    draw_text(pad + 10, ry + rh / 2 - 4, v == 0 ? "V1" : (v == 1 ? "V2" : (v == 2 ? "V3" : "V4")), paper, 1);
-    draw_int(pad + 26, ry + rh / 2 - 4, n, mut, 1);
-    if (mclicked && ui_hit(pad, ry, 46, rh)) { vmute[v] = !vmute[v]; snd_beep(vhz[v], 20); }
+    draw_text(pad + 10, ry + 6, v == 0 ? "V1" : (v == 1 ? "V2" : (v == 2 ? "V3" : "V4")), paper, 1);
+    fill_rect(pad + 10, ry + rh - 18, 30, 14, bg); stroke_rect(pad + 10, ry + rh - 18, 30, 14, rule);
+    draw_int(pad + 16, ry + rh - 15, n, mut, 1);
+    if (mclicked && ui_hit(pad + 10, ry + rh - 18, 30, 14)) {
+      vlen[v] = (n == 16) ? 12 : ((n == 12) ? 10 : ((n == 10) ? 8 : 16));
+      if (vstep[v] >= vlen[v]) vstep[v] = 0;
+      snd_beep(vhz[v] + 60, 18);
+    } else if (mclicked && ui_hit(pad, ry, 46, rh)) { vmute[v] = !vmute[v]; snd_beep(vhz[v], 20); }
     for (int s = 0; s < n; s++) {
       int sx = gx0 + s * cw, sw = cw - 3; if (sw < 6) sw = 6;
       int on = grid[v * MAXSTEPS + s], cur = (s == ((vstep[v] + n - 1) % n)) ? 1 : 0;

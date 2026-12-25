@@ -1,5 +1,5 @@
 #! c-kit
-/* keys: [DRAG] Pan  [N] Note  [S] Sea  [T] Link  [1..4] Ink */
+/* keys: [DRAG] Pan */
 /* LOOMWEAVE - Multiplayer Human & [AI]-Citizen Spatial Tabletop (60 FPS WASM32) */
 
 #define MAX_CARDS   48
@@ -18,48 +18,22 @@
 #define MODE_THREAD  3
 #define PEER_TTL  3600
 
-/* Palette: Brazilian Serigraph Cotton Rag x Plan 9 Rio */
-int c_paper,c_paper_a,c_paper_b,c_dot,c_cross,c_vellum,c_laid,c_rule;
-int c_ink_blk,c_mid,c_mut,c_dim,c_btn_bg,c_btn_hov,c_ai_red,c_wish_bg;
-int spot_ink[4];
-
-/* Viewport, camera, interaction & drag state */
-int tick_cnt=0,last_vw=0,last_vh=0,last_mx=-1,last_my=-1;
-int cam_x=-640,cam_y=-342,cam_custom=0,cur_ink=0,ui_mode=0,sel_card=-1,thread_from=-1;
-int drag_kind=0,drag_card=-1,drag_mx0=0,drag_my0=0,drag_ox0=0,drag_oy0=0,drag_moved=0;
-
-/* Sovereign identity & sync */
+int c_paper,c_paper_a,c_paper_b,c_dot,c_cross,c_vellum,c_laid,c_rule,c_ink_blk,c_mid,c_mut,c_dim,c_btn_bg,c_btn_hov,c_ai_red,c_wish_bg,spot_ink[4];
+int tick_cnt=0,last_vw=0,last_vh=0,last_mx=-1,last_my=-1,cam_x=-640,cam_y=-342,cam_custom=0,cur_ink=0,ui_mode=0,sel_card=-1,thread_from=-1,drag_kind=0,drag_card=-1,drag_mx0=0,drag_my0=0,drag_ox0=0,drag_oy0=0,drag_moved=0;
 char my_pub[72],my_id[12],my_handle[24];
 int my_wx=-12,my_wy=-156,hb_cd=0,move_bc_cd=0,card_seq=1,sync_cursor=-1,sync_cd=0;
-
-/* Cards (single-writer Living Actor Pages) */
-int c_used[MAX_CARDS],c_kind[MAX_CARDS],c_role[MAX_CARDS];
-int c_wx[MAX_CARDS],c_wy[MAX_CARDS],c_ink[MAX_CARDS],z_ord[MAX_CARDS];
-char c_cid[MAX_CARDS*16],c_oid[MAX_CARDS*12],c_hdl[MAX_CARDS*24];
-char c_sha[MAX_CARDS*68],c_tng[MAX_CARDS*20],c_txt[MAX_CARDS*160];
+int c_used[MAX_CARDS],c_kind[MAX_CARDS],c_role[MAX_CARDS],c_wx[MAX_CARDS],c_wy[MAX_CARDS],c_ink[MAX_CARDS],z_ord[MAX_CARDS];
+char c_cid[MAX_CARDS*16],c_oid[MAX_CARDS*12],c_hdl[MAX_CARDS*24],c_sha[MAX_CARDS*68],c_tng[MAX_CARDS*20],c_txt[MAX_CARDS*160];
 char st_cid[16],st_oid[12],st_hdl[24],st_sha[68],st_tng[20],st_txt[160];
-
-/* Lineage ink threads */
 int t_used[MAX_THREADS],t_ink[MAX_THREADS];
 char t_from[MAX_THREADS*16],t_to[MAX_THREADS*16],t_oid[MAX_THREADS*12];
-
-/* Live peer avatars (human & [AI]) */
-int p_used[MAX_PEERS],p_role[MAX_PEERS],p_seen[MAX_PEERS];
-int p_wx[MAX_PEERS],p_wy[MAX_PEERS],p_vx[MAX_PEERS],p_vy[MAX_PEERS];
+int p_used[MAX_PEERS],p_role[MAX_PEERS],p_seen[MAX_PEERS],p_wx[MAX_PEERS],p_wy[MAX_PEERS],p_vx[MAX_PEERS],p_vy[MAX_PEERS];
 char p_id[MAX_PEERS*12],p_hdl[MAX_PEERS*24];
-
-/* Live CES World Sea catalog */
 int sea_cnt=0,sea_rid=0,sea_state=0,sea_scroll=0,sea_seeded_live=0,sea_bytes[MAX_SEA];
 char sea_sha[MAX_SEA*68],sea_name[MAX_SEA*40],sea_title[MAX_SEA*48],sea_tng[MAX_SEA*20];
-
-/* Composer, net, chan, MCP store bridge & toast */
-char note_buf[128],net_rx[32768],ch_in_buf[512],ch_tx[512],ai_buf[1024],last_ai_cmd[1024];
-char toast_msg[96],sb[256];
-int note_len=0,note_drop_wx=0,note_drop_wy=0,net_st[1],ai_poll_cd=0;
-int stat_rejected=0,stat_rendered_avatars=0,toast_ttl=0,toast_col=0,sp=0;
+char note_buf[128],net_rx[32768],ch_in_buf[512],ch_tx[512],ai_buf[1024],last_ai_cmd[1024],toast_msg[96],sb[256];
+int note_len=0,note_drop_wx=0,note_drop_wy=0,net_st[1],ai_poll_cd=0,stat_rejected=0,stat_rendered_avatars=0,toast_ttl=0,toast_col=0,sp=0;
 int chime_hz[8]={294,330,392,440,494,587,659,784};
-
-/* -- 1. Integer String, Hash, Wire Builder & Audio -- */
 int s_len(const char *s){int n=0;while(s[n])n++;return n;}
 int s_low(int c){return(c>='A'&&c<='Z')?(c+32):c;}
 int s_cpy(char *d,int cap,const char *s){
@@ -126,10 +100,8 @@ int init_palette(void){
   c_vellum=rgb(252,250,244);c_laid=rgb(250,243,224);c_rule=rgb(222,214,199);
   c_ink_blk=rgb(24,24,27);c_mid=rgb(58,55,50);c_mut=rgb(104,98,89);c_dim=rgb(146,138,126);
   c_btn_bg=rgb(247,242,232);c_btn_hov=rgb(235,227,212);c_wish_bg=rgb(250,228,172);
-  spot_ink[0]=rgb(29,78,137);  /* Ultramarine #1d4e89 */
-  spot_ink[1]=rgb(223,154,30); /* Cadmium Saffron #df9a1e */
-  spot_ink[2]=rgb(30,120,88);  /* Botanical Viridian #1e7858 */
-  spot_ink[3]=rgb(201,58,39);  /* Cinnabar #c93a27 */
+  spot_ink[0]=rgb(29,78,137);spot_ink[1]=rgb(223,154,30);
+  spot_ink[2]=rgb(30,120,88);spot_ink[3]=rgb(201,58,39);
   c_ai_red=spot_ink[3];return 0;
 }
 int box_draw(int x,int y,int w,int h,int bg,int bd){fill_rect(x,y,w,h,bg);stroke_rect(x,y,w,h,bd);return 0;}
@@ -364,6 +336,14 @@ int apply_wire_msg(const char *msg,int relay){
     if(tag=='C'&&!is_hex64(st_sha))return 0;
     if(tag=='N'&&!st_txt[0])return 0;
     int role=(f_role[0]=='A'&&f_role[1]=='I')?1:0,wx=s_atoi(f_x),wy=s_atoi(f_y);
+    int tw=tag=='C'?SPELL_W:NOTE_W,th=tag=='C'?SPELL_H:NOTE_H;
+    if(card_find_cid(st_cid)<0&&rect_hits_card(wx,wy,tw,th,-1)){
+      for(int s=1;s<=4;s++){
+        if(!rect_hits_card(wx+s*244,wy,tw,th,-1)){wx+=s*244;break;}
+        if(!rect_hits_card(wx,wy+s*124,tw,th,-1)){wy+=s*124;break;}
+        if(!rect_hits_card(wx-s*244,wy+s*124,tw,th,-1)){wx-=s*244;wy+=s*124;break;}
+      }
+    }
     int r=card_commit(tag=='C'?CARD_SPELL:CARD_NOTE,role,wx,wy,s_atoi(f_ink));
     if(r>=0){
       peer_touch(st_oid,st_hdl,role,wx+12,wy-26,0);
@@ -505,9 +485,19 @@ int pump_net(void){
 int make_local_cid(char *out,int cap){
   sb_rst();sb_s("p-");sb_sn(my_id,4);sb_c('-');sb_i(card_seq++);return s_cpy(out,cap,sb);
 }
+int rect_hits_card(int x,int y,int w,int h,int sk){
+  for(int i=0;i<MAX_CARDS;i++){
+    if(!c_used[i]||i==sk)continue;
+    if(x<c_wx[i]+card_w(i)+16&&x+w+16>c_wx[i]&&y<c_wy[i]+card_h(i)+16&&y+h+16>c_wy[i])return 1;
+  }
+  return 0;
+}
 int next_drop_pos(int *ox,int *oy){
-  int n=count_cards();
-  *ox=cam_x+CK_W/2-110+((n%3)-1)*44;*oy=cam_y+CK_H/2-50+(((n/3)%3)-1)*34;return 0;
+  for(int r=0;r<6;r++)for(int c=0;c<3;c++){
+    int tx=-260+c*244,ty=92+r*124;
+    if(!rect_hits_card(tx,ty,SPELL_W,SPELL_H,-1)){*ox=tx;*oy=ty;return 0;}
+  }
+  int n=count_cards();*ox=cam_x+CK_W/2-110+((n%3)-1)*44;*oy=cam_y+CK_H/2-50+(((n/3)%3)-1)*34;return 0;
 }
 int stamp_my_note(const char *txt,int wx,int wy){
   if(!txt[0])return -1;
@@ -663,8 +653,6 @@ int render_card(int i){
     overprint_rect(bx+52,by+2,2,20,ink);overprint_rect(bx+2,by+20,50,2,ink);
     box_draw(bx,by,52,20,bhov?c_ink_blk:ink,c_ink_blk);
     draw_text(bx+8,by+7,"[OPEN]",c_vellum,1);
-    sb_rst();sb_c('#');sb_sn(card_sha(i),8);
-    draw_text_n(sx+12,sy+ch-21,sb,14,c_dim);
   }else{
     box_draw(sx,sy,cw,ch,c_laid,c_ink_blk);
     if(is_sel)stroke_rect(sx+1,sy+1,cw-2,ch-2,ink);
@@ -687,7 +675,6 @@ int draw_avatar_one(int wx,int wy,const char *pid,const char *hdl,int role,int i
   if(sx+160<0||sx-2>=CK_W||sy+8<0||sy-14>=CK_H)return 0;
   int pcol=role?c_ai_red:spot_ink[hash_str(pid)&3];
   box_draw(sx-2,sy-2,5,5,pcol,c_ink_blk);
-  /* Place 16x16 serigraph sigil & callsign cleanly above/right of pointer diamond */
   int gx=sx+6,gy=sy-12;
   draw_shadow(gx,gy,16,16,2,pcol);draw_sigil16(gx,gy,pid);
   int tx=gx+19,ty=gy+1;

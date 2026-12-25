@@ -706,7 +706,12 @@
     backBtn.className = 'spell-nav-btn hidden';
     backBtn.textContent = '← Back';
     backBtn.title = 'Return to previous (Shift+Esc or Browser Back)';
-    backBtn.addEventListener('click', () => { if (bootBackHandler) bootBackHandler(); });
+    backBtn.addEventListener('click', () => {
+      if (bootStack.length > 0 && bootBackHandler) bootBackHandler();
+      else if (viewingImmutable) {
+        try { location.href = location.origin + serviceBase + '/'; } catch (_) {}
+      }
+    });
 
     const worldLbl = document.createElement('span');
     worldLbl.id = 'spell-nav-world';
@@ -820,7 +825,12 @@
     tabBack.id = 'spell-nav-tab-back';
     tabBack.textContent = '← Back';
     tabBack.style.display = 'none';
-    tabBack.addEventListener('click', () => { if (bootBackHandler) bootBackHandler(); });
+    tabBack.addEventListener('click', () => {
+      if (bootStack.length > 0 && bootBackHandler) bootBackHandler();
+      else if (viewingImmutable) {
+        try { location.href = location.origin + serviceBase + '/'; } catch (_) {}
+      }
+    });
     const showBtn = document.createElement('button');
     showBtn.type = 'button';
     showBtn.id = 'spell-nav-show';
@@ -849,7 +859,12 @@
     if (!navEls) return;
     navEls.bar.classList.toggle('hidden', navCollapsed);
     navEls.tab.classList.toggle('visible', navCollapsed);
-    const hasBack = bootStack.length > 0;
+    const hasStackBack = bootStack.length > 0;
+    const hasHomeBack = !hasStackBack && Boolean(viewingImmutable);
+    const hasBack = hasStackBack || hasHomeBack;
+    navEls.backBtn.textContent = hasHomeBack ? '← SPELL/OS' : '← Back';
+    navEls.backBtn.title = hasHomeBack ? 'Return to SPELL/OS' : 'Return to previous (Shift+Esc or Browser Back)';
+    navEls.tabBack.textContent = hasHomeBack ? '← OS' : '← Back';
     navEls.backBtn.classList.toggle('hidden', !hasBack);
     navEls.tabBack.style.display = hasBack ? 'inline' : 'none';
     navEls.worldLbl.textContent = prettyNavName(curWorld);

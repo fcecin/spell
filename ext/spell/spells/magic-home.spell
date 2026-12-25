@@ -767,13 +767,13 @@ int net_pump(void){
       grim_rid=0;
       if(st>=200&&st<300){
         grim_parse_json(net_rx);grim_state=2;
-        if(!grim_logged){
-          grim_logged=1;
-          if(g_count>0){grim_sel_kind=0;grim_sel_idx=0;grim_scroll=0;}
-          sb_rst();sb_s("sea     : ");sb_i(g_count);sb_s(" worlds + ");sb_i(l_count);sb_s(" #! layers");term_push(sb,2);
-        }
+        if(!grim_logged&&g_count>0){grim_sel_kind=0;grim_sel_idx=0;grim_scroll=0;}
       }else{grim_state=3;grim_err_st=st;}
     }else if(rid==atlas_rid){atlas_rid=0;if(st>=200&&st<300)atlas_parse_layers(net_rx);}
+    if(!grim_logged&&grim_state==2&&grim_rid==0&&atlas_rid==0){
+      grim_logged=1;
+      sb_rst();sb_s("sea     : ");sb_i(g_count);sb_s(" worlds + ");sb_i(l_count);sb_s(" #! layers");term_push(sb,2);
+    }
     else if(rid==pub_rid){
       pub_rid=0;int rl=s_len(net_rx);
       if(st>=200&&st<300){
@@ -1060,6 +1060,20 @@ int portal_pump(void){
       p_stat[p]=st;
       if(st==WIN_ALIVE){
         char tb[64];if(win_title(slot,tb,64)>0&&tb[0]&&!s_starts(tb,"win")&&!s_starts(tb,"/c/"))s_cpy(p_title_ptr(p),P_TITLE_CAP,tb);
+        if(s_starts(p_title_ptr(p),"/c/")){
+          win_src_req(slot);char hd[240];int hn=win_read_src_at(slot,0,hd,239);
+          if(hn>10){
+            hd[hn]=0;
+            for(int i=0;i+4<hn;i++){
+              if(hd[i]=='/'&&hd[i+1]=='*'&&hd[i+2]==' '&&!s_starts(hd+i+3,"keys:")){
+                int j=i+3,k=0;char nt[48];
+                while(j<hn&&k<44&&hd[j]!='\n'&&hd[j]!='\r'&&!(hd[j]=='*'&&hd[j+1]=='/')&&!(hd[j]==' '&&hd[j+1]=='-'&&hd[j+2]=='-'))nt[k++]=hd[j++];
+                while(k>0&&nt[k-1]==' ')k--;nt[k]=0;
+                if(k>=3){s_cpy(p_title_ptr(p),P_TITLE_CAP,nt);break;}
+              }
+            }
+          }
+        }
         if(p_birth[p]<0){p_birth[p]=0;play_spell_chime(p_ref_ptr(p));}if(p_veil[p])veil_ensure_cache(p,1);vessel_shock(180,1);send_hb();
       }else if(st==WIN_CRASHED){
         if(win_err(slot,p_err_ptr(p),P_ERR_CAP)<=0||!p_err[p*P_ERR_CAP])s_cpy(p_err_ptr(p),P_ERR_CAP,"portal fault");
@@ -1324,10 +1338,22 @@ int render_win_grimoire(int wx,int wy,int ww,int wh,int ena){
       const char *tg=rk==0?(g_tongue+ri*20):(rk==1?"#! layer":"pet");
       int bytes=rk==0?g_bytes[ri]:(rk==1?l_bytes[ri]:0);
       draw_sigil(cx+8,ry+5,16,gs[0]?gs:gn);sb_rst();
-      if(rk==0){int pm=pet_find_sha(gs);if(pm>=0){sb_c('@');sb_s(pet_alias+pm*24);sb_s("  ");}sb_s(gt[0]?gt:gn);}
+      if(rk==0){
+        int pm=pet_find_sha(gs);if(pm>=0){sb_c('@');sb_s(pet_alias+pm*24);sb_s("  ");}
+        const char *raw=gt[0]?gt:gn;int rlen=s_len(raw),cut=rlen;
+        for(int ci=1;ci+2<rlen;ci++)if(raw[ci]==' '&&raw[ci+1]=='-'&&raw[ci+2]==' '){cut=ci;break;}
+        if(cut==rlen){
+          if(rlen>8&&s_eqi(raw+rlen-8,".c.spell"))cut=rlen-8;
+          else if(rlen>6&&s_eqi(raw+rlen-6,".spell"))cut=rlen-6;
+        }
+        int cap_up=(cut<rlen&&raw[0]>='a'&&raw[0]<='z')?1:0;
+        for(int ci=0;ci<cut;ci++){int ch=raw[ci];if(ci==0&&cap_up)ch-=32;else if(cut<rlen&&(ch=='_'||ch=='-'))ch=' ';sb_c(ch);}
+      }
       else if(rk==1){sb_s("#! ");sb_s(gn);if(gt[0]&&!s_eqi(gt,gn)){sb_s("  -  ");sb_s(gt);}}
       else{sb_c('@');sb_s(gn);sb_s("  ");sb_s(gt);}
-      c_text_n(col_nm,ry+9,sb,(nm_lim-col_nm-8)/6,(sel||hov)?c_fg_hi:c_fg_mid);
+      int maxc=(nm_lim-col_nm-8)/6;
+      if(maxc>3&&sp>maxc){sb[maxc-2]='.';sb[maxc-1]='.';sb[maxc]=0;}
+      c_text_n(col_nm,ry+9,sb,maxc,(sel||hov)?c_fg_hi:c_fg_mid);
       if(show_tg){int tc=rk==1?c_alt:(rk==2?c_warn:(s_eqi(tg,"c-kit")?c_ink0:(s_eqi(tg,"c-wasm")?c_warn:(s_eqi(tg,"lua-wasm")?c_ink2:c_alt))));c_text_n(col_tg,ry+9,tg,10,tc);}
       if(show_sz){sb_rst();if(rk==2){for(int h=0;h<6&&gs[h];h++)sb_c(gs[h]);}else if(bytes>0)sb_sz(bytes);else sb_s("-");c_text_n(col_sz,ry+9,sb,7,c_fg_mut);}
       if(hov&&client_clicked){
@@ -1366,11 +1392,12 @@ int render_win_term(int wx,int wy,int ww,int wh,int ena){
   int st=term_cnt-vis-term_scroll;if(st<0)st=0;int mc=(cw-20)/6,y=cy+7;
   for(int i=st;i<term_cnt-term_scroll&&y+9<cy+oh-2;i++){int sl=(term_head+i)%TERM_MAX;c_text_n(cx+8,y,term_buf+sl*TERM_COLS,mc,term_color_resolve(term_col[sl]));y+=13;}
   if(term_cnt>vis){int sbh=iclamp((vis*(oh-8))/term_cnt,16,oh-8),sby=cy+4+((ms-term_scroll)*(oh-8-sbh))/(ms>0?ms:1);c_rect(cx+cw-5,cy+4,3,oh-8,c_row_rule);c_rect(cx+cw-5,sby,3,sbh,c_accent);}
-  int iy=cy+oh+6;c_rect(cx,iy,cw,22,c_win_bg);c_stroke(cx,iy,cw,22,(focus_win==W_SH)?c_bd_foc:c_well_bd);
+  int iy=cy+oh+6,iw_in=cw-14;if(iw_in<60)iw_in=cw;
+  c_rect(cx,iy,iw_in,22,c_win_bg);c_stroke(cx,iy,iw_in,22,(focus_win==W_SH)?c_bd_foc:c_well_bd);
   sb_rst();sb_s(my_handle);sb_c('$');c_text(cx+7,iy+7,sb,c_accent);
-  int tx=cx+12+sp*6,av=(cw-(tx-cx)-10)/6;if(av<8)av=8;int off=(cmd_len>av-2)?(cmd_len-(av-2)):0;
+  int tx=cx+12+sp*6,av=(iw_in-(tx-cx)-10)/6;if(av<8)av=8;int off=(cmd_len>av-2)?(cmd_len-(av-2)):0;
   c_text_n(tx,iy+7,cmd_buf+off,av,c_fg_hi);
-  if(focus_win==W_SH&&((tick_cnt>>4)&1)==0&&tx+(cmd_len-off)*6<cx+cw-8)c_rect(tx+(cmd_len-off)*6,iy+6,5,9,c_ink3);
+  if(focus_win==W_SH&&((tick_cnt>>4)&1)==0&&tx+(cmd_len-off)*6<cx+iw_in-8)c_rect(tx+(cmd_len-off)*6,iy+6,5,9,c_ink3);
   return 0;
 }
 
@@ -1570,7 +1597,7 @@ int render_win_portal(int w,int wx,int wy,int ww,int wh,int ena){
   int fy=wy+wh-PFOOT_H-1;clip_set(wx+1,fy,ww-2,PFOOT_H);
   c_rect(wx+1,fy,ww-2,PFOOT_H,c_hdr_bg);c_rect(wx+1,fy,ww-2,1,c_well_bd);
   const char *rtag=p_veil[p]?"[SRC] live":"[SRC] inspect";int rw=s_len(rtag)*6;
-  c_text(wx+ww-rw-10,fy+5,rtag,p_veil[p]?c_accent:c_fg_mut);
+  c_text(wx+ww-rw-18,fy+5,rtag,p_veil[p]?c_accent:c_fg_mut);
   sb_rst();
   if(p_veil[p]){
     int cc=0,cm=p_caps[p]&127;while(cm){cc+=cm&1;cm>>=1;}

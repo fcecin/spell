@@ -3997,8 +3997,8 @@ int render(int t) { clear_fb(rgb(0,0,0)); fill_rect(10, 10, 260, 140, win_portal
         textsOf(rP).includes('peer!') && textsOf(rO).includes('omen!') && textsOf(rC).includes('card!'),
         JSON.stringify({ p: textsOf(rP), o: textsOf(rO), c: textsOf(rC) }));
 
-      // Mouse click near Biti (auto-vp 1280x800 -> bottom-left around x=32, y=788) triggers "hi" AND forwards click to child!
-      await bitiCore.handle({ cmd: 'mouse', action: 'down', button: 1, x: 32, y: 788 });
+      // Mouse click near Biti (auto-vp 1280x800 -> clear of bottom 36px control band around x=32, y=756) triggers "hi" AND forwards click to child!
+      await bitiCore.handle({ cmd: 'mouse', action: 'down', button: 1, x: 32, y: 756 });
       const rHi = await bitiCore.handle({ cmd: 'step', doTick: true });
       check('Round-2 Part 3: #! biti reacts to nearby mouse with "hi" and forwards clicks cleanly to child (zero swallowing)',
         textsOf(rHi).includes('hi') && storeOpVal(rHi, 'child_clicks') === '1',
@@ -4069,9 +4069,9 @@ int render(int t) {
         bcastMsgs: [{ topic: 'app:' + shaBitiChild, msg: 'M|d614|RIFT|99' }],
       });
       const fBitiP = rBitiP.frames.find((f) => f.sid === 's0');
-      // Search Biti's bottom-left patrol box inside portal (portal x=20..120, child bottom y=20+14+246-40..20+14+246)
+      // Search Biti's raised bottom-left patrol box inside portal (clear of bottom 36px control band)
       let foundSaffron = false, foundInk = false, foundVellum = false;
-      for (let py = 20 + 14 + 246 - 44; py < 20 + 14 + 246; py++) {
+      for (let py = 20 + 14 + 246 - 76; py < 20 + 14 + 246 - 24; py++) {
         for (let px = 20 + 10; px < 20 + 80; px++) {
           const c = pxAt(fBitiP, px, py);
           if (c[0] === 240 && c[1] === 176 && c[2] === 52) foundSaffron = true;
