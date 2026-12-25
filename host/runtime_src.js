@@ -976,6 +976,7 @@
             name,
             extraSpells: extraSpells || {},
             cas: casObj || {},
+            store: Object.assign({}, storeMirror),
             viewport: getViewport(),
           }, bootTimeoutMs, false, true);
         } finally {

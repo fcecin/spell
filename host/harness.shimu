@@ -60,6 +60,7 @@
           (hw-ref    (map "get" (fn () hw) "set" (fn (nh) (set! hw nh) nh)))
           (clock-pin (fn (c _a)
                        (cond ((_eq c "mono-ms") (_mono))
+                             ((_eq c "seed") (try (_hc "clock" "seed" (_list)) (catch _ (_mono))))
                              (else (_error (_str "clock pin: unknown command '" c "'"))))))
           (cas-obj   (cloud/new-cas))
           (chan-obj  (cloud/new-chan (map "host_call" _hc)))

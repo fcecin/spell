@@ -1114,6 +1114,46 @@ int render(int t) {
   check('c-kit scaled descender g (scale=2) scales descender offset cleanly to y+14..y+17',
     litInBox(100, 200, 10, 4) === 0 && litInBox(100, 214, 10, 4) >= 12,
     `g2Top=${litInBox(100, 200, 10, 4)} g2Desc=${litInBox(100, 214, 10, 4)}`);
+
+  // ---- 16. Per-boot krand() entropy (ckit_seed) & boot-time store sync (__last_err) ----
+  const rngSpell = `#! c-kit
+int r1 = 0; int r2 = 0;
+int init(void) { r1 = krand(); r2 = krand(); return 0; }
+int hud_val(void) { return (r1 << 15) ^ r2; }
+int render(int t) { return 0; }
+`;
+  const rb1 = await core.handle({ cmd: 'boot', source: rngSpell, name: 'rng1.c.spell' });
+  const v1 = (await core.handle({ cmd: 'step', doTick: false })).ops;
+  const rb2 = await core.handle({ cmd: 'boot', source: rngSpell, name: 'rng2.c.spell' });
+  const v2 = (await core.handle({ cmd: 'step', doTick: false })).ops;
+  const hudTxt = (ops) => {
+    for (const op of ops || []) {
+      if (op.kind === 'surface_draw') {
+        for (const c of op.cmds || []) if (c[0] === 'text') return String(c[3] || '');
+      }
+    }
+    return '';
+  };
+  check('ckit_seed gives distinct per-boot krand() sequences for P2P peer IDs',
+    Boolean(rb1.meta && rb2.meta) && hudTxt(v1) !== hudTxt(v2),
+    `v1=${hudTxt(v1)} v2=${hudTxt(v2)}`);
+
+  const errReadSpell = `#! c-kit
+int found = 0;
+int init(void) {
+  char buf[64];
+  int n = store_get("__last_err", buf, 64);
+  if (n == 8 && buf[0] == 'E' && buf[1] == '_') found = 1;
+  return 0;
+}
+int hud_val(void) { return found; }
+int render(int t) { return 0; }
+`;
+  await core.handle({ cmd: 'boot', source: errReadSpell, name: 'err_read.c.spell', store: { __last_err: 'E_SYNTAX' } });
+  const vErr = (await core.handle({ cmd: 'step', doTick: false })).ops;
+  check('boot syncs updated msg.store into Worker so __last_err is readable in init()',
+    hudTxt(vErr).includes('val=1'),
+    `hud=${hudTxt(vErr)}`);
 }
 
-console.log(`host/test_host.mjs: PASSED=${pass} FAILED=0 (RollingMAC/AmbientSeal/PerCastCAS/TopicChan/WatchdogM3M4/WasmCap/ChanMP/BootSrc/MultiWaveAudio/Ckit2D)`);
+console.log(`host/test_host.mjs: PASSED=${pass} FAILED=0 (RollingMAC/AmbientSeal/PerCastCAS/TopicChan/WatchdogM3M4/WasmCap/ChanMP/BootSrc/MultiWaveAudio/Ckit2D/SeedStoreSync)`);

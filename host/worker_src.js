@@ -542,6 +542,21 @@
         return null;
       },
 
+      clock(cmd) {
+        if (cmd === 'seed') {
+          let v = 0;
+          if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+            const u = new Uint32Array(1);
+            crypto.getRandomValues(u);
+            v = u[0] & 0x7fffffff;
+          } else {
+            v = ((Date.now() ^ Math.floor(Math.random() * 0x7fffffff)) & 0x7fffffff);
+          }
+          return v > 0 ? v : 1;
+        }
+        return 0;
+      },
+
       store(cmd, arg) {
         const args = Array.isArray(arg) ? arg : [];
         if (cmd === 'get' && args.length >= 1) {
@@ -805,11 +820,14 @@
         if (msg.store && typeof msg.store === 'object') {
           machineStore = new Map();
           machineStoreBytes = 0;
-          for (const [sk, sv] of Object.entries(msg.store)) {
-            if (typeof sv !== 'string' || !sk || machineStore.size >= MAX_STORE_KEYS) continue;
-            const vb = enc.encode(sv).length;
-            if (vb > MAX_STORE_VAL_BYTES || machineStoreBytes + vb > MAX_STORE_TOTAL_BYTES) continue;
-            machineStore.set(sk.slice(0, 128), sv);
+          for (const [k, v] of Object.entries(msg.store)) {
+            const ks = String(k || '').slice(0, 128);
+            const vs = String(v ?? '');
+            if (!ks || ks.indexOf('\x00') >= 0 || vs.indexOf('\x00') >= 0) continue;
+            const vb = enc.encode(vs).length;
+            if (vb > MAX_STORE_VAL_BYTES || machineStore.size >= MAX_STORE_KEYS) continue;
+            if (machineStoreBytes + vb > MAX_STORE_TOTAL_BYTES) continue;
+            machineStore.set(ks, vs);
             machineStoreBytes += vb;
           }
         }
@@ -844,6 +862,20 @@
             w: Math.min(2048, Math.floor(Number(msg.viewport.w))),
             h: Math.min(1600, Math.floor(Number(msg.viewport.h))),
           };
+        }
+        if (msg.store && typeof msg.store === 'object') {
+          machineStore = new Map();
+          machineStoreBytes = 0;
+          for (const [k, v] of Object.entries(msg.store)) {
+            const ks = String(k || '').slice(0, 128);
+            const vs = String(v ?? '');
+            if (!ks || ks.indexOf('\x00') >= 0 || vs.indexOf('\x00') >= 0) continue;
+            const vb = enc.encode(vs).length;
+            if (vb > MAX_STORE_VAL_BYTES || machineStore.size >= MAX_STORE_KEYS) continue;
+            if (machineStoreBytes + vb > MAX_STORE_TOTAL_BYTES) continue;
+            machineStore.set(ks, vs);
+            machineStoreBytes += vb;
+          }
         }
         const src = String(msg.source || '');
         const name = String(msg.name || 'dream.spell');

@@ -30,6 +30,7 @@
       "int mx = 320; int my = 200; int mdown = 0; int mbtn = 0;\n"
       "int mclicked = 0; int mreleased = 0;\n"
       "int _ck_rng = 246353424;\n"
+      "int ckit_seed(int s) { s = s & 2147483647; _ck_rng = (s > 0) ? s : 246353424; return 0; }\n"
       "int ckit_set_dim(int w, int h) { CK_W = w; CK_H = h; return 0; }\n"
       "int ckit_mouse(int act, int btn, int x, int y) {\n"
       "  if (CK_W <= 640 && CK_H <= 400) { mx = (x * CK_W) / 640; my = (y * CK_H) / 400; }\n"

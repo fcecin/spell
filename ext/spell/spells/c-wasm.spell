@@ -381,6 +381,9 @@
                 (when (exp? "ch_set_avail") (comp "call" (list wid "ch_set_avail" 1)))
                 (try (chan "join" (list)) (catch _ nil)))
               (when has-ckit-dim (comp "call" (list wid "ckit_set_dim" fw fh)))
+              (when (exp? "ckit_seed")
+                (let ((sd (if (fn? clock) (try (clock "seed" (list)) (catch _ (now-ms))) (now-ms))))
+                  (when (> (to-int sd) 0) (comp "call" (list wid "ckit_seed" (to-int sd))))))
               (when has-init (do (comp "call" (list wid "init")) (drain-side-effects!))))))
 
         (defn key->code (k)
