@@ -657,4 +657,463 @@ int render(int t) {
     Boolean(gotB) && !gotC, JSON.stringify({ gotB, gotC }));
 }
 
-console.log(`host/test_host.mjs: PASSED=${pass} FAILED=0 (RollingMAC/AmbientSeal/PerCastCAS/TopicChan/WatchdogM3M4/WasmCap)`);
+// ---- 12. WASM32 Orthogonal Multiplayer (`chan_send` + `chan_recv`) inside `#! c-kit` / `#! c-wasm` ----
+{
+  const eventsA = [];
+  const eventsB = [];
+  const coreA = sandbox.__SPELL_CREATE_CORE__((ev) => eventsA.push(ev));
+  const coreB = sandbox.__SPELL_CREATE_CORE__((ev) => eventsB.push(ev));
+  await coreA.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+  await coreB.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+
+  // Tab A sends two messages on tick 1, then on key press fills outgoing queue past 16 to verify -1 cap
+  const mpSrc = `#! c-kit
+int sent_ok = 0; int qfull_ok = 0;
+int rx_ok = 0; int clamp_ok = 0; int empty_ok = 0;
+int tick(void) {
+  if (sent_ok == 0) {
+    int r1 = chan_send("pos:120,88");
+    int r2 = chan_send("hello-world");
+    if (r1 == 0 && r2 == 0) sent_ok = 1;
+  }
+  char b1[32]; char b2[6]; char b3[32];
+  int n1 = chan_recv(b1, 32);
+  if (n1 == 10 && b1[0] == 'p' && b1[9] == '8' && b1[10] == 0) rx_ok = 1;
+  int n2 = chan_recv(b2, 6);
+  if (n2 == 5 && b2[0] == 'h' && b2[4] == 'o' && b2[5] == 0) clamp_ok = 1;
+  int n3 = chan_recv(b3, 32);
+  if (rx_ok && n3 == -1) empty_ok = 1;
+  return 0;
+}
+int on_key(int code) {
+  if (code == 5) {
+    int ok = 1;
+    for (int i = 0; i < 16; i++) {
+      if (chan_send("burst") != 0) ok = 0;
+    }
+    if (chan_send("overflow") == -1 && ok) qfull_ok = 1;
+  }
+  return 0;
+}
+int render(int t) {
+  clear_fb(rgb(0, 0, 0));
+  px_set(0, 0, rgb(rx_ok ? 255 : 0, clamp_ok ? 255 : 0, empty_ok ? 255 : 0));
+  px_set(1, 0, rgb(qfull_ok ? 255 : 0, sent_ok ? 255 : 0, 0));
+  return 0;
+}
+`;
+  await coreA.handle({ cmd: 'boot', name: 'mp_game.c.spell', source: mpSrc });
+  await coreB.handle({ cmd: 'boot', name: 'mp_game.c.spell', source: mpSrc });
+  check('c-wasm with chan pin emits chan_join on boot',
+    eventsA.some((e) => e.type === 'chan_join') && eventsB.some((e) => e.type === 'chan_join'),
+    JSON.stringify({ eventsA, eventsB }));
+
+  eventsA.length = 0;
+  await coreA.handle({ cmd: 'step', doTick: true });
+  const sentMsgs = eventsA.filter((e) => e.type === 'chan_bcast').map((e) => e.msg);
+  check('WASM32 chan_send broadcasts exact queued messages via chan pin',
+    sentMsgs.length === 2 && sentMsgs[0] === 'pos:120,88' && sentMsgs[1] === 'hello-world',
+    JSON.stringify(sentMsgs));
+
+  // Deliver Tab A's messages into Tab B and verify FIFO recv, cap clamping (cap=6 -> len=5+NUL), and -1 when empty
+  const stepB = await coreB.handle({
+    cmd: 'step', doTick: true,
+    bcastMsgs: sentMsgs.map((msg) => ({ topic: '', msg })),
+  });
+  const fbB = new Uint8ClampedArray(stepB.frames.find((f) => f.sid === 's0').buf);
+  check('WASM32 chan_recv pops FIFO, clamps to cap-1 + NUL, and returns -1 on empty queue',
+    fbB[0] === 255 && fbB[1] === 255 && fbB[2] === 255,
+    `px0=${fbB[0]},${fbB[1]},${fbB[2]}`);
+
+  // Overflow check: 16 sends return 0, 17th returns -1
+  eventsA.length = 0;
+  await coreA.handle({ cmd: 'key', key: 'space', action: 'down', text: ' ' });
+  const stepA2 = await coreA.handle({ cmd: 'step', doTick: false });
+  const fbA2 = new Uint8ClampedArray(stepA2.frames.find((f) => f.sid === 's0').buf);
+  const burstSent = eventsA.filter((e) => e.type === 'chan_bcast');
+  check('WASM32 chan_send enforces 16-msg queue cap (returns -1 when full) and drains all 16',
+    fbA2[4] === 255 && fbA2[5] === 255 && burstSent.length === 16,
+    `px1=${fbA2[4]},${fbA2[5]} burst=${burstSent.length}`);
+
+  // Absent chan pin gracefully returns -1 for both chan_send and chan_recv (no crash!)
+  const soloSea = `#! sea\nwindow solo 320x200 "Solo" -> solo_ch.c.spell [compute]\n`;
+  const soloC = `#! c-kit
+int frame_w(void) { return 320; }
+int frame_h(void) { return 200; }
+int ok = 0;
+int init(void) {
+  char b[16];
+  if (chan_send("nope") == -1 && chan_recv(b, 16) == -1) ok = 1;
+  return 0;
+}
+int render(int t) {
+  px_set(0, 0, ok ? rgb(0, 240, 80) : rgb(240, 0, 0));
+  return 0;
+}
+`;
+  const soloBoot = await coreA.handle({
+    cmd: 'boot', name: 'solo.sea', source: soloSea,
+    extraSpells: { 'solo_ch.c.spell': soloC },
+  });
+  const soloStep = await coreA.handle({ cmd: 'step', doTick: true });
+  const soloFrame = soloStep.frames.find((f) => f.sid !== 's0') || soloBoot.frames.find((f) => f.sid !== 's0');
+  const spx = soloFrame ? new Uint8ClampedArray(soloFrame.buf) : null;
+  check('WASM32 chan_send/chan_recv return -1 gracefully when chan pin is absent',
+    Boolean(spx && spx[0] === 0 && spx[1] === 240 && spx[2] === 80),
+    spx ? `rgb=${spx[0]},${spx[1]},${spx[2]}` : 'no sub-surface frame');
+}
+
+// ---- 13. Self-Bootstrapping Live Source Boot (`sys_boot_src`) across c-wasm -> harness -> worker -> runtime ----
+{
+  const core = sandbox.__SPELL_CREATE_CORE__(() => {});
+  await core.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+
+  const bootSrcCart = `#! c-kit
+int on_key(int code) {
+  if (code == 1) sys_boot_src("#! c-kit\\nint render(int t){ clear_fb(rgb(1,2,3)); return 0; }\\n", "gen.c.spell");
+  if (code == 2) sys_boot_src("#! md\\n# Default Name\\n", "");
+  if (code == 3) sys_boot_src("#! md\\n# Null Name\\n", (const char *)0);
+  if (code == 4) sys_boot_src("not-a-valid-spell", "bad.spell");
+  if (code == 5) sys_boot_src("#! md\\n# Clean\\n", "../evil/sub.spell");
+  return 0;
+}
+int render(int t) { clear_fb(rgb(8, 10, 14)); return 0; }
+`;
+  await core.handle({ cmd: 'boot', name: 'ide.c.spell', source: bootSrcCart });
+
+  const k1 = await core.handle({ cmd: 'key', key: 'up', action: 'down', text: '' });
+  const op1 = k1.ops.find((o) => o.kind === 'surface_boot_src');
+  check('sys_boot_src emits surface_boot_src op with exact multi-line source & name',
+    Boolean(op1 && op1.name === 'gen.c.spell' && op1.source === '#! c-kit\nint render(int t){ clear_fb(rgb(1,2,3)); return 0; }\n'),
+    JSON.stringify(op1));
+
+  const k2 = await core.handle({ cmd: 'key', key: 'down', action: 'down', text: '' });
+  const op2 = k2.ops.find((o) => o.kind === 'surface_boot_src');
+  check('sys_boot_src with empty name defaults to sketch.spell',
+    Boolean(op2 && op2.name === 'sketch.spell' && op2.source === '#! md\n# Default Name\n'),
+    JSON.stringify(op2));
+
+  const k3 = await core.handle({ cmd: 'key', key: 'left', action: 'down', text: '' });
+  const op3 = k3.ops.find((o) => o.kind === 'surface_boot_src');
+  check('sys_boot_src with NULL name defaults to sketch.spell',
+    Boolean(op3 && op3.name === 'sketch.spell' && op3.source === '#! md\n# Null Name\n'),
+    JSON.stringify(op3));
+
+  const k4 = await core.handle({ cmd: 'key', key: 'right', action: 'down', text: '' });
+  check('sys_boot_src without #! header is rejected (emits zero surface_boot_src ops)',
+    !k4.ops.some((o) => o.kind === 'surface_boot_src'),
+    JSON.stringify(k4.ops));
+
+  const k5 = await core.handle({ cmd: 'key', key: 'space', action: 'down', text: ' ' });
+  const op5 = k5.ops.find((o) => o.kind === 'surface_boot_src');
+  check('sys_boot_src sanitizes path separators & .. from name',
+    Boolean(op5 && !op5.name.includes('/') && !op5.name.includes('..') && op5.name.includes('sub.spell')),
+    JSON.stringify(op5));
+
+  // Verify createHost onBootSrc callback (deferred via setTimeout) & defaultChanTopic BroadcastChannel isolation
+  const origWorker = sandbox.Worker;
+  const origDoc = sandbox.document;
+  const origUrlCreate = URL.createObjectURL;
+  const origUrlRevoke = URL.revokeObjectURL;
+  const origBcast = sandbox.BroadcastChannel;
+  try {
+    const bcastBus = new Map();
+    sandbox.BroadcastChannel = class FakeBC {
+      constructor(name) {
+        this.name = name;
+        this.onmessage = null;
+        if (!bcastBus.has(name)) bcastBus.set(name, new Set());
+        bcastBus.get(name).add(this);
+      }
+      postMessage(data) {
+        for (const peer of bcastBus.get(this.name) || []) {
+          if (peer !== this) peer.onmessage?.({ data });
+        }
+      }
+      close() { bcastBus.get(this.name)?.delete(this); }
+    };
+    const receivedBootSrc = [];
+    const seenBcasts = [];
+    class BootSrcMockWorker {
+      constructor() { this.onmessage = null; }
+      postMessage(msg) {
+        if (msg.cmd === 'init') {
+          setTimeout(() => this.onmessage?.({ data: { id: msg.id, ok: true, result: { runtime: 'wasm32', ops: [], frames: [], beeps: [] } } }), 1);
+        } else if (msg.cmd === 'step') {
+          if (Array.isArray(msg.bcastMsgs)) for (const m of msg.bcastMsgs) seenBcasts.push(m);
+          setTimeout(() => this.onmessage?.({
+            data: {
+              id: msg.id, ok: true,
+              result: {
+                ok: true,
+                ops: [{ kind: 'surface_boot_src', sid: 's0', source: '#! c-kit\nint render(int t){return 0;}\n', name: 'live.c.spell' }],
+                frames: [], beeps: [],
+              },
+            },
+          }), 1);
+        } else {
+          setTimeout(() => this.onmessage?.({ data: { id: msg.id, ok: true, result: { meta: {}, ops: [], frames: [], beeps: [] } } }), 1);
+        }
+      }
+      terminate() {}
+    }
+    sandbox.Worker = BootSrcMockWorker;
+    sandbox.document = { getElementById: () => ({ textContent: '' }), createElement: () => new sandbox.OffscreenCanvas(640, 400) };
+    URL.createObjectURL = () => 'blob:mock';
+    URL.revokeObjectURL = () => {};
+
+    const h1 = await H.createHost({
+      payload,
+      canvas: new sandbox.OffscreenCanvas(640, 400),
+      channelTopic: 'test-app-chan',
+      onBootSrc(src, name) { receivedBootSrc.push({ src, name }); },
+    });
+    const h2 = await H.createHost({
+      payload,
+      canvas: new sandbox.OffscreenCanvas(640, 400),
+      channelTopic: 'test-app-chan',
+    });
+    h1.setDefaultChanTopic('app:aaaa');
+    h2.setDefaultChanTopic('app:aaaa');
+    // Broadcast on test-app-chan:app:aaaa -> h2 receives it on localTopic ''!
+    const peers = Array.from(bcastBus.get('test-app-chan:app:aaaa') || []);
+    check('setDefaultChanTopic scopes BroadcastChannel wireName to channelTopic:app:<sha>',
+      peers.length === 2, `peers=${peers.length}`);
+    peers[0].postMessage('PING_APP');
+    await h1.step(false);
+    await h2.step(false);
+    await new Promise((r) => setTimeout(r, 15));
+    check('createHost onBootSrc invokes callback asynchronously with exact source & name',
+      receivedBootSrc.length === 1 && receivedBootSrc[0].name === 'live.c.spell' && receivedBootSrc[0].src.startsWith('#! c-kit'),
+      JSON.stringify(receivedBootSrc));
+    check('BroadcastChannel scoped by setDefaultChanTopic delivers to matching app peer on localTopic ""',
+      seenBcasts.some((m) => m.topic === '' && m.msg === 'PING_APP'),
+      JSON.stringify(seenBcasts));
+  } finally {
+    sandbox.Worker = origWorker;
+    sandbox.document = origDoc;
+    URL.createObjectURL = origUrlCreate;
+    URL.revokeObjectURL = origUrlRevoke;
+    sandbox.BroadcastChannel = origBcast;
+  }
+}
+
+// ---- 14. Studio-Grade Multi-Waveform WebAudio (`snd_play` + `snd_beep` compat + `createAudio()`) ----
+{
+  const core = sandbox.__SPELL_CREATE_CORE__(() => {});
+  await core.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+
+  const synthCart = `#! c-kit
+int fired = 0;
+int render(int t) {
+  clear_fb(rgb(0, 0, 0));
+  if (fired == 0) {
+    fired = 1;
+    snd_play(220, 120, 0, 80);
+    snd_play(440, 150, 1, 70);
+    snd_play(660, 180, 2, 60);
+    snd_play(880, 200, 3, 90);
+    snd_play(120, 90, 4, 100);
+    snd_play(1200, 80, 4, 85);
+    snd_play(5000, 40, 4, 75);
+    snd_beep(330, 50);
+    snd_play(440, 2500, 99, 250);
+  }
+  return 0;
+}
+`;
+  const sBoot = await core.handle({ cmd: 'boot', name: 'synth.c.spell', source: synthCart });
+  const expectedBeeps = [
+    [220, 120, 0, 80],
+    [440, 150, 1, 70],
+    [660, 180, 2, 60],
+    [880, 200, 3, 90],
+    [120, 90, 4, 100],
+    [1200, 80, 4, 85],
+    [5000, 40, 4, 75],
+    [330, 50, 0, 50],
+    [440, 1000, 0, 100],
+  ];
+  check('snd_play drains all 5 waveforms, snd_beep compat, and clamped bounds as [hz, ms, wave, vol]',
+    JSON.stringify(sBoot.beeps) === JSON.stringify(expectedBeeps),
+    JSON.stringify(sBoot.beeps));
+
+  // Verify H.createAudio() synthesizes all 5 waveforms, filter tuning for noise, and click-free envelope
+  const origAudioCtx = sandbox.AudioContext;
+  try {
+    const oscs = [];
+    const bufSrcs = [];
+    const filters = [];
+    const gains = [];
+    let buffersCreated = 0;
+    sandbox.AudioContext = class MockAudioContext {
+      constructor() {
+        this.state = 'running';
+        this.currentTime = 1.0;
+        this.sampleRate = 44100;
+        this.destination = { dest: true };
+      }
+      resume() {}
+      createGain() {
+        const g = {
+          gain: {
+            value: 0,
+            ops: [],
+            setValueAtTime(v, t) { this.ops.push(['set', v, t]); },
+            linearRampToValueAtTime(v, t) { this.ops.push(['lin', v, t]); },
+            exponentialRampToValueAtTime(v, t) { this.ops.push(['exp', v, t]); },
+          },
+          connect() {},
+        };
+        gains.push(g);
+        return g;
+      }
+      createOscillator() {
+        const o = {
+          type: 'sine',
+          frequency: { value: 0, setValueAtTime(v) { this.value = v; } },
+          started: null,
+          stopped: null,
+          connect() {},
+          start(t) { this.started = t; },
+          stop(t) { this.stopped = t; },
+        };
+        oscs.push(o);
+        return o;
+      }
+      createBuffer(ch, len, sr) {
+        buffersCreated++;
+        const data = new Float32Array(len);
+        return { sampleRate: sr, getChannelData: () => data };
+      }
+      createBufferSource() {
+        const s = { buffer: null, loop: false, started: null, stopped: null, connect() {}, start(t) { this.started = t; }, stop(t) { this.stopped = t; } };
+        bufSrcs.push(s);
+        return s;
+      }
+      createBiquadFilter() {
+        const f = { type: 'lowpass', frequency: { value: 0 }, Q: { value: 1 }, connect() {} };
+        filters.push(f);
+        return f;
+      }
+    };
+    const audio = H.createAudio();
+    audio.play(330, 50); // legacy 2-arg compat -> square @ vol 50
+    audio.play(440, 100, 1, 80); // sine
+    audio.play(550, 100, 2, 60); // triangle
+    audio.play(660, 100, 3, 90); // sawtooth
+    audio.play(100, 80, 4, 100); // noise lowpass kick
+    audio.play(1100, 80, 4, 80); // noise bandpass snare
+    audio.play(5000, 40, 4, 70); // noise highpass hi-hat
+
+    check('createAudio maps wave 0..3 & legacy 2-arg call to square/sine/triangle/sawtooth oscillators',
+      oscs.length === 4 &&
+      oscs[0].type === 'square' && oscs[0].frequency.value === 330 &&
+      oscs[1].type === 'sine' && oscs[1].frequency.value === 440 &&
+      oscs[2].type === 'triangle' && oscs[2].frequency.value === 550 &&
+      oscs[3].type === 'sawtooth' && oscs[3].frequency.value === 660,
+      JSON.stringify(oscs.map((o) => [o.type, o.frequency.value])));
+    check('createAudio synthesizes wave=4 noise with cached AudioBuffer & lowpass/bandpass/highpass BiquadFilter',
+      buffersCreated === 1 && bufSrcs.length === 3 && filters.length === 3 &&
+      filters[0].type === 'lowpass' && filters[0].frequency.value === 100 &&
+      filters[1].type === 'bandpass' && filters[1].frequency.value === 1100 &&
+      filters[2].type === 'highpass' && filters[2].frequency.value === 5000,
+      JSON.stringify({ buffersCreated, filters: filters.map((f) => [f.type, f.frequency.value]) }));
+    check('createAudio applies smooth 3ms attack + exponential release envelope scaled by vol',
+      gains.length === 7 &&
+      gains[0].gain.ops.length === 3 &&
+      gains[0].gain.ops[0][0] === 'set' &&
+      gains[0].gain.ops[1][0] === 'lin' && Math.abs((gains[0].gain.ops[1][2] - 1.0) - 0.003) < 1e-6 &&
+      gains[0].gain.ops[2][0] === 'exp' &&
+      gains[3].gain.ops[1][1] > gains[0].gain.ops[1][1],
+      JSON.stringify(gains[0].gain.ops));
+  } finally {
+    sandbox.AudioContext = origAudioCtx;
+  }
+}
+
+// ---- 15. Crisp 2026 Typography (Descenders g/j/p/q/y) & 2D Polish (`fill_grad_v`, `fill_round_rect`, `draw_text_center`) ----
+{
+  const core = sandbox.__SPELL_CREATE_CORE__(() => {});
+  await core.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+
+  const gfxCart = `#! c-kit
+int render(int t) {
+  clear_fb(rgb(0, 0, 0));
+  fill_grad_v(10, 10, 20, 101, rgb(0, 0, 0), rgb(200, 100, 50));
+  fill_grad_v(-4, -4, 10, 11, rgb(0, 0, 0), rgb(100, 100, 100));
+  fill_round_rect(100, 10, 40, 30, 6, rgb(40, 200, 240));
+  fill_round_rect(160, 10, 10, 10, 0, rgb(255, 0, 255));
+  draw_text_center(320, 20, "AB", rgb(255, 255, 255), 1);
+  draw_text(10, 200, "gjpqyo", rgb(255, 255, 255), 1);
+  draw_char(100, 200, 'g', rgb(255, 255, 255), 2);
+  return 0;
+}
+`;
+  const gBoot = await core.handle({ cmd: 'boot', name: 'gfx2d.c.spell', source: gfxCart });
+  const gFrame = gBoot.frames.find((f) => f.sid === 's0');
+  const px = new Uint8ClampedArray(gFrame.buf);
+  const at = (x, y) => {
+    const i = (y * gFrame.w + x) * 4;
+    return [px[i], px[i + 1], px[i + 2]];
+  };
+  const litInBox = (x0, y0, w, h) => {
+    let n = 0;
+    for (let y = y0; y < y0 + h; y++) {
+      for (let x = x0; x < x0 + w; x++) {
+        const [r, g, b] = at(x, y);
+        if (r > 0 || g > 0 || b > 0) n++;
+      }
+    }
+    return n;
+  };
+
+  check('fill_grad_v renders exact top, midpoint, bottom, and clipped offscreen RGB interpolation',
+    at(10, 10).join(',') === '0,0,0' &&
+    at(10, 60).join(',') === '100,50,25' &&
+    at(10, 110).join(',') === '200,100,50' &&
+    at(0, 0).join(',') === '40,40,40',
+    JSON.stringify({ top: at(10, 10), mid: at(10, 60), bot: at(10, 110), clip00: at(0, 0) }));
+
+  check('fill_round_rect rounds all 4 corners symmetrically, fills center, and handles r<=0 solidly',
+    at(100, 10).join(',') === '0,0,0' &&
+    at(139, 10).join(',') === '0,0,0' &&
+    at(100, 39).join(',') === '0,0,0' &&
+    at(139, 39).join(',') === '0,0,0' &&
+    at(120, 10).join(',') === '40,200,240' &&
+    at(120, 25).join(',') === '40,200,240' &&
+    at(160, 10).join(',') === '255,0,255',
+    JSON.stringify({ tl: at(100, 10), tr: at(139, 10), midTop: at(120, 10), center: at(120, 25), r0: at(160, 10) }));
+
+  check('draw_text_center horizontally centers "AB" around cx=320 (x=314..324)',
+    litInBox(314, 20, 11, 7) > 10 && litInBox(300, 20, 10, 7) === 0 && litInBox(328, 20, 10, 7) === 0,
+    JSON.stringify({ center: litInBox(314, 20, 11, 7), left: litInBox(300, 20, 10, 7), right: litInBox(328, 20, 10, 7) }));
+
+  // Check each descender glyph ('g','j','p','q','y') at x = 10 + i*6, y = 200 vs baseline 'o' at i = 5
+  const descChars = ['g', 'j', 'p', 'q', 'y'];
+  for (let i = 0; i < descChars.length; i++) {
+    const ch = descChars[i];
+    const gx = 10 + i * 6;
+    const belowBaseline = litInBox(gx, 207, 5, 2);
+    const inXHeight = litInBox(gx, 202, 5, 5);
+    check(`c-kit descender '${ch}' renders cleanly below baseline (y+7..y+8) with aligned x-height`,
+      belowBaseline >= 2 && inXHeight >= 4,
+      `ch=${ch} xHeight=${inXHeight} belowBaseline=${belowBaseline}`);
+  }
+  // 'j' dot sits cleanly at y+0 (col 3), matching 'i', while 'g','p','q','y' have zero pixels in y+0..y+1
+  check('c-kit descender j has crisp top dot at y+0 and g/p/q/y align top to x-height (y+2)',
+    at(16 + 3, 200)[0] === 255 && litInBox(16, 201, 5, 1) === 0 &&
+    litInBox(10, 200, 5, 2) === 0 && litInBox(22, 200, 5, 2) === 0 &&
+    litInBox(28, 200, 5, 2) === 0 && litInBox(34, 200, 5, 2) === 0,
+    JSON.stringify({ jDot: at(19, 200), gTop: litInBox(10, 200, 5, 2), pTop: litInBox(22, 200, 5, 2) }));
+  // Non-descender 'o' at x = 40 stays strictly above y+7
+  check('c-kit non-descender o stays strictly on baseline (0 pixels at y+7..y+8)',
+    litInBox(40, 202, 5, 5) > 8 && litInBox(40, 207, 5, 2) === 0,
+    `oX=${litInBox(40, 202, 5, 5)} oBelow=${litInBox(40, 207, 5, 2)}`);
+  // Scaled descender 'g' at (100, 200) with scale=2 descends cleanly to y+14..y+17
+  check('c-kit scaled descender g (scale=2) scales descender offset cleanly to y+14..y+17',
+    litInBox(100, 200, 10, 4) === 0 && litInBox(100, 214, 10, 4) >= 12,
+    `g2Top=${litInBox(100, 200, 10, 4)} g2Desc=${litInBox(100, 214, 10, 4)}`);
+}
+
+console.log(`host/test_host.mjs: PASSED=${pass} FAILED=0 (RollingMAC/AmbientSeal/PerCastCAS/TopicChan/WatchdogM3M4/WasmCap/ChanMP/BootSrc/MultiWaveAudio/Ckit2D)`);

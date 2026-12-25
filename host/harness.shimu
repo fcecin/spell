@@ -25,6 +25,14 @@
         (_error error)
         (_str str)
         (_to-str to-str)
+        (_to-int to-int)
+        (_max max)
+        (_min min)
+        (_push push)
+        (_assoc assoc)
+        (_get get)
+        (_add +)
+        (_gte >=)
         (_list list)
         (_list? list?)
         (_fn? fn?)
@@ -55,12 +63,24 @@
                              (else (_error (_str "clock pin: unknown command '" c "'"))))))
           (cas-obj   (cloud/new-cas))
           (chan-obj  (cloud/new-chan (map "host_call" _hc)))
-          (crt-pin   (_v-pin hw-ref))
+          (raw-crt-pin (_v-pin hw-ref))
+          (crt-pin   (fn (cmd av)
+                       (cond
+                         ((and (_eq cmd "beep") (_gte (_len av) 3))
+                          (let ((f (_max 30 (_min 8000 (_to-int (_nth av 0)))))
+                                (d (_max 5 (_min 1000 (_to-int (_nth av 1)))))
+                                (w (_max 0 (_min 4 (_to-int (_nth av 2)))))
+                                (v (if (_gte (_len av) 4) (_max 1 (_min 100 (_to-int (_nth av 3)))) 50)))
+                            (set! _beeps (_push _beeps (_list f d w v)))
+                            (set! hw (_assoc hw "beeps" (_add (_get hw "beeps" 0) 1)))
+                            true))
+                         (else (raw-crt-pin cmd av)))))
           (raw-chan-pin (get chan-obj "pin"))
           (chan-pin  (fn (cmd av)
                        (cond
                          ((and (_eq cmd "send") (_eq (_len av) 1)) (_hc "chan" "bcast_send" av))
                          ((and (_eq cmd "poll") (_eq (_len av) 0)) (_hc "chan" "bcast_poll" (_list)))
+                         ((and (_eq cmd "join") (_eq (_len av) 0)) (_hc "chan" "topic_join" (_list "")))
                          (else (raw-chan-pin cmd av)))))
           (net-obj   (cloud/new-net raw-chan-pin (map "async_host" true "host_call" _hc)))
           (surf-mgr  (cloud/new-surface-manager (map "backend" "browser-host" "max_surfaces" 8 "host_call" _hc)))
@@ -108,7 +128,16 @@
                                                   "cas" cas-obj
                                                   "surf_mgr" surf-mgr
                                                   "clock" clock-pin)))
-          (root-surf ((get surf-mgr "open!") (map "w" 640 "h" 400 "title" "Root" "root" true) true))
+          (raw-root-surf ((get surf-mgr "open!") (map "w" 640 "h" 400 "title" "Root" "root" true) true))
+          (root-surf (fn (cmd av)
+                       (cond
+                         ((and (_eq cmd "boot-src") (_gte (_len av) 1))
+                          (_hc "surface" "boot_src"
+                               (_list "s0"
+                                      (_to-str (_nth av 0))
+                                      (if (_gte (_len av) 2) (_to-str (_nth av 1)) "sketch.spell")))
+                          true)
+                         (else (raw-root-surf cmd av)))))
           (proc-pin  ((get proc-mgr "make-pin") false))
           (store-pin (fn (cmd av)
                        (cond

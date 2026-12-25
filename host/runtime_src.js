@@ -156,27 +156,84 @@
     }
   }
 
-  // ---- Shared WebAudio Square-Wave Synth ----
+  // ---- Shared Studio-Grade Multi-Waveform WebAudio Synth ----
+  const WAVE_TYPES = ['square', 'sine', 'triangle', 'sawtooth'];
+
   function createAudio() {
     let audioCtx = null;
+    let noiseBuf = null;
     let enabled = true;
     return {
       isEnabled: () => enabled,
       setEnabled(v) { enabled = Boolean(v); return enabled; },
-      play(freq, ms) {
+      play(freq, ms, wave, vol) {
         if (!enabled) return;
         try {
           if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
           if (audioCtx.state === 'suspended') audioCtx.resume();
-          const osc = audioCtx.createOscillator();
-          const gain = audioCtx.createGain();
-          osc.type = 'square';
-          osc.frequency.value = Math.max(30, Math.min(8000, Number(freq) || 440));
-          gain.gain.value = 0.045;
-          osc.connect(gain); gain.connect(audioCtx.destination);
+          const f = Math.max(30, Math.min(8000, Number(freq) || 440));
+          const dur = Math.max(0.005, Math.min(1.0, (Number(ms) || 25) / 1000));
+          const w = (wave === undefined || wave === null) ? 0 : Math.max(0, Math.min(4, Number(wave) | 0));
+          const v = (vol === undefined || vol === null) ? 50 : Math.max(1, Math.min(100, Number(vol) || 50));
           const now = audioCtx.currentTime;
-          osc.start(now);
-          osc.stop(now + Math.max(0.01, Math.min(1.0, (Number(ms) || 25) / 1000)));
+          const atk = Math.min(0.003, dur * 0.25);
+          const end = now + dur;
+          const peakScale = w === 4 ? 0.16 : ((w === 1 || w === 2) ? 0.14 : 0.09);
+          const peak = Math.max(0.0005, (v / 100) * peakScale);
+
+          const gain = audioCtx.createGain();
+          if (typeof gain.gain.setValueAtTime === 'function' &&
+              typeof gain.gain.linearRampToValueAtTime === 'function' &&
+              typeof gain.gain.exponentialRampToValueAtTime === 'function') {
+            gain.gain.setValueAtTime(0.0001, now);
+            gain.gain.linearRampToValueAtTime(peak, now + atk);
+            gain.gain.exponentialRampToValueAtTime(0.0001, Math.max(now + atk + 0.002, end));
+          } else {
+            gain.gain.value = peak;
+          }
+          gain.connect(audioCtx.destination);
+
+          if (w === 4 && typeof audioCtx.createBuffer === 'function' && typeof audioCtx.createBufferSource === 'function') {
+            const sr = audioCtx.sampleRate || 44100;
+            if (!noiseBuf || noiseBuf.sampleRate !== sr) {
+              noiseBuf = audioCtx.createBuffer(1, sr, sr);
+              const ch = noiseBuf.getChannelData(0);
+              for (let i = 0; i < sr; i++) ch[i] = Math.random() * 2 - 1;
+            }
+            const src = audioCtx.createBufferSource();
+            src.buffer = noiseBuf;
+            src.loop = true;
+            if (typeof audioCtx.createBiquadFilter === 'function') {
+              const flt = audioCtx.createBiquadFilter();
+              if (f < 250) {
+                flt.type = 'lowpass';
+                flt.frequency.value = f;
+                flt.Q.value = 1.8;
+              } else if (f < 2500) {
+                flt.type = 'bandpass';
+                flt.frequency.value = f;
+                flt.Q.value = 1.2;
+              } else {
+                flt.type = 'highpass';
+                flt.frequency.value = Math.min(f, sr * 0.45);
+                flt.Q.value = 0.8;
+              }
+              src.connect(flt);
+              flt.connect(gain);
+            } else {
+              src.connect(gain);
+            }
+            src.start(now, Math.random() * 0.5);
+            src.stop(end + 0.005);
+          } else {
+            const osc = audioCtx.createOscillator();
+            osc.type = WAVE_TYPES[w] || 'square';
+            if (typeof osc.frequency.setValueAtTime === 'function') osc.frequency.setValueAtTime(f, now);
+            else osc.frequency.value = f;
+            osc.connect(gain);
+            osc.start(now);
+            osc.stop(end + 0.005);
+          }
         } catch (_) {}
       },
     };
@@ -314,6 +371,8 @@
     const roomWsUrl = opts.roomWsUrl || null;
     const onRoomMessage = opts.onRoomMessage || null;
     const onRoomStatus = opts.onRoomStatus || null;
+    let defaultChanTopic = '';
+    const joinedTopics = new Set();
     const allowOrigins = opts.allowOrigins || DEFAULT_NET_ORIGINS;
     const bootTimeoutMs = opts.bootTimeoutMs || 3500;
     const stepTimeoutMs = opts.stepTimeoutMs || 450;
@@ -332,6 +391,7 @@
       if (opts.onStoreDel) opts.onStoreDel(k);
     };
     const onBootRef = opts.onBootRef || null;
+    const onBootSrc = opts.onBootSrc || null;
     const getViewport = opts.getViewport || (() => ({
       w: (typeof window !== 'undefined' && window.innerWidth) ? window.innerWidth : 1280,
       h: (typeof window !== 'undefined' && window.innerHeight) ? window.innerHeight : 800,
@@ -380,7 +440,8 @@
       if (topicChans.has(t)) return topicChans.get(t);
       if (topicChans.size >= 16) return null;
       try {
-        const wireName = t ? (channelTopic + ':' + t) : channelTopic;
+        const wireTopic = t || defaultChanTopic;
+        const wireName = wireTopic ? (channelTopic + ':' + wireTopic) : channelTopic;
         const ch = new BroadcastChannel(wireName);
         ch.onmessage = (ev) => {
           if (typeof ev.data === 'string') pushBcastMsg(t, ev.data);
@@ -424,6 +485,9 @@
           roomWsOpen = true;
           roomWsBackoffMs = 500;
           if (onRoomStatus) onRoomStatus(true);
+          for (const tp of joinedTopics) {
+            try { ws.send(JSON.stringify({ type: 'chan_join', topic: tp })); } catch (_) {}
+          }
           while (pendingWsOut.length > 0 && ws.readyState === 1) {
             try { ws.send(pendingWsOut.shift()); } catch (_) { break; }
           }
@@ -434,7 +498,9 @@
           try { d = JSON.parse(ev.data); } catch (_) { return; }
           if (!d || typeof d !== 'object') return;
           if (d.type === 'chan' && typeof d.msg === 'string') {
-            pushBcastMsg(d.topic || '', d.msg);
+            const incomingTopic = String(d.topic || '');
+            const localTopic = (defaultChanTopic && incomingTopic === defaultChanTopic) ? '' : incomingTopic;
+            pushBcastMsg(localTopic, d.msg);
           } else if (onRoomMessage) {
             onRoomMessage(d);
           }
@@ -612,6 +678,8 @@
             }
           } else if (op.kind === 'surface_boot' && onBootRef && op.ref) {
             setTimeout(() => onBootRef(String(op.ref)), 0);
+          } else if (op.kind === 'surface_boot_src' && onBootSrc && op.source) {
+            setTimeout(() => onBootSrc(String(op.source), String(op.name || 'sketch.spell')), 0);
           } else if (op.kind === 'store_put' && onStorePut) {
             onStorePut(op.key, op.val);
           } else if (op.kind === 'store_del' && onStoreDel) {
@@ -632,7 +700,9 @@
         }
       }
       if (Array.isArray(res.beeps)) {
-        for (const b of res.beeps) audio.play(b[0], b[1]);
+        for (const b of res.beeps) {
+          if (Array.isArray(b)) audio.play(b[0], b[1], b[2], b[3]);
+        }
       }
       if (onWasmMeta && res.wasmMeta) onWasmMeta(res.wasmMeta);
     }
@@ -641,12 +711,22 @@
     async function handleAsyncEvent(ev, gen) {
       if (!ev || gen !== workerGen) return;
       if (ev.type === 'chan_join') {
-        if (!roomWsUrl) ensureTopicChannel(ev.topic || '');
+        const tp = String(ev.topic || '') || defaultChanTopic;
+        if (roomWsUrl) {
+          if (tp) {
+            joinedTopics.add(tp);
+            sendRoomJson({ type: 'chan_join', topic: tp });
+          }
+        } else {
+          ensureTopicChannel(ev.topic || '');
+        }
         return;
       }
       if (ev.type === 'chan_bcast') {
+        const tp = String(ev.topic || '') || defaultChanTopic;
         if (roomWsUrl) {
-          sendRoomJson({ type: 'chan', topic: String(ev.topic || ''), msg: String(ev.msg) });
+          if (tp) joinedTopics.add(tp);
+          sendRoomJson({ type: 'chan', topic: tp, msg: String(ev.msg) });
         } else {
           const ch = ensureTopicChannel(ev.topic || '');
           if (ch) try { ch.postMessage(String(ev.msg)); } catch (_) {}
@@ -917,6 +997,23 @@
       },
       sendResize(w, h) {
         return callWorker({ cmd: 'resize', w, h }, stepTimeoutMs);
+      },
+      setDefaultChanTopic(tp) {
+        const next = String(tp || '');
+        if (next !== defaultChanTopic) {
+          if (defaultChanTopic) joinedTopics.delete(defaultChanTopic);
+          if (!roomWsUrl) {
+            const oldCh = topicChans.get('');
+            if (oldCh) { try { oldCh.close(); } catch (_) {} topicChans.delete(''); }
+          }
+        }
+        defaultChanTopic = next;
+        if (roomWsUrl && defaultChanTopic) {
+          joinedTopics.add(defaultChanTopic);
+          sendRoomJson({ type: 'chan_join', topic: defaultChanTopic });
+        } else if (!roomWsUrl) {
+          ensureTopicChannel('');
+        }
       },
       toggleXray() {
         return callWorker({ cmd: 'toggle_xray' }, bootTimeoutMs);

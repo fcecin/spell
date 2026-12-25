@@ -460,6 +460,15 @@
           if (ref) outOps.push({ kind: 'surface_boot', sid: String(args[0]), ref });
           return true;
         }
+        if (cmd === 'boot_src' && args.length >= 2) {
+          const source = String(args[1] || '').slice(0, 65536);
+          const rawName = String(args[2] || '').replace(/[\r\n\x00-\x1f\x7f/\\]/g, '').replace(/\.\./g, '').trim().slice(0, 63);
+          const name = rawName || 'sketch.spell';
+          if (source.startsWith('#!')) {
+            outOps.push({ kind: 'surface_boot_src', sid: String(args[0]), source, name });
+          }
+          return true;
+        }
         if (cmd === 'present') return true;
         if (cmd === 'poll' && args.length >= 1) {
           const q = surfaceEvents.get(String(args[0]));
@@ -496,9 +505,9 @@
 
       chan(cmd, arg) {
         const args = Array.isArray(arg) ? arg : [];
-        if (cmd === 'topic_join' && args.length >= 1) {
-          const topic = String(args[0] || '');
-          if (topic) emitAsync({ type: 'chan_join', topic });
+        if (cmd === 'topic_join') {
+          const topic = args.length >= 1 ? String(args[0] || '') : '';
+          emitAsync({ type: 'chan_join', topic });
           return true;
         }
         if (cmd === 'bcast_send' && args.length > 0) {

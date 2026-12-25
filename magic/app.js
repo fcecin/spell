@@ -368,6 +368,7 @@
   for (const m of params.getAll('mirror')) addMirror(m, 'cas');
 
   let bootRefHandler = null;
+  let bootSrcHandler = null;
   const host = await H.createHost({
     payload: PAYLOAD,
     wasmDeflateB64: WASM_DEFLATE_B64,
@@ -388,6 +389,7 @@
     onStorePut(k, v) { putMachineKv(k, v).catch(() => {}); },
     onStoreDel(k) { delMachineKv(k).catch(() => {}); },
     onBootRef(ref) { if (bootRefHandler) bootRefHandler(ref); },
+    onBootSrc(src, name) { if (bootSrcHandler) bootSrcHandler(src, name); },
     onWasmMeta(meta) { lastWasmMeta = meta; },
     onDirty() { dirty = true; },
   });
@@ -805,6 +807,19 @@
       await runSpell({ name: got.name, title: got.name, source: got.raw, persist: !viewingImmutable });
     } catch (e) {
       reportErr('sys_boot failed: ' + String(e && e.message || e));
+    }
+  };
+
+  bootSrcHandler = async (source, name) => {
+    try {
+      const src = String(source || '');
+      if (!src.startsWith('#!') || !H.extractShebangRef(src)) {
+        throw new Error('E_BAD_HEADER: sys_boot_src requires a valid #! spell header');
+      }
+      const cleanName = String(name || 'sketch.spell').replace(/[\r\n\x00-\x1f\x7f/\\]/g, '').replace(/\.\./g, '').trim().slice(0, 63) || 'sketch.spell';
+      await runSpell({ name: cleanName, title: cleanName, source: src, persist: !viewingImmutable });
+    } catch (e) {
+      reportErr('sys_boot_src failed: ' + String(e && e.message || e));
     }
   };
 

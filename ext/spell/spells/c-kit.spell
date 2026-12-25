@@ -3,16 +3,17 @@
 ;
 ; Pure `.spell` tongue stacked cleanly over `c-wasm.spell` (0 runtime overhead!).
 ; Pre-injects a complete compiled C99 standard library into every `#! c-kit` app:
-;   - Full 95-glyph crisp 5x7 ASCII font (32..126): `draw_char`, `draw_text`,
-;     `draw_text_w`, `draw_int`
+;   - Full 95-glyph crisp 5x7 ASCII font (32..126) with true baseline descenders:
+;     `draw_char`, `draw_text`, `draw_text_center`, `draw_text_w`, `draw_int`
 ;   - Clipped 2D primitives & alpha blending: `rgb`, `clear_fb`, `px_set`,
-;     `px_blend`, `fill_rect`, `stroke_rect`, `draw_bevel`, `draw_line`,
-;     `draw_circle`, `fill_circle`, `draw_grid`
-;   - Immediate-mode interactive UI (mouse state auto-tracked via `_ckit_mouse`):
+;     `px_blend`, `fill_rect`, `fill_grad_v`, `fill_round_rect`, `stroke_rect`,
+;     `draw_bevel`, `draw_line`, `draw_circle`, `fill_circle`, `draw_grid`
+;   - Immediate-mode interactive UI (mouse state auto-tracked via `ckit_mouse`):
 ;     `mx`, `my`, `mdown`, `mbtn`, `mclicked`, `mreleased`, `ui_hit`,
 ;     `ui_button`, `ui_slider`, `ui_panel`
 ;   - Integer fixed-point math & WebAudio: `ksin`, `kcos` (-1024..1024),
-;     `isqrt`, `iabs`, `iclamp`, `ilerp`, `krand`, `snd_beep(hz, ms)`
+;     `isqrt`, `iabs`, `iclamp`, `ilerp`, `krand`, `snd_play(hz, ms, wave, vol)`,
+;     `snd_beep(hz, ms)`
 ; ============================================================================
 
 (fn (ctx)
@@ -88,6 +89,47 @@
       "  for (int py = y0; py < y1; py++) {\n"
       "    int row = py * CK_W;\n"
       "    for (int px = x0; px < x1; px++) fb[row + px] = col;\n"
+      "  }\n"
+      "  return 0;\n"
+      "}\n"
+      "int fill_grad_v(int x, int y, int w, int h, int col_top, int col_bot) {\n"
+      "  if (w <= 0 || h <= 0) return 0;\n"
+      "  int x0 = iclamp(x, 0, CK_W); int x1 = iclamp(x + w, 0, CK_W);\n"
+      "  int y0 = iclamp(y, 0, CK_H); int y1 = iclamp(y + h, 0, CK_H);\n"
+      "  if (x0 >= x1 || y0 >= y1) return 0;\n"
+      "  int r0 = col_top & 255; int g0 = (col_top >> 8) & 255; int b0 = (col_top >> 16) & 255;\n"
+      "  int r1 = col_bot & 255; int g1 = (col_bot >> 8) & 255; int b1 = (col_bot >> 16) & 255;\n"
+      "  int denom = h > 1 ? (h - 1) : 1;\n"
+      "  for (int py = y0; py < y1; py++) {\n"
+      "    int t = py - y;\n"
+      "    int col = rgb(r0 + ((r1 - r0) * t) / denom, g0 + ((g1 - g0) * t) / denom, b0 + ((b1 - b0) * t) / denom);\n"
+      "    int row = py * CK_W;\n"
+      "    for (int px = x0; px < x1; px++) fb[row + px] = col;\n"
+      "  }\n"
+      "  return 0;\n"
+      "}\n"
+      "int fill_round_rect(int x, int y, int w, int h, int r, int col) {\n"
+      "  if (w <= 0 || h <= 0) return 0;\n"
+      "  if (r <= 0) return fill_rect(x, y, w, h, col);\n"
+      "  if (r * 2 > w) r = w / 2;\n"
+      "  if (r * 2 > h) r = h / 2;\n"
+      "  if (r <= 0) return fill_rect(x, y, w, h, col);\n"
+      "  int mid_h = h - 2 * r;\n"
+      "  if (mid_h > 0) fill_rect(x, y + r, w, mid_h, col);\n"
+      "  int r2 = r * 2; int lim = r2 * r2;\n"
+      "  for (int i = 0; i < r; i++) {\n"
+      "    int dy2 = 2 * (r - 1 - i) + 1;\n"
+      "    int inset = 0;\n"
+      "    while (inset < r) {\n"
+      "      int dx2 = 2 * (r - 1 - inset) + 1;\n"
+      "      if (dx2 * dx2 + dy2 * dy2 <= lim) break;\n"
+      "      inset++;\n"
+      "    }\n"
+      "    int rw = w - 2 * inset;\n"
+      "    if (rw > 0) {\n"
+      "      fill_rect(x + inset, y + i, rw, 1, col);\n"
+      "      fill_rect(x + inset, y + h - 1 - i, rw, 1, col);\n"
+      "    }\n"
       "  }\n"
       "  return 0;\n"
       "}\n"
@@ -175,24 +217,30 @@
       "  0x63,0x14,0x08,0x14,0x63, 0x07,0x08,0x70,0x08,0x07, 0x61,0x51,0x49,0x45,0x43, 0x00,0x7f,0x41,0x41,0x00,\n"
       "  0x02,0x04,0x08,0x10,0x20, 0x00,0x41,0x41,0x7f,0x00, 0x04,0x02,0x01,0x02,0x04, 0x40,0x40,0x40,0x40,0x40,\n"
       "  0x00,0x01,0x02,0x04,0x00, 0x20,0x54,0x54,0x54,0x78, 0x7f,0x48,0x44,0x44,0x38, 0x38,0x44,0x44,0x44,0x20,\n"
-      "  0x38,0x44,0x44,0x48,0x7f, 0x38,0x54,0x54,0x54,0x18, 0x08,0x7e,0x09,0x01,0x02, 0x0c,0x52,0x52,0x52,0x3e,\n"
-      "  0x7f,0x08,0x04,0x04,0x78, 0x00,0x44,0x7d,0x40,0x00, 0x20,0x40,0x44,0x3d,0x00, 0x7f,0x10,0x28,0x44,0x00,\n"
+      "  0x38,0x44,0x44,0x48,0x7f, 0x38,0x54,0x54,0x54,0x18, 0x08,0x7e,0x09,0x01,0x02, 0x0e,0x51,0x51,0x51,0x3f,\n"
+      "  0x7f,0x08,0x04,0x04,0x78, 0x00,0x44,0x7d,0x40,0x00, 0x20,0x40,0x41,0x3f,0x00, 0x7f,0x10,0x28,0x44,0x00,\n"
       "  0x00,0x41,0x7f,0x40,0x00, 0x7c,0x04,0x18,0x04,0x78, 0x7c,0x08,0x04,0x04,0x78, 0x38,0x44,0x44,0x44,0x38,\n"
-      "  0x7c,0x14,0x14,0x14,0x08, 0x08,0x14,0x14,0x18,0x7c, 0x7c,0x08,0x04,0x04,0x08, 0x48,0x54,0x54,0x54,0x20,\n"
+      "  0x7f,0x11,0x11,0x11,0x0e, 0x0e,0x11,0x11,0x11,0x7f, 0x7c,0x08,0x04,0x04,0x08, 0x48,0x54,0x54,0x54,0x20,\n"
       "  0x04,0x3f,0x44,0x40,0x20, 0x3c,0x40,0x40,0x20,0x7c, 0x1c,0x20,0x40,0x20,0x1c, 0x3c,0x40,0x30,0x40,0x3c,\n"
-      "  0x44,0x28,0x10,0x28,0x44, 0x0c,0x50,0x50,0x50,0x3c, 0x44,0x64,0x54,0x4c,0x44, 0x00,0x08,0x36,0x41,0x00,\n"
+      "  0x44,0x28,0x10,0x28,0x44, 0x0f,0x50,0x50,0x50,0x3f, 0x44,0x64,0x54,0x4c,0x44, 0x00,0x08,0x36,0x41,0x00,\n"
       "  0x00,0x00,0x7f,0x00,0x00, 0x00,0x41,0x36,0x08,0x00, 0x08,0x04,0x08,0x10,0x08\n"
       "};\n"
       "int draw_char(int x, int y, int ch, int col, int scale) {\n"
       "  if (ch < 32 || ch > 126) ch = 63;\n"
       "  if (scale < 1) scale = 1;\n"
+      "  int dy = 0;\n"
+      "  if (ch == 103 || ch == 106 || ch == 112 || ch == 113 || ch == 121) dy = 2 * scale;\n"
+      "  if (ch == 106) {\n"
+      "    if (scale == 1) px_set(x + 3, y, col);\n"
+      "    else fill_rect(x + 3 * scale, y, scale, scale, col);\n"
+      "  }\n"
       "  int base = (ch - 32) * 5;\n"
       "  for (int c = 0; c < 5; c++) {\n"
       "    int bits = _f5x7[base + c];\n"
       "    for (int r = 0; r < 7; r++) {\n"
       "      if ((bits >> r) & 1) {\n"
-      "        if (scale == 1) px_set(x + c, y + r, col);\n"
-      "        else fill_rect(x + c * scale, y + r * scale, scale, scale, col);\n"
+      "        if (scale == 1) px_set(x + c, y + dy + r, col);\n"
+      "        else fill_rect(x + c * scale, y + dy + r * scale, scale, scale, col);\n"
       "      }\n"
       "    }\n"
       "  }\n"
@@ -203,7 +251,7 @@
       "  int cx = x; int cy = y;\n"
       "  for (int i = 0; s[i] != 0; i++) {\n"
       "    int ch = s[i];\n"
-      "    if (ch == 10) { cx = x; cy += 9 * scale; }\n"
+      "    if (ch == 10) { cx = x; cy += 10 * scale; }\n"
       "    else { draw_char(cx, cy, ch, col, scale); cx += 6 * scale; }\n"
       "  }\n"
       "  return cx - x;\n"
@@ -212,6 +260,12 @@
       "  if (scale < 1) scale = 1;\n"
       "  int n = 0; while (s[n] != 0 && s[n] != 10) n++;\n"
       "  return n * 6 * scale;\n"
+      "}\n"
+      "int draw_text_center(int cx, int y, const char *s, int col, int scale) {\n"
+      "  if ((int)s == 0) return 0;\n"
+      "  if (scale < 1) scale = 1;\n"
+      "  int tw = draw_text_w(s, scale);\n"
+      "  return draw_text(cx - tw / 2, y, s, col, scale);\n"
       "}\n"
       "int draw_int(int x, int y, int val, int col, int scale) {\n"
       "  char buf[16]; int p = 0; int neg = 0;\n"
