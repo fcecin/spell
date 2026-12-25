@@ -344,8 +344,11 @@ try {
     params: { name: 'publish', arguments: { title: 'CES MCP Coral', caption: 'Shared multiplayer board' } },
   });
   const pubJson = JSON.parse(mPub.json.result.content[0].text);
-  check('Remote MCP tools/call publish sealed immutable blob and minted /#c=<sha256> share_url',
-    pubJson.ok === true && pubJson.sha256 === castJson.sha256 && pubJson.share_url.endsWith('/#c=' + castJson.sha256),
+  check('Remote MCP tools/call publish sealed immutable blob and minted /#c=<sha256> share_url + blob_url',
+    pubJson.ok === true && pubJson.sha256 === castJson.sha256 &&
+    pubJson.true_name === '/c/' + castJson.sha256 &&
+    pubJson.blob_url.endsWith('/blob/' + castJson.sha256) &&
+    pubJson.share_url.endsWith('/#c=' + castJson.sha256),
     JSON.stringify(pubJson));
 
   // Open Machine B (`?m=bbbb...#c=<sha256>`) on the immutable share link — ZERO rooms, boots straight into coral-room!
@@ -426,9 +429,9 @@ try {
     params: { name: 'atlas_inspect', arguments: { ref: 'coral-room' } },
   });
   const atlInspect = JSON.parse(mAtlInspect.json.result.content[0].text);
-  check('GET /atlas + Remote MCP atlas_search/inspect serve stamped pack + published DAG used_by edges',
+  check('GET /atlas + Remote MCP atlas_search/inspect serve stamped pack + published DAG used_by edges + share_url',
     atlR.format === 'spell-atlas/1' && Object.keys(atlR.nodes || {}).length >= 34 &&
-    atlSearch.ok === true && atlSearch.results.some((r) => r.sha256 === pubJson.sha256) &&
+    atlSearch.ok === true && atlSearch.results.some((r) => r.sha256 === pubJson.sha256 && r.share_url && r.share_url.endsWith('/#c=' + pubJson.sha256) && Number(r.updated_ms) > 0) &&
     atlInspect.ok === true && atlInspect.used_by_nodes.some((u) => u.sha256 === pubJson.sha256),
     JSON.stringify({ nodes: Object.keys(atlR.nodes || {}).length, atlSearch, usedBy: atlInspect.used_by_nodes }));
 
