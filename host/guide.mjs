@@ -20,9 +20,15 @@ You are connected to the user's personal phantom-localhost WASM32 machine runnin
 - **Closed-Loop Multimodal Workflow:**
   1. Call \`read_guide({ topic: "c-kit" })\` FIRST.
   2. Call \`cast({ source, name, title })\` (up to 192 KiB inline, or unlimited size via \`ref: "/c/<sha256>"\`).
-  3. Call \`peek\` to check real WASM32 compile/runtime telemetry (\`ok\`, \`err\`, \`canvas_w\`, \`canvas_h\`, \`bloom_ms\`, \`fps\`).
+  3. Call \`peek\` (or \`peek({ detail: "casefile" })\` for one compact deterministic JSON Case File: active app/hash, lineage, sovereign \`identity\`, \`store_keys\`, \`last_err\`, \`lkg.recovered_from\`, \`viewport\`, and \`tabs\`).
   4. Call \`look\` to **SEE the live rendered screenshot** as a real image! For 1:1 native-pixel close-up inspection of small text or icons, pass \`look({ x, y, w, h, refresh: true })\` (e.g. a 320x200 crop) and call \`look()\` once more.
-  5. Polish until sharp, then call \`publish({ name, title, caption })\` when ready to mint a permanent shareable \`#c=<sha256>\` URL.
+  5. Use \`machine_state({ op: "list"|"get"|"put"|"del"|"export"|"import", ... })\` to read, edit, snapshot, or hydrate the browser's persistent \`IndexedDB\` store (workspace files & Petnames, 0 server KV rent, live-synced into the running OS without rebooting) and \`machine_drive({ actions, include_casefile, include_image })\` to send live key/text/paste/mouse inputs (<= 32 actions) without rebooting.
+  6. Polish until sharp, then call \`publish({ name, title, caption })\` when ready to mint a permanent shareable \`#c=<sha256>\` URL.
+
+## Sovereign Identity, LKG Recovery & Browser Input
+- **Zero-Custody Identity:** On \`/\`, the browser mints a persistent Ed25519 keypair in \`IndexedDB\` (\`spell_id_v1\`, private key never crosses the Event Horizon) and injects read-only \`__id_pub\` (64-hex) plus default \`__id_handle\` (\`id-<first4hex>\`, preserving any user-customized \`__id_handle\` in \`IDB_KV\`) into \`store_*\` for \`who\`/\`say\`/\`beam\`. Untrusted \`#c=\`/\`#play=\`/\`#gh=\` links do not see personal keys or \`__id_pub\`.
+- **3-Slot Atomic LKG Unbrickability:** Before booting any non-default persisted root on \`/\`, the browser arms \`lkg_booting\` and clears it on first \`ack(ok:true)\`. If a reload finds \`lkg_booting\` still set (crashed/frozen boot), it automatically falls back to \`previous\` then \`factory\` (\`magic-home.spell\`), writes \`"LKG recovered from crashed root <sha12>"\` into \`__last_err\`, and reports \`lkg.recovered_from\` in \`peek({ detail: "casefile" })\`.
+- **Clipboard Paste, IME & Modifiers:** \`Ctrl+V\`/\`Cmd+V\` paste and IME \`compositionend\` (e.g. Portuguese \`ã/ç/é\`) feed straight into the running canvas (ignored when focus is inside the Navigator Bar URL input); keyboard events pass modifier bits (\`1=Shift, 2=Ctrl, 4=Alt, 8=Meta\`).
 
 ## Picking the Right Tongue
 - \`#! c-kit\` — **#1 RECOMMENDED for apps, tools, editors, OSes, IDEs, synths, and games!** C99->WASM32 supporting up to **1,048,576 pixels** (\`640x400\` default, \`1280x720\`/\`1280x800\`, or exact **dynamic native viewport** via \`frame_w() == 0\`), pre-loaded with 95-glyph 5x7 font (with descenders), 2D/gradient/rounded-rect/alpha primitives, buttons/sliders/panels, full keyboard typing (\`on_char\`), multi-wave polyphonic WebAudio (\`snd_play\`/\`snd_beep\`), **zero-room 60 FPS multiplayer** (\`chan_send\`/\`chan_recv\`), **non-blocking HTTP** (\`net_get\`/\`net_post\`/\`net_poll\`), **persistent browser disk** (\`store_get\`/\`store_put\`/\`store_del\`), and self-bootstrapping \`sys_boot("/c/<sha256>")\` + \`sys_boot_src(src, name)\`.
@@ -64,8 +70,8 @@ You are connected to the user's personal phantom-localhost WASM32 machine runnin
   - \`ui_button(x, y, w, h, "LABEL", active)\` -> beveled button with hover/press/active states; returns \`1\` on click!
   - \`ui_slider(x, y, w, h, val, minv, maxv, accent)\` -> draggable slider returning new clamped value!
 - **Persistent Local Machine Disk (\`IndexedDB\`, survives reloads & shared across apps/OSes!):**
-  - \`int store_get(const char *key, char *out, int cap)\` -> synchronous read; returns byte length or \`-1\` if missing.
-  - \`int store_put(const char *key, const char *val)\` -> saves string (up to 4095 B) immediately to RAM & \`IndexedDB\`.
+  - \`int store_get(const char *key, char *out, int cap)\` -> synchronous read; returns byte length or \`-1\` if missing. On \`/\`, read-only \`__id_pub\` (64-hex Ed25519 public key) and \`__id_handle\` (\`id-<first4hex>\` or user-customized handle) are pre-injected automatically; \`__last_err\` carries compiler bounce-back or 3-slot LKG crash-recovery notes.
+  - \`int store_put(const char *key, const char *val)\` -> saves string (up to 4095 B, total personal store <= 64 KiB; \`__id_pub\` is read-only) immediately to RAM & \`IndexedDB\`. Also live-accessible to the user's AI via MCP \`machine_state\`.
   - \`int store_del(const char *key)\` -> removes key from persistent local disk.
 - **Zero-Room 60 FPS Multiplayer (\`chan\` on orthogonal \`app:<sha256>\` topic):**
   - \`int chan_send(const char *msg)\` -> broadcasts null-terminated ASCII message (up to 511 B) across all tabs/machines running the same \`#c=<sha256>\` URL (zero rooms, zero code-cast exposure). Returns \`0\` or \`-1\` if send queue is full.
@@ -306,7 +312,7 @@ CH3 .  . G4 . | .  . B4 . | .  . E5 . | .  . D5 .
 };
 
 export const SPELL_GUIDE_RESOURCES = [
-  { uri: 'spell://guide/overview', name: 'SPELL/1 Overview & Vision Loop', description: 'Production software guide: read_guide, cast, peek telemetry, and live browser CRT vision via look.', mimeType: 'text/markdown', key: 'overview' },
+  { uri: 'spell://guide/overview', name: 'SPELL/1 Overview & Vision Loop', description: 'Production software guide: read_guide, cast, peek/casefile, machine_state, machine_drive, look, sovereign identity, and 3-slot LKG recovery.', mimeType: 'text/markdown', key: 'overview' },
   { uri: 'spell://guide/c-kit', name: 'c-kit 60 FPS App & Game Stdlib', description: 'Recommended C99->WASM32 stdlib (up to 1M px / dynamic viewport): 5x7 font with descenders, 2D/gradient/round-rect UI, store_*, sys_boot/sys_boot_src, chan_send/chan_recv multiplayer, net_get/net_post/net_poll HTTP, and multi-wave WebAudio snd_play.', mimeType: 'text/markdown', key: 'c-kit' },
   { uri: 'spell://guide/c-wasm', name: 'c-wasm 60 FPS C99->WASM32 Guide', description: 'Raw integer-only C99 ABI (fb[1048576]), keycodes, on_char, on_mouse, snd_play/snd_beep, chan_send/chan_recv, net_get/net_post/net_poll, store_*, sys_boot/sys_boot_src, compiler limits, and runnable example.', mimeType: 'text/markdown', key: 'c-wasm' },
   { uri: 'spell://guide/lua-wasm', name: 'lua-wasm 60 FPS Integer Lua Guide', description: 'Integer Lua->WASM32 syntax, fb[256000], array(), rgba(), and runnable example.', mimeType: 'text/markdown', key: 'lua-wasm' },

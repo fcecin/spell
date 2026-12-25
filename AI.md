@@ -61,16 +61,18 @@ Every page embeds `<script type="application/json" id="magic-agent-manifest">` w
 
 ---
 
-## 2. MCP Tools (11), Single-Call Vision & Web-of-Search Atlas
+## 2. MCP Tools (13), Bidirectional Mind Bridge & Web-of-Search Atlas
 
 Nothing is first class on `/`: every program, tongue, and composable layer is an equal immutable `/c/<sha256>` node discovered through the World Map.
 
-Streamable HTTP (`/m/<machine-id>/mcp`) implements MCP `2025-03-26` (`tools/*`, `resources/*` for `spell://guide/*`, and `prompts/*`) and exposes **11 tools**:
+Streamable HTTP (`/m/<machine-id>/mcp`) implements MCP `2025-03-26` (`tools/*`, `resources/*` for `spell://guide/*`, and `prompts/*`) and exposes **13 tools**:
 - `read_guide` — `{ topic? }`: exact verified tongue ABIs, integer-only compiler rules, keycodes, and runnable examples (`overview`, `c-kit`, `c-wasm`, `lua-wasm`, `coral-room`, `tracker`, `classic`, `all`). Start with `topic: "c-kit"`.
-- `cast` — `{ source?, ref?, name?, title?, caption?, extra_spells? }`: validate inline `#!` source (<= 192 KiB) or boot an immutable `/c/<sha256>` via `ref` live onto this machine over WebSocket (ephemeral RAM cable, 0 KV rent; persisted in the browser's `IndexedDB`).
+- `cast` — `{ source?, ref?, name?, title?, caption?, extra_spells? }`: validate inline `#!` source (<= 192 KiB) or boot an immutable `/c/<sha256>` via `ref` live onto this machine over WebSocket (ephemeral RAM cable, 0 KV rent; persisted in the user's browser `IndexedDB`).
 - `publish` — `{ source?, name?, title?, caption? }`: seal inline `source` (or this machine's currently cast program) to immutable storage and the World Map Atlas, returning a permanent shareable `/#c=<sha256>` `share_url`.
 - `look` — `{ refresh?, x?, y?, w?, h? }`: **single-call multimodal computer vision** — returns the live rendered JPEG screenshot from the connected browser tab as an MCP `image` block alongside WASM32 telemetry (`fresh`, `crop_matched`, `seq`, `w`, `h`, `crop`, `last_ack`). Pass `refresh: true` (or `x, y, w, h, refresh: true` for crisp 1:1 native-pixel zoom crops up to `2048x1600`) to wait for and receive the fresh frame in one call.
-- `peek` — `{ include_image? }`: read active machine program, connected tab count, real browser WASM32 Worker `last_ack` (`ok`, `err`, `canvas_w`, `canvas_h`, `runtime`, `isolated_worker`, `bloom_ms`, `lineage`, `pins`), and source (or orientation pointers `active_name`, `sea_url`, `atlas_url`, `hint` on an empty/default machine).
+- `peek` — `{ detail?, include_image? }`: read active machine program, connected tab count, real browser WASM32 Worker `last_ack` (`ok`, `err`, `canvas_w`, `canvas_h`, `runtime`, `isolated_worker`, `bloom_ms`, `lineage`, `pins`), and source (or orientation pointers `active_name`, `sea_url`, `atlas_url`, `hint` on an empty/default machine). Pass `detail: "casefile"` to query the live browser over RAM-only RPC for one compact deterministic Case File snapshot: `{ active_name, active_sha256, lineage, identity: { pub, handle }, store_keys: [{ key, bytes }], last_err, lkg: { recovered_from }, viewport: [w, h], tabs }`.
+- `machine_state` — `{ op: "list"|"get"|"put"|"del"|"export"|"import", key?, value?, bundle? }`: read, write, snapshot (`export`), or hydrate (`import`) the connected browser's persistent `IndexedDB` `store` (workspace files & Petnames, `<= 4095 B`/value, `<= 64 KiB` total, `__id_pub` read-only) over RAM-only WebSocket RPC (**0 CES KV rent**), syncing changes live into the running WASM OS without rebooting.
+- `machine_drive` — `{ actions: [{ type: "key"|"text"|"paste"|"mouse", key?, text?, x?, y?, button?, action?, mods? }], include_casefile?, include_image? }`: execute bounded (`1..32`) live input actions directly against the running OS/program without rebooting it, returning the resulting Case File and optional fresh JPEG screenshot.
 - `sea` — `{ limit?, latest_only? }`: list published immutable programs in the bounded 64-entry catalog (newest first, with `share_url`; `latest_only: true` keeps newest per filename).
 - `fetch_blob` — `{ sha256 }`: read raw `.spell` text stored under a 64-hex SHA-256 (or pack `guide_topic` + `pack_url` pointer).
 - `list_tongues` — `{}`: list built-in AOT compilers, multiplayer tongues, composable layers (`frame`, `amber-crt`, `profile`, `wasm-jit`, `interp`, `alias`, `sea`), OCap pins, `/atlas`, and mounted `/c/<pack>` URL.
@@ -80,7 +82,11 @@ Streamable HTTP (`/m/<machine-id>/mcp`) implements MCP `2025-03-26` (`tools/*`, 
 
 Local CLI tools: `./dev.sh atlas [build|search|inspect|closure|verify|pack|merge]` builds, searches, merges, and verifies `spell-atlas/1` catalogs and deterministic `spell-pack/1` bundles offline.
 
-Optional browser URL parameters: `?pack=/c/<sha256>` swaps the mounted `spell-pack/1` bundle; `?atlas=<url>` and `?mirror=<https-origin>` add opt-in SHA-256-verified sourcing mirrors (cached persistently in browser `IndexedDB` `spell-cas-v1`). Immutable links (`#c=`, `#play=`, `#gh=`) isolate their persistent `store_*` disk under `app:<sha256>:` so untrusted links cannot read or overwrite the user's personal `/` storage.
+Browser terminal invariants:
+- **Sovereign Ed25519 Identity:** On `/`, the browser mints a persistent keypair in `IndexedDB` (`spell_id_v1`, private key never leaves IDB) and injects read-only `__id_pub` (64-hex) and default `__id_handle` (`id-<first4hex>`, preserving any customized `__id_handle` in `IDB_KV`) into `store_*`. Immutable links (`#c=`, `#play=`, `#gh=`) isolate `store_*` under `app:<sha256>:` and never see personal keys or `__id_pub`.
+- **3-Slot Atomic LKG Unbrickability (`active` / `previous` / `factory`):** Before booting any non-default persisted root on `/`, the browser writes `lkg_booting: <sha256>` and clears it on first `ack(ok:true)`. If a reload finds `lkg_booting` still set, it falls back automatically to `previous` then `factory` (`magic-home.spell`), writes `"LKG recovered from crashed root <sha12>"` into `__last_err`, and reports `lkg.recovered_from` in the Case File.
+- **Clipboard Paste, IME & Modifiers:** `Ctrl+V`/`Cmd+V` paste and `compositionend` (Unicode/Portuguese IME) route straight to the canvas (never hijacking `#spell-nav-url`), and key events carry modifier bits (`1=Shift, 2=Ctrl, 4=Alt, 8=Meta`).
+- **Optional URL parameters:** `?pack=/c/<sha256>` swaps the mounted `spell-pack/1` bundle; `?atlas=<url>` and `?mirror=<https-origin>` add opt-in SHA-256-verified sourcing mirrors (cached persistently in browser `IndexedDB` `spell-cas-v1`).
 
 ---
 

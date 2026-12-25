@@ -520,16 +520,25 @@ try {
   });
   const toolsList = JSON.parse(rTools.body).result.tools;
   const tGuide = toolsList.find((t) => t.name === 'read_guide');
+  const tPeek = toolsList.find((t) => t.name === 'peek');
   const tSearch = toolsList.find((t) => t.name === 'atlas_search');
-  check('tools/list defines JSON Schema enums on read_guide.topic, atlas_search.kind, atlas_search.pin',
+  const tState = toolsList.find((t) => t.name === 'machine_state');
+  const tDrive = toolsList.find((t) => t.name === 'machine_drive');
+  check('tools/list exposes 13 tools with JSON Schema enums on read_guide, peek, atlas_search, machine_state, machine_drive',
+    toolsList.length === 13 &&
     Array.isArray(tGuide?.inputSchema?.properties?.topic?.enum) &&
     tGuide.inputSchema.properties.topic.enum.includes('c-kit') &&
+    Array.isArray(tPeek?.inputSchema?.properties?.detail?.enum) &&
+    tPeek.inputSchema.properties.detail.enum.includes('casefile') &&
     Array.isArray(tSearch?.inputSchema?.properties?.kind?.enum) &&
     tSearch.inputSchema.properties.kind.enum.includes('layer') &&
     Array.isArray(tSearch?.inputSchema?.properties?.pin?.enum) &&
     tSearch.inputSchema.properties.pin.enum.includes('store') &&
+    Array.isArray(tState?.inputSchema?.properties?.op?.enum) &&
+    tState.inputSchema.properties.op.enum.length === 6 &&
+    tDrive?.inputSchema?.properties?.actions?.maxItems === 32 &&
     Boolean(tSearch.inputSchema.properties.query.description),
-    JSON.stringify({ tGuide: tGuide?.inputSchema, tSearch: tSearch?.inputSchema }));
+    JSON.stringify({ count: toolsList.length, tPeek: tPeek?.inputSchema, tState: tState?.inputSchema, tDrive: tDrive?.inputSchema }));
 
   const rTongues = await rawReq({
     port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
@@ -697,6 +706,148 @@ try {
     closeLookMs < 800 && closeLookMeta.ok === true && closeLookMeta.fresh === false && closeLookMeta.connected_tabs === 0,
     JSON.stringify({ closeLookMs, closeLookMeta }));
 
+  // 15b. Bidirectional RAM-only RPC in magic/serve.mjs (`machine_state`, `machine_drive`, `peek({detail:"casefile"})`, disconnect wakeup)
+  {
+    const rRo = await rawReq({
+      port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
+      headers: { Host: validHost, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0', id: 152, method: 'tools/call',
+        params: { name: 'machine_state', arguments: { op: 'put', key: '__id_pub', value: 'bad' } },
+      }),
+    });
+    const jRo = JSON.parse(rRo.body);
+    check('serve.mjs machine_state blocks write to read-only __id_pub with E_FORBIDDEN',
+      jRo.result.isError === true && jRo.result.content[0].text.includes('E_FORBIDDEN'), rRo.body);
+
+    const prevRpcLen = peerA.msgs.length;
+    const stateP = rawReq({
+      port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
+      headers: { Host: validHost, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0', id: 153, method: 'tools/call',
+        params: { name: 'machine_state', arguments: { op: 'export' } },
+      }),
+    });
+    const stateReq = await waitForMsg(peerA.msgs, (m) => m.type === 'rpc_req' && m.op === 'state' && peerA.msgs.indexOf(m) >= prevRpcLen);
+    check('serve.mjs machine_state sends rpc_req(op="state") over WS',
+      Boolean(stateReq && stateReq.req_id > 0 && stateReq.args?.op === 'export'), JSON.stringify(stateReq));
+    peerA.ws.send(JSON.stringify({
+      type: 'rpc_res', req_id: stateReq.req_id, ok: true,
+      data: { bundle: { 'pet/bob': 'pub:1234' }, count: 1, total_bytes: 15 },
+    }));
+    const rStateRpc = await stateP;
+    const stateOut = JSON.parse(JSON.parse(rStateRpc.body).result.content[0].text);
+    check('serve.mjs machine_state resolves immediately with exported bundle',
+      stateOut.ok === true && stateOut.op === 'export' && stateOut.data?.bundle?.['pet/bob'] === 'pub:1234', rStateRpc.body);
+
+    const rDrv33 = await rawReq({
+      port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
+      headers: { Host: validHost, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0', id: 154, method: 'tools/call',
+        params: { name: 'machine_drive', arguments: { actions: Array.from({ length: 33 }, () => ({ type: 'key', key: 'a' })) } },
+      }),
+    });
+    check('serve.mjs machine_drive rejects > 32 actions with E_BAD_ARGS',
+      JSON.parse(rDrv33.body).result.isError === true && rDrv33.body.includes('E_BAD_ARGS'), rDrv33.body);
+
+    const prevDrvLen = peerA.msgs.length;
+    const drvP = rawReq({
+      port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
+      headers: { Host: validHost, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0', id: 155, method: 'tools/call',
+        params: {
+          name: 'machine_drive',
+          arguments: {
+            actions: [{ type: 'key', key: 'c', mods: 2 }, { type: 'paste', text: 'café' }],
+            include_casefile: true,
+            include_image: true,
+          },
+        },
+      }),
+    });
+    const drvReq = await waitForMsg(peerA.msgs, (m) => m.type === 'rpc_req' && m.op === 'drive' && peerA.msgs.indexOf(m) >= prevDrvLen);
+    const fakePub = 'f'.repeat(64);
+    const drvImg = 'LzlqLzRBQVFTS1pKUmdBQkFRQUFBUUFCQUFELzJnPT1F';
+    peerA.ws.send(JSON.stringify({
+      type: 'rpc_res', req_id: drvReq.req_id, ok: true,
+      data: { executed: 2, image_captured: true },
+      casefile: {
+        active_name: 'booted-child.c.spell',
+        active_sha256: pubChan.sha256,
+        lineage: ['c-kit.spell', 'booted-child.c.spell'],
+        identity: { pub: fakePub, handle: 'id-ffff' },
+        store_keys: [{ key: 'pet/bob', bytes: 8 }],
+        last_err: '',
+        lkg: { recovered_from: '' },
+        viewport: [1280, 772],
+        tabs: 42,
+      },
+      snap: { mime: 'image/jpeg', w: 320, h: 200, data: drvImg },
+    }));
+    const rDrvRpc = await drvP;
+    const drvRes = JSON.parse(rDrvRpc.body).result;
+    const drvOut = JSON.parse(drvRes.content[0].text);
+    check('serve.mjs machine_drive returns Case File (authoritative tabs=1) and attached JPEG image block',
+      drvRes.isError === false && drvOut.ok === true && drvOut.executed === 2 &&
+      drvOut.casefile?.identity?.pub === fakePub && drvOut.casefile?.tabs === 1 &&
+      drvRes.content[1]?.type === 'image' && drvRes.content[1]?.data === drvImg, rDrvRpc.body);
+
+    const prevCfLen = peerA.msgs.length;
+    const cfP = rawReq({
+      port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
+      headers: { Host: validHost, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0', id: 156, method: 'tools/call',
+        params: { name: 'peek', arguments: { detail: 'casefile' } },
+      }),
+    });
+    const cfReq = await waitForMsg(peerA.msgs, (m) => m.type === 'rpc_req' && m.op === 'casefile' && peerA.msgs.indexOf(m) >= prevCfLen);
+    peerA.ws.send(JSON.stringify({
+      type: 'rpc_res', req_id: cfReq.req_id, ok: true,
+      data: {
+        active_name: 'booted-child.c.spell',
+        active_sha256: pubChan.sha256,
+        lineage: ['c-kit.spell'],
+        identity: { pub: fakePub, handle: 'id-ffff' },
+        store_keys: [{ key: 'pet/bob', bytes: 8 }],
+        last_err: '',
+        lkg: { recovered_from: 'a'.repeat(64) },
+        viewport: [640, 400],
+        tabs: 1,
+      },
+    }));
+    const rCf = await cfP;
+    const cfOut = JSON.parse(JSON.parse(rCf.body).result.content[0].text);
+    check('serve.mjs peek({ detail: "casefile" }) queries browser live and returns deterministic Case File',
+      cfOut.ok === true && cfOut.detail === 'casefile' && cfOut.live === true &&
+      cfOut.identity?.pub === fakePub && cfOut.lkg?.recovered_from === 'a'.repeat(64) &&
+      cfOut.viewport?.[0] === 640 && cfOut.tabs === 1, rCf.body);
+
+    // Last-tab disconnect wakes parked RPC immediately (no 2000ms stall)
+    const MID_RPC_DROP = 'dddddddddddddddddddddddd';
+    const peerDrop = await openWs(`ws://127.0.0.1:${port}/ws?m=${MID_RPC_DROP}`);
+    await waitForMsg(peerDrop.msgs, (m) => m.type === 'welcome');
+    const tRpcDrop0 = Date.now();
+    const dropRpcP = rawReq({
+      port, method: 'POST', reqPath: `/m/${MID_RPC_DROP}/mcp`,
+      headers: { Host: validHost, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0', id: 157, method: 'tools/call',
+        params: { name: 'machine_state', arguments: { op: 'list' } },
+      }),
+    });
+    await waitForMsg(peerDrop.msgs, (m) => m.type === 'rpc_req');
+    peerDrop.ws.close();
+    const rDropRpc = await dropRpcP;
+    const dropRpcMs = Date.now() - tRpcDrop0;
+    check('serve.mjs last-tab disconnect wakes pending RPC immediately (no 2000ms stall)',
+      dropRpcMs < 800 && JSON.parse(rDropRpc.body).result.isError === true && rDropRpc.body.includes('E_DISCONNECTED'),
+      JSON.stringify({ dropRpcMs, body: rDropRpc.body }));
+  }
+
   peerA.ws.close();
   peerB.ws.close();
 
@@ -712,12 +863,13 @@ try {
       blobs: new Map(),
       machine: new Map(),
       kv: new Map([['secret', { k: 'secret', v: 'personal-value', ts: 1 }]]),
+      spell_id_v1: new Map(),
     };
     const fakeIdb = {
       open() {
         const req = {};
         const db = {
-          objectStoreNames: { contains: () => true },
+          objectStoreNames: { contains: (n) => Object.prototype.hasOwnProperty.call(idbTables, n) },
           transaction(name) {
             const tbl = idbTables[name];
             const tx = { oncomplete: null, onerror: null };
@@ -734,7 +886,7 @@ try {
                 return r;
               },
               put(row) {
-                const key = name === 'blobs' ? row.sha : (name === 'machine' ? row.id : row.k);
+                const key = name === 'blobs' ? row.sha : (name === 'kv' ? row.k : row.id);
                 tbl.set(key, row);
                 finish();
               },
@@ -919,6 +1071,384 @@ try {
     check('magic/app.js restores personal `/` KV and hides app:<sha256>: keys when leaving immutable hash',
       personalBoot && personalBoot.store.secret === 'personal-value' && personalBoot.store.note === undefined,
       JSON.stringify(personalBoot));
+  })();
+
+  // 17. Direct `magic/app.js` Mind-Bridge suite: Sovereign Ed25519 Identity, 3-Slot Atomic LKG Recovery, RPC (`state`/`drive`/`casefile`), Paste/IME/Modifiers
+  await (async () => {
+    const appSrc = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+    const sha256Str = (s) => crypto.createHash('sha256').update(String(s), 'utf8').digest('hex');
+    const homeSpell = '#! md\n# Factory Home\n';
+    const rootASpell = '#! md\n# Root A Good\n';
+    const rootBSpell = '#! md\n# Root B Crashes\n';
+    const rootASha = sha256Str(rootASpell);
+    const rootBSha = sha256Str(rootBSpell);
+
+    const sharedIdbTables = {
+      blobs: new Map(),
+      machine: new Map(),
+      kv: new Map([['__id_handle', { k: '__id_handle', v: 'alice-dev', ts: 1 }]]),
+      spell_id_v1: new Map(),
+    };
+    const sharedLs = new Map();
+
+    async function bootFakeApp({ hash = '', withSendPaste = true, failRootB = false } = {}) {
+      const sentRoomMsgs = [];
+      const bootCalls = [];
+      const keyCalls = [];
+      const pasteCalls = [];
+      const mouseCalls = [];
+      const syncStoreCalls = [];
+      const winListeners = new Map();
+      const canvasListeners = new Map();
+      let hostHooks = null;
+      let hostStoreMirror = {};
+
+      const makeFakeIdb = () => ({
+        open() {
+          const req = {};
+          const db = {
+            objectStoreNames: { contains: (n) => Object.prototype.hasOwnProperty.call(sharedIdbTables, n) },
+            transaction(name) {
+              const tbl = sharedIdbTables[name];
+              const tx = { oncomplete: null, onerror: null };
+              const finish = () => queueMicrotask(() => { if (tx.oncomplete) tx.oncomplete(); });
+              tx.objectStore = () => ({
+                get(k) {
+                  const r = {};
+                  queueMicrotask(() => { r.result = tbl.get(k); if (r.onsuccess) r.onsuccess(); finish(); });
+                  return r;
+                },
+                getAll() {
+                  const r = {};
+                  queueMicrotask(() => { r.result = Array.from(tbl.values()); if (r.onsuccess) r.onsuccess(); finish(); });
+                  return r;
+                },
+                put(row) {
+                  const key = name === 'blobs' ? row.sha : (name === 'kv' ? row.k : row.id);
+                  tbl.set(key, row);
+                  finish();
+                },
+                delete(k) { tbl.delete(k); finish(); },
+              });
+              return tx;
+            },
+          };
+          queueMicrotask(() => { req.result = db; if (req.onsuccess) req.onsuccess(); });
+          return req;
+        },
+      });
+
+      const makeEl = (tag = 'div', listenerMap = null) => ({
+        id: '',
+        tagName: tag.toUpperCase(),
+        width: 640,
+        height: 400,
+        value: '',
+        textContent: '',
+        style: { setProperty() {} },
+        classList: { toggle() {}, add() {}, remove() {} },
+        setAttribute() {},
+        addEventListener(ev, fn) {
+          if (listenerMap) {
+            if (!listenerMap.has(ev)) listenerMap.set(ev, []);
+            listenerMap.get(ev).push(fn);
+          }
+        },
+        appendChild() {},
+        focus() {},
+        select() {},
+        setSelectionRange() {},
+        getContext: () => ({ imageSmoothingEnabled: false, drawImage() {} }),
+        toDataURL: () => 'data:image/jpeg;base64,LzlqLzRBQVFTS1pKUmdBQkFRQUFBUUFCQUFELzJnPT0=',
+      });
+
+      const canvasEl = makeEl('canvas', canvasListeners);
+      canvasEl.id = 'crt-canvas';
+      const loc = {
+        protocol: 'https:',
+        host: 'ces.pubcom.org',
+        hostname: 'ces.pubcom.org',
+        origin: 'https://ces.pubcom.org',
+        pathname: '/service/spell/',
+        search: '?m=eeeeeeeeeeeeeeeeeeeeeeee',
+        hash,
+        href: 'https://ces.pubcom.org/service/spell/?m=eeeeeeeeeeeeeeeeeeeeeeee' + hash,
+      };
+      const fakeDoc = {
+        activeElement: canvasEl,
+        body: makeEl('body'),
+        documentElement: makeEl('html'),
+        getElementById: (id) => (id === 'crt-canvas' ? canvasEl : (id === 'magic-agent-manifest' ? null : makeEl('div'))),
+        createElement: (tag) => makeEl(tag),
+      };
+      const fakeWin = {
+        location: loc,
+        document: fakeDoc,
+        innerWidth: 1280,
+        innerHeight: 800,
+        history: { state: null, pushState() {}, replaceState() {}, back() {} },
+        localStorage: {
+          getItem: (k) => (sharedLs.has(k) ? sharedLs.get(k) : null),
+          setItem: (k, v) => { sharedLs.set(k, String(v)); },
+          removeItem: (k) => { sharedLs.delete(k); },
+        },
+        indexedDB: makeFakeIdb(),
+        crypto: crypto.webcrypto,
+        navigator: {},
+        performance: { now: () => Date.now() },
+        console: { warn() {}, error() {}, log() {} },
+        URL,
+        URLSearchParams,
+        TextEncoder,
+        TextDecoder,
+        Uint8Array,
+        Set,
+        Map,
+        WeakSet,
+        Promise,
+        Object,
+        Array,
+        Number,
+        String,
+        Boolean,
+        Math,
+        JSON,
+        RegExp,
+        Error,
+        setTimeout,
+        clearTimeout,
+        decodeURIComponent,
+        encodeURIComponent,
+        addEventListener(ev, fn) {
+          if (!winListeners.has(ev)) winListeners.set(ev, []);
+          winListeners.get(ev).push(fn);
+        },
+        __SPELL_REMOTE__: { base: '/service/spell', pack: '/c/' + '0'.repeat(64) },
+        __SPELL_WASM_B64__: '',
+        __SPELL_PAYLOAD__: {
+          spells: {
+            'md.spell': '(fn (ctx) ctx)',
+            'magic-home.spell': homeSpell,
+          },
+          hashes: {},
+        },
+        SpellHost: {
+          sha256Str,
+          sha256U8: (u8) => crypto.createHash('sha256').update(u8).digest('hex'),
+          isAllowedNetUrl: () => true,
+          extractShebangRef: (s) => {
+            if (!String(s).startsWith('#!')) return null;
+            const line = String(s).split('\n')[0].slice(2).trim();
+            return line ? line.split(/\s+/)[0] : null;
+          },
+          normKey: (e) => String(e.key || '').toLowerCase(),
+          keyText: (e) => (String(e.key || '').length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey ? e.key : ''),
+          createFixedLoop() {},
+          async createHost(opts) {
+            hostHooks = opts;
+            hostStoreMirror = Object.assign({}, opts.initialStore || {});
+            const hostObj = {
+              runtime: 'wasm32',
+              isolatedWorker: true,
+              roomConnected: true,
+              cloudSurfaces: new Map(),
+              audio: { setEnabled() {} },
+              setDefaultChanTopic() {},
+              sendRoomJson(obj) { sentRoomMsgs.push(obj); return true; },
+              setStoreKey(k, v) { hostStoreMirror[k] = String(v); opts.onStorePut(k, String(v)); },
+              delStoreKey(k) { delete hostStoreMirror[k]; opts.onStoreDel(k); },
+              async syncStore(mirror) { syncStoreCalls.push(Object.assign({}, mirror)); },
+              async boot(src, name) {
+                bootCalls.push({ src, name, store: Object.assign({}, hostStoreMirror) });
+                if (failRootB && src === rootBSpell) throw new Error('E_CRASH: simulated root B hang');
+                return { meta: { tick: false, lineage: ['md.spell', name], pins: [] } };
+              },
+              async step() {},
+              async sendResize() {},
+              async sendKey(key, action, text, mods) { keyCalls.push({ key, action, text, mods }); },
+              async sendMouse(action, button, x, y) { mouseCalls.push({ action, button, x, y }); },
+            };
+            if (withSendPaste) {
+              hostObj.sendPaste = async (txt) => { pasteCalls.push(txt); };
+            }
+            return hostObj;
+          },
+        },
+      };
+      fakeWin.window = fakeWin;
+      fakeWin.globalThis = fakeWin;
+      vm.runInNewContext(appSrc, fakeWin, { filename: 'magic/app.js' });
+      await new Promise((r) => setTimeout(r, 80));
+      return {
+        win: fakeWin, doc: fakeDoc, canvasEl, hostHooks,
+        getStoreMirror: () => hostStoreMirror,
+        sentRoomMsgs, bootCalls, keyCalls, pasteCalls, mouseCalls, syncStoreCalls,
+        winListeners, canvasListeners,
+      };
+    }
+
+    // (a) Boot #1: Mints persistent Ed25519 identity in spell_id_v1, injects read-only __id_pub & preserves custom __id_handle!
+    const run1 = await bootFakeApp();
+    const id1 = run1.win.__MAGIC__.identity;
+    const savedIdRow = sharedIdbTables.spell_id_v1.get('sovereign');
+    check('magic/app.js mints persistent Ed25519 identity in spell_id_v1 (privateKey outside Event Horizon) and injects __id_pub + preserved __id_handle',
+      /^[0-9a-f]{64}$/.test(id1.pub) && id1.alg === 'ed25519' &&
+      savedIdRow && savedIdRow.privateKey && !sharedIdbTables.kv.has('__id_pub') &&
+      run1.bootCalls[0].store.__id_pub === id1.pub &&
+      run1.bootCalls[0].store.__id_handle === 'alice-dev',
+      JSON.stringify({ id1, boot0: run1.bootCalls[0]?.store }));
+
+    // Guest spell cannot overwrite __id_pub via store_put/store_del
+    run1.hostHooks.onStorePut('__id_pub', '0'.repeat(64));
+    run1.hostHooks.onStoreDel('__id_pub');
+    check('magic/app.js blocks guest overwrite/delete of read-only __id_pub',
+      run1.getStoreMirror().__id_pub === id1.pub && !sharedIdbTables.kv.has('__id_pub'));
+
+    // (b) RPC `state` (`put` / `get` / `list` / `export` / `import`) + live host.syncStore + __id_pub protection + 4095 B & 64 KiB caps
+    run1.sentRoomMsgs.length = 0;
+    await run1.hostHooks.onRoomMessage({ type: 'rpc_req', req_id: 11, op: 'state', args: { op: 'put', key: 'notes/todo', value: 'ship mind-bridge' } });
+    const putRes = run1.sentRoomMsgs.find((m) => m.type === 'rpc_res' && m.req_id === 11);
+    check('magic/app.js rpc_req state.put writes IDB_KV and calls host.syncStore immediately without rebooting',
+      Boolean(putRes && putRes.ok === true && sharedIdbTables.kv.get('notes/todo')?.v === 'ship mind-bridge' &&
+        run1.syncStoreCalls.length >= 1 && run1.syncStoreCalls[run1.syncStoreCalls.length - 1]['notes/todo'] === 'ship mind-bridge'),
+      JSON.stringify({ putRes, syncs: run1.syncStoreCalls }));
+
+    await run1.hostHooks.onRoomMessage({ type: 'rpc_req', req_id: 12, op: 'state', args: { op: 'put', key: '__id_pub', value: 'spoof' } });
+    const roRes = run1.sentRoomMsgs.find((m) => m.type === 'rpc_res' && m.req_id === 12);
+    await run1.hostHooks.onRoomMessage({ type: 'rpc_req', req_id: 13, op: 'state', args: { op: 'put', key: 'big', value: 'x'.repeat(4096) } });
+    const bigRes = run1.sentRoomMsgs.find((m) => m.type === 'rpc_res' && m.req_id === 13);
+    check('magic/app.js rpc_req state enforces __id_pub read-only and 4095 B value cap',
+      roRes?.ok === false && roRes?.error?.includes('E_FORBIDDEN') &&
+      bigRes?.ok === false && bigRes?.error?.includes('E_PAYLOAD_TOO_LARGE'),
+      JSON.stringify({ roRes, bigRes }));
+
+    await run1.hostHooks.onRoomMessage({ type: 'rpc_req', req_id: 14, op: 'state', args: { op: 'export' } });
+    const expRes = run1.sentRoomMsgs.find((m) => m.type === 'rpc_res' && m.req_id === 14);
+    await run1.hostHooks.onRoomMessage({ type: 'rpc_req', req_id: 15, op: 'state', args: { op: 'import', bundle: { '__id_pub': 'spoof', 'pet/neo': 'pub:9999' } } });
+    const impRes = run1.sentRoomMsgs.find((m) => m.type === 'rpc_res' && m.req_id === 15);
+    check('magic/app.js rpc_req state export/import round-trips workspace & Petnames while skipping __id_pub',
+      expRes?.ok === true && expRes?.data?.bundle?.['notes/todo'] === 'ship mind-bridge' &&
+      impRes?.ok === true && impRes?.data?.imported === 1 && impRes?.data?.skipped?.includes('__id_pub') &&
+      sharedIdbTables.kv.get('pet/neo')?.v === 'pub:9999' && run1.getStoreMirror().__id_pub === id1.pub,
+      JSON.stringify({ expRes, impRes }));
+
+    // (c) RPC `drive` + `casefile`
+    run1.keyCalls.length = 0;
+    run1.pasteCalls.length = 0;
+    run1.mouseCalls.length = 0;
+    await run1.hostHooks.onRoomMessage({
+      type: 'rpc_req', req_id: 16, op: 'drive',
+      args: {
+        actions: [
+          { type: 'key', key: 's', mods: 2 },
+          { type: 'paste', text: 'ação café' },
+          { type: 'mouse', action: 'click', x: 50, y: 60, button: 1 },
+        ],
+        include_casefile: true,
+        include_image: true,
+      },
+    });
+    const drvReply = run1.sentRoomMsgs.find((m) => m.type === 'rpc_res' && m.req_id === 16);
+    check('magic/app.js rpc_req drive replays key+mods, paste, mouse and returns Case File',
+      drvReply?.ok === true && drvReply?.data?.executed === 3 &&
+      run1.keyCalls.some((k) => k.key === 's' && k.mods === 2) &&
+      run1.pasteCalls.includes('ação café') &&
+      run1.mouseCalls.some((m) => m.action === 'down' && m.x === 50 && m.y === 60) &&
+      drvReply?.casefile?.identity?.pub === id1.pub &&
+      drvReply?.casefile?.store_keys?.some((k) => k.key === 'pet/neo'),
+      JSON.stringify({ drvReply, keyCalls: run1.keyCalls, pasteCalls: run1.pasteCalls, mouseCalls: run1.mouseCalls }));
+
+    // (d) Browser keyboard modifiers, `paste` (ignoring #spell-nav-url!), and `compositionend` (Portuguese ã/ç/é)
+    run1.keyCalls.length = 0;
+    run1.pasteCalls.length = 0;
+    for (const fn of (run1.canvasListeners.get('keydown') || [])) {
+      fn({ key: 'k', shiftKey: true, ctrlKey: true, altKey: false, metaKey: false, preventDefault() {} });
+    }
+    for (const fn of (run1.winListeners.get('paste') || [])) {
+      fn({ clipboardData: { getData: () => 'pasted-code' }, preventDefault() {} });
+    }
+    // Focus inside #spell-nav-url -> paste MUST be ignored!
+    run1.doc.activeElement = { id: 'spell-nav-url', tagName: 'INPUT' };
+    for (const fn of (run1.winListeners.get('paste') || [])) {
+      fn({ clipboardData: { getData: () => 'ignored-nav-paste' }, preventDefault() {} });
+    }
+    run1.doc.activeElement = run1.canvasEl;
+    for (const fn of (run1.winListeners.get('compositionend') || [])) {
+      fn({ data: 'coração' });
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    check('magic/app.js wires Shift+Ctrl mods=3, canvas paste (skipping #spell-nav-url), and Portuguese IME compositionend',
+      run1.keyCalls.some((k) => k.key === 'k' && k.mods === 3) &&
+      run1.pasteCalls.includes('pasted-code') &&
+      !run1.pasteCalls.includes('ignored-nav-paste') &&
+      run1.pasteCalls.includes('coração'),
+      JSON.stringify({ keyCalls: run1.keyCalls, pasteCalls: run1.pasteCalls }));
+
+    // (e) 3-Slot Atomic LKG Unbrickability: cast Root A -> cast Root B -> simulate frozen reload -> auto-recover to Root A -> second crash -> factory!
+    await run1.hostHooks.onRoomMessage({ type: 'cast', seq: 1, sha256: rootASha, name: 'root-a.md.spell', source: rootASpell });
+    await run1.hostHooks.onRoomMessage({ type: 'cast', seq: 2, sha256: rootBSha, name: 'root-b.md.spell', source: rootBSpell });
+    await new Promise((r) => setTimeout(r, 30));
+    check('magic/app.js rotates healthy roots into current (B) + previous (A) slots and clears lkg_booting on ack(ok:true)',
+      sharedIdbTables.machine.get('current:eeeeeeeeeeeeeeeeeeeeeeee')?.sha256 === rootBSha &&
+      sharedIdbTables.machine.get('previous:eeeeeeeeeeeeeeeeeeeeeeee')?.sha256 === rootASha &&
+      !sharedLs.get('spell-lkg-booting-v1:eeeeeeeeeeeeeeeeeeeeeeee'));
+
+    // Simulate reload where Root B previously froze before ack(ok:true) (`lkg_booting` still set to rootBSha!)
+    sharedLs.set('spell-lkg-booting-v1:eeeeeeeeeeeeeeeeeeeeeeee', rootBSha);
+    const run2 = await bootFakeApp({ withSendPaste: false });
+    const cf2 = run2.win.__MAGIC__.getCaseFile();
+    check('magic/app.js reload preserves exact Ed25519 __id_pub AND auto-recovers LKG from crashed Root B -> Root A with __last_err & Case File',
+      run2.win.__MAGIC__.identity.pub === id1.pub &&
+      run2.win.__MAGIC__.getWorld()?.trueName === rootASha &&
+      run2.bootCalls[0]?.store?.__last_err === 'LKG recovered from crashed root ' + rootBSha.slice(0, 12) &&
+      cf2.lkg.recovered_from === rootBSha &&
+      cf2.last_err === 'LKG recovered from crashed root ' + rootBSha.slice(0, 12),
+      JSON.stringify({ id2: run2.win.__MAGIC__.identity, world: run2.win.__MAGIC__.getWorld()?.name, cf2 }));
+
+    // Also verify paste fallback via host.sendKey when host.sendPaste is absent (run2 has withSendPaste: false)
+    run2.keyCalls.length = 0;
+    for (const fn of (run2.winListeners.get('paste') || [])) {
+      fn({ clipboardData: { getData: () => 'ab\n' }, preventDefault() {} });
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    check('magic/app.js paste falls back cleanly to host.sendKey when host.sendPaste is not yet present',
+      run2.keyCalls.map((k) => k.key).join(',') === 'a,b,enter',
+      JSON.stringify(run2.keyCalls));
+
+    // Simulate second crash on Root A (now no `previous` remains) -> must fall back all the way to factory `magic-home.spell`!
+    sharedLs.set('spell-lkg-booting-v1:eeeeeeeeeeeeeeeeeeeeeeee', rootASha);
+    const run3 = await bootFakeApp();
+    const cf3 = run3.win.__MAGIC__.getCaseFile();
+    check('magic/app.js cascades second LKG crash (no previous) cleanly to factory magic-home.spell',
+      run3.win.__MAGIC__.getWorld()?.name === 'magic-home.spell' &&
+      cf3.lkg.recovered_from === rootASha &&
+      cf3.last_err === 'LKG recovered from crashed root ' + rootASha.slice(0, 12),
+      JSON.stringify({ world: run3.win.__MAGIC__.getWorld()?.name, cf3 }));
+
+    // (f) Default __id_handle (`id-<first4hex>`) when __id_handle is deleted + 64 KiB store cap + 32 KiB rpc_res frame guard
+    run3.sentRoomMsgs.length = 0;
+    await run3.hostHooks.onRoomMessage({ type: 'rpc_req', req_id: 20, op: 'state', args: { op: 'del', key: '__id_handle' } });
+    const defHandle = run3.win.__MAGIC__.identity.handle;
+    check('magic/app.js defaults __id_handle to id-<first4hex> when no custom handle is in IDB_KV',
+      defHandle === 'id-' + id1.pub.slice(0, 4) && run3.getStoreMirror().__id_handle === defHandle,
+      JSON.stringify({ defHandle, mirror: run3.getStoreMirror().__id_handle }));
+
+    const hugeImport = {};
+    for (let i = 0; i < 18; i++) hugeImport['k' + i] = 'v'.repeat(4000); // 72 KiB > 64 KiB cap!
+    await run3.hostHooks.onRoomMessage({ type: 'rpc_req', req_id: 21, op: 'state', args: { op: 'import', bundle: hugeImport } });
+    const capRes = run3.sentRoomMsgs.find((m) => m.type === 'rpc_res' && m.req_id === 21);
+    check('magic/app.js rpc_req state.import enforces 64 KiB total store cap atomically without partial writes',
+      capRes?.ok === false && capRes?.error?.includes('E_FUEL') && !sharedIdbTables.kv.has('k0'),
+      JSON.stringify(capRes));
+
+    const midImport = {};
+    for (let i = 0; i < 10; i++) midImport['m' + i] = 'w'.repeat(3800); // ~38 KiB (<= 64 KiB store, > 32 KiB WS frame)
+    await run3.hostHooks.onRoomMessage({ type: 'rpc_req', req_id: 22, op: 'state', args: { op: 'import', bundle: midImport } });
+    await run3.hostHooks.onRoomMessage({ type: 'rpc_req', req_id: 23, op: 'state', args: { op: 'export' } });
+    const overFrameRes = run3.sentRoomMsgs.find((m) => m.type === 'rpc_res' && m.req_id === 23);
+    check('magic/app.js sendRpcRes guards 32 KiB WS frame limit cleanly on large export',
+      overFrameRes?.ok === false && overFrameRes?.error?.includes('E_PAYLOAD_TOO_LARGE'),
+      JSON.stringify(overFrameRes));
   })();
 
   console.log(`magic/test_serve.mjs: PASSED=${pass} FAILED=0 (Host/Origin/413/Line-0/CAS/Ack/Anti-Replay/Reset/WS-Machine/MCP-HTTP)`);

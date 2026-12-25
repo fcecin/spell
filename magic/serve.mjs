@@ -213,6 +213,9 @@ const MAX_SNAP_B64 = 26000;
 const MAX_LIVE_SNAPS = 8;
 const MAX_SNAP_WAITERS = 16;
 const SNAP_WAIT_MS = 1500;
+const MAX_RPC_WAITERS = 16;
+const RPC_WAIT_MS = 2000;
+const MAX_DRIVE_ACTIONS = 32;
 const MAX_SEA_RING = 64;
 const BOOT_H_MAX = 4096;
 const MACHINE_RE = /^[a-f0-9]{16,32}$/;
@@ -224,10 +227,12 @@ const machineCasts = new Map(); // machineId -> last cast object
 const machineAcks = new Map();  // machineId -> last browser ack object
 const machineSnaps = new Map(); // machineId -> { seq, req_id, mime, w, h, crop, data, ts_ms } (bounded LRU <= 8)
 const snapWaiters = new Map();  // reqId -> { machineId, reqId, crop, resolve, timer }
+const rpcWaiters = new Map();   // reqId -> { machineId, reqId, op, resolve, timer }
 const seaRing = [];            // newest-first bounded ring of published programs (<= MAX_SEA_RING)
 const MCP_PROTOCOL_VERSION = '2025-03-26';
 let totalWsClients = 0;
 let nextSnapReqId = 0;
+let nextRpcReqId = 0;
 
 function waitForMachineSnap(machineId, reqId, reqCrop) {
   if (snapWaiters.size >= MAX_SNAP_WAITERS) return Promise.resolve(null);
@@ -269,6 +274,158 @@ function closeMachineSnapWaiters(machineId) {
   for (const entry of Array.from(snapWaiters.values())) {
     if (entry.machineId === machineId) entry.resolve(null);
   }
+}
+
+function waitForMachineRpc(machineId, reqId, op) {
+  if (rpcWaiters.size >= MAX_RPC_WAITERS) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const entry = {
+      machineId,
+      reqId,
+      op,
+      resolve(val) {
+        clearTimeout(entry.timer);
+        rpcWaiters.delete(reqId);
+        resolve(val);
+      },
+      timer: null,
+    };
+    entry.timer = setTimeout(() => entry.resolve(null), RPC_WAIT_MS);
+    entry.timer.unref?.();
+    rpcWaiters.set(reqId, entry);
+  });
+}
+
+function wakeRpcWaiter(machineId, reqId, resObj) {
+  if (reqId > 0 && rpcWaiters.has(reqId)) {
+    const entry = rpcWaiters.get(reqId);
+    if (entry.machineId === machineId) {
+      entry.resolve(resObj);
+      return true;
+    }
+  }
+  return false;
+}
+
+function closeMachineRpcWaiters(machineId) {
+  for (const entry of Array.from(rpcWaiters.values())) {
+    if (entry.machineId === machineId) entry.resolve(null);
+  }
+}
+
+function pickMachineWsPeer(machineId) {
+  if (machineId !== 'local') {
+    const set = wsMachines.get(machineId);
+    if (!set || set.size === 0) return null;
+    let best = null;
+    for (const rec of set) {
+      if (!rec.closed && !rec.socket.destroyed && (!best || (rec.lastMs || 0) >= (best.lastMs || 0))) {
+        best = rec;
+      }
+    }
+    return best;
+  }
+  let best = null;
+  for (const set of wsMachines.values()) {
+    for (const rec of set) {
+      if (!rec.closed && !rec.socket.destroyed && (!best || (rec.lastMs || 0) >= (best.lastMs || 0))) {
+        best = rec;
+      }
+    }
+  }
+  return best;
+}
+
+async function callMachineRpc(machineId, op, args) {
+  const peer = pickMachineWsPeer(machineId);
+  if (!peer) {
+    return { ok: false, err: `E_NO_TAB: no live browser tab connected for machine ${machineId}` };
+  }
+  const targetMid = peer.machineId;
+  const reqId = ++nextRpcReqId;
+  const wireObj = { type: 'rpc_req', req_id: reqId, op, args: args || {} };
+  const wireStr = JSON.stringify(wireObj);
+  if (Buffer.byteLength(wireStr, 'utf8') > MAX_WS_FRAME) {
+    return { ok: false, err: 'E_PAYLOAD_TOO_LARGE: rpc_req exceeds 32 KiB WS frame cap' };
+  }
+  if (rpcWaiters.size >= MAX_RPC_WAITERS) {
+    return { ok: false, err: 'E_BUSY: max concurrent RPC waiters reached' };
+  }
+  const waitP = waitForMachineRpc(targetMid, reqId, op);
+  peer.lastMs = Date.now();
+  wsSendJson(peer, wireObj);
+  const res = await waitP;
+  if (!res || typeof res !== 'object') {
+    const tabsNow = totalMachineTabs(targetMid);
+    return {
+      ok: false,
+      err: tabsNow === 0
+        ? 'E_DISCONNECTED: browser tab disconnected before RPC reply'
+        : `E_TIMEOUT: browser tab did not reply within ${RPC_WAIT_MS} ms`,
+    };
+  }
+  return { ok: true, res, targetMid };
+}
+
+function sanitizeCaseFile(raw, tabs, fallbackName, fallbackSha, fallbackAck) {
+  const cf = (raw && typeof raw === 'object') ? raw : {};
+  const idIn = (cf.identity && typeof cf.identity === 'object') ? cf.identity : {};
+  const lkgIn = (cf.lkg && typeof cf.lkg === 'object') ? cf.lkg : {};
+  const storeKeys = Array.isArray(cf.store_keys)
+    ? cf.store_keys.slice(0, 256)
+      .filter((x) => x && typeof x.key === 'string')
+      .map((x) => ({ key: x.key.slice(0, 128), bytes: Math.max(0, Math.floor(Number(x.bytes) || 0)) }))
+    : [];
+  let viewport = [0, 0];
+  if (Array.isArray(cf.viewport) && cf.viewport.length >= 2 && Number(cf.viewport[0]) >= 0 && Number(cf.viewport[1]) >= 0) {
+    viewport = [Math.floor(Number(cf.viewport[0]) || 0), Math.floor(Number(cf.viewport[1]) || 0)];
+  } else if (fallbackAck && Number(fallbackAck.canvas_w) > 0 && Number(fallbackAck.canvas_h) > 0) {
+    viewport = [Math.floor(Number(fallbackAck.canvas_w)), Math.floor(Number(fallbackAck.canvas_h))];
+  }
+  const lineage = Array.isArray(cf.lineage)
+    ? cf.lineage.slice(0, 16).map((s) => String(s).slice(0, 64))
+    : (fallbackAck && Array.isArray(fallbackAck.lineage) ? fallbackAck.lineage.slice(0, 16).map((s) => String(s).slice(0, 64)) : []);
+  const sha = typeof cf.active_sha256 === 'string' && /^[0-9a-f]{64}$/.test(cf.active_sha256)
+    ? cf.active_sha256
+    : (typeof fallbackSha === 'string' && /^[0-9a-f]{64}$/.test(fallbackSha) ? fallbackSha : '');
+  return {
+    active_name: (typeof cf.active_name === 'string' && cf.active_name) ? cf.active_name.slice(0, 64) : (fallbackName || 'magic-home.spell'),
+    active_sha256: sha,
+    lineage,
+    identity: {
+      pub: (typeof idIn.pub === 'string' && /^[0-9a-f]{64}$/.test(idIn.pub)) ? idIn.pub : '',
+      handle: typeof idIn.handle === 'string' ? idIn.handle.slice(0, 64) : '',
+    },
+    store_keys: storeKeys,
+    last_err: typeof cf.last_err === 'string'
+      ? cf.last_err.slice(0, 512)
+      : (fallbackAck && typeof fallbackAck.err === 'string' ? fallbackAck.err.slice(0, 512) : ''),
+    lkg: {
+      recovered_from: typeof lkgIn.recovered_from === 'string' ? lkgIn.recovered_from.slice(0, 64) : '',
+    },
+    viewport,
+    tabs: Math.max(0, Math.floor(Number(tabs) || 0)),
+  };
+}
+
+function sanitizeRpcSnap(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const mime = String(raw.mime || '');
+  const data = String(raw.data || '');
+  if ((mime !== 'image/jpeg' && mime !== 'image/png' && mime !== 'image/webp') ||
+      data.length < 16 || data.length > MAX_SNAP_B64 || !/^[A-Za-z0-9+/=]+$/.test(data)) {
+    return null;
+  }
+  return {
+    seq: Math.max(0, Math.floor(Number(raw.seq) || 0)),
+    req_id: 0,
+    mime,
+    w: Math.max(16, Math.min(640, Math.floor(Number(raw.w) || 320))),
+    h: Math.max(16, Math.min(400, Math.floor(Number(raw.h) || 200))),
+    crop: null,
+    data,
+    ts_ms: Date.now(),
+  };
 }
 
 const CLASSIC_GUIDE_MAP = {
@@ -388,10 +545,15 @@ const MCP_TOOLS = [
   },
   {
     name: 'peek',
-    description: 'Inspect the machine\'s active program, connected tab count, real browser WASM32 Worker ack telemetry, and full source (or web-of-search orientation pointers when empty).',
+    description: 'Inspect the machine\'s active program, connected tab count, real browser WASM32 Worker ack telemetry, and full source (or web-of-search orientation pointers when empty). Pass detail="casefile" to fetch one compact deterministic Case File snapshot live from the browser.',
     inputSchema: {
       type: 'object',
       properties: {
+        detail: {
+          type: 'string',
+          enum: ['default', 'casefile'],
+          description: 'Use "casefile" to fetch a deterministic live Case File (active_name, active_sha256, lineage, identity, store_keys, last_err, lkg, viewport, tabs).',
+        },
         include_image: { type: 'boolean', description: 'If true and a live browser snapshot exists, attach it as an MCP image block.' },
       },
     },
@@ -462,6 +624,55 @@ const MCP_TOOLS = [
     description: 'List content-addressed spell-pack/1 bundles, /atlas endpoint, and mirrors.',
     inputSchema: { type: 'object', properties: {} },
   },
+  {
+    name: 'machine_state',
+    description: 'Read, write, snapshot (export), or hydrate (import) the connected browser machine\'s persistent IndexedDB key-value store (workspace files, Petnames, settings) over RAM-only WebSocket RPC (0 server KV rent). __id_pub is read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        op: {
+          type: 'string',
+          enum: ['list', 'get', 'put', 'del', 'export', 'import'],
+          description: 'Store operation: list keys with byte sizes, get/put/del a key, export full KV bundle, or import a bundle onto this terminal.',
+        },
+        key: { type: 'string', description: 'Key name for get, put, or del (1..128 chars; __id_pub is read-only).' },
+        value: { type: 'string', description: 'String value for put (<= 4095 bytes).' },
+        bundle: { type: 'object', description: 'Map of key -> string value for import (total store <= 64 KiB, single value <= 4095 B).' },
+      },
+      required: ['op'],
+    },
+  },
+  {
+    name: 'machine_drive',
+    description: 'Drive the live running browser OS/program with bounded keyboard, text, paste, and mouse actions (1..32 actions per call) without rebooting it, returning the resulting Case File and optional fresh JPEG screenshot.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        actions: {
+          type: 'array',
+          maxItems: 32,
+          description: 'Ordered list of 1..32 live input actions (key, text, paste, or mouse).',
+          items: {
+            type: 'object',
+            properties: {
+              type: { type: 'string', enum: ['key', 'text', 'paste', 'mouse'] },
+              key: { type: 'string', description: 'Key name for type="key" (e.g. "enter", "escape", "up", "a").' },
+              text: { type: 'string', description: 'Text payload for type="text" or "paste", or optional character text for "key".' },
+              action: { type: 'string', enum: ['down', 'up', 'press', 'move', 'click'], description: 'Sub-action for key (down|up|press) or mouse (down|up|move|click).' },
+              x: { type: 'number', description: 'Canvas X coordinate for mouse.' },
+              y: { type: 'number', description: 'Canvas Y coordinate for mouse.' },
+              button: { type: 'number', description: 'Mouse button (1=left, 2=middle, 3=right; default 1).' },
+              mods: { type: 'number', description: 'Modifier bitmask (1=Shift, 2=Ctrl, 4=Alt, 8=Meta).' },
+            },
+            required: ['type'],
+          },
+        },
+        include_casefile: { type: 'boolean', description: 'Include deterministic Case File snapshot in reply (default true).' },
+        include_image: { type: 'boolean', description: 'If true, capture and attach a fresh JPEG screenshot after executing actions.' },
+      },
+      required: ['actions'],
+    },
+  },
 ];
 
 function sendMcpJson(res, status, obj) {
@@ -509,7 +720,7 @@ function handleMcpHttp(req, res, machineId, port) {
             prompts: { listChanged: false },
           },
           serverInfo: { name: 'spell', version: '0.4.0' },
-          instructions: `Personal SPELL/1 WASM32 machine '${machineId}' (${baseUrl}/). Nothing is first class: every program, tongue, and composable layer is an equal immutable /c/<sha256> node in the web of search. Browse the World Map via atlas_search({latest_only:true}), sea({latest_only:true}), or atlas_inspect({ref}), and call read_guide({topic:'c-kit'}) before writing code. Runtime primitives: up to 1,048,576 px (or dynamic viewport frame_w()==0), persistent browser store_get/store_put/store_del, self-bootstrapping sys_boot('/c/<sha256>') & sys_boot_src(src, name), zero-room multiplayer chan_send/chan_recv (app:<sha256>), async HTTPS net_get/net_post/net_poll, keyboard on_char, and multi-wave WebAudio snd_play(hz, ms, wave, vol). Cast via cast({source}) or cast({ref:'/c/<sha256>'}), verify telemetry with peek, inspect the live canvas in a single call via look({refresh:true}) (or look({x,y,w,h,refresh:true}) for 1:1 native-pixel crops), and call publish to mint an immutable #c=<sha256> share link.`,
+          instructions: `Personal SPELL/1 WASM32 machine '${machineId}' (${baseUrl}/). Nothing is first class: every program, tongue, and composable layer is an equal immutable /c/<sha256> node in the web of search. Browse the World Map via atlas_search({latest_only:true}), sea({latest_only:true}), or atlas_inspect({ref}), and call read_guide({topic:'c-kit'}) before writing code. Runtime primitives: up to 1,048,576 px (or dynamic viewport frame_w()==0), persistent browser store_get/store_put/store_del (plus sovereign __id_pub/__id_handle), self-bootstrapping sys_boot('/c/<sha256>') & sys_boot_src(src, name), zero-room multiplayer chan_send/chan_recv (app:<sha256>), async HTTPS net_get/net_post/net_poll, keyboard on_char, and multi-wave WebAudio snd_play(hz, ms, wave, vol). Cast via cast({source}) or cast({ref:'/c/<sha256>'}), verify telemetry with peek or peek({detail:'casefile'}), read/write/export/import browser IndexedDB state via machine_state, drive live input without reboot via machine_drive, inspect the live canvas in a single call via look({refresh:true}) (or look({x,y,w,h,refresh:true}) for 1:1 native-pixel crops), and call publish to mint an immutable #c=<sha256> share link.`,
         },
       });
       return;
@@ -682,6 +893,30 @@ function handleMcpHttp(req, res, machineId, port) {
         const ack = machineAcks.get(machineId) || (machineId === 'local' ? readJsonFile(ACK_FILE) : null);
         const snap = args.include_image === true ? machineSnaps.get(machineId) : null;
         const tabs = totalMachineTabs(machineId) + (machineId === 'local' ? clients.size : 0);
+        if (args.detail === 'casefile') {
+          const fbName = (ack && ack.seq === 0 && ack.name) || (st && st.name) || (ack && ack.name) || 'magic-home.spell';
+          const fbSha = (ack && ack.seq === 0 && ack.sha256) || (st && st.sha256) || (ack && ack.sha256) || '';
+          let live = false;
+          let rpcError = null;
+          let rawCf = null;
+          let tabCount = tabs;
+          if (pickMachineWsPeer(machineId)) {
+            const rpc = await callMachineRpc(machineId, 'casefile', {});
+            if (rpc.ok && rpc.res.ok) {
+              rawCf = (rpc.res.data && typeof rpc.res.data === 'object') ? rpc.res.data : rpc.res.casefile;
+              live = true;
+              tabCount = totalMachineTabs(rpc.targetMid);
+            } else {
+              rpcError = (rpc.res && rpc.res.error) || rpc.err || 'E_RPC_FAILED';
+              tabCount = totalMachineTabs(machineId) + (machineId === 'local' ? clients.size : 0);
+            }
+          }
+          const cf = sanitizeCaseFile(rawCf, tabCount, fbName, fbSha, ack);
+          const resp = Object.assign({ ok: true, machine_id: machineId, detail: 'casefile', live }, cf);
+          if (rpcError) resp.rpc_error = String(rpcError).slice(0, 256);
+          toolRes(resp, false, snap);
+          return;
+        }
         const isDefault = (!st || !st.sha256) && (!ack || !ack.name || ack.name === 'magic-home.spell');
         if (isDefault) {
           toolRes({
@@ -793,6 +1028,157 @@ function handleMcpHttp(req, res, machineId, port) {
           live_sea_entries: seaRing.length,
           mirrors: b.atlas.mirrors,
         }, false);
+        return;
+      }
+      if (tname === 'machine_state') {
+        const op = String(args.op || '').trim().toLowerCase();
+        if (!['list', 'get', 'put', 'del', 'export', 'import'].includes(op)) {
+          toolRes({ ok: false, err: 'E_BAD_ARGS: op must be list|get|put|del|export|import' }, true);
+          return;
+        }
+        const rpcArgs = { op };
+        if (op === 'get' || op === 'put' || op === 'del') {
+          if (typeof args.key !== 'string' || args.key.length === 0 || Buffer.byteLength(args.key, 'utf8') > 128) {
+            toolRes({ ok: false, err: 'E_BAD_ARGS: key must be a 1..128 byte string' }, true);
+            return;
+          }
+          if ((op === 'put' || op === 'del') && args.key === '__id_pub') {
+            toolRes({ ok: false, err: 'E_FORBIDDEN: __id_pub is read-only' }, true);
+            return;
+          }
+          rpcArgs.key = args.key;
+        }
+        if (op === 'put') {
+          if (typeof args.value !== 'string') {
+            toolRes({ ok: false, err: 'E_BAD_ARGS: value must be a string' }, true);
+            return;
+          }
+          if (Buffer.byteLength(args.value, 'utf8') > 4095) {
+            toolRes({ ok: false, err: 'E_PAYLOAD_TOO_LARGE: value exceeds 4095 byte limit' }, true);
+            return;
+          }
+          rpcArgs.value = args.value;
+        } else if (op === 'import') {
+          if (!args.bundle || typeof args.bundle !== 'object' || Array.isArray(args.bundle)) {
+            toolRes({ ok: false, err: 'E_BAD_ARGS: bundle must be a JSON object of key -> string' }, true);
+            return;
+          }
+          const cleanBundle = {};
+          let bBytes = 0;
+          for (const [bk, bv] of Object.entries(args.bundle)) {
+            if (typeof bk !== 'string' || bk.length === 0 || Buffer.byteLength(bk, 'utf8') > 128 || typeof bv !== 'string') {
+              toolRes({ ok: false, err: 'E_BAD_ARGS: bundle entries must map 1..128 B string keys to string values' }, true);
+              return;
+            }
+            const vb = Buffer.byteLength(bv, 'utf8');
+            if (vb > 4095) {
+              toolRes({ ok: false, err: `E_PAYLOAD_TOO_LARGE: bundle value for '${bk}' exceeds 4095 B` }, true);
+              return;
+            }
+            bBytes += Buffer.byteLength(bk, 'utf8') + vb;
+            if (bBytes > 65536) {
+              toolRes({ ok: false, err: 'E_FUEL: import bundle exceeds 64 KiB store cap' }, true);
+              return;
+            }
+            cleanBundle[bk] = bv;
+          }
+          rpcArgs.bundle = cleanBundle;
+        }
+        const rpc = await callMachineRpc(machineId, 'state', rpcArgs);
+        if (!rpc.ok) {
+          toolRes({ ok: false, machine_id: machineId, err: rpc.err }, true);
+          return;
+        }
+        if (rpc.res.ok !== true) {
+          toolRes({ ok: false, machine_id: machineId, err: String(rpc.res.error || 'E_RPC_FAILED') }, true);
+          return;
+        }
+        toolRes({ ok: true, machine_id: machineId, op, data: rpc.res.data }, false);
+        return;
+      }
+      if (tname === 'machine_drive') {
+        const acts = args.actions;
+        if (!Array.isArray(acts) || acts.length < 1 || acts.length > MAX_DRIVE_ACTIONS) {
+          toolRes({ ok: false, err: `E_BAD_ARGS: actions must be an array of 1..${MAX_DRIVE_ACTIONS} actions` }, true);
+          return;
+        }
+        const cleanActs = [];
+        for (const a of acts) {
+          if (!a || typeof a !== 'object') {
+            toolRes({ ok: false, err: 'E_BAD_ARGS: each action must be an object' }, true);
+            return;
+          }
+          const atype = String(a.type || '');
+          if (atype === 'key') {
+            const kact = ['down', 'up', 'press'].includes(String(a.action || 'press')) ? String(a.action || 'press') : 'press';
+            const rec = {
+              type: 'key',
+              key: String(a.key || '').slice(0, 32),
+              action: kact,
+              mods: (Math.floor(Number(a.mods) || 0)) & 15,
+            };
+            if (typeof a.text === 'string') rec.text = a.text.slice(0, 16);
+            cleanActs.push(rec);
+          } else if (atype === 'text') {
+            cleanActs.push({ type: 'text', text: String(a.text || '').slice(0, 512) });
+          } else if (atype === 'paste') {
+            cleanActs.push({ type: 'paste', text: String(a.text || '').slice(0, 4096) });
+          } else if (atype === 'mouse') {
+            const mact = ['down', 'up', 'move', 'click'].includes(String(a.action || 'click')) ? String(a.action || 'click') : 'click';
+            cleanActs.push({
+              type: 'mouse',
+              action: mact,
+              x: Math.max(0, Math.min(4096, Math.floor(Number(a.x) || 0))),
+              y: Math.max(0, Math.min(4096, Math.floor(Number(a.y) || 0))),
+              button: Math.max(1, Math.min(3, Math.floor(Number(a.button) || 1))),
+              mods: (Math.floor(Number(a.mods) || 0)) & 15,
+            });
+          } else {
+            toolRes({ ok: false, err: 'E_BAD_ARGS: action.type must be key|text|paste|mouse' }, true);
+            return;
+          }
+        }
+        const incCf = args.include_casefile !== false;
+        const incImg = args.include_image === true;
+        const rpc = await callMachineRpc(machineId, 'drive', {
+          actions: cleanActs,
+          include_casefile: incCf,
+          include_image: incImg,
+        });
+        if (!rpc.ok) {
+          toolRes({ ok: false, machine_id: machineId, err: rpc.err }, true);
+          return;
+        }
+        if (rpc.res.ok !== true) {
+          toolRes({ ok: false, machine_id: machineId, err: String(rpc.res.error || 'E_RPC_FAILED') }, true);
+          return;
+        }
+        const tabsNow = totalMachineTabs(rpc.targetMid);
+        const st = machineId === 'local' ? readJsonFile(STATE_FILE) : machineCasts.get(machineId);
+        const ack = machineAcks.get(rpc.targetMid) || machineAcks.get(machineId) || (machineId === 'local' ? readJsonFile(ACK_FILE) : null);
+        const out = {
+          ok: true,
+          machine_id: machineId,
+          executed: (rpc.res.data && Number(rpc.res.data.executed)) || cleanActs.length,
+        };
+        if (incCf) {
+          const rawCf = (rpc.res.casefile && typeof rpc.res.casefile === 'object')
+            ? rpc.res.casefile
+            : ((rpc.res.data && rpc.res.data.casefile && typeof rpc.res.data.casefile === 'object') ? rpc.res.data.casefile : null);
+          out.casefile = sanitizeCaseFile(rawCf, tabsNow, (st && st.name) || 'magic-home.spell', (st && st.sha256) || '', ack);
+        }
+        let imgSnap = null;
+        if (incImg) {
+          const inlineSnap = sanitizeRpcSnap(rpc.res.snap);
+          if (inlineSnap) {
+            storeMachineSnap(rpc.targetMid, inlineSnap);
+            imgSnap = inlineSnap;
+          } else if (!rpc.res.data || rpc.res.data.image_captured !== false) {
+            imgSnap = machineSnaps.get(rpc.targetMid) || machineSnaps.get(machineId) || null;
+          }
+          out.has_image = Boolean(imgSnap);
+        }
+        toolRes(out, false, imgSnap);
         return;
       }
       sendMcpJson(res, 200, { jsonrpc: '2.0', id, error: { code: -32601, message: 'Unknown tool: ' + tname } });
@@ -1362,7 +1748,7 @@ const server = http.createServer((req, res) => {
       cas_prefix: `http://${HOST}:${actualPort}/c/`,
       blob_prefix: `http://${HOST}:${actualPort}/blob/`,
       ai_manual: 'AI.md',
-      tools: ['read_guide', 'cast', 'publish', 'look', 'peek', 'sea', 'fetch_blob', 'list_tongues', 'atlas_search', 'atlas_inspect', 'atlas_packs'],
+      tools: ['read_guide', 'cast', 'publish', 'look', 'peek', 'sea', 'fetch_blob', 'list_tongues', 'atlas_search', 'atlas_inspect', 'atlas_packs', 'machine_state', 'machine_drive'],
       glass_clients: clients.size + totalWsClients,
       honest_scope: 'Local phantom-localhost WASM32 machine, ephemeral private MCP cable (/m/<id>/mcp), immutable #c=<sha256> publishing, and orthogonal multiplayer chan.',
     }, null, 2) + '\n');
@@ -1557,6 +1943,7 @@ server.on('upgrade', (req, socket) => {
   const rec = {
     machineId: mid,
     topics: new Set(),
+    lastMs: Date.now(),
     socket,
     closed: false,
     close() {
@@ -1568,6 +1955,7 @@ server.on('upgrade', (req, socket) => {
       if (set.size === 0) {
         wsMachines.delete(mid);
         closeMachineSnapWaiters(mid);
+        closeMachineRpcWaiters(mid);
       }
       try { socket.destroy(); } catch {}
     },
@@ -1617,6 +2005,7 @@ server.on('upgrade', (req, socket) => {
         continue;
       }
       if (opcode === 0x1) {
+        rec.lastMs = Date.now();
         let msg;
         try { msg = JSON.parse(payload.toString('utf8')); } catch { continue; }
         if (msg && msg.type === 'chan_join' && typeof msg.topic === 'string') {
@@ -1666,6 +2055,18 @@ server.on('upgrade', (req, socket) => {
               storeMachineSnap(mid, snapObj);
               wakeSnapWaiters(mid, snapObj, reqId);
             }
+          }
+        } else if (msg && msg.type === 'rpc_res') {
+          const reqId = Math.max(0, Math.floor(Number(msg.req_id) || 0));
+          if (reqId > 0 && rpcWaiters.has(reqId)) {
+            wakeRpcWaiter(mid, reqId, {
+              req_id: reqId,
+              ok: msg.ok === true,
+              data: msg.data,
+              casefile: (msg.casefile && typeof msg.casefile === 'object') ? msg.casefile : null,
+              snap: (msg.snap && typeof msg.snap === 'object') ? msg.snap : null,
+              error: typeof msg.error === 'string' ? msg.error.slice(0, 512) : undefined,
+            });
           }
         }
       }

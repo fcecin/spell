@@ -342,8 +342,13 @@ local _, _, bd_list = http_req("POST", "/m/" .. MID_A .. "/mcp",
   svc.json_encode({ jsonrpc = "2.0", id = 2, method = "tools/list", params = {} }),
   { ["Content-Type"] = "application/json" })
 local j_list = svc.json_decode(bd_list)
-check("MCP tools/list exposes 11 tools (read_guide, cast, publish, look, peek..atlas_packs)",
-  j_list.result and #j_list.result.tools == 11 and j_list.result.tools[1].name == "read_guide" and j_list.result.tools[3].name == "publish" and j_list.result.tools[4].name == "look", bd_list)
+check("MCP tools/list exposes 13 tools (read_guide..atlas_packs, machine_state, machine_drive)",
+  j_list.result and #j_list.result.tools == 13 and
+  j_list.result.tools[1].name == "read_guide" and
+  j_list.result.tools[3].name == "publish" and
+  j_list.result.tools[4].name == "look" and
+  j_list.result.tools[12].name == "machine_state" and
+  j_list.result.tools[13].name == "machine_drive", bd_list)
 
 local st_opt = http_req("OPTIONS", "/m/" .. MID_A .. "/mcp")
 local st_del = http_req("DELETE", "/m/" .. MID_A .. "/mcp")
@@ -869,11 +874,14 @@ check("initialize.instructions includes net_get/net_post/net_poll and neutral We
   j_init.result.instructions:find("net_poll", 1, true) ~= nil and
   j_init.result.instructions:find("Nothing is first class", 1, true) ~= nil, j_init.result.instructions)
 
-local t_rg, t_as = j_list.result.tools[1], j_list.result.tools[9]
-check("tools/list includes JSON Schema enums on read_guide.topic, atlas_search.kind, atlas_search.pin",
+local t_rg, t_pk, t_as, t_ms, t_md = j_list.result.tools[1], j_list.result.tools[5], j_list.result.tools[9], j_list.result.tools[12], j_list.result.tools[13]
+check("tools/list includes JSON Schema enums on read_guide.topic, peek.detail, atlas_search, machine_state.op, machine_drive",
   type(t_rg.inputSchema.properties.topic.enum) == "table" and #t_rg.inputSchema.properties.topic.enum == 8 and
+  type(t_pk.inputSchema.properties.detail.enum) == "table" and #t_pk.inputSchema.properties.detail.enum == 2 and
   type(t_as.inputSchema.properties.kind.enum) == "table" and #t_as.inputSchema.properties.kind.enum == 4 and
-  type(t_as.inputSchema.properties.pin.enum) == "table" and #t_as.inputSchema.properties.pin.enum == 9)
+  type(t_as.inputSchema.properties.pin.enum) == "table" and #t_as.inputSchema.properties.pin.enum == 9 and
+  type(t_ms.inputSchema.properties.op.enum) == "table" and #t_ms.inputSchema.properties.op.enum == 6 and
+  t_md.inputSchema.properties.actions.maxItems == 32)
 
 local _, _, bd_lt = http_req("POST", "/m/" .. MID_A .. "/mcp",
   svc.json_encode({ jsonrpc = "2.0", id = 704, method = "tools/call", params = { name = "list_tongues", arguments = {} } }),
@@ -936,6 +944,195 @@ local function has_pin_hit(pin_name)
 end
 check("atlas_search({ pin = 'chan' | 'store' | 'net' }) finds published program with inferred pins",
   has_pin_hit("chan") and has_pin_hit("store") and has_pin_hit("net"))
+end)()
+
+-- 13c. Bidirectional RAM-Only MCP <-> Browser RPC (`machine_state`, `machine_drive`, `peek({detail="casefile"})`, disconnect wakeup, 32 KiB cap)
+;(function()
+local function start_async_rpc(method, path, body, hdrs)
+  local c = new_conn()
+  local h = {
+    method .. " " .. path .. " HTTP/1.1",
+    "Host: ces.pubcom.org",
+    "X-Forwarded-Proto: https",
+    "X-Forwarded-Prefix: /@demo/spell",
+  }
+  if hdrs then for k, v in pairs(hdrs) do h[#h + 1] = k .. ": " .. v end end
+  if body then h[#h + 1] = "Content-Length: " .. tostring(#body) end
+  local wire = table.concat(h, "\r\n") .. "\r\n\r\n" .. (body or "")
+  local co = coroutine.create(function()
+    active_listener.on_open(c)
+    active_listener.on_data(c, wire)
+  end)
+  local ok_r, err_r = coroutine.resume(co)
+  assert(ok_r, tostring(err_r))
+  return co, c
+end
+
+local function http_body_json(c)
+  local raw = c:output()
+  local body = raw:sub((raw:find("\r\n\r\n", 1, true) or 1) + 4)
+  return svc.json_decode(body), body
+end
+
+-- (a) machine_state put/export/import over ces.chan() with ZERO ces.kv writes + read-only __id_pub guard
+local kv_puts_before = kv_put_calls
+local _, _, bd_ro = http_req("POST", "/m/" .. MID_A .. "/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 800, method = "tools/call",
+    params = { name = "machine_state", arguments = { op = "put", key = "__id_pub", value = "spoof" } } }),
+  { ["Content-Type"] = "application/json" })
+local j_ro = svc.json_decode(bd_ro)
+check("machine_state rejects put on read-only __id_pub with E_FORBIDDEN",
+  j_ro.result.isError == true and j_ro.result.content[1].text:find("E_FORBIDDEN", 1, true) ~= nil, bd_ro)
+
+local frames_before_st = #decode_ws_frames(wsA)
+local co_st, conn_st = start_async_rpc("POST", "/m/" .. MID_A .. "/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 801, method = "tools/call",
+    params = { name = "machine_state", arguments = { op = "put", key = "pet/alice", value = "pub:abcd" } } }),
+  { ["Content-Type"] = "application/json" })
+check("machine_state parks coroutine on ces.chan() awaiting browser rpc_res", coroutine.status(co_st) == "suspended")
+
+local ws_st_frames = decode_ws_frames(wsA)
+local st_req = ws_st_frames[#ws_st_frames]
+check("machine_state emits rpc_req(op='state') with nonzero req_id and args",
+  #ws_st_frames > frames_before_st and st_req.type == "rpc_req" and st_req.op == "state" and
+  (tonumber(st_req.req_id) or 0) > 0 and st_req.args.op == "put" and st_req.args.key == "pet/alice")
+
+local st_res_wire = svc.json_encode({
+  type = "rpc_res", req_id = st_req.req_id, ok = true,
+  data = { key = "pet/alice", bytes = 8, total_bytes = 17 },
+})
+active_listener.on_data(wsA, svc.u32be(#st_res_wire) .. st_res_wire)
+check("rpc_res wakes parked machine_state coroutine immediately", coroutine.status(co_st) == "dead")
+local st_rpc, st_raw = http_body_json(conn_st)
+local st_inner = svc.json_decode(st_rpc.result.content[1].text)
+check("machine_state returns ok + data with ZERO ces.kv rent",
+  st_rpc.result.isError == false and st_inner.ok == true and st_inner.op == "put" and
+  st_inner.data.key == "pet/alice" and kv_put_calls == kv_puts_before, st_raw)
+
+-- (b) machine_drive validates <= 32 actions, executes over RPC, returns Case File + optional fresh image block!
+local big_acts = {}
+for i = 1, 33 do big_acts[i] = { type = "key", key = "a" } end
+local _, _, bd_33 = http_req("POST", "/m/" .. MID_A .. "/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 802, method = "tools/call",
+    params = { name = "machine_drive", arguments = { actions = big_acts } } }),
+  { ["Content-Type"] = "application/json" })
+local j_33 = svc.json_decode(bd_33)
+check("machine_drive rejects > 32 actions with E_BAD_ARGS",
+  j_33.result.isError == true and j_33.result.content[1].text:find("E_BAD_ARGS", 1, true) ~= nil, bd_33)
+
+local co_drv, conn_drv = start_async_rpc("POST", "/m/" .. MID_A .. "/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 803, method = "tools/call",
+    params = { name = "machine_drive", arguments = {
+      actions = {
+        { type = "key", key = "a", mods = 2 },
+        { type = "paste", text = "olá" },
+        { type = "mouse", action = "click", x = 120, y = 80, button = 1 },
+      },
+      include_casefile = true,
+      include_image = true,
+    } } }),
+  { ["Content-Type"] = "application/json" })
+check("machine_drive parks coroutine on ces.chan()", coroutine.status(co_drv) == "suspended")
+local drv_frames = decode_ws_frames(wsA)
+local drv_req = drv_frames[#drv_frames]
+check("machine_drive sends rpc_req(op='drive') with sanitized actions",
+  drv_req.type == "rpc_req" and drv_req.op == "drive" and #drv_req.args.actions == 3 and
+  drv_req.args.actions[1].mods == 2 and drv_req.args.actions[2].type == "paste" and drv_req.args.actions[3].x == 120)
+
+local fake_pub = string.rep("c", 64)
+local drv_img = "LzlqLzRBQVFTS1pKUmdBQkFRQUFBUUFCQUFELzJnPT1E"
+local drv_res_wire = svc.json_encode({
+  type = "rpc_res", req_id = drv_req.req_id, ok = true,
+  data = { executed = 3, image_captured = true },
+  casefile = {
+    active_name = "os.c.spell",
+    active_sha256 = mcast_inner.sha256,
+    lineage = { "c-kit.spell", "os.c.spell" },
+    identity = { pub = fake_pub, handle = "id-cccc" },
+    store_keys = { { key = "pet/alice", bytes = 8 } },
+    last_err = "",
+    lkg = { recovered_from = "" },
+    viewport = { 1280, 772 },
+    tabs = 99,
+  },
+  snap = { mime = "image/jpeg", w = 320, h = 200, data = drv_img },
+})
+active_listener.on_data(wsA, svc.u32be(#drv_res_wire) .. drv_res_wire)
+check("machine_drive wakes immediately on rpc_res", coroutine.status(co_drv) == "dead")
+local drv_rpc, drv_raw = http_body_json(conn_drv)
+local drv_inner = svc.json_decode(drv_rpc.result.content[1].text)
+check("machine_drive returns executed count, authoritative Case File (tabs=1), and attached JPEG image block",
+  drv_rpc.result.isError == false and drv_inner.ok == true and drv_inner.executed == 3 and
+  drv_inner.casefile.active_name == "os.c.spell" and drv_inner.casefile.identity.pub == fake_pub and
+  drv_inner.casefile.tabs == 1 and drv_inner.has_image == true and
+  drv_rpc.result.content[2] and drv_rpc.result.content[2].type == "image" and
+  drv_rpc.result.content[2].data == drv_img, drv_raw)
+
+-- (c) peek({ detail = "casefile" }) queries browser live and preserves empty JSON arrays [] cleanly!
+local co_cf, conn_cf = start_async_rpc("POST", "/m/" .. MID_A .. "/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 804, method = "tools/call",
+    params = { name = "peek", arguments = { detail = "casefile" } } }),
+  { ["Content-Type"] = "application/json" })
+check("peek({ detail = 'casefile' }) parks on ces.chan() when tab connected", coroutine.status(co_cf) == "suspended")
+local cf_req = decode_ws_frames(wsA)[#decode_ws_frames(wsA)]
+check("peek({ detail = 'casefile' }) sends rpc_req(op='casefile')",
+  cf_req.type == "rpc_req" and cf_req.op == "casefile" and (tonumber(cf_req.req_id) or 0) > 0)
+
+local cf_res_wire = svc.json_encode({
+  type = "rpc_res", req_id = cf_req.req_id, ok = true,
+  data = {
+    active_name = "magic-home.spell",
+    active_sha256 = mcast_inner.sha256,
+    lineage = { _empty_array = true },
+    identity = { pub = fake_pub, handle = "id-cccc" },
+    store_keys = { _empty_array = true },
+    last_err = "LKG recovered from crashed root deadbeef1234",
+    lkg = { recovered_from = string.rep("d", 64) },
+    viewport = { 640, 400 },
+    tabs = 1,
+  },
+})
+active_listener.on_data(wsA, svc.u32be(#cf_res_wire) .. cf_res_wire)
+check("peek({ detail = 'casefile' }) wakes immediately on rpc_res", coroutine.status(co_cf) == "dead")
+local cf_rpc, cf_raw = http_body_json(conn_cf)
+local cf_text = cf_rpc.result.content[1].text
+local cf_inner = svc.json_decode(cf_text)
+check("peek({ detail = 'casefile' }) returns exact Case File fields with empty arrays encoded as []",
+  cf_inner.ok == true and cf_inner.detail == "casefile" and cf_inner.live == true and
+  cf_inner.identity.pub == fake_pub and cf_inner.identity.handle == "id-cccc" and
+  cf_inner.lkg.recovered_from == string.rep("d", 64) and
+  cf_inner.viewport[1] == 640 and cf_inner.viewport[2] == 400 and cf_inner.tabs == 1 and
+  cf_text:find('"store_keys":[]', 1, true) ~= nil and cf_text:find('"lineage":[]', 1, true) ~= nil, cf_text)
+
+-- (d) Last-tab disconnect wakes parked RPC waiter immediately!
+local MID_RPC_DISC = "555555555555555555555555"
+local wsRpcDisc = open_ws("/ws?m=" .. MID_RPC_DISC)
+local co_rd, conn_rd = start_async_rpc("POST", "/m/" .. MID_RPC_DISC .. "/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 805, method = "tools/call",
+    params = { name = "machine_state", arguments = { op = "list" } } }),
+  { ["Content-Type"] = "application/json" })
+check("machine_state on wsRpcDisc parks on ces.chan()", coroutine.status(co_rd) == "suspended")
+active_listener.on_close(wsRpcDisc)
+check("last-tab disconnect wakes parked RPC waiter immediately", coroutine.status(co_rd) == "dead")
+local rd_rpc, rd_raw = http_body_json(conn_rd)
+check("woken machine_state after disconnect reports E_DISCONNECTED cleanly",
+  rd_rpc.result.isError == true and rd_rpc.result.content[1].text:find("E_DISCONNECTED", 1, true) ~= nil, rd_raw)
+
+-- (e) Oversized rpc_res (> 32 KiB MAX_WS_FRAME) closes abusing WS and wakes parked RPC waiter cleanly!
+local MID_RPC_BIG = "666666666666666666666666"
+local wsRpcBig = open_ws("/ws?m=" .. MID_RPC_BIG)
+local co_rb, conn_rb = start_async_rpc("POST", "/m/" .. MID_RPC_BIG .. "/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 806, method = "tools/call",
+    params = { name = "machine_state", arguments = { op = "export" } } }),
+  { ["Content-Type"] = "application/json" })
+check("machine_state export parks on ces.chan()", coroutine.status(co_rb) == "suspended")
+local big_rpc_frame = '{"type":"rpc_res","req_id":1,"ok":true,"data":"' .. string.rep("x", 34000) .. '"}'
+active_listener.on_data(wsRpcBig, svc.u32be(#big_rpc_frame) .. big_rpc_frame)
+check("oversized >32 KiB rpc_res closes WS and wakes parked RPC waiter immediately without OOM",
+  wsRpcBig.closed == true and coroutine.status(co_rb) == "dead")
+local rb_rpc = http_body_json(conn_rb)
+check("parked RPC returns clean error after oversized rpc_res frame rejection",
+  rb_rpc.result.isError == true and rb_rpc.result.content[1].text:find("E_DISCONNECTED", 1, true) ~= nil)
 end)()
 
 -- 14. MAX_MACHINES idle-LRU eviction (> 30s idle evicted for newcomer; active machines protected!)

@@ -124,13 +124,19 @@
   let lastCastKey = '';
   let onMachineMsgRef = null;
 
-  // ---- Tier-0 Persistent Browser IndexedDB (`spell-cas-v1` v2: blobs + machine + kv) ----
+  // ---- Tier-0 Persistent Browser IndexedDB (`spell-cas-v1` v3: blobs + machine + kv + spell_id_v1) ----
   const IDB_NAME = 'spell-cas-v1';
   const IDB_STORE = 'blobs';
   const IDB_MACHINE = 'machine';
   const IDB_KV = 'kv';
+  const IDB_ID = 'spell_id_v1';
   const IDB_MAX_BYTES = 32 * 1024 * 1024;
   const MAX_PACK_DECOMPRESS_BYTES = 16 * 1024 * 1024;
+  const MAX_STORE_TOTAL_BYTES = 65536;
+  const MAX_STORE_VALUE_BYTES = 4095;
+  const MAX_STORE_KEY_BYTES = 128;
+  const MAX_RPC_RES_BYTES = 32000;
+  const LKG_LS_KEY = 'spell-lkg-booting-v1:' + machineId;
   let idbPromise = null;
   let idbEnabled = false;
   let idbApproxBytes = 0;
@@ -146,7 +152,7 @@
     }
     idbPromise = new Promise((resolve) => {
       try {
-        const req = indexedDB.open(IDB_NAME, 2);
+        const req = indexedDB.open(IDB_NAME, 3);
         req.onupgradeneeded = () => {
           const db = req.result;
           if (!db.objectStoreNames.contains(IDB_STORE)) {
@@ -158,6 +164,9 @@
           }
           if (!db.objectStoreNames.contains(IDB_KV)) {
             db.createObjectStore(IDB_KV, { keyPath: 'k' });
+          }
+          if (!db.objectStoreNames.contains(IDB_ID)) {
+            db.createObjectStore(IDB_ID, { keyPath: 'id' });
           }
         };
         req.onsuccess = () => { idbEnabled = true; resolve(req.result); };
@@ -266,44 +275,172 @@
     });
   }
 
-  // Persistent phantom-localhost machine state (`machine/current` + app `kv` disk)
-  async function loadSavedMachineState() {
+  // Persistent phantom-localhost machine state (`active` / `previous` / `lkg_booting` + app `kv` disk)
+  async function loadMachineSlot(slotKey) {
     const db = await openCasDb();
     if (!db) return null;
     return new Promise((resolve) => {
       try {
         const tx = db.transaction(IDB_MACHINE, 'readonly');
-        const req = tx.objectStore(IDB_MACHINE).get('current:' + machineId);
-        req.onsuccess = () => resolve(req.result && req.result.source ? req.result : null);
+        const req = tx.objectStore(IDB_MACHINE).get(slotKey);
+        req.onsuccess = () => resolve(req.result || null);
         req.onerror = () => resolve(null);
       } catch (_) { resolve(null); }
     });
   }
 
-  async function saveMachineState(rec) {
+  async function saveMachineSlot(slotKey, rec) {
     const db = await openCasDb();
     if (!db) return;
     return new Promise((resolve) => {
       try {
         const tx = db.transaction(IDB_MACHINE, 'readwrite');
-        tx.objectStore(IDB_MACHINE).put(Object.assign({ id: 'current:' + machineId }, rec));
+        tx.objectStore(IDB_MACHINE).put(Object.assign({}, rec, { id: slotKey }));
         tx.oncomplete = () => resolve();
         tx.onerror = () => resolve();
       } catch (_) { resolve(); }
     });
   }
 
-  async function clearMachineState() {
+  async function deleteMachineSlot(slotKey) {
     const db = await openCasDb();
     if (!db) return;
     return new Promise((resolve) => {
       try {
         const tx = db.transaction(IDB_MACHINE, 'readwrite');
-        tx.objectStore(IDB_MACHINE).delete('current:' + machineId);
+        tx.objectStore(IDB_MACHINE).delete(slotKey);
         tx.oncomplete = () => resolve();
         tx.onerror = () => resolve();
       } catch (_) { resolve(); }
     });
+  }
+
+  async function loadSavedMachineState() {
+    const rec = await loadMachineSlot('current:' + machineId);
+    return (rec && rec.source) ? rec : null;
+  }
+
+  async function saveMachineState(rec) {
+    return saveMachineSlot('current:' + machineId, rec);
+  }
+
+  async function clearMachineState() {
+    return deleteMachineSlot('current:' + machineId);
+  }
+
+  async function loadPreviousMachineState() {
+    const rec = await loadMachineSlot('previous:' + machineId);
+    return (rec && rec.source) ? rec : null;
+  }
+
+  async function savePreviousMachineState(rec) {
+    return saveMachineSlot('previous:' + machineId, rec);
+  }
+
+  async function clearPreviousMachineState() {
+    return deleteMachineSlot('previous:' + machineId);
+  }
+
+  function setLkgBooting(sha) {
+    const clean = /^[0-9a-f]{64}$/.test(String(sha || '')) ? String(sha) : '';
+    if (!clean) return;
+    try { localStorage.setItem(LKG_LS_KEY, clean); } catch (_) {}
+    saveMachineSlot('lkg_booting:' + machineId, { sha256: clean, ts: Date.now() }).catch(() => {});
+  }
+
+  function clearLkgBooting() {
+    try {
+      if (typeof localStorage.removeItem === 'function') localStorage.removeItem(LKG_LS_KEY);
+      else localStorage.setItem(LKG_LS_KEY, '');
+    } catch (_) {}
+    deleteMachineSlot('lkg_booting:' + machineId).catch(() => {});
+  }
+
+  async function readLkgBooting() {
+    try {
+      const ls = String(localStorage.getItem(LKG_LS_KEY) || '');
+      if (/^[0-9a-f]{64}$/.test(ls)) return ls;
+    } catch (_) {}
+    const rec = await loadMachineSlot('lkg_booting:' + machineId);
+    const idbSha = rec ? String(rec.sha256 || '') : '';
+    return /^[0-9a-f]{64}$/.test(idbSha) ? idbSha : '';
+  }
+
+  // ---- Zero-Custody Sovereign Cryptographic Identity (`spell_id_v1` outside Event Horizon) ----
+  function bytesToHex(u8) {
+    let out = '';
+    for (let i = 0; i < u8.length; i++) out += u8[i].toString(16).padStart(2, '0');
+    return out;
+  }
+
+  async function loadOrMintIdentity() {
+    const db = await openCasDb();
+    let saved = null;
+    if (db && db.objectStoreNames && db.objectStoreNames.contains(IDB_ID)) {
+      saved = await new Promise((resolve) => {
+        try {
+          const tx = db.transaction(IDB_ID, 'readonly');
+          const req = tx.objectStore(IDB_ID).get('sovereign');
+          req.onsuccess = () => resolve(req.result || null);
+          req.onerror = () => resolve(null);
+        } catch (_) { resolve(null); }
+      });
+    }
+    if (saved && /^[0-9a-f]{64}$/.test(String(saved.pub || ''))) {
+      return { pub: String(saved.pub), alg: String(saved.alg || 'ed25519') };
+    }
+    let pubHex = '';
+    let alg = 'ed25519';
+    let record = null;
+    try {
+      if (typeof crypto !== 'undefined' && crypto.subtle && typeof crypto.subtle.generateKey === 'function') {
+        const kp = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
+        const rawPub = new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey));
+        if (rawPub.byteLength === 32) {
+          pubHex = bytesToHex(rawPub);
+          record = {
+            id: 'sovereign',
+            alg: 'ed25519',
+            pub: pubHex,
+            privateKey: kp.privateKey,
+            publicKey: kp.publicKey,
+            created_ms: Date.now(),
+          };
+        }
+      }
+    } catch (_) {}
+    if (!pubHex) {
+      alg = 'sha256-seed';
+      const seed = new Uint8Array(32);
+      if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+        crypto.getRandomValues(seed);
+      } else {
+        for (let i = 0; i < 32; i++) seed[i] = (Math.random() * 256) | 0;
+      }
+      pubHex = H.sha256U8(seed);
+      record = { id: 'sovereign', alg, pub: pubHex, seed, created_ms: Date.now() };
+    }
+    if (db && record && db.objectStoreNames && db.objectStoreNames.contains(IDB_ID)) {
+      const persisted = await new Promise((resolve) => {
+        try {
+          const tx = db.transaction(IDB_ID, 'readwrite');
+          tx.objectStore(IDB_ID).put(record);
+          tx.oncomplete = () => resolve(true);
+          tx.onerror = () => resolve(false);
+        } catch (_) { resolve(false); }
+      });
+      if (!persisted) {
+        await new Promise((resolve) => {
+          try {
+            const tx = db.transaction(IDB_ID, 'readwrite');
+            tx.objectStore(IDB_ID).put({ id: 'sovereign', alg, pub: pubHex, created_ms: record.created_ms });
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+          } catch (_) { resolve(); }
+        });
+      }
+    }
+    return { pub: pubHex, alg };
   }
 
   async function loadAllMachineKv() {
@@ -353,13 +490,46 @@
   }
 
   const rawKvMap = await loadAllMachineKv();
+  const sovereignId = await loadOrMintIdentity();
   let activeStoreNamespace = '';
   let syncingStoreMirror = false;
   let transientLastErr = '';
+  let lkgRecoveredFrom = '';
+  let prevHealthyRoot = null;
   const activeMirrorKeys = new Set();
 
   function isAppNamespacedKey(rawKey) {
     return /^app:[0-9a-f]{64}:/.test(rawKey);
+  }
+
+  function currentIdHandle() {
+    const custom = rawKvMap['__id_handle'];
+    if (typeof custom === 'string' && custom.trim().length > 0) return custom;
+    return sovereignId.pub ? ('id-' + sovereignId.pub.slice(0, 4)) : 'id-0000';
+  }
+
+  function buildStoreMirrorSnapshot() {
+    const snap = {};
+    if (activeStoreNamespace) {
+      for (const [rk, rv] of Object.entries(rawKvMap)) {
+        if (rk.startsWith(activeStoreNamespace)) {
+          const lk = rk.slice(activeStoreNamespace.length);
+          if (lk && lk !== '__last_err') snap[lk] = rv;
+        }
+      }
+    } else {
+      for (const [rk, rv] of Object.entries(rawKvMap)) {
+        if (!isAppNamespacedKey(rk) && rk !== '__last_err' && rk !== '__id_pub') {
+          snap[rk] = rv;
+        }
+      }
+      if (sovereignId.pub) {
+        snap['__id_pub'] = sovereignId.pub;
+        snap['__id_handle'] = currentIdHandle();
+      }
+    }
+    if (transientLastErr) snap['__last_err'] = transientLastErr;
+    return snap;
   }
 
   function syncStoreNamespace(nextNs) {
@@ -370,30 +540,21 @@
         host.delStoreKey(k);
       }
       activeMirrorKeys.clear();
-      if (nextNs) {
-        for (const [rk, rv] of Object.entries(rawKvMap)) {
-          if (rk.startsWith(nextNs)) {
-            const lk = rk.slice(nextNs.length);
-            if (lk && lk !== '__last_err') {
-              host.setStoreKey(lk, rv);
-              activeMirrorKeys.add(lk);
-            }
-          }
-        }
-      } else {
-        for (const [rk, rv] of Object.entries(rawKvMap)) {
-          if (!isAppNamespacedKey(rk) && rk !== '__last_err') {
-            host.setStoreKey(rk, rv);
-            activeMirrorKeys.add(rk);
-          }
-        }
-      }
-      if (transientLastErr) {
-        host.setStoreKey('__last_err', transientLastErr);
-        activeMirrorKeys.add('__last_err');
+      const snap = buildStoreMirrorSnapshot();
+      for (const [k, v] of Object.entries(snap)) {
+        host.setStoreKey(k, v);
+        activeMirrorKeys.add(k);
       }
     } finally {
       syncingStoreMirror = false;
+    }
+  }
+
+  async function pushStoreToRunningHost() {
+    syncStoreNamespace(activeStoreNamespace);
+    if (host && typeof host.syncStore === 'function') {
+      await host.syncStore(buildStoreMirrorSnapshot());
+      dirty = true;
     }
   }
 
@@ -540,8 +701,12 @@
       bootStack.length = 0;
       viewingImmutable = false;
       transientLastErr = '';
+      lkgRecoveredFrom = '';
+      prevHealthyRoot = null;
+      clearLkgBooting();
       try { if (location.hash) history.replaceState(null, '', location.pathname + location.search); } catch (_) {}
       await clearMachineState();
+      await clearPreviousMachineState();
       await bootEmptyMachine();
       syncNavBar();
     });
@@ -623,12 +788,19 @@
     initialStore: {},
     getViewport: currentViewport,
     onRoomStatus(up) { wsLiveState = Boolean(up); syncNavBar(); },
-    onRoomMessage(d) { if (onMachineMsgRef) onMachineMsgRef(d); },
+    onRoomMessage(d) { if (onMachineMsgRef) return onMachineMsgRef(d); },
     onCasPut(hash, txt) { putRamCas(hash, txt); idbPut(hash, txt).catch(() => {}); },
     onStorePut(k, v) {
       if (syncingStoreMirror) return;
       const key = String(k);
       const val = String(v);
+      if (key === '__id_pub') {
+        if (!activeStoreNamespace && sovereignId.pub) {
+          syncingStoreMirror = true;
+          try { host.setStoreKey('__id_pub', sovereignId.pub); } finally { syncingStoreMirror = false; }
+        }
+        return;
+      }
       activeMirrorKeys.add(key);
       if (key === '__last_err') {
         transientLastErr = val;
@@ -645,6 +817,13 @@
     onStoreDel(k) {
       if (syncingStoreMirror) return;
       const key = String(k);
+      if (key === '__id_pub') {
+        if (!activeStoreNamespace && sovereignId.pub) {
+          syncingStoreMirror = true;
+          try { host.setStoreKey('__id_pub', sovereignId.pub); } finally { syncingStoreMirror = false; }
+        }
+        return;
+      }
       activeMirrorKeys.delete(key);
       if (key === '__last_err') {
         transientLastErr = '';
@@ -958,6 +1137,8 @@
     const myOverlay = Object.assign(Object.create(null), packSpells);
     const seq = Number(opts.seq) || 0;
     const persist = opts.persist !== false;
+    const trackLkg = !viewingImmutable && String(opts.name || 'program.spell') !== 'magic-home.spell' && (persist || opts.lkgTrack === true);
+    let lkgMarked = false;
     const t0 = performance.now();
     try {
       const src = String(opts.source || '');
@@ -1004,6 +1185,12 @@
       // Isolate persistent IDB_KV store by app:<sha256>: when viewing untrusted immutable links (#c=/#play=/#gh=)
       syncStoreNamespace(viewingImmutable ? ('app:' + h + ':') : '');
 
+      // 3-Slot Atomic LKG guard: mark lkg_booting BEFORE booting any non-default persisted root on /
+      if (trackLkg) {
+        setLkgBooting(h);
+        lkgMarked = true;
+      }
+
       bootStarted = true;
       const res = await host.boot(src, name, myOverlay, neededCas);
       if (myGen !== castGen) return false;
@@ -1027,12 +1214,19 @@
         : ((meta.clocks || 'event-driven') + ' · boot ' + bootMs.toFixed(1) + ' ms');
       canvas.focus();
 
-      // Persist onto your phantom-localhost machine (IndexedDB) so reload keeps YOUR stuff running!
+      const savedRec = {
+        name, title, caption, source: src, sha256: h,
+        extra_spells: extraResolved, updated_ms: Date.now(),
+      };
+      // Persist onto your phantom-localhost machine (IndexedDB) & rotate previous healthy LKG slot
       if (persist && !viewingImmutable && name !== 'magic-home.spell') {
-        saveMachineState({
-          name, title, caption, source: src, sha256: h,
-          extra_spells: extraResolved, updated_ms: Date.now(),
-        }).catch(() => {});
+        if (prevHealthyRoot && prevHealthyRoot.sha256 && prevHealthyRoot.sha256 !== h) {
+          savePreviousMachineState(prevHealthyRoot).catch(() => {});
+        }
+        saveMachineState(savedRec).catch(() => {});
+      }
+      if (!viewingImmutable && name !== 'magic-home.spell') {
+        prevHealthyRoot = savedRec;
       }
 
       await postAck({
@@ -1053,11 +1247,13 @@
         runtime: host.runtime,
         isolated_worker: host.isolatedWorker,
       });
+      if (lkgMarked) clearLkgBooting();
       scheduleSnap(myGen, seq, 60);
       if (hasTickLoop) scheduleSnap(myGen, seq, 450);
       return true;
     } catch (e) {
       if (myGen !== castGen) return false;
+      if (lkgMarked && !opts.lkgTrack) clearLkgBooting();
       if (!bootStarted && wasRunning) paused = false;
       const emsg = String(e && e.message || e);
       reportErr(emsg);
@@ -1195,12 +1391,44 @@
     audioUnlocked = true;
     try { host.audio.setEnabled(true); } catch (_) {}
   }
+  function keyMods(e) {
+    return (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0);
+  }
+  function isNavOrInputFocused() {
+    const active = document.activeElement;
+    if (!active) return false;
+    if (active.id === 'spell-nav-url') return true;
+    return active !== canvas && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA');
+  }
+  async function deliverPasteText(rawText) {
+    if (paused || !curWorld) return false;
+    const txt = String(rawText || '').slice(0, 4096);
+    if (!txt) return false;
+    unlockAudio();
+    if (typeof host.sendPaste === 'function') {
+      await host.sendPaste(txt);
+      dirty = true;
+      return true;
+    }
+    const capped = txt.slice(0, 512);
+    for (let i = 0; i < capped.length; i++) {
+      const ch = capped[i];
+      if (ch === '\r') continue;
+      if (ch === '\n') await host.sendKey('enter', 'down', '', 0);
+      else if (ch === '\t') await host.sendKey('tab', 'down', '', 0);
+      else await host.sendKey(ch.toLowerCase(), 'down', ch, 0);
+    }
+    dirty = true;
+    return true;
+  }
   function sendKey(act, e) {
     if (paused || !curWorld) return;
+    if (e.isComposing || e.key === 'Process') return;
     unlockAudio();
     const k = H.normKey(e);
+    const mods = keyMods(e);
     if (['space', 'left', 'right', 'up', 'down', 'tab', 'backspace', 'home'].includes(k)) e.preventDefault();
-    host.sendKey(k, act, H.keyText(e)).then(() => { dirty = true; }).catch(handleRuntimeError);
+    host.sendKey(k, act, H.keyText(e), mods).then(() => { dirty = true; }).catch(handleRuntimeError);
   }
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && e.shiftKey && bootStack.length > 0) {
@@ -1214,6 +1442,29 @@
     sendKey('down', e);
   });
   canvas.addEventListener('keyup', (e) => sendKey('up', e));
+  const handledDomEvents = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
+  function handlePasteEvent(e) {
+    if (!e || (handledDomEvents && handledDomEvents.has(e))) return;
+    if (handledDomEvents) handledDomEvents.add(e);
+    if (paused || !curWorld || isNavOrInputFocused()) return;
+    const cd = e.clipboardData || window.clipboardData;
+    const txt = cd && typeof cd.getData === 'function' ? (cd.getData('text/plain') || cd.getData('text') || '') : '';
+    if (!txt) return;
+    if (typeof e.preventDefault === 'function') e.preventDefault();
+    deliverPasteText(txt).catch(handleRuntimeError);
+  }
+  function handleCompositionEnd(e) {
+    if (!e || (handledDomEvents && handledDomEvents.has(e))) return;
+    if (handledDomEvents) handledDomEvents.add(e);
+    if (paused || !curWorld || isNavOrInputFocused()) return;
+    const txt = String(e.data || '');
+    if (!txt) return;
+    deliverPasteText(txt).catch(handleRuntimeError);
+  }
+  window.addEventListener('paste', handlePasteEvent);
+  canvas.addEventListener('paste', handlePasteEvent);
+  window.addEventListener('compositionend', handleCompositionEnd);
+  canvas.addEventListener('compositionend', handleCompositionEnd);
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
   canvas.addEventListener('pointerdown', (e) => {
     if (paused || !curWorld) return;
@@ -1262,7 +1513,273 @@
     bootStack.length = 0;
     viewingImmutable = false;
     transientLastErr = '';
+    lkgRecoveredFrom = '';
     await runSpell(Object.assign({}, data, { source, persist: true }));
+  }
+
+  // ---- Harness-Owned Case File & Bidirectional WS `rpc_req` (`state` / `drive` / `casefile`) ----
+  function buildCaseFile() {
+    const keys = [];
+    for (const [rk, rv] of Object.entries(rawKvMap)) {
+      if (activeStoreNamespace) {
+        if (!rk.startsWith(activeStoreNamespace)) continue;
+        const lk = rk.slice(activeStoreNamespace.length);
+        if (!lk || lk === '__last_err') continue;
+        keys.push({ key: lk, bytes: enc.encode(String(rv)).byteLength });
+      } else {
+        if (isAppNamespacedKey(rk) || rk === '__last_err' || rk === '__id_pub') continue;
+        keys.push({ key: rk, bytes: enc.encode(String(rv)).byteLength });
+      }
+    }
+    keys.sort((a, b) => (a.key < b.key ? -1 : (a.key > b.key ? 1 : 0)));
+    const vp = currentViewport();
+    const cw = (canvas && Number(canvas.width) > 0) ? canvas.width : vp.w;
+    const ch = (canvas && Number(canvas.height) > 0) ? canvas.height : vp.h;
+    return {
+      active_name: (curWorld && curWorld.name) || 'magic-home.spell',
+      active_sha256: (curWorld && curWorld.trueName) || '',
+      lineage: (curWorld && curWorld.meta && Array.isArray(curWorld.meta.lineage)) ? curWorld.meta.lineage.slice(0, 16) : [],
+      identity: {
+        pub: sovereignId.pub || '',
+        handle: currentIdHandle(),
+      },
+      store_keys: keys,
+      last_err: transientLastErr || lastError || '',
+      lkg: {
+        recovered_from: lkgRecoveredFrom || '',
+      },
+      viewport: [cw, ch],
+      tabs: 1,
+    };
+  }
+
+  function sendRpcRes(reqId, payload) {
+    if (!machineWsUrl || !host || typeof host.sendRoomJson !== 'function') return false;
+    const rid = Math.floor(Number(reqId) || 0);
+    const msg = Object.assign({ type: 'rpc_res', req_id: rid }, payload);
+    let json = '';
+    try { json = JSON.stringify(msg); } catch (_) { return false; }
+    if (enc.encode(json).byteLength > MAX_RPC_RES_BYTES) {
+      return host.sendRoomJson({
+        type: 'rpc_res',
+        req_id: rid,
+        ok: false,
+        error: 'E_PAYLOAD_TOO_LARGE: RPC response exceeds 32 KiB WS frame limit',
+      });
+    }
+    return host.sendRoomJson(msg);
+  }
+
+  function personalStoreBytes(overrides = null) {
+    let total = 0;
+    const seen = new Set();
+    for (const [k, v] of Object.entries(rawKvMap)) {
+      if (isAppNamespacedKey(k) || k === '__id_pub') continue;
+      seen.add(k);
+      const val = (overrides && Object.prototype.hasOwnProperty.call(overrides, k)) ? overrides[k] : v;
+      if (val === null) continue;
+      total += enc.encode(k).byteLength + enc.encode(String(val)).byteLength;
+    }
+    if (overrides) {
+      for (const [k, v] of Object.entries(overrides)) {
+        if (seen.has(k) || v === null || isAppNamespacedKey(k) || k === '__id_pub') continue;
+        total += enc.encode(k).byteLength + enc.encode(String(v)).byteLength;
+      }
+    }
+    return total;
+  }
+
+  async function handleRpcState(args) {
+    const op = String((args && args.op) || '').trim().toLowerCase();
+    if (op === 'list') {
+      const keys = [];
+      let totalBytes = 0;
+      for (const [k, v] of Object.entries(rawKvMap)) {
+        if (isAppNamespacedKey(k) || k === '__id_pub') continue;
+        const vb = enc.encode(String(v)).byteLength;
+        totalBytes += enc.encode(k).byteLength + vb;
+        keys.push({ key: k, bytes: vb });
+      }
+      keys.sort((a, b) => (a.key < b.key ? -1 : (a.key > b.key ? 1 : 0)));
+      return { ok: true, data: { keys, total_bytes: totalBytes, max_bytes: MAX_STORE_TOTAL_BYTES } };
+    }
+    if (op === 'get') {
+      const key = String((args && args.key) || '');
+      if (!key || enc.encode(key).byteLength > MAX_STORE_KEY_BYTES || isAppNamespacedKey(key)) {
+        return { ok: false, error: 'E_BAD_ARGS: invalid key' };
+      }
+      if (key === '__id_pub') {
+        return { ok: true, data: { key, exists: Boolean(sovereignId.pub), value: sovereignId.pub || null, bytes: sovereignId.pub ? sovereignId.pub.length : 0, readonly: true } };
+      }
+      if (key === '__id_handle') {
+        const h = currentIdHandle();
+        return { ok: true, data: { key, exists: true, value: h, bytes: enc.encode(h).byteLength } };
+      }
+      const has = Object.prototype.hasOwnProperty.call(rawKvMap, key);
+      const val = has ? String(rawKvMap[key]) : null;
+      return { ok: true, data: { key, exists: has, value: val, bytes: has ? enc.encode(val).byteLength : 0 } };
+    }
+    if (op === 'put') {
+      const key = String((args && args.key) || '');
+      if (!key || enc.encode(key).byteLength > MAX_STORE_KEY_BYTES || isAppNamespacedKey(key)) {
+        return { ok: false, error: 'E_BAD_ARGS: invalid key' };
+      }
+      if (key === '__id_pub') {
+        return { ok: false, error: 'E_FORBIDDEN: __id_pub is read-only' };
+      }
+      if (typeof args.value !== 'string') {
+        return { ok: false, error: 'E_BAD_ARGS: value must be a string' };
+      }
+      const val = args.value;
+      const vb = enc.encode(val).byteLength;
+      if (vb > MAX_STORE_VALUE_BYTES) {
+        return { ok: false, error: 'E_PAYLOAD_TOO_LARGE: value exceeds 4095 byte limit' };
+      }
+      const projected = personalStoreBytes({ [key]: val });
+      if (projected > MAX_STORE_TOTAL_BYTES) {
+        return { ok: false, error: 'E_FUEL: total store exceeds 64 KiB cap' };
+      }
+      rawKvMap[key] = val;
+      if (key === '__last_err') transientLastErr = val;
+      await putMachineKv(key, val);
+      await pushStoreToRunningHost();
+      return { ok: true, data: { key, bytes: vb, total_bytes: projected } };
+    }
+    if (op === 'del') {
+      const key = String((args && args.key) || '');
+      if (!key || enc.encode(key).byteLength > MAX_STORE_KEY_BYTES || isAppNamespacedKey(key)) {
+        return { ok: false, error: 'E_BAD_ARGS: invalid key' };
+      }
+      if (key === '__id_pub') {
+        return { ok: false, error: 'E_FORBIDDEN: __id_pub is read-only' };
+      }
+      const existed = Object.prototype.hasOwnProperty.call(rawKvMap, key);
+      delete rawKvMap[key];
+      if (key === '__last_err') transientLastErr = '';
+      await delMachineKv(key);
+      await pushStoreToRunningHost();
+      return { ok: true, data: { key, deleted: existed, total_bytes: personalStoreBytes() } };
+    }
+    if (op === 'export') {
+      const bundle = {};
+      const keys = Object.keys(rawKvMap)
+        .filter((k) => !isAppNamespacedKey(k) && k !== '__id_pub' && k !== '__last_err')
+        .sort();
+      let totalBytes = 0;
+      for (const k of keys) {
+        const v = String(rawKvMap[k]);
+        bundle[k] = v;
+        totalBytes += enc.encode(k).byteLength + enc.encode(v).byteLength;
+      }
+      return { ok: true, data: { bundle, count: keys.length, total_bytes: totalBytes } };
+    }
+    if (op === 'import') {
+      const bundle = args && args.bundle;
+      if (!bundle || typeof bundle !== 'object' || Array.isArray(bundle)) {
+        return { ok: false, error: 'E_BAD_ARGS: bundle must be an object' };
+      }
+      const overrides = {};
+      const skipped = [];
+      const toWrite = [];
+      for (const [k, v] of Object.entries(bundle)) {
+        if (k === '__id_pub') {
+          skipped.push(k);
+          continue;
+        }
+        if (!k || enc.encode(k).byteLength > MAX_STORE_KEY_BYTES || isAppNamespacedKey(k) || typeof v !== 'string') {
+          return { ok: false, error: 'E_BAD_ARGS: invalid bundle entry ' + String(k).slice(0, 32) };
+        }
+        if (enc.encode(v).byteLength > MAX_STORE_VALUE_BYTES) {
+          return { ok: false, error: 'E_PAYLOAD_TOO_LARGE: bundle value exceeds 4095 byte limit for ' + k };
+        }
+        overrides[k] = v;
+        toWrite.push([k, v]);
+      }
+      const projected = personalStoreBytes(overrides);
+      if (projected > MAX_STORE_TOTAL_BYTES) {
+        return { ok: false, error: 'E_FUEL: imported store exceeds 64 KiB cap' };
+      }
+      for (const [k, v] of toWrite) {
+        rawKvMap[k] = v;
+        if (k === '__last_err') transientLastErr = v;
+        await putMachineKv(k, v);
+      }
+      await pushStoreToRunningHost();
+      return { ok: true, data: { imported: toWrite.length, skipped, total_bytes: projected } };
+    }
+    return { ok: false, error: 'E_BAD_ARGS: unknown state op ' + op };
+  }
+
+  async function handleRpcDrive(args) {
+    if (paused || !curWorld) {
+      return { ok: false, error: 'E_NOT_READY: no active running world' };
+    }
+    const acts = args && Array.isArray(args.actions) ? args.actions : null;
+    if (!acts || acts.length < 1 || acts.length > 32) {
+      return { ok: false, error: 'E_BAD_ARGS: actions must be an array of 1..32 items' };
+    }
+    let executed = 0;
+    for (const a of acts) {
+      if (!a || typeof a !== 'object') return { ok: false, error: 'E_BAD_ARGS: invalid action' };
+      const tp = String(a.type || '');
+      if (tp === 'key') {
+        const k = String(a.key || '').toLowerCase().slice(0, 32);
+        const mods = (Number(a.mods) || 0) & 15;
+        const txt = typeof a.text === 'string' ? a.text.slice(0, 16) : ((k.length === 1 && !(mods & 14)) ? k : '');
+        const act = String(a.action || 'press');
+        if (act === 'down') {
+          await host.sendKey(k, 'down', txt, mods);
+        } else if (act === 'up') {
+          await host.sendKey(k, 'up', '', mods);
+        } else {
+          await host.sendKey(k, 'down', txt, mods);
+          await host.sendKey(k, 'up', '', mods);
+        }
+        executed++;
+      } else if (tp === 'text') {
+        const txt = String(a.text || '').slice(0, 512);
+        for (let i = 0; i < txt.length; i++) {
+          const ch = txt[i];
+          if (ch === '\r') continue;
+          if (ch === '\n') await host.sendKey('enter', 'down', '', 0);
+          else if (ch === '\t') await host.sendKey('tab', 'down', '', 0);
+          else await host.sendKey(ch.toLowerCase(), 'down', ch, 0);
+        }
+        executed++;
+      } else if (tp === 'paste') {
+        await deliverPasteText(String(a.text || '').slice(0, 4096));
+        executed++;
+      } else if (tp === 'mouse') {
+        const x = Math.max(0, Math.min(4096, Math.floor(Number(a.x) || 0)));
+        const y = Math.max(0, Math.min(4096, Math.floor(Number(a.y) || 0)));
+        const btn = Math.max(1, Math.min(3, Math.floor(Number(a.button) || 1)));
+        const act = String(a.action || 'click');
+        if (act === 'move') {
+          await host.step(false, [x, y]);
+        } else if (act === 'down') {
+          await host.sendMouse('down', btn, x, y);
+        } else if (act === 'up') {
+          await host.sendMouse('up', btn, x, y);
+        } else {
+          await host.sendMouse('down', btn, x, y);
+          await host.sendMouse('up', btn, x, y);
+        }
+        executed++;
+      } else {
+        return { ok: false, error: 'E_BAD_ARGS: unsupported action type ' + tp };
+      }
+    }
+    dirty = true;
+    await host.step(hasTickLoop);
+    let imageCaptured = false;
+    if (args.include_image === true) {
+      imageCaptured = sendLiveSnap(curWorld.seq || 0);
+    }
+    return {
+      ok: true,
+      data: { executed, image_captured: imageCaptured },
+      casefile: args.include_casefile === false ? undefined : buildCaseFile(),
+    };
   }
 
   onMachineMsgRef = async (d) => {
@@ -1295,6 +1812,24 @@
             : null;
           sendLiveSnap(curWorld.seq || 0, crop, Number(d.req_id) || 0);
         }
+      } else if (d.type === 'rpc_req') {
+        const reqId = Math.floor(Number(d.req_id) || 0);
+        if (reqId <= 0) return;
+        const op = String(d.op || '');
+        const rpcArgs = (d.args && typeof d.args === 'object') ? d.args : {};
+        try {
+          if (op === 'state') {
+            sendRpcRes(reqId, await handleRpcState(rpcArgs));
+          } else if (op === 'drive') {
+            sendRpcRes(reqId, await handleRpcDrive(rpcArgs));
+          } else if (op === 'casefile') {
+            sendRpcRes(reqId, { ok: true, data: buildCaseFile() });
+          } else {
+            sendRpcRes(reqId, { ok: false, error: 'E_UNKNOWN_OP: ' + op });
+          }
+        } catch (re) {
+          sendRpcRes(reqId, { ok: false, error: String(re && re.message || re).slice(0, 512) });
+        }
       } else if (d.type === 'last_failed') {
         reportErr('Skipped crashed run #' + d.seq + ' (' + d.name + '): ' + d.err);
       } else if (d.type === 'reset') {
@@ -1302,7 +1837,11 @@
         bootStack.length = 0;
         viewingImmutable = false;
         transientLastErr = '';
+        lkgRecoveredFrom = '';
+        prevHealthyRoot = null;
+        clearLkgBooting();
         await clearMachineState();
+        await clearPreviousMachineState();
         await bootEmptyMachine();
       }
     } catch (e) {
@@ -1338,13 +1877,46 @@
   }
   if (!bootedInitial && !safeMode) {
     try {
+      const crashedSha = await readLkgBooting();
       const saved = await loadSavedMachineState();
-      if (saved && saved.source) {
-        bootedInitial = await runSpell(Object.assign({}, saved, { persist: false }));
+      const prev = await loadPreviousMachineState();
+      const triggerLkgFallback = async (badSha) => {
+        lkgRecoveredFrom = badSha;
+        const lkgMsg = 'LKG recovered from crashed root ' + badSha.slice(0, 12);
+        transientLastErr = lkgMsg;
+        reportErr(lkgMsg);
+        clearLkgBooting();
+        const savedSha = saved ? (saved.sha256 || H.sha256Str(saved.source)) : '';
+        const prevSha = prev ? (prev.sha256 || H.sha256Str(prev.source)) : '';
+        if (saved && saved.source && savedSha && savedSha !== badSha) {
+          const okSaved = await runSpell(Object.assign({}, saved, { persist: false, lkgTrack: true }));
+          if (okSaved) return true;
+          clearLkgBooting();
+        }
+        if (prev && prev.source && prevSha !== badSha) {
+          await saveMachineState(prev);
+          await clearPreviousMachineState();
+          const okPrev = await runSpell(Object.assign({}, prev, { persist: false, lkgTrack: true }));
+          if (okPrev) return true;
+          clearLkgBooting();
+        }
+        await clearMachineState();
+        await clearPreviousMachineState();
+        return false;
+      };
+      if (crashedSha) {
+        bootedInitial = await triggerLkgFallback(crashedSha);
+      } else if (saved && saved.source) {
+        bootedInitial = await runSpell(Object.assign({}, saved, { persist: false, lkgTrack: true }));
+        if (!bootedInitial) {
+          const badSha = saved.sha256 || H.sha256Str(saved.source);
+          bootedInitial = await triggerLkgFallback(badSha);
+        }
       }
     } catch (e) { initialErr = String(e && e.message || e); }
   }
   if (!bootedInitial) {
+    clearLkgBooting();
     await bootEmptyMachine();
     if (initialErr) reportErr(initialErr);
   }
@@ -1384,7 +1956,14 @@
     });
     es.addEventListener('reset', async () => {
       lastCastKey = '';
+      bootStack.length = 0;
+      viewingImmutable = false;
+      transientLastErr = '';
+      lkgRecoveredFrom = '';
+      prevHealthyRoot = null;
+      clearLkgBooting();
       await clearMachineState();
+      await clearPreviousMachineState();
       await bootEmptyMachine();
     });
     es.onerror = () => { sseConnected = false; };
@@ -1412,6 +1991,9 @@
     get isolatedWorker() { return host.isolatedWorker; },
     get machineId() { return machineId; },
     get mcpUrl() { return machineMcpUrl; },
+    get identity() { return { pub: sovereignId.pub, handle: currentIdHandle(), alg: sovereignId.alg }; },
+    get lkgRecoveredFrom() { return lkgRecoveredFrom; },
+    getCaseFile: buildCaseFile,
     get lastError() { return lastError; },
     get bootDepth() { return bootStack.length; },
     get navCollapsed() { return navCollapsed; },

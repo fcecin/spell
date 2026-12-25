@@ -34,6 +34,9 @@ local MAX_SNAP_B64          = 26000       -- ~19.5 KiB max decoded JPEG/WebP liv
 local MAX_LIVE_SNAPS        = 8           -- Bounded RAM-only vision cache (<= 208 KiB total, 0 KV rent)
 local MAX_SNAP_WAITERS      = 16          -- Bounded concurrent single-call `look` waiters (`ces.chan()`)
 local SNAP_WAIT_MS          = 1500
+local MAX_RPC_WAITERS       = 16          -- Bounded concurrent RAM-only MCP <-> Browser RPC waiters (`ces.chan()`)
+local RPC_WAIT_MS           = 2000
+local MAX_DRIVE_ACTIONS     = 32          -- Max live input actions per `machine_drive` call
 local MAX_MACHINES          = 64          -- max concurrent ephemeral machine cables in RAM (0 KV rent)
 local MAX_TABS_PER_MACH     = 4
 local MACHINE_IDLE_EVICT_US = 30 * 1000000
@@ -705,6 +708,59 @@ local function close_machine_snap_waiters(mid)
   end
 end
 
+-- Bounded RAM-only MCP <-> Browser RPC waiters (`ces.chan()`, 0 KV rent!)
+local next_rpc_req_id = 0
+local rpc_waiters = {}      -- machine_id -> { [req_id] = { ch = chan, req_id = id, op = op } }
+local rpc_waiter_count = 0
+
+local function register_rpc_waiter(mid, req_id, op)
+  if not (ces and ces.chan) then return nil end
+  if rpc_waiter_count >= MAX_RPC_WAITERS then return nil end
+  local ok, ch = pcall(ces.chan)
+  if not ok or not ch then return nil end
+  local by_m = rpc_waiters[mid]
+  if not by_m then
+    by_m = {}
+    rpc_waiters[mid] = by_m
+  end
+  local w = { ch = ch, req_id = req_id, op = op }
+  by_m[req_id] = w
+  rpc_waiter_count = rpc_waiter_count + 1
+  return w
+end
+
+local function remove_rpc_waiter(mid, req_id)
+  local by_m = rpc_waiters[mid]
+  if not by_m or not by_m[req_id] then return end
+  local w = by_m[req_id]
+  by_m[req_id] = nil
+  rpc_waiter_count = math.max(0, rpc_waiter_count - 1)
+  if next(by_m) == nil then rpc_waiters[mid] = nil end
+  pcall(w.ch.close, w.ch)
+end
+
+local function wake_rpc_waiter(mid, req_id, res_obj)
+  local by_m = rpc_waiters[mid]
+  if not by_m or not by_m[req_id] then return false end
+  local w = by_m[req_id]
+  by_m[req_id] = nil
+  rpc_waiter_count = math.max(0, rpc_waiter_count - 1)
+  if next(by_m) == nil then rpc_waiters[mid] = nil end
+  pcall(w.ch.send, w.ch, res_obj)
+  pcall(w.ch.close, w.ch)
+  return true
+end
+
+local function close_machine_rpc_waiters(mid)
+  local by_m = rpc_waiters[mid]
+  if not by_m then return end
+  rpc_waiters[mid] = nil
+  for _, w in pairs(by_m) do
+    rpc_waiter_count = math.max(0, rpc_waiter_count - 1)
+    pcall(w.ch.close, w.ch)
+  end
+end
+
 local function count_table(t)
   local n = 0
   for _ in pairs(t) do n = n + 1 end
@@ -778,6 +834,66 @@ local function machine_broadcast(mid, obj, except_id)
     for _, ws in pairs(peers) do ws.last_us = now end
   end
   return send_to_peers(peers, obj, except_id)
+end
+
+local function send_to_one_machine_peer(mid, payload)
+  local peers = ws_machines[mid]
+  if not peers then return false end
+  local list = {}
+  for _, ws in pairs(peers) do list[#list + 1] = ws end
+  table.sort(list, function(a, b) return (a.last_us or 0) > (b.last_us or 0) end)
+  local dead = {}
+  local sent = false
+  local now = now_us()
+  for i = 1, #list do
+    local ws = list[i]
+    ws.last_us = now
+    local ok, err = ws.send(payload)
+    if ok then
+      sent = true
+      break
+    elseif err ~= "tx_backpressure" and err ~= "payload too large" then
+      dead[#dead + 1] = ws
+    end
+  end
+  for i = 1, #dead do dead[i].close() end
+  return sent
+end
+
+local function call_machine_rpc(mid, op, args)
+  local tabs = ws_machines[mid] and count_table(ws_machines[mid]) or 0
+  if tabs == 0 then
+    return nil, "E_NO_TAB: no live browser tab connected for machine " .. mid
+  end
+  next_rpc_req_id = next_rpc_req_id + 1
+  local req_id = next_rpc_req_id
+  local wire = json_encode({
+    type = "rpc_req",
+    req_id = req_id,
+    op = op,
+    args = args or {},
+  })
+  if #wire > MAX_WS_FRAME then
+    return nil, "E_PAYLOAD_TOO_LARGE: rpc_req exceeds 32 KiB WS frame cap"
+  end
+  local waiter = register_rpc_waiter(mid, req_id, op)
+  if not waiter then
+    return nil, "E_BUSY: max concurrent RPC waiters reached"
+  end
+  if not send_to_one_machine_peer(mid, wire) then
+    remove_rpc_waiter(mid, req_id)
+    return nil, "E_DISCONNECTED: failed to send rpc_req to browser tab"
+  end
+  local res = waiter.ch:recv(RPC_WAIT_MS)
+  remove_rpc_waiter(mid, req_id)
+  if type(res) ~= "table" then
+    local now_tabs = ws_machines[mid] and count_table(ws_machines[mid]) or 0
+    if now_tabs == 0 then
+      return nil, "E_DISCONNECTED: browser tab disconnected before RPC reply"
+    end
+    return nil, "E_TIMEOUT: browser tab did not reply within " .. tostring(RPC_WAIT_MS) .. " ms"
+  end
+  return res, nil
 end
 
 local function topic_leave(ws, tp)
@@ -1782,10 +1898,15 @@ local MCP_TOOLS = {
   },
   {
     name = "peek",
-    description = "Inspect this machine's active program, connected browser tab count, real WASM32 Worker boot/error ack telemetry, canvas dimensions, and source (or web-of-search orientation pointers when empty). Set include_image=true to also attach the live screenshot.",
+    description = "Inspect this machine's active program, connected browser tab count, real WASM32 Worker boot/error ack telemetry, canvas dimensions, and source (or web-of-search orientation pointers when empty). Pass detail='casefile' to fetch one compact deterministic Case File snapshot live from the browser, or include_image=true to also attach the live screenshot.",
     inputSchema = {
       type = "object",
       properties = {
+        detail = {
+          type = "string",
+          enum = { "default", "casefile" },
+          description = "Use 'casefile' to fetch a deterministic live Case File (active_name, active_sha256, lineage, identity, store_keys, last_err, lkg, viewport, tabs).",
+        },
         include_image = { type = "boolean", description = "If true and a live browser snapshot exists, attach it as an MCP image block." },
       },
     },
@@ -1862,6 +1983,55 @@ local MCP_TOOLS = {
       properties = {},
     },
   },
+  {
+    name = "machine_state",
+    description = "Read, write, snapshot (export), or hydrate (import) the connected browser machine's persistent IndexedDB key-value store (workspace files, Petnames, settings) over RAM-only WebSocket RPC (0 server KV rent). __id_pub is read-only.",
+    inputSchema = {
+      type = "object",
+      properties = {
+        op = {
+          type = "string",
+          enum = { "list", "get", "put", "del", "export", "import" },
+          description = "Store operation: list keys with byte sizes, get/put/del a key, export full KV bundle, or import a bundle onto this terminal.",
+        },
+        key = { type = "string", description = "Key name for get, put, or del (1..128 chars; __id_pub is read-only)." },
+        value = { type = "string", description = "String value for put (<= 4095 bytes)." },
+        bundle = { type = "object", description = "Map of key -> string value for import (total store <= 64 KiB, single value <= 4095 B)." },
+      },
+      required = { "op" },
+    },
+  },
+  {
+    name = "machine_drive",
+    description = "Drive the live running browser OS/program with bounded keyboard, text, paste, and mouse actions (1..32 actions per call) without rebooting it, returning the resulting Case File and optional fresh JPEG screenshot.",
+    inputSchema = {
+      type = "object",
+      properties = {
+        actions = {
+          type = "array",
+          maxItems = 32,
+          description = "Ordered list of 1..32 live input actions (key, text, paste, or mouse).",
+          items = {
+            type = "object",
+            properties = {
+              type = { type = "string", enum = { "key", "text", "paste", "mouse" } },
+              key = { type = "string", description = "Key name for type='key' (e.g. 'enter', 'escape', 'up', 'a')." },
+              text = { type = "string", description = "Text payload for type='text' or 'paste', or optional character text for 'key'." },
+              action = { type = "string", enum = { "down", "up", "press", "move", "click" }, description = "Sub-action for key (down|up|press) or mouse (down|up|move|click)." },
+              x = { type = "number", description = "Canvas X coordinate for mouse." },
+              y = { type = "number", description = "Canvas Y coordinate for mouse." },
+              button = { type = "number", description = "Mouse button (1=left, 2=middle, 3=right; default 1)." },
+              mods = { type = "number", description = "Modifier bitmask (1=Shift, 2=Ctrl, 4=Alt, 8=Meta)." },
+            },
+            required = { "type" },
+          },
+        },
+        include_casefile = { type = "boolean", description = "Include deterministic Case File snapshot in reply (default true)." },
+        include_image = { type = "boolean", description = "If true, capture and attach a fresh JPEG screenshot after executing actions." },
+      },
+      required = { "actions" },
+    },
+  },
 }
 
 local function sanitize_str_list(v, max_items, max_len)
@@ -1877,6 +2047,91 @@ local function sanitize_str_list(v, max_items, max_len)
   end
   if n == 0 then return { _empty_array = true } end
   return out
+end
+
+local function sanitize_casefile(raw, tabs, fallback_name, fallback_sha, fallback_ack)
+  local cf = (type(raw) == "table") and raw or {}
+  local id_in = (type(cf.identity) == "table") and cf.identity or {}
+  local lkg_in = (type(cf.lkg) == "table") and cf.lkg or {}
+  local sk_out = {}
+  if type(cf.store_keys) == "table" then
+    for i = 1, math.min(#cf.store_keys, 256) do
+      local item = cf.store_keys[i]
+      if type(item) == "table" and type(item.key) == "string" then
+        sk_out[#sk_out + 1] = {
+          key = item.key:sub(1, 128),
+          bytes = math.max(0, math.floor(tonumber(item.bytes) or 0)),
+        }
+      end
+    end
+  end
+  local vp = { 0, 0 }
+  if type(cf.viewport) == "table" and tonumber(cf.viewport[1]) and tonumber(cf.viewport[2]) then
+    vp = { math.max(0, math.floor(tonumber(cf.viewport[1]) or 0)), math.max(0, math.floor(tonumber(cf.viewport[2]) or 0)) }
+  elseif fallback_ack and tonumber(fallback_ack.canvas_w) and tonumber(fallback_ack.canvas_h) then
+    vp = { math.floor(tonumber(fallback_ack.canvas_w) or 0), math.floor(tonumber(fallback_ack.canvas_h) or 0) }
+  end
+  local lin = (type(cf.lineage) == "table") and sanitize_str_list(cf.lineage, 16, 64)
+    or ((fallback_ack and type(fallback_ack.lineage) == "table") and sanitize_str_list(fallback_ack.lineage, 16, 64) or { _empty_array = true })
+  return {
+    active_name = (type(cf.active_name) == "string" and #cf.active_name > 0) and cf.active_name:sub(1, 64) or (fallback_name or "magic-home.spell"),
+    active_sha256 = is_hex64(cf.active_sha256) and cf.active_sha256 or (is_hex64(fallback_sha) and fallback_sha or ""),
+    lineage = lin,
+    identity = {
+      pub = is_hex64(id_in.pub) and id_in.pub or "",
+      handle = (type(id_in.handle) == "string") and id_in.handle:sub(1, 64) or "",
+    },
+    store_keys = to_json_arr(sk_out),
+    last_err = (type(cf.last_err) == "string") and cf.last_err:sub(1, 512) or ((fallback_ack and type(fallback_ack.err) == "string") and fallback_ack.err:sub(1, 512) or ""),
+    lkg = {
+      recovered_from = (type(lkg_in.recovered_from) == "string") and lkg_in.recovered_from:sub(1, 64) or "",
+    },
+    viewport = vp,
+    tabs = math.max(0, math.floor(tonumber(tabs) or 0)),
+  }
+end
+
+local function sanitize_state_reply(op, raw)
+  if type(raw) ~= "table" then return raw end
+  local out = {}
+  for k, v in pairs(raw) do out[k] = v end
+  if op == "list" then
+    local ks = {}
+    if type(raw.keys) == "table" then
+      for i = 1, math.min(#raw.keys, 256) do
+        local item = raw.keys[i]
+        if type(item) == "table" and type(item.key) == "string" then
+          ks[#ks + 1] = { key = item.key:sub(1, 128), bytes = math.max(0, math.floor(tonumber(item.bytes) or 0)) }
+        end
+      end
+    end
+    out.keys = to_json_arr(ks)
+  elseif op == "import" then
+    if type(raw.skipped) == "table" then
+      out.skipped = sanitize_str_list(raw.skipped, 64, 128)
+    else
+      out.skipped = { _empty_array = true }
+    end
+  end
+  return out
+end
+
+local function sanitize_rpc_snap(raw_snap)
+  if type(raw_snap) ~= "table" then return nil end
+  local mime = tostring(raw_snap.mime or "")
+  if (mime ~= "image/jpeg" and mime ~= "image/png" and mime ~= "image/webp") or not is_valid_b64(raw_snap.data) then
+    return nil
+  end
+  return {
+    seq = math.max(0, math.floor(tonumber(raw_snap.seq) or 0)),
+    req_id = 0,
+    mime = mime,
+    w = math.max(16, math.min(640, math.floor(tonumber(raw_snap.w) or 320))),
+    h = math.max(16, math.min(400, math.floor(tonumber(raw_snap.h) or 200))),
+    crop = nil,
+    data = raw_snap.data,
+    ts_ms = now_ms(),
+  }
 end
 
 local function mcp_json_resp(status, tbl)
@@ -1941,7 +2196,7 @@ local function handle_mcp_request(req, machine_id, origin_base, cas_origin)
           prompts = { listChanged = false },
         },
         serverInfo = { name = "spell", version = "0.4.0" },
-        instructions = "Personal SPELL/1 WASM32 machine '" .. machine_id .. "' (" .. origin_base .. "/). Nothing is first class: every program, tongue, and composable layer is an equal immutable /c/<sha256> node in the web of search. Browse the World Map via atlas_search({latest_only:true}), sea({latest_only:true}), or atlas_inspect({ref}), and call read_guide({topic:'c-kit'}) before writing code. Runtime primitives: up to 1,048,576 px (or dynamic viewport frame_w()==0), persistent browser store_get/store_put/store_del, self-bootstrapping sys_boot('/c/<sha256>') & sys_boot_src(src, name), zero-room multiplayer chan_send/chan_recv (app:<sha256>), async HTTPS net_get/net_post/net_poll, keyboard on_char, and multi-wave WebAudio snd_play(hz, ms, wave, vol). Cast via cast({source}) or cast({ref:'/c/<sha256>'}), verify telemetry with peek, inspect the live canvas in a single call via look({refresh:true}) (or look({x,y,w,h,refresh:true}) for 1:1 native-pixel crops), and call publish to mint an immutable #c=<sha256> share link.",
+        instructions = "Personal SPELL/1 WASM32 machine '" .. machine_id .. "' (" .. origin_base .. "/). Nothing is first class: every program, tongue, and composable layer is an equal immutable /c/<sha256> node in the web of search. Browse the World Map via atlas_search({latest_only:true}), sea({latest_only:true}), or atlas_inspect({ref}), and call read_guide({topic:'c-kit'}) before writing code. Runtime primitives: up to 1,048,576 px (or dynamic viewport frame_w()==0), persistent browser store_get/store_put/store_del (plus sovereign __id_pub/__id_handle), self-bootstrapping sys_boot('/c/<sha256>') & sys_boot_src(src, name), zero-room multiplayer chan_send/chan_recv (app:<sha256>), async HTTPS net_get/net_post/net_poll, keyboard on_char, and multi-wave WebAudio snd_play(hz, ms, wave, vol). Cast via cast({source}) or cast({ref:'/c/<sha256>'}), verify telemetry with peek or peek({detail:'casefile'}), read/write/export/import browser IndexedDB state via machine_state, drive live input without reboot via machine_drive, inspect the live canvas in a single call via look({refresh:true}) (or look({x,y,w,h,refresh:true}) for 1:1 native-pixel crops), and call publish to mint an immutable #c=<sha256> share link.",
       },
     })
   elseif m == "ping" then
@@ -2141,6 +2396,36 @@ local function handle_mcp_request(req, machine_id, origin_base, cas_origin)
       local mst = state.machines[machine_id]
       local tabs = ws_machines[machine_id] and count_table(ws_machines[machine_id]) or 0
       local snap = (args.include_image == true) and state.snaps[machine_id] or nil
+      if args.detail == "casefile" then
+        local fb_name = (mst and mst.last_ack and mst.last_ack.seq == 0 and mst.last_ack.name)
+          or (mst and mst.current and mst.current.name)
+          or (mst and mst.last_ack and mst.last_ack.name)
+          or "magic-home.spell"
+        local fb_sha = (mst and mst.last_ack and mst.last_ack.seq == 0 and mst.last_ack.sha256)
+          or (mst and mst.current and mst.current.sha256)
+          or (mst and mst.last_ack and mst.last_ack.sha256)
+          or ""
+        local live = false
+        local rpc_err = nil
+        local raw_cf = nil
+        if tabs > 0 then
+          local rpc_res, rerr = call_machine_rpc(machine_id, "casefile", {})
+          if rpc_res and rpc_res.ok then
+            raw_cf = type(rpc_res.data) == "table" and rpc_res.data or rpc_res.casefile
+            live = true
+          else
+            rpc_err = (rpc_res and rpc_res.error) or rerr
+          end
+        end
+        local now_tabs = ws_machines[machine_id] and count_table(ws_machines[machine_id]) or 0
+        local cf = sanitize_casefile(raw_cf, now_tabs, fb_name, fb_sha, mst and mst.last_ack or nil)
+        cf.ok = true
+        cf.machine_id = machine_id
+        cf.detail = "casefile"
+        cf.live = live
+        if rpc_err then cf.rpc_error = tostring(rpc_err):sub(1, 256) end
+        return mcp_tool_result(id, cf, false, snap)
+      end
       local is_default = (not mst) or (not mst.current and (not mst.last_ack or not mst.last_ack.name or mst.last_ack.name == "magic-home.spell"))
       if is_default then
         return mcp_tool_result(id, {
@@ -2300,6 +2585,145 @@ local function handle_mcp_request(req, machine_id, origin_base, cas_origin)
           { kind = "ces-service", base = origin_base },
         },
       }, false)
+    elseif tname == "machine_state" then
+      local op = trim(tostring(args.op or "")):lower()
+      if op ~= "list" and op ~= "get" and op ~= "put" and op ~= "del" and op ~= "export" and op ~= "import" then
+        return mcp_tool_result(id, { ok = false, err = "E_BAD_ARGS: op must be list|get|put|del|export|import" }, true)
+      end
+      local rpc_args = { op = op }
+      if op == "get" or op == "put" or op == "del" then
+        if type(args.key) ~= "string" or #args.key == 0 or #args.key > 128 then
+          return mcp_tool_result(id, { ok = false, err = "E_BAD_ARGS: key must be a 1..128 byte string" }, true)
+        end
+        if (op == "put" or op == "del") and args.key == "__id_pub" then
+          return mcp_tool_result(id, { ok = false, err = "E_FORBIDDEN: __id_pub is read-only" }, true)
+        end
+        rpc_args.key = args.key
+      end
+      if op == "put" then
+        if type(args.value) ~= "string" then
+          return mcp_tool_result(id, { ok = false, err = "E_BAD_ARGS: value must be a string" }, true)
+        end
+        if #args.value > 4095 then
+          return mcp_tool_result(id, { ok = false, err = "E_PAYLOAD_TOO_LARGE: value exceeds 4095 byte limit" }, true)
+        end
+        rpc_args.value = args.value
+      elseif op == "import" then
+        if type(args.bundle) ~= "table" then
+          return mcp_tool_result(id, { ok = false, err = "E_BAD_ARGS: bundle must be a JSON object of key -> string" }, true)
+        end
+        local clean_bundle = {}
+        local b_bytes = 0
+        for bk, bv in pairs(args.bundle) do
+          if type(bk) ~= "string" or #bk == 0 or #bk > 128 or type(bv) ~= "string" then
+            return mcp_tool_result(id, { ok = false, err = "E_BAD_ARGS: bundle entries must map 1..128 B string keys to string values" }, true)
+          end
+          if #bv > 4095 then
+            return mcp_tool_result(id, { ok = false, err = "E_PAYLOAD_TOO_LARGE: bundle value for '" .. bk .. "' exceeds 4095 B" }, true)
+          end
+          b_bytes = b_bytes + #bk + #bv
+          if b_bytes > 65536 then
+            return mcp_tool_result(id, { ok = false, err = "E_FUEL: import bundle exceeds 64 KiB store cap" }, true)
+          end
+          clean_bundle[bk] = bv
+        end
+        rpc_args.bundle = clean_bundle
+      end
+      local res, rerr = call_machine_rpc(machine_id, "state", rpc_args)
+      if not res then
+        return mcp_tool_result(id, { ok = false, machine_id = machine_id, err = rerr }, true)
+      end
+      if res.ok ~= true then
+        return mcp_tool_result(id, { ok = false, machine_id = machine_id, err = tostring(res.error or "E_RPC_FAILED") }, true)
+      end
+      return mcp_tool_result(id, {
+        ok = true,
+        machine_id = machine_id,
+        op = op,
+        data = sanitize_state_reply(op, res.data),
+      }, false)
+    elseif tname == "machine_drive" then
+      local acts = args.actions
+      if type(acts) ~= "table" or #acts < 1 or #acts > MAX_DRIVE_ACTIONS then
+        return mcp_tool_result(id, { ok = false, err = "E_BAD_ARGS: actions must be an array of 1.." .. tostring(MAX_DRIVE_ACTIONS) .. " actions" }, true)
+      end
+      local clean_acts = {}
+      for i = 1, #acts do
+        local a = acts[i]
+        if type(a) ~= "table" then
+          return mcp_tool_result(id, { ok = false, err = "E_BAD_ARGS: each action must be an object" }, true)
+        end
+        local atype = tostring(a.type or "")
+        if atype == "key" then
+          local kact = tostring(a.action or "press")
+          if kact ~= "down" and kact ~= "up" and kact ~= "press" then kact = "press" end
+          clean_acts[i] = {
+            type = "key",
+            key = tostring(a.key or ""):sub(1, 32),
+            text = (type(a.text) == "string") and a.text:sub(1, 16) or nil,
+            action = kact,
+            mods = bit.band(math.floor(tonumber(a.mods) or 0), 15),
+          }
+        elseif atype == "text" then
+          clean_acts[i] = { type = "text", text = tostring(a.text or ""):sub(1, 512) }
+        elseif atype == "paste" then
+          clean_acts[i] = { type = "paste", text = tostring(a.text or ""):sub(1, 4096) }
+        elseif atype == "mouse" then
+          local mact = tostring(a.action or "click")
+          if mact ~= "down" and mact ~= "up" and mact ~= "move" and mact ~= "click" then mact = "click" end
+          clean_acts[i] = {
+            type = "mouse",
+            action = mact,
+            x = math.max(0, math.min(4096, math.floor(tonumber(a.x) or 0))),
+            y = math.max(0, math.min(4096, math.floor(tonumber(a.y) or 0))),
+            button = math.max(1, math.min(3, math.floor(tonumber(a.button) or 1))),
+            mods = bit.band(math.floor(tonumber(a.mods) or 0), 15),
+          }
+        else
+          return mcp_tool_result(id, { ok = false, err = "E_BAD_ARGS: action.type must be key|text|paste|mouse" }, true)
+        end
+      end
+      local inc_cf = (args.include_casefile ~= false)
+      local inc_img = (args.include_image == true)
+      local res, rerr = call_machine_rpc(machine_id, "drive", {
+        actions = clean_acts,
+        include_casefile = inc_cf,
+        include_image = inc_img,
+      })
+      if not res then
+        return mcp_tool_result(id, { ok = false, machine_id = machine_id, err = rerr }, true)
+      end
+      if res.ok ~= true then
+        return mcp_tool_result(id, { ok = false, machine_id = machine_id, err = tostring(res.error or "E_RPC_FAILED") }, true)
+      end
+      local now_tabs = ws_machines[machine_id] and count_table(ws_machines[machine_id]) or 0
+      local mst = state.machines[machine_id]
+      local out = {
+        ok = true,
+        machine_id = machine_id,
+        executed = (type(res.data) == "table" and tonumber(res.data.executed)) or #clean_acts,
+      }
+      if inc_cf then
+        local raw_cf = (type(res.casefile) == "table") and res.casefile
+          or (type(res.data) == "table" and type(res.data.casefile) == "table" and res.data.casefile)
+          or nil
+        out.casefile = sanitize_casefile(raw_cf, now_tabs,
+          (mst and mst.current and mst.current.name) or "magic-home.spell",
+          (mst and mst.current and mst.current.sha256) or "",
+          mst and mst.last_ack or nil)
+      end
+      local img_snap = nil
+      if inc_img then
+        local inline_snap = sanitize_rpc_snap(res.snap)
+        if inline_snap then
+          store_machine_snap(machine_id, inline_snap)
+          img_snap = inline_snap
+        elseif type(res.data) ~= "table" or res.data.image_captured ~= false then
+          img_snap = state.snaps[machine_id]
+        end
+        out.has_image = img_snap ~= nil
+      end
+      return mcp_tool_result(id, out, false, img_snap)
     end
     return mcp_error(id, -32601, "Unknown tool: " .. tname)
   end
@@ -2600,6 +3024,19 @@ local function handle_ws_open(ws)
           wake_snap_waiters(mid, snap_obj, snap_req_id)
         end
       end
+    elseif msg.type == "rpc_res" then
+      local rid = math.floor(tonumber(msg.req_id) or 0)
+      if rid > 0 and rpc_waiters[mid] and rpc_waiters[mid][rid] then
+        local res_obj = {
+          req_id = rid,
+          ok = msg.ok == true,
+          data = msg.data,
+          casefile = (type(msg.casefile) == "table") and msg.casefile or nil,
+          snap = (type(msg.snap) == "table") and msg.snap or nil,
+          error = (type(msg.error) == "string") and msg.error:sub(1, 512) or nil,
+        }
+        wake_rpc_waiter(mid, rid, res_obj)
+      end
     end
   end
 
@@ -2612,6 +3049,7 @@ local function handle_ws_open(ws)
         ws_machines[mid] = nil
         ws_machine_count = math.max(0, ws_machine_count - 1)
         close_machine_snap_waiters(mid)
+        close_machine_rpc_waiters(mid)
       end
     end
   end
