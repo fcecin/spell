@@ -472,6 +472,69 @@ console.log(`WIN_EV_BOOT emitted: pending=${bootPending} ref=${bootRef}`);
 assert(bootPending === 1 && bootRef === `/c/${aiSpellSha}`,
   `Clicking [OPEN] emits exact sys_boot("/c/${aiSpellSha}")`);
 
+// ---- 4b. AUD11-18: Per-Remote-Peer Card Cap (<= 6) & Reserved Local Slots (>= 8 of 48) ----
+console.log('\n=== AUD11-18 Slot-Exhaustion Hardening ===');
+const floodPeer = makePeer(wasmMod, 515151, {
+  __id_pub: '99887766554433221100aabbccddeeff00112233445566778899aabbccddeeff',
+  __id_handle: 'local-weaver',
+});
+floodPeer.step(2);
+const baseCards = floodPeer.ex.lw_card_count(); // 3 starter plaza001 cards
+assert(baseCards === 3, `Fresh Loomweave starts with 3 starter cards (got ${baseCards})`);
+
+// 1) Single remote peer floods 10 cards -> capped strictly at 6!
+const rejBeforePeerCap = floodPeer.ex.lw_rejected_writes();
+for (let i = 0; i < 10; i++) {
+  floodPeer.writeChanIn(`N|bad00001|flooder1|H|f1-c${i}|${i * 10}|0|0|flood card ${i}`);
+}
+floodPeer.step(2);
+assert(
+  floodPeer.ex.lw_card_count() === baseCards + 6,
+  `Single remote peer capped at 6 cards (total=${floodPeer.ex.lw_card_count()}, expected=${baseCards + 6})`,
+);
+assert(
+  floodPeer.ex.lw_rejected_writes() === rejBeforePeerCap + 4,
+  `Excess 4 cards from single remote peer rejected (rejected delta=${floodPeer.ex.lw_rejected_writes() - rejBeforePeerCap})`,
+);
+
+// Rightful update to one of bad00001's 6 existing cards MUST still succeed!
+floodPeer.writeChanIn('N|bad00001|flooder1|H|f1-c0|12|34|1|updated flood card 0');
+floodPeer.step(2);
+let f1c0Slot = -1;
+for (let i = 0; i < 48; i++) {
+  if (floodPeer.readCstr(floodPeer.ex.lw_find_cid(i), 20) === 'f1-c0') f1c0Slot = i;
+}
+assert(
+  f1c0Slot >= 0 && floodPeer.readCstr(floodPeer.ex.lw_card_text_ptr(f1c0Slot), 160) === 'updated flood card 0',
+  'Rightful update to existing remote card still succeeds when peer is at its 6-card cap',
+);
+
+// 2) 7 more distinct remote peers each send 6 cards (42 more attempted -> total non-local attempted = 3 + 48 = 51)
+// Must cap total non-local cards strictly at MAX_CARDS - 8 = 40, preserving >= 8 slots for local user!
+for (let p = 2; p <= 8; p++) {
+  const pid = `bad0000${p}`;
+  for (let i = 0; i < 6; i++) {
+    floodPeer.writeChanIn(`N|${pid}|flood${p}|H|f${p}-c${i}|${p * 20}|${i * 20}|2|peer ${p} card ${i}`);
+  }
+  floodPeer.step(2);
+}
+assert(
+  floodPeer.ex.lw_card_count() === 40,
+  `Multi-peer remote flood strictly capped at 40/48 non-local slots (got ${floodPeer.ex.lw_card_count()})`,
+);
+
+// 3) Local user stamps 8 local Living Notes into the 8 reserved slots -> ALL 8 MUST SUCCEED!
+for (let k = 0; k < 8; k++) {
+  floodPeer.ex.on_char('n'.charCodeAt(0));
+  floodPeer.typeText(`local reserved note ${k}`);
+  floodPeer.ex.on_char(13);
+  floodPeer.step(1);
+}
+assert(
+  floodPeer.ex.lw_card_count() === 48,
+  `Local user filled all 8 reserved slots cleanly under remote flood (cards=${floodPeer.ex.lw_card_count()}/48)`,
+);
+
 // ---- 5. Frame-Time Benchmarks (1280x684 & 580x380) ----
 function benchRender(peer, w, h, frames = 120) {
   peer.ex.ckit_set_dim(w, h);

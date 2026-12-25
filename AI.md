@@ -15,7 +15,7 @@
   - `GET  https://ces.pubcom.org/service/spell/agent.json`
   - `GET  https://ces.pubcom.org/service/spell/atlas` (content-indexed `spell-atlas/1` DAG of mounted pack + published programs)
   - `GET  https://ces.pubcom.org/service/spell/sea?latest=1` (published immutable catalog, newest entry per filename)
-  - `POST https://ces.pubcom.org/service/spell/publish` (`{"source":"#! ...","name":"app.spell","title":"..."}` -> returns permanent `/#c=<sha256>` `share_url`)
+  - `POST https://ces.pubcom.org/service/spell/publish` (`{"source":"#! ...","name":"app.spell","title":"..."}` -> stores blob in the bounded 64-entry rolling Sea ring with owner-pinned entries preserved across FIFO eviction, returning a `/#c=<sha256>` `share_url`; permanent immutable blobs live in `/c/<sha256>`)
   - `POST https://ces.pubcom.org/service/spell/m/<machine-id>/cast` (`{"source":"#! ...","name":"app.spell"}` or `{"ref":"/c/<sha256>"}`, ephemeral RAM cable, 0 KV rent)
   - `GET  https://ces.pubcom.org/service/spell/blob/<sha256>` (immutable published `.spell` source)
 
@@ -68,7 +68,7 @@ Nothing is first class on `/`: every program, tongue, and composable layer is an
 Streamable HTTP (`/m/<machine-id>/mcp`) implements MCP `2025-03-26` (`tools/*`, `resources/*` for `spell://guide/*`, and `prompts/*`) and exposes **13 tools**:
 - `read_guide` — `{ topic? }`: exact verified tongue ABIs, integer-only compiler rules, keycodes, and runnable examples (`overview`, `c-kit`, `c-wasm`, `lua-wasm`, `coral-room`, `tracker`, `classic`, `all`). Start with `topic: "c-kit"`.
 - `cast` — `{ source?, ref?, name?, title?, caption?, extra_spells? }`: validate inline `#!` source (<= 192 KiB) or boot an immutable `/c/<sha256>` via `ref` live onto this machine over WebSocket (ephemeral RAM cable, 0 KV rent; persisted in the user's browser `IndexedDB`).
-- `publish` — `{ source?, name?, title?, caption? }`: seal inline `source` (or this machine's currently cast program) to immutable storage and the World Map Atlas, returning a permanent shareable `/#c=<sha256>` `share_url`.
+- `publish` — `{ source?, name?, title?, caption? }`: store inline `source` (or this machine's currently cast program) in the bounded 64-entry rolling Sea ring + World Map Atlas (owner-pinned entries preserved; permanent immutable blobs live in `/c/<sha256>`), returning a shareable `/#c=<sha256>` `share_url`.
 - `look` — `{ refresh?, x?, y?, w?, h? }`: **single-call multimodal computer vision** — returns the live rendered JPEG screenshot from the connected browser tab as an MCP `image` block alongside WASM32 telemetry (`fresh`, `crop_matched`, `seq`, `w`, `h`, `crop`, `last_ack`). Pass `refresh: true` (or `x, y, w, h, refresh: true` for crisp 1:1 native-pixel zoom crops up to `2048x1600`) to wait for and receive the fresh frame in one call.
 - `peek` — `{ detail?, include_image? }`: read active machine program, connected tab count, real browser WASM32 Worker `last_ack` (`ok`, `err`, `canvas_w`, `canvas_h`, `runtime`, `isolated_worker`, `bloom_ms`, `lineage`, `pins`), and source (or orientation pointers `active_name`, `sea_url`, `atlas_url`, `hint` on an empty/default machine). Pass `detail: "casefile"` to query the live browser over RAM-only RPC for one compact deterministic Case File snapshot: `{ active_name, active_sha256, lineage, identity: { pub, handle }, store_keys: [{ key, bytes }], last_err, lkg: { recovered_from }, viewport: [w, h], tabs }`.
 - `machine_state` — `{ op: "list"|"get"|"put"|"del"|"export"|"import", key?, value?, bundle? }`: read, write, snapshot (`export`), or hydrate (`import`) the connected browser's persistent `IndexedDB` `store` (workspace files & Petnames, `<= 4095 B`/value, `<= 64 KiB` total, `__id_pub` read-only) over RAM-only WebSocket RPC (**0 CES KV rent**), syncing changes live into the running WASM OS without rebooting.
@@ -121,7 +121,7 @@ Browser terminal invariants:
    - `#! coral-room` body lines: `x y #rrggbb` (`0..39`, `0..19`), auto-synced across peers by app SHA-256 over WebSocket `chan`.
    - `#! tracker`: 4-channel 16-step WebAudio chiptune sequencer.
 5. **Composable `#!` Layers:**
-   - `#! frame` (pure-canvas `<- BACK` return frame layer stackable above any inline spell or `/c/<sha256>` ref), `#! rio` (Plan-9 spatial portal compositor with attenuated capabilities), `#! wiretap` (live transparent OCap/FPS/chan HUD overlay), `#! halftone` (real-time serigraph halftone/edge filter), `#! amber-crt`, `#! profile`, `#! wasm-jit`, `#! interp`, `#! alias`, `#! sea` (multi-window Local Cloud).
+   - `#! frame` (pure-canvas `<- BACK` return frame layer stackable above any inline spell or `/c/<sha256>` ref), `#! rio` (Plan-9 spatial portal compositor with attenuated capabilities), `#! biti` (serigraph pixel familiar OCap overlay wrapping `surface`, `chan`, and `clock`), `#! wiretap` (live transparent OCap/FPS/chan HUD overlay), `#! halftone` (real-time serigraph halftone/edge filter), `#! amber-crt`, `#! profile`, `#! wasm-jit`, `#! interp`, `#! alias`, `#! sea` (multi-window Local Cloud).
 
 For exact `SPELL/1` syntax & error rules, read [`spec/SPELL-1.md`](spec/SPELL-1.md) only if needed.
 

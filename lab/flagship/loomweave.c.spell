@@ -247,6 +247,14 @@ int card_commit(int kind,int role,int wx,int wy,int ink){
     else if(kind==CARD_SPELL)infer_tongue(st_txt,card_sha(idx),card_tng(idx),20);
     s_cpy(card_txt(idx),160,st_txt);return idx;
   }
+  if(!s_eq(st_oid,my_id)){
+    int oc=0,nl=0;
+    for(int i=0;i<MAX_CARDS;i++)if(c_used[i]){
+      if(s_eq(card_oid(i),st_oid))oc++;
+      if(!s_eq(card_oid(i),my_id))nl++;
+    }
+    if(oc>=6||nl>=MAX_CARDS-8){stat_rejected++;return -3;}
+  }
   int slot=-1;for(int i=0;i<MAX_CARDS;i++)if(!c_used[i]){slot=i;break;}
   if(slot<0)return -1;
   c_used[slot]=1;c_kind[slot]=kind;c_role[slot]=role?1:0;

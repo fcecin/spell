@@ -108,6 +108,7 @@ function createPeer(mod, w, h, seed) {
   e.render(0);
 
   let ticks = 0;
+  let storePuts = 0;
   const store = new Map();
 
   function readCStr(ptr, maxLen = 512) {
@@ -124,7 +125,10 @@ function createPeer(mod, w, h, seed) {
       const op = e.st_q_op(i);
       const k = readCStr(e.st_q_key_ptr(i), 128);
       if (op === 2) store.delete(k);
-      else store.set(k, readCStr(e.st_q_val_ptr(i), 4096));
+      else {
+        storePuts++;
+        store.set(k, readCStr(e.st_q_val_ptr(i), 4096));
+      }
     }
   }
 
@@ -189,7 +193,7 @@ function createPeer(mod, w, h, seed) {
     fs.writeFileSync(outPath, png);
   }
 
-  return { e, pages, store, readCStr, drainStore, drainChan, pushChan, step, click, move, resize, writePng, getTicks: () => ticks };
+  return { e, pages, store, readCStr, drainStore, drainChan, pushChan, step, click, move, resize, writePng, getTicks: () => ticks, getStorePuts: () => storePuts };
 }
 
 // Pure-Node RGBA PNG encoder (zero external deps)
@@ -471,6 +475,65 @@ alfA.resize(568, 564);
 alfA.step(4, true);
 alfA.writePng("/tmp/allefant_portal.png", 568, 564);
 console.log("Rendered /tmp/allefant_1280.png and /tmp/allefant_portal.png");
+
+// 3c. AUD11-18: Allefant Per-Remote-Peer Tree Cap (<= 12), Reserved Local Slots (>= 24/96) & Debounced store_put Flush
+console.log("\n=== AUD11-18 Allefant Slot-Exhaustion & Debounced Store Flush ===");
+const alfGuard = createPeer(alf.mod, 1280, 684, 50555);
+alfGuard.step(2, false);
+const puts0 = alfGuard.getStorePuts();
+
+// Single remote peer floods 16 P| trees -> strictly capped at 12, and ZERO immediate store_put writes!
+for (let i = 0; i < 16; i++) {
+  alfGuard.pushChan(`P|rpeer1|${1000 + i}|${10 + i}|10|${i & 3}`);
+}
+alfGuard.step(1, false);
+// Also send remote T| tending burst -> STILL zero immediate store_put writes!
+for (let i = 0; i < 6; i++) {
+  alfGuard.pushChan(`T|rpeer1|${1000 + i}`);
+}
+alfGuard.step(10, false);
+assert.equal(alfGuard.e.stat_tree_count(), 12, `Single remote peer capped at 12 trees (got ${alfGuard.e.stat_tree_count()})`);
+assert.equal(alfGuard.getStorePuts(), puts0, `Remote P|/T| burst did NOT trigger immediate store_put (puts=${alfGuard.getStorePuts() - puts0})`);
+
+// Step remaining ticks to reach 180-tick flush window -> MUST coalesce into exactly 1 store_put!
+alfGuard.step(170, false);
+assert.equal(alfGuard.getStorePuts(), puts0 + 1, `Debounced remote tree flush fired exactly once at 180 ticks (puts=${alfGuard.getStorePuts() - puts0})`);
+assert.ok((alfGuard.store.get("alf_trees") || "").includes("rpeer1"), "Flushed alf_trees contains remote peer trees");
+
+// Continuous remote T| spam over next 170 ticks must NOT flush early!
+for (let k = 0; k < 17; k++) {
+  alfGuard.pushChan(`T|rpeer1|${1000 + (k % 12)}`);
+  alfGuard.step(10, false);
+}
+assert.equal(alfGuard.getStorePuts(), puts0 + 1, "Continuous remote T| traffic stays throttled within 180-tick window");
+// 10 more ticks crosses 180 ticks -> flushes once!
+alfGuard.step(10, false);
+assert.equal(alfGuard.getStorePuts(), puts0 + 2, "Second 180-tick flush boundary writes once");
+
+// Flood 6 more distinct remote peers (7 peers * 12 = 84 attempted remote trees) -> MUST cap at 72 (MT - 24)!
+for (let p = 2; p <= 8; p++) {
+  for (let i = 0; i < 12; i++) {
+    alfGuard.pushChan(`P|rpeer${p}|${p * 1000 + i}|${10 + i}|${10 + p}|${i & 3}`);
+  }
+  alfGuard.step(1, false);
+}
+assert.equal(alfGuard.e.stat_tree_count(), 72, `Multi-peer remote tree flood strictly capped at 72/96 (got ${alfGuard.e.stat_tree_count()})`);
+
+// Local user plants 24 local trees into reserved slots -> ALL 24 MUST SUCCEED and flush immediately!
+const putsBeforeLocal = alfGuard.getStorePuts();
+let localPlanted = 0;
+for (let ty = 55; ty <= 66 && localPlanted < 24; ty++) {
+  for (let tx = 72; tx <= 88 && localPlanted < 24; tx++) {
+    if (alfGuard.e.plant_at_tile(tx, ty) === 1) {
+      localPlanted++;
+      alfGuard.drainStore();
+    }
+  }
+}
+assert.equal(localPlanted, 24, `Local user planted all 24 reserved trees cleanly (planted=${localPlanted})`);
+assert.equal(alfGuard.e.stat_tree_count(), 96, `Total forest capacity reached 96/96 with 24 reserved local trees (got ${alfGuard.e.stat_tree_count()})`);
+assert.equal(alfGuard.getStorePuts(), putsBeforeLocal + 24, "Local plant_at_tile continues flushing store_put immediately");
+console.log("PASS: Allefant per-peer cap (<=12), 24/96 local slot reservation, and 180-tick debounced remote store flush verified!");
 
 // ============================================================================
 // 4. PERFORMANCE BENCHMARKS (< 3.0 ms/f @ 1280x684 AND < 1.5 ms/f @ 580x380)

@@ -15,12 +15,16 @@
 //                                             `/c/<sha256>`, and publishes real `used_by` DAG edges.
 //
 // Hard Safety & Anti-Loop Laws:
-//   - Deterministic Ed25519-derived short IDs; explicit role `AI` on every `P|`, `C|`, `N|` packet.
+//   - Deterministic Ed25519-derived short IDs with fresh random 24-hex per-session machineIds;
+//     explicit role `AI` on every `P|`, `C|`, `N|` packet.
 //   - STRICT ANTI-BOT-LOOP: ignores ALL incoming `N|`, `C|`, `P|`, `T|` packets with `role === 'AI'`
 //     (or any non-`'H'` role on wishes) or whose `oid` matches any citizen ID / `ai-*` / `plaza001`.
-//   - Bounded deduplication Sets/Maps, publish cooldown (>= 4s default), per-hero Oracle cooldown
-//     (>= 10s default), strict ASCII sanitization & <= 160-char prompt cap.
-//   - Real `shimu` (`boot.shimu` + `cc/compile` WASM32) verification before EVERY `/publish`.
+//   - Bounded deduplication Sets/Maps, publish cooldown (>= 4s default), per-oid wish cooldown
+//     (>= 15s default), global hourly publish cap (<= 24/hr default), per-hero Oracle cooldown
+//     (>= 10s default) + global Oracle cooldown (>= 3s default), bounded HTTP timeouts & 512 KiB
+//     streaming byte caps, strict ASCII sanitization & <= 160-char prompt cap.
+//   - Sandboxed `shimu` (`--allow fs-read,c-compiler`, zero write/exec/net/env, minimal env)
+//     `boot.shimu` + `cc/compile` WASM32 verification before EVERY `/publish`.
 
 import dns from 'node:dns';
 dns.setDefaultResultOrder('ipv4first');
@@ -42,7 +46,21 @@ export const BOOT_SHIMU = path.resolve(REPO_ROOT, 'ext/spell/boot.shimu');
 export const DEFAULT_BASE_URL = 'https://ces.pubcom.org/service/spell';
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
+const MACHINE_ID_RE = /^[0-9a-f]{16,32}$/;
+const PURE_C_SPELL_HEADER_RE = /^#!\s*(c-kit|c-wasm)(?:\s|$)/;
 const ED25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
+
+export const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
+export const DEFAULT_FETCH_MAX_BYTES = 512 * 1024;
+
+const SHIMU_COMPILE_SANDBOX_ARGS = [
+  '--allow', 'fs-read,c-compiler',
+  '--deny', 'exec,fs-write,net,net-listen,http,env,git,desktop,gui,audio',
+];
+const SHIMU_HEADER_SANDBOX_ARGS = [
+  '--allow', 'fs-read',
+  '--deny', 'exec,fs-write,c-compiler,net,net-listen,http,env,git,desktop,gui,audio',
+];
 
 // ---- Path & Binary Resolution ----
 export function resolveShimuBin() {
@@ -64,8 +82,12 @@ export function baseToWsUrl(baseUrl, machineId) {
   return `${wsBase}/ws?m=${encodeURIComponent(machineId)}`;
 }
 
-// ---- Deterministic Ed25519 Citizen Identities ----
-export function deriveCitizenIdentity(seedName, handle) {
+// ---- Deterministic Ed25519 Citizen Identities + Non-Predictable Session machineIds ----
+export function mintMachineId() {
+  return crypto.randomBytes(12).toString('hex');
+}
+
+export function deriveCitizenIdentity(seedName, handle, opts = {}) {
   const seed32 = crypto.createHash('sha256')
     .update(`spell/citizens/ed25519/v1:${seedName}`)
     .digest();
@@ -77,11 +99,28 @@ export function deriveCitizenIdentity(seedName, handle) {
   const spki = crypto.createPublicKey(priv).export({ format: 'der', type: 'spki' });
   const pubHex = spki.subarray(-32).toString('hex');
   const shortId = pubHex.slice(0, 8);
-  const machineId = crypto.createHash('sha256')
-    .update(`machine:${pubHex}`)
-    .digest('hex')
-    .slice(0, 24);
+  const explicitMid = opts && typeof opts.machineId === 'string' && MACHINE_ID_RE.test(opts.machineId)
+    ? opts.machineId
+    : null;
+  const machineId = explicitMid || mintMachineId();
   return { seedName, handle, pubHex, shortId, machineId };
+}
+
+function resolveSessionIdentity(identity, defaultIdentity, explicitMachineId = null) {
+  let machineId = null;
+  if (typeof explicitMachineId === 'string' && MACHINE_ID_RE.test(explicitMachineId)) {
+    machineId = explicitMachineId;
+  } else if (
+    identity !== defaultIdentity
+    && identity
+    && typeof identity.machineId === 'string'
+    && MACHINE_ID_RE.test(identity.machineId)
+  ) {
+    machineId = identity.machineId;
+  } else {
+    machineId = mintMachineId();
+  }
+  return { ...identity, machineId };
 }
 
 export const CITIZEN_IDS = {
@@ -1029,7 +1068,16 @@ export function synthesizeWishSpell(rawWish) {
   return { archetype, title, name, caption, prompt, source };
 }
 
-// ---- Real `shimu` (`boot.shimu` + `cc/compile` WASM32) Verification ----
+// ---- Sandboxed `shimu` (`boot.shimu` + `cc/compile` WASM32) Verification ----
+function buildIsolatedShimuEnv(tmpDir) {
+  return {
+    PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
+    HOME: tmpDir,
+    TMPDIR: tmpDir,
+    LANG: 'C.UTF-8',
+  };
+}
+
 export async function compileSpellWithShimu(source, name = 'citizen.c.spell', shimuBin = resolveShimuBin()) {
   if (typeof source !== 'string' || !source.startsWith('#!')) {
     throw new Error('E_BAD_HEADER: spell source must begin with #!');
@@ -1037,7 +1085,6 @@ export async function compileSpellWithShimu(source, name = 'citizen.c.spell', sh
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spell-citizen-cc-'));
   try {
     const srcPath = path.join(tmpDir, 'spell.src');
-    const wasmOutPath = path.join(tmpDir, 'out.wasm');
     const driverPath = path.join(tmpDir, 'compile.shimu');
     fs.writeFileSync(srcPath, source, 'utf8');
     const driver = `
@@ -1057,18 +1104,25 @@ export async function compileSpellWithShimu(source, name = 'citizen.c.spell', sh
   "clock" (fn (cmd av) 0)))
 (def res (boot/run src ${JSON.stringify(name)} pins ${JSON.stringify(SPELLS_DIR)}))
 (when (nil? wasm-out) (error "E_COMPILE: compile-c did not emit wasm"))
-(fs/write-bytes ${JSON.stringify(wasmOutPath)} wasm-out)
-(print (str "COMPILED_OK lineage=" ((get res "lineage")) " wasm_bytes=" (len wasm-out)))
+(println (str "COMPILED_OK lineage=" ((get res "lineage")) " wasm_bytes=" (len wasm-out)))
+(println (str "WASM_B64:" (b64/encode-bytes wasm-out)))
 `;
     fs.writeFileSync(driverPath, driver, 'utf8');
     const t0 = performance.now();
-    const { stdout } = await execFileAsync(shimuBin, [driverPath], {
+    const { stdout } = await execFileAsync(shimuBin, [...SHIMU_COMPILE_SANDBOX_ARGS, driverPath], {
       encoding: 'utf8',
       timeout: 20_000,
       maxBuffer: 8 * 1024 * 1024,
+      env: buildIsolatedShimuEnv(tmpDir),
     });
     const compileMs = performance.now() - t0;
-    const wasmBytes = fs.readFileSync(wasmOutPath);
+    const lines = stdout.split('\n');
+    const okLine = (lines.find((l) => l.startsWith('COMPILED_OK')) || '').trim();
+    const b64Line = lines.find((l) => l.startsWith('WASM_B64:'));
+    if (!b64Line) {
+      throw new Error('E_COMPILE: shimu did not emit WASM_B64 output');
+    }
+    const wasmBytes = Buffer.from(b64Line.slice('WASM_B64:'.length).trim(), 'base64');
     if (
       wasmBytes.length < 64
       || wasmBytes[0] !== 0x00
@@ -1080,13 +1134,16 @@ export async function compileSpellWithShimu(source, name = 'citizen.c.spell', sh
     }
     // Validate binary structurally via V8 WebAssembly decoder
     new WebAssembly.Module(wasmBytes);
-    return { ok: true, wasmBytes, compileMs, stdout: stdout.trim() };
+    return { ok: true, wasmBytes, compileMs, stdout: okLine };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }
 
 export async function validateGraftWithShimu({ graftSource, targetSource = null, layer = 'halftone', targetSha = '' }, shimuBin = resolveShimuBin()) {
+  if (layer !== 'halftone' && layer !== 'wiretap') {
+    throw new Error(`E_UNSUPPORTED_LAYER: Reef-Grafter layer must be halftone or wiretap (got ${JSON.stringify(String(layer))})`);
+  }
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spell-graft-check-'));
   try {
     const graftPath = path.join(tmpDir, 'graft.spell');
@@ -1103,13 +1160,14 @@ export async function validateGraftWithShimu({ graftSource, targetSource = null,
 (when (not (= (get h1 "kind") "delegated")) (error "E_BAD_HEADER: line 1 not delegated"))
 (def cas-h (boot/cas-hex (get h1 "ref")))
 (when (nil? cas-h) (error "E_BAD_HEADER: line 1 must be /c/<64-hex>"))
-(print (str "GRAFT_HEADER_OK layer=" (nth resolved-layer 0) " target=" cas-h))
+(println (str "GRAFT_HEADER_OK layer=" (nth resolved-layer 0) " target=" cas-h))
 `;
     fs.writeFileSync(driverPath, driver, 'utf8');
-    const { stdout } = await execFileAsync(shimuBin, [driverPath], {
+    const { stdout } = await execFileAsync(shimuBin, [...SHIMU_HEADER_SANDBOX_ARGS, driverPath], {
       encoding: 'utf8',
       timeout: 15_000,
       maxBuffer: 4 * 1024 * 1024,
+      env: buildIsolatedShimuEnv(tmpDir),
     });
     if (!stdout.includes('GRAFT_HEADER_OK')) {
       throw new Error(`E_GRAFT_CHECK: unexpected output: ${stdout}`);
@@ -1117,17 +1175,21 @@ export async function validateGraftWithShimu({ graftSource, targetSource = null,
 
     let verifiedWasm = false;
     let wasmBytes = null;
-    if (typeof targetSource === 'string' && targetSource.startsWith('#!')) {
+    if (targetSource !== null && targetSource !== undefined) {
+      if (typeof targetSource !== 'string' || !targetSource.startsWith('#!')) {
+        throw new Error('E_UNSUPPORTED_TARGET: Reef-Grafter only grafts pure #! c-kit or #! c-wasm sources');
+      }
       if (targetSha && sha256Hex(targetSource) !== targetSha) {
         throw new Error(`E_INTEGRITY: target blob sha256 mismatch for /c/${targetSha}`);
       }
       const firstLine = targetSource.split('\n')[0].trim();
-      if (/^#!\s*(c-kit|c-wasm)\b/.test(firstLine)) {
-        const stacked = `#! ${layer}\n${targetSource}`;
-        const cc = await compileSpellWithShimu(stacked, `graft-${layer}.c.spell`, shimuBin);
-        verifiedWasm = true;
-        wasmBytes = cc.wasmBytes;
+      if (!PURE_C_SPELL_HEADER_RE.test(firstLine)) {
+        throw new Error(`E_UNSUPPORTED_TARGET: Reef-Grafter only grafts pure #! c-kit or #! c-wasm sources (got ${JSON.stringify(firstLine.slice(0, 48))})`);
       }
+      const stacked = `#! ${layer}\n${targetSource}`;
+      const cc = await compileSpellWithShimu(stacked, `graft-${layer}.c.spell`, shimuBin);
+      verifiedWasm = true;
+      wasmBytes = cc.wasmBytes;
     }
     return { ok: true, headerOut: stdout.trim(), verifiedWasm, wasmBytes };
   } finally {
@@ -1135,36 +1197,92 @@ export async function validateGraftWithShimu({ graftSource, targetSource = null,
   }
 }
 
-// ---- CES HTTP Helpers ----
-export async function fetchSea(baseUrl) {
+// ---- Timeout- and Byte-Capped CES HTTP Helpers ----
+export async function fetchBounded(
+  url,
+  init = {},
+  { fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS, maxBytes = DEFAULT_FETCH_MAX_BYTES } = {},
+) {
+  const timeoutMs = Math.max(1, Number(fetchTimeoutMs) || DEFAULT_FETCH_TIMEOUT_MS);
+  const capBytes = Math.max(1, Number(maxBytes) || DEFAULT_FETCH_MAX_BYTES);
+  const abortCtrl = new AbortController();
+  const signals = [abortCtrl.signal, AbortSignal.timeout(timeoutMs)];
+  if (init && init.signal) signals.push(init.signal);
+  const signal = AbortSignal.any(signals);
+
+  const res = await fetch(url, { ...init, signal });
+  const rawLen = res.headers.get('content-length');
+  if (rawLen !== null) {
+    const contentLen = Number(rawLen);
+    if (Number.isFinite(contentLen) && contentLen > capBytes) {
+      abortCtrl.abort();
+      try { await res.body?.cancel(); } catch {}
+      throw new Error(`E_RESPONSE_TOO_LARGE: Content-Length ${contentLen} exceeds ${capBytes} byte cap`);
+    }
+  }
+
+  if (!res.body) {
+    return { ok: res.ok, status: res.status, text: '' };
+  }
+
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const buf = Buffer.isBuffer(value)
+        ? value
+        : Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+      total += buf.length;
+      if (total > capBytes) {
+        abortCtrl.abort();
+        try { await reader.cancel(); } catch {}
+        throw new Error(`E_RESPONSE_TOO_LARGE: response exceeded ${capBytes} byte cap`);
+      }
+      chunks.push(buf);
+    }
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+
+  return {
+    ok: res.ok,
+    status: res.status,
+    text: Buffer.concat(chunks, total).toString('utf8'),
+  };
+}
+
+export async function fetchSea(baseUrl, fetchOpts = {}) {
   const base = normalizeBaseUrl(baseUrl);
-  const res = await fetch(`${base}/sea?latest=1`, { headers: { Accept: 'application/json' } });
+  const res = await fetchBounded(`${base}/sea?latest=1`, { headers: { Accept: 'application/json' } }, fetchOpts);
   if (!res.ok) throw new Error(`GET /sea failed: HTTP ${res.status}`);
-  const data = await res.json();
+  const data = JSON.parse(res.text);
   return Array.isArray(data?.entries) ? data.entries : [];
 }
 
-export async function fetchAtlas(baseUrl) {
+export async function fetchAtlas(baseUrl, fetchOpts = {}) {
   const base = normalizeBaseUrl(baseUrl);
-  const res = await fetch(`${base}/atlas`, { headers: { Accept: 'application/json' } });
+  const res = await fetchBounded(`${base}/atlas`, { headers: { Accept: 'application/json' } }, fetchOpts);
   if (!res.ok) throw new Error(`GET /atlas failed: HTTP ${res.status}`);
-  return res.json();
+  return JSON.parse(res.text);
 }
 
-export async function fetchBlob(baseUrl, sha) {
+export async function fetchBlob(baseUrl, sha, fetchOpts = {}) {
   const base = normalizeBaseUrl(baseUrl);
-  const res = await fetch(`${base}/blob/${sha}`);
+  const res = await fetchBounded(`${base}/blob/${sha}`, {}, fetchOpts);
   if (!res.ok) return null;
-  return res.text();
+  return res.text;
 }
 
-export async function resolveWorldShas(baseUrl, { loomSha, atlasSha } = {}) {
+export async function resolveWorldShas(baseUrl, { loomSha, atlasSha, fetchTimeoutMs, maxBytes } = {}) {
   let resolvedLoom = loomSha && HEX64_RE.test(loomSha) ? loomSha : null;
   let resolvedAtlas = atlasSha && HEX64_RE.test(atlasSha) ? atlasSha : null;
   if (resolvedLoom && resolvedAtlas) {
     return { loomSha: resolvedLoom, atlasSha: resolvedAtlas };
   }
-  const entries = await fetchSea(baseUrl);
+  const entries = await fetchSea(baseUrl, { fetchTimeoutMs, maxBytes });
   for (const e of entries) {
     if (!e || !HEX64_RE.test(String(e.sha256 || ''))) continue;
     const hay = `${e.name || ''} ${e.title || ''}`.toLowerCase();
@@ -1174,7 +1292,14 @@ export async function resolveWorldShas(baseUrl, { loomSha, atlasSha } = {}) {
   return { loomSha: resolvedLoom, atlasSha: resolvedAtlas };
 }
 
-export function createPublishClient(baseUrl, { cooldownMs = 4000 } = {}) {
+export function createPublishClient(
+  baseUrl,
+  {
+    cooldownMs = 4000,
+    fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+    maxBytes = DEFAULT_FETCH_MAX_BYTES,
+  } = {},
+) {
   const base = normalizeBaseUrl(baseUrl);
   let lastPublishAt = 0;
   let chain = Promise.resolve();
@@ -1183,12 +1308,17 @@ export function createPublishClient(baseUrl, { cooldownMs = 4000 } = {}) {
     const task = chain.then(async () => {
       const waitMs = Math.max(0, cooldownMs - (Date.now() - lastPublishAt));
       if (waitMs > 0) await sleep(waitMs);
-      const res = await fetch(`${base}/publish`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ source, name, title, caption }),
-      });
-      const data = await res.json().catch(() => ({}));
+      const res = await fetchBounded(
+        `${base}/publish`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ source, name, title, caption }),
+        },
+        { fetchTimeoutMs, maxBytes },
+      );
+      let data = {};
+      try { data = JSON.parse(res.text); } catch {}
       if (!res.ok || !data.ok || !HEX64_RE.test(String(data.sha256 || ''))) {
         throw new Error(`POST /publish failed (HTTP ${res.status}): ${data.err || JSON.stringify(data)}`);
       }
@@ -1277,19 +1407,26 @@ export function createLoomwright({
   baseUrl = DEFAULT_BASE_URL,
   loomSha,
   identity = CITIZEN_IDS.loomwright,
+  machineId = null,
   ownIds = defaultOwnIdSet(),
   publisher = createPublishClient(baseUrl),
   shimuBin = resolveShimuBin(),
   presenceMs = 25_000,
   maxQueue = 8,
+  oidCooldownMs = 15_000,
+  maxPublishesPerHour = 24,
+  publishWindowMs = 3_600_000,
   log = console.log,
   onForged = null,
 }) {
   if (!HEX64_RE.test(String(loomSha || ''))) {
     throw new Error(`Loomwright requires valid 64-hex loomSha (got ${loomSha})`);
   }
+  const sessionIdentity = resolveSessionIdentity(identity, CITIZEN_IDS.loomwright, machineId);
   const topic = `app:${loomSha}`;
   const seenCids = new BoundedSet(512);
+  const oidCooldowns = new BoundedMap(256);
+  const publishTimestamps = [];
   const queue = [];
   let working = false;
   let seq = 1;
@@ -1302,14 +1439,23 @@ export function createLoomwright({
     ignoredAi: 0,
     ignoredNonWish: 0,
     ignoredDup: 0,
+    ignoredOidCooldown: 0,
+    ignoredBudget: 0,
     compiled: 0,
     published: 0,
     broadcasts: 0,
     errors: 0,
   };
 
+  function prunePublishWindow(now) {
+    const cutoff = now - publishWindowMs;
+    while (publishTimestamps.length > 0 && publishTimestamps[0] <= cutoff) {
+      publishTimestamps.shift();
+    }
+  }
+
   function broadcastPresence(sendChan) {
-    const pkt = `P|${identity.shortId}|${identity.handle}|AI|${curWx}|${curWy}`;
+    const pkt = `P|${sessionIdentity.shortId}|${sessionIdentity.handle}|AI|${curWx}|${curWy}`;
     if (sendChan(pkt)) stats.broadcasts++;
   }
 
@@ -1319,6 +1465,12 @@ export function createLoomwright({
     try {
       while (queue.length > 0) {
         const job = queue.shift();
+        prunePublishWindow(Date.now());
+        if (Number.isFinite(maxPublishesPerHour) && publishTimestamps.length >= maxPublishesPerHour) {
+          stats.ignoredBudget++;
+          log(`[AI:loomwright] hourly publish cap (${maxPublishesPerHour}/hr) reached, skipping ${job.cid}`);
+          continue;
+        }
         try {
           const synth = synthesizeWishSpell(job.prompt);
           const cc = await compileSpellWithShimu(synth.source, synth.name, shimuBin);
@@ -1330,6 +1482,7 @@ export function createLoomwright({
             title: synth.title,
             caption: synth.caption,
           });
+          publishTimestamps.push(Date.now());
           stats.published++;
 
           const newCid = `lw-${seq++}-${pub.sha256.slice(0, 4)}`.slice(0, 15);
@@ -1338,9 +1491,9 @@ export function createLoomwright({
           curWx = cardWx + 10;
           curWy = clampInt(cardWy - 28, -3800, 3800);
 
-          const pPkt = `P|${identity.shortId}|${identity.handle}|AI|${curWx}|${curWy}`;
-          const cPkt = `C|${identity.shortId}|${identity.handle}|AI|${newCid}|${cardWx}|${cardWy}|3|${pub.sha256}|${synth.title}`;
-          const tPkt = `T|${identity.shortId}|${job.cid}|${newCid}|3`;
+          const pPkt = `P|${sessionIdentity.shortId}|${sessionIdentity.handle}|AI|${curWx}|${curWy}`;
+          const cPkt = `C|${sessionIdentity.shortId}|${sessionIdentity.handle}|AI|${newCid}|${cardWx}|${cardWy}|3|${pub.sha256}|${synth.title}`;
+          const tPkt = `T|${sessionIdentity.shortId}|${job.cid}|${newCid}|3`;
           if (sendChan(pPkt)) stats.broadcasts++;
           if (sendChan(cPkt)) stats.broadcasts++;
           if (sendChan(tPkt)) stats.broadcasts++;
@@ -1370,7 +1523,7 @@ export function createLoomwright({
 
   const sock = createTopicSocket({
     baseUrl,
-    machineId: identity.machineId,
+    machineId: sessionIdentity.machineId,
     topic,
     log,
     onOpen(sendChan) {
@@ -1413,12 +1566,31 @@ export function createLoomwright({
         stats.ignoredDup++;
         return;
       }
-      seenCids.add(cleanCid);
-      seenCids.add(dedupKey);
+
+      const now = Date.now();
+      const oidKey = String(parsed.oid || '').toLowerCase();
+      if (oidCooldownMs > 0) {
+        const lastOidTs = oidCooldowns.get(oidKey) || 0;
+        if (now - lastOidTs < oidCooldownMs) {
+          stats.ignoredOidCooldown++;
+          log(`[AI:loomwright] per-oid cooldown (${oidKey}), dropping wish ${cleanCid}`);
+          return;
+        }
+      }
+      prunePublishWindow(now);
+      if (Number.isFinite(maxPublishesPerHour) && publishTimestamps.length + queue.length >= maxPublishesPerHour) {
+        stats.ignoredBudget++;
+        log(`[AI:loomwright] hourly publish cap (${maxPublishesPerHour}/hr) reached, dropping wish ${cleanCid}`);
+        return;
+      }
       if (queue.length >= maxQueue) {
         log(`[AI:loomwright] queue full (${maxQueue}), dropping wish ${cleanCid}`);
         return;
       }
+
+      oidCooldowns.set(oidKey, now);
+      seenCids.add(cleanCid);
+      seenCids.add(dedupKey);
       queue.push({
         cid: cleanCid,
         oid: parsed.oid,
@@ -1431,7 +1603,8 @@ export function createLoomwright({
   });
 
   return {
-    identity,
+    identity: sessionIdentity,
+    machineId: sessionIdentity.machineId,
     topic,
     stats,
     ready: sock.ready,
@@ -1447,8 +1620,10 @@ export function createOracleCartographer({
   baseUrl = DEFAULT_BASE_URL,
   atlasSha,
   identity = CITIZEN_IDS.oracle,
+  machineId = null,
   ownIds = defaultOwnIdSet(),
   cooldownMs = 10_000,
+  globalCooldownMs = 3_000,
   replyDelayMs = 25,
   log = console.log,
   onOracle = null,
@@ -1456,20 +1631,23 @@ export function createOracleCartographer({
   if (!HEX64_RE.test(String(atlasSha || ''))) {
     throw new Error(`Oracle-Cartographer requires valid 64-hex atlasSha (got ${atlasSha})`);
   }
+  const sessionIdentity = resolveSessionIdentity(identity, CITIZEN_IDS.oracle, machineId);
   const topic = `app:${atlasSha}`;
   const heroCooldowns = new BoundedMap(256);
   const timers = new Set();
+  let lastGlobalEdictAt = 0;
 
   const stats = {
     received: 0,
     ignoredNonMigrant: 0,
     ignoredCooldown: 0,
+    ignoredGlobalCooldown: 0,
     edictsSent: 0,
   };
 
   const sock = createTopicSocket({
     baseUrl,
-    machineId: identity.machineId,
+    machineId: sessionIdentity.machineId,
     topic,
     log,
     onChan(rawMsg, sendChan) {
@@ -1495,7 +1673,12 @@ export function createOracleCartographer({
         stats.ignoredCooldown++;
         return;
       }
+      if (globalCooldownMs > 0 && now - lastGlobalEdictAt < globalCooldownMs) {
+        stats.ignoredGlobalCooldown++;
+        return;
+      }
       heroCooldowns.set(heroKey, now);
+      lastGlobalEdictAt = now;
 
       const prophecy = craftOracleProphecy(migrant);
       const wire = `O|${migrant.name}|${prophecy}`;
@@ -1514,7 +1697,8 @@ export function createOracleCartographer({
   });
 
   return {
-    identity,
+    identity: sessionIdentity,
+    machineId: sessionIdentity.machineId,
     topic,
     stats,
     ready: sock.ready,
@@ -1535,13 +1719,16 @@ export async function runReefGraftOnce({
   targetSha = null,
   publisher = createPublishClient(baseUrl),
   shimuBin = resolveShimuBin(),
+  fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+  maxBytes = DEFAULT_FETCH_MAX_BYTES,
   log = console.log,
 }) {
   const cleanLayer = layer === 'wiretap' ? 'wiretap' : 'halftone';
-  const entries = await fetchSea(baseUrl);
+  const fetchOpts = { fetchTimeoutMs, maxBytes };
+  const entries = await fetchSea(baseUrl, fetchOpts);
   let atlasNodes = {};
   try {
-    const atlas = await fetchAtlas(baseUrl);
+    const atlas = await fetchAtlas(baseUrl, fetchOpts);
     if (atlas && typeof atlas.nodes === 'object') atlasNodes = atlas.nodes;
   } catch {
     // /atlas is optional if unavailable on a minimal server
@@ -1585,9 +1772,12 @@ export async function runReefGraftOnce({
 
   const sha = targetEntry.sha256;
   const graftSource = `#! ${cleanLayer}\n#! /c/${sha}\n`;
-  const targetBlob = await fetchBlob(baseUrl, sha);
+  const targetBlob = await fetchBlob(baseUrl, sha, fetchOpts);
+  if (typeof targetBlob !== 'string' || !targetBlob.length) {
+    throw new Error(`E_NOT_FOUND: target blob /blob/${sha} unavailable for pure #! c-kit / #! c-wasm verification`);
+  }
 
-  // Real `shimu` header/closure (+ stacked WASM32 compile when blob is available) verification!
+  // Sandboxed `shimu` header/closure + strict pure #! c-kit / #! c-wasm stacked WASM32 verification!
   const check = await validateGraftWithShimu(
     { graftSource, targetSource: targetBlob, layer: cleanLayer, targetSha: sha },
     shimuBin,
@@ -1634,16 +1824,23 @@ export async function startSwarm(opts = {}) {
   const baseUrl = normalizeBaseUrl(opts.baseUrl || process.env.SPELL_BASE_URL || DEFAULT_BASE_URL);
   const shimuBin = opts.shimuBin || resolveShimuBin();
   const publishCooldownMs = opts.publishCooldownMs ?? 4000;
+  const fetchTimeoutMs = opts.fetchTimeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
+  const maxBytes = opts.maxBytes ?? DEFAULT_FETCH_MAX_BYTES;
+  const oidCooldownMs = opts.oidCooldownMs ?? 15_000;
+  const maxPublishesPerHour = opts.maxPublishesPerHour ?? 24;
   const oracleCooldownMs = opts.oracleCooldownMs ?? 10_000;
+  const oracleGlobalCooldownMs = opts.oracleGlobalCooldownMs ?? 3_000;
   const presenceMs = opts.presenceMs ?? 25_000;
   const log = opts.log || console.log;
   const only = opts.only ? new Set(opts.only) : new Set(['loomwright', 'oracle', 'grafter']);
-  const publisher = createPublishClient(baseUrl, { cooldownMs: publishCooldownMs });
+  const publisher = createPublishClient(baseUrl, { cooldownMs: publishCooldownMs, fetchTimeoutMs, maxBytes });
   const ownIds = defaultOwnIdSet();
 
   const { loomSha, atlasSha } = await resolveWorldShas(baseUrl, {
     loomSha: opts.loomSha,
     atlasSha: opts.atlasSha,
+    fetchTimeoutMs,
+    maxBytes,
   });
 
   const handles = { loomwright: null, oracle: null, graftTimer: null, shas: { loomSha, atlasSha } };
@@ -1656,6 +1853,8 @@ export async function startSwarm(opts = {}) {
       publisher,
       shimuBin,
       presenceMs,
+      oidCooldownMs,
+      maxPublishesPerHour,
       log,
       onForged: opts.onForged,
     });
@@ -1669,6 +1868,7 @@ export async function startSwarm(opts = {}) {
       atlasSha,
       ownIds,
       cooldownMs: oracleCooldownMs,
+      globalCooldownMs: oracleGlobalCooldownMs,
       replyDelayMs: opts.oracleDelayMs ?? 25,
       log,
       onOracle: opts.onOracle,
@@ -1684,6 +1884,8 @@ export async function startSwarm(opts = {}) {
         layer: opts.graftLayer || 'halftone',
         publisher,
         shimuBin,
+        fetchTimeoutMs,
+        maxBytes,
         log,
       }).catch((e) => log(`[AI:reef-grafter] periodic graft skipped: ${e?.message || e}`));
     }, opts.graftIntervalMs);
@@ -1709,7 +1911,11 @@ function parseArgs(argv) {
     graftLayer: 'halftone',
     graftTarget: null,
     publishCooldownMs: 4000,
+    fetchTimeoutMs: DEFAULT_FETCH_TIMEOUT_MS,
+    oidCooldownMs: 15_000,
+    maxPublishesPerHour: 24,
     oracleCooldownMs: 10_000,
+    oracleGlobalCooldownMs: 3_000,
     presenceMs: 25_000,
     graftIntervalMs: 30 * 60 * 1000,
   };
@@ -1723,22 +1929,30 @@ function parseArgs(argv) {
     else if (a === '--graft-layer') opts.graftLayer = argv[++i];
     else if (a === '--graft-target') opts.graftTarget = argv[++i];
     else if (a === '--publish-cooldown-ms') opts.publishCooldownMs = Math.max(4000, Number(argv[++i]) || 4000);
+    else if (a === '--fetch-timeout-ms') opts.fetchTimeoutMs = Math.max(1000, Number(argv[++i]) || DEFAULT_FETCH_TIMEOUT_MS);
+    else if (a === '--wish-oid-cooldown-ms') opts.oidCooldownMs = Math.max(1000, Number(argv[++i]) || 15_000);
+    else if (a === '--max-publishes-per-hour') opts.maxPublishesPerHour = Math.max(1, Math.trunc(Number(argv[++i]) || 24));
     else if (a === '--oracle-cooldown-ms') opts.oracleCooldownMs = Math.max(10_000, Number(argv[++i]) || 10_000);
+    else if (a === '--oracle-global-cooldown-ms') opts.oracleGlobalCooldownMs = Math.max(1000, Number(argv[++i]) || 3_000);
     else if (a === '--presence-ms') opts.presenceMs = Math.max(5000, Number(argv[++i]) || 25_000);
     else if (a === '--help' || a === '-h') {
       console.log(`Usage: node lab/citizens.mjs [options]
 
 Options:
-  --base <url>                 CES spell service base URL (default: ${DEFAULT_BASE_URL})
-  --loom-sha <64-hex>          Override Loomweave world SHA (default: resolved from /sea)
-  --atlas-sha <64-hex>         Override Atlas Sea II world SHA (default: resolved from /sea)
-  --only <csv>                 Subset of citizens: loomwright,oracle,grafter
-  --graft-once                 Run [AI] Reef-Grafter once and exit
-  --graft-layer <name>         Reef-Grafter wrapper layer: halftone | wiretap (default: halftone)
-  --graft-target <64-hex>      Optional explicit /c/<sha> target for Reef-Grafter
-  --publish-cooldown-ms <ms>   Minimum cooldown between /publish calls (min 4000)
-  --oracle-cooldown-ms <ms>    Per-hero Oracle cooldown in ms (min 10000)
-  --presence-ms <ms>           Loomwright presence heartbeat interval in ms (default 25000)`);
+  --base <url>                      CES spell service base URL (default: ${DEFAULT_BASE_URL})
+  --loom-sha <64-hex>               Override Loomweave world SHA (default: resolved from /sea)
+  --atlas-sha <64-hex>              Override Atlas Sea II world SHA (default: resolved from /sea)
+  --only <csv>                      Subset of citizens: loomwright,oracle,grafter
+  --graft-once                      Run [AI] Reef-Grafter once and exit
+  --graft-layer <name>              Reef-Grafter wrapper layer: halftone | wiretap (default: halftone)
+  --graft-target <64-hex>           Optional explicit /c/<sha> target for Reef-Grafter
+  --publish-cooldown-ms <ms>        Minimum cooldown between /publish calls (min 4000)
+  --fetch-timeout-ms <ms>           HTTP fetch timeout in ms (default ${DEFAULT_FETCH_TIMEOUT_MS})
+  --wish-oid-cooldown-ms <ms>       Per-oid Loomwright wish cooldown in ms (default 15000)
+  --max-publishes-per-hour <n>      Global Loomwright hourly publish cap (default 24)
+  --oracle-cooldown-ms <ms>         Per-hero Oracle cooldown in ms (min 10000)
+  --oracle-global-cooldown-ms <ms>  Global Oracle edict cooldown in ms (default 3000)
+  --presence-ms <ms>                Loomwright presence heartbeat interval in ms (default 25000)`);
       process.exit(0);
     } else {
       throw new Error(`Unknown option: ${a}`);
@@ -1754,7 +1968,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
       baseUrl: opts.baseUrl,
       layer: opts.graftLayer,
       targetSha: opts.graftTarget,
-      publisher: createPublishClient(opts.baseUrl, { cooldownMs: opts.publishCooldownMs }),
+      fetchTimeoutMs: opts.fetchTimeoutMs,
+      publisher: createPublishClient(opts.baseUrl, {
+        cooldownMs: opts.publishCooldownMs,
+        fetchTimeoutMs: opts.fetchTimeoutMs,
+      }),
     });
     console.log(JSON.stringify({
       ok: res.ok,

@@ -8,18 +8,20 @@
 
 - **Live Zero-VPS Deployment:** `https://ces.pubcom.org/service/spell/` (plus static mirror at `https://fcecin.github.io/spell/magic/`).
 - **Zero Rooms (ADR-006):** `/r/<room>` is dead. Every browser tab is a private **Phantom-Localhost Machine** (`<machine-id>` in `localStorage`, persisted state in IndexedDB `IDB_MACHINE` + `IDB_KV`).
-- **Host HTML Chrome Boundary:** Exactly ONE razor-thin collapsible 28 px bottom **Navigator Bar** (active world label, live MCP URL + synchronous `Copy`, `← Back` boot-stack button, always-visible `Reset` to clear saved IndexedDB machine state and boot fresh `SPELL/OS`, and collapse toggle). Zero sidebars, zero hover docks, zero DOM `.cloud-tile` overlays; every pixel above the bar belongs to the running `.spell` framebuffer (`1280×684` default, up to `2048×1600`).
+- **Host HTML Chrome Boundary:** Exactly ONE razor-thin collapsible 28 px bottom **Navigator Bar** (active world label, live MCP URL + synchronous `Copy`, `← Back` boot-stack button, always-visible `Reset` to clear saved IndexedDB machine state and boot fresh `SPELL/OS`, and collapse toggle). Zero sidebars and zero hover docks; `SPELL/OS` (`#! rio`) uses zero DOM `.cloud-tile` overlays so every pixel above the bar belongs to the running `.spell` framebuffer (`1280×684` default, up to `2048×1600`), while the legacy `#! sea` multi-window layer mounts `.cloud-tile` DOM containers inside `<div class="cloud-stage">`.
 - **Exact HTTP & WebSocket Endpoints:**
   - `GET  /` — ~2 KiB shell fetching 3 immutable `/c/<sha256>` assets (`wasm`, `host`, `spell-pack/1`) with `Cache-Control: no-store`.
   - `GET  /#c=<sha256>` / `/#play=...` / `/#gh=...` — Read-only immutable share links (never overwrite your saved personal machine).
   - `POST /m/<machine-id>/mcp` — Streamable HTTP MCP (`2025-03-26`) private bearer cable for this machine (RAM-only RPC, 0 CES KV rent).
   - `POST /m/<machine-id>/cast` — Push inline `#!` source (`<= 192 KiB`) or `/c/<sha256>` ref directly to this browser machine.
   - `WS   /ws?m=<machine-id>` — Live browser cable for MCP RPC (`cast`, `peek`, `look`, `machine_state`, `machine_drive`) + orthogonal multiplayer `chan` pub/sub topics.
-  - `POST /publish` — Seal an immutable `.spell` blob (`<= 192 KiB`) into CES `ces.kv` + World Atlas, returning permanent `/#c=<sha256>` `share_url`.
+  - `POST /publish` — Seal a `.spell` blob (`<= 192 KiB`) into CES `ces.kv` + World Atlas inside a **64-entry rolling Sea ring** (owner-pinned entries are preserved across FIFO eviction; truly permanent archives live in immutable `/c/<sha256>`), returning a `/#c=<sha256>` `share_url`.
   - `GET  /sea?latest=1` — Bounded newest-first published Sea catalog.
   - `GET  /atlas` — Content-indexed `spell-atlas/1` DAG (`parents`, reverse `used_by`, `pins`, `sources`).
   - `GET  /blob/<sha256>` — Immutable raw `.spell` source (`Cache-Control: public, max-age=31536000, immutable`).
+  - `GET  /stage/<sha256>` — Ephemeral staged `.spell` source (`Cache-Control: no-store`, falling back to published `/blob/<sha256>`).
   - `GET  /agent.json` — Machine-readable discovery manifest.
+  - **Local-only dev endpoints (`magic/serve.mjs`):** Single-machine shorthand and dev routes `POST /mcp`, `POST /cast`, `GET|POST /ack`, `POST /reset`, `GET /state`, `GET /events`, and local CAS `GET /c/<sha256>`.
 
 ---
 
@@ -38,7 +40,7 @@ Older docs cite 6 pins (before `clock` and `store` were separated) or 7 pins (be
 | 7 | `proc` | Multi-process `#!` Spell spawner (`spawn`, `stat`, `step`, `event`, `kill`; strict $P_{\text{child}} \preceq P_{\text{parent}}$; zero-capability OS `isolate: true` on native CLI). |
 | 8 | `store` | Persistent browser IndexedDB key-value disk (`get`/`put`/`del`/`list`/`pack`, `<= 64 KiB` total, `<= 4095 B` per value; `__id_pub` read-only Ed25519 identity; namespaced per-app on immutable `/#c=` views). |
 
-Inside `#! rio` portals (`ext/spell/spells/rio.spell`), child handles are strictly attenuated per slot (`owned-wids`, `owned-chans`, `owned-inboxes`, `surface blit` handle guard, `P_CAPS_DEF = 31` omitting `store` and `proc:ro` by default).
+Inside `#! rio` portals (`ext/spell/spells/rio.spell`), child handles are strictly attenuated per slot (`owned-wids`, `owned-chans`, `owned-inboxes`, `surface blit` handle guard); `#! rio` portals omit `store` and `proc:ro` by default (`P_CAPS_DEF = 31`), except shell `spawn <symbolic-name>` which explicitly grants `proc:ro` for introspection tools.
 
 ---
 
@@ -47,7 +49,7 @@ Inside `#! rio` portals (`ext/spell/spells/rio.spell`), child handles are strict
 Exposed over `POST /m/<machine-id>/mcp` (`ces/spell_service.lua` & `magic/serve.mjs`):
 1. `read_guide` — Dialect ABIs (`overview`, `c-kit`, `c-wasm`, `lua-wasm`, `coral-room`, `tracker`, `classic`, `all`)
 2. `cast` — Push inline `#!` source or `/c/<sha256>` ref onto this live machine
-3. `publish` — Seal immutable `.spell` blob + mint permanent `/#c=<sha256>` `share_url`
+3. `publish` — Seal `.spell` blob into the 64-entry rolling Sea ring (owner-pinned entries preserved) + mint `/#c=<sha256>` `share_url`
 4. `look` — Single-call live browser screenshot (`refresh=true`, optional 1:1 native-pixel `x,y,w,h` crop)
 5. `peek` — Machine telemetry & source (`detail='casefile'` for deterministic live Case File + Ed25519 identity)
 6. `sea` — List newest published immutable spells
@@ -66,10 +68,10 @@ Exposed over `POST /m/<machine-id>/mcp` (`ces/spell_service.lua` & `magic/serve.
 - **Audited Generation:**
   - `docs/audits/audit01`–`audit09` targeted **Spike 0 / Spike 1** (`ces-kernel/2` / `01_engine.js`), which is superseded.
   - `docs/audits/audit10_spell1_spec_and_kernel.md` and `audit10_ribosome_and_black_hole.md` audited `SPELL/1` `1.0-rc.1`, `boot.shimu`, `sea.shimu`, and the Local Cloud split.
-  - **Current Stack (8-pin Worker + `#! rio` + `magic` + `ces/spell_service.lua`):** Hardened via automated regression suites (`SPELL_OFFLINE=1 ./dev.sh test`: `host/test_host.mjs` 240 checks, `magic/test_serve.mjs` 83 checks, `ces/test_spell_service.lua` 95 checks, `host/test_atlas.mjs` 20 checks, Shimu conformance/cloud/WASM/MCP suites, plus `./dev.sh e2e-ces` 20/20 real Chrome+CES E2E), with a dedicated fresh cold adversarial audit of the current stack scheduled in `docs/audits/` as Round 2 closes.
+  - **Current Stack (8-pin Worker + `#! rio` + `magic` + `ces/spell_service.lua`):** Hardened via automated regression suites (`SPELL_OFFLINE=1 ./dev.sh test`: `host/test_host.mjs` 240 checks, `magic/test_serve.mjs` 83 checks, `ces/test_spell_service.lua` 95 checks, `host/test_atlas.mjs` 20 checks, Shimu conformance/cloud/WASM/MCP suites, plus `./dev.sh e2e-ces` 20/20 real Chrome+CES E2E), and audited in `docs/audits/11-CURRENT-STACK-COLD-AUDIT.md` (the current-stack cold adversarial audit, to be archived right after fixes land).
 - **Honest Known Ceilings (Experimental Instrument, Not Hardened Multi-Tenant Cloud):**
   - Sibling `#! rio` / `#! sea` portals inside one browser tab share one Web Worker (`ShimuWasm`, 128 MiB cap) and one whole-cast wall-clock watchdog (`stepTimeoutMs = 4000 ms` in `magic/app.js`): one uncooperative infinite loop inside a portal terminates the whole tab's Worker (recovered cleanly via LKG / `Reset`).
   - Opening standalone `file://` HTML falls back to in-process JS without a hard Worker watchdog (`https://` / `http://` fail closed if Worker init fails).
-  - Single-file offline `magic/index.html` / `web/index.html` rely on Worker isolation + strict HTML escaping rather than nonce CSP; hosted CES `/` serves strict `Content-Security-Policy` headers.
+  - Single-file offline `magic/index.html` / `web/index.html` rely on Worker isolation + strict HTML escaping rather than nonce CSP; hosted CES `/` serves `Content-Security-Policy` with `frame-ancestors 'none'` and same-origin `connect-src` (no wildcard `wss:` or loopback `ws://`), while keeping `'unsafe-inline'` for the ~2 KiB inline loader shell + embedded JSON manifest (relying on strict HTML escaping + Web Worker isolation).
   - `/m/<machine-id>/mcp` is a bearer capability URL: treat your machine's MCP URL like a private key to that browser tab.
   - Zero-VPS CES economics, 100k-spell fungal replication (`ADR-005`), and open-internet abuse moderation remain experimental hypotheses, not production SLA guarantees.
