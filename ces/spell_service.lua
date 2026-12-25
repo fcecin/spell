@@ -14,9 +14,10 @@
 --     zero-chrome HTML canvas shell (`0` buttons, `0` dock, `0` inspector).
 --   - Demultiplexes `cesweb` HTTP/1.1 (`service_proxy.js`) AND `[u32 BE len]`
 --     WebSocket frames (`progws.js`, first byte == 0x00) on one `ces.conn` listener.
---   - Stores room files in bounded O(1) `ces.kv` rings (`<= 64` blobs, `<= 64`
---     rooms), serves `/blob/<sha256>`, `/sea`, `/agent.json`, Streamable HTTP
---     MCP (`POST /r/<room>/mcp`), and live WS `chan` + room updates + browser `ack`.
+--   - Stores published immutable programs in bounded O(1) `ces.kv` Sea ring
+--     (`<= 64` blobs), serves `/blob/<sha256>`, `/sea`, `/atlas`, `/agent.json`,
+--     `POST /publish`, ephemeral RAM-only Machine MCP cables (`POST /m/<id>/mcp`
+--     + `WS /ws?m=<id>`), and orthogonal topic-scoped `chan` pub/sub.
 
 local bit = bit
 
@@ -30,15 +31,17 @@ local MAX_EXTRA_SPELLS    = 8
 local MAX_WS_FRAME        = 32768       -- 32 KiB max WS message (supports 320x200 JPEG vision snap)
 local MAX_SNAP_B64        = 26000       -- ~19.5 KiB max decoded JPEG/WebP live browser snapshot
 local MAX_LIVE_SNAPS      = 8           -- Bounded RAM-only vision cache (<= 208 KiB total, 0 KV rent)
-local MAX_ROOMS           = 32          -- max concurrent live WS rooms
-local MAX_PERSISTED_ROOMS = 64          -- max persisted `r:<room>` keys in ces.kv
-local MAX_PEERS_PER_ROOM  = 32
-local MAX_SEA_RING        = 64          -- Bounded O(1) rent ring in ces.kv
+local MAX_MACHINES        = 64          -- max concurrent ephemeral machine cables in RAM (0 KV rent)
+local MAX_TABS_PER_MACH   = 4
+local MAX_STAGE_BLOBS     = 16          -- Bounded RAM staging ring for >12 KiB live casts (0 KV rent)
+local MAX_TOPICS          = 64          -- max active orthogonal multiplayer `chan` topics
+local MAX_PEERS_PER_TOPIC = 32
+local MAX_SEA_RING        = 64          -- Bounded O(1) rent ring in ces.kv for published programs
 local HTTP_IDLE_US        = 30 * 1000000
 local WS_IDLE_US          = 180 * 1000000
 local KEY_DEPOSIT_RAW     = 100000      -- 0.001 cr (~100d @ 1 KiB, bp=1; falls back to 0-dep on low bal)
-local CAST_RATE_PER_MIN   = 24
-local CAST_BURST          = 12
+local CAST_RATE_PER_MIN   = 30
+local CAST_BURST          = 16
 local WS_MSG_PER_SEC      = 30
 local BOOT_H_MAX          = 4096
 
@@ -81,11 +84,11 @@ local function is_hex64(s)
   return true
 end
 
-local function is_valid_room(s)
-  if type(s) ~= "string" or #s < 1 or #s > 32 then return false end
+local function is_valid_machine(s)
+  if type(s) ~= "string" or #s < 16 or #s > 32 then return false end
   for i = 1, #s do
     local b = s:byte(i)
-    if not ((b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 45) then return false end
+    if not ((b >= 48 and b <= 57) or (b >= 97 and b <= 102)) then return false end
   end
   return true
 end
@@ -405,20 +408,22 @@ local function extract_stack(src)
   return stack
 end
 
--- ---- Persistent State (`ces.kv`) + Live Room Registry ----
+-- ---- Persistent State (`ces.kv` Published Sea Only) + Ephemeral RAM Machine Cables ----
 local kv = ces and ces.kv or nil
 local state = {
   assets        = {},
   assets_rev    = DEFAULT_ASSETS_REV,
-  sea           = {},          -- newest-first array of Sea entry tables (<= MAX_SEA_RING)
-  rooms         = {},          -- room_name -> { seq, current = cast_meta, last_ack? }
-  snaps         = {},          -- RAM-only live browser vision snapshots: room -> { seq, mime, w, h, data, ts_ms }
-  snap_order    = {},          -- newest-first LRU room names (<= MAX_LIVE_SNAPS)
-  room_order    = {},          -- newest-first LRU array of persisted room names (<= MAX_PERSISTED_ROOMS)
+  sea           = {},          -- newest-first array of published Sea entry tables (<= MAX_SEA_RING)
+  machines      = {},          -- RAM-only machine_id -> { seq, current = meta, last_ack? }
+  machine_order = {},          -- newest-first LRU of RAM machine states (<= MAX_MACHINES)
+  stage         = {},          -- RAM-only sha256 -> src for live >12 KiB casts (0 KV rent)
+  stage_order   = {},          -- newest-first LRU of staged hashes (<= MAX_STAGE_BLOBS)
+  snaps         = {},          -- RAM-only live browser vision snapshots: machine_id -> snap
+  snap_order    = {},          -- newest-first LRU machine IDs (<= MAX_LIVE_SNAPS)
   public_paused = false,
   cast_tokens   = CAST_BURST,
   cast_last_us  = now_us(),
-  stats         = { http = 0, casts = 0, ws_opens = 0, ws_msgs = 0 },
+  stats         = { http = 0, casts = 0, publishes = 0, ws_opens = 0, ws_msgs = 0 },
 }
 
 for k, v in pairs(DEFAULT_ASSETS) do state.assets[k] = v end
@@ -443,8 +448,6 @@ local function kv_put_safe(key, val_str, deposit)
   local ok, err
   if dep > 0 then
     ok, err = kv:put(key, val_str, dep)
-    -- Per CES store.md: if wallet is near its 24h service reserve, retry with 0 deposit
-    -- (keeps key alive until next 09:00 UTC sweep rather than hard-failing valid casts).
     if not ok then
       ok, err = kv:put(key, val_str, 0)
     end
@@ -458,7 +461,6 @@ local function load_state()
   local a = kv_get_json("sys:assets")
   if type(a) == "table" then
     local kv_rev = tonumber(a._rev) or 0
-    -- Newer deployed code (DEFAULT_ASSETS_REV) wins over stale KV manifest until pin-assets updates it.
     if kv_rev >= DEFAULT_ASSETS_REV and is_hex64(a.wasm) and is_hex64(a.host) and is_hex64(a.pack) then
       state.assets.wasm = a.wasm
       state.assets.host = a.host
@@ -474,28 +476,11 @@ local function load_state()
   if type(idx) == "table" then
     state.sea = idx
   end
-  local ridx = kv_get_json("r:idx")
-  if type(ridx) == "table" then
-    state.room_order = ridx
-  end
-end
-
-local function load_room_meta(room)
-  if state.rooms[room] then return state.rooms[room] end
-  local meta = kv_get_json("r:" .. room)
-  if type(meta) == "table" then
-    state.rooms[room] = { seq = tonumber(meta.seq) or 0, current = meta }
-    return state.rooms[room]
-  end
-  return nil
 end
 
 local function is_sha_referenced(sha)
   for i = 1, #state.sea do
     if state.sea[i].sha256 == sha then return true end
-  end
-  for _, rm in pairs(state.rooms) do
-    if rm.current and rm.current.sha256 == sha then return true end
   end
   return false
 end
@@ -505,9 +490,16 @@ local function save_sea_index()
   return kv_put_safe("sea:idx", json_encode(payload), KEY_DEPOSIT_RAW)
 end
 
-local function save_room_index()
-  local payload = (#state.room_order > 0) and state.room_order or { _empty_array = true }
-  return kv_put_safe("r:idx", json_encode(payload), KEY_DEPOSIT_RAW)
+local function stage_put(sha, src)
+  state.stage[sha] = src
+  for i = #state.stage_order, 1, -1 do
+    if state.stage_order[i] == sha then table.remove(state.stage_order, i) end
+  end
+  table.insert(state.stage_order, 1, sha)
+  while #state.stage_order > MAX_STAGE_BLOBS do
+    local old = table.remove(state.stage_order)
+    if old then state.stage[old] = nil end
+  end
 end
 
 local function consume_cast_token()
@@ -520,9 +512,11 @@ local function consume_cast_token()
   return true
 end
 
--- ---- Live WebSocket Room Hub ----
-local ws_rooms = {}   -- room -> { [ws_id] = ws_obj }
-local ws_room_count = 0
+-- ---- Live WebSocket Ephemeral Machine Cables + Orthogonal Multiplayer `chan` Topics ----
+local ws_machines = {}   -- machine_id -> { [ws_id] = ws_obj }
+local ws_machine_count = 0
+local ws_topics = {}     -- topic -> { [ws_id] = ws_obj }
+local ws_topic_count = 0
 
 local function count_table(t)
   local n = 0
@@ -530,8 +524,30 @@ local function count_table(t)
   return n
 end
 
-local function room_broadcast(room, obj, except_id)
-  local peers = ws_rooms[room]
+local function touch_machine(mid)
+  local m = state.machines[mid]
+  if not m then
+    m = { seq = 0 }
+    state.machines[mid] = m
+  end
+  for i = #state.machine_order, 1, -1 do
+    if state.machine_order[i] == mid then table.remove(state.machine_order, i) end
+  end
+  table.insert(state.machine_order, 1, mid)
+  while #state.machine_order > MAX_MACHINES do
+    local evict_idx = nil
+    for i = #state.machine_order, 2, -1 do
+      if not ws_machines[state.machine_order[i]] then evict_idx = i; break end
+    end
+    if not evict_idx then break end
+    local old_id = table.remove(state.machine_order, evict_idx)
+    state.machines[old_id] = nil
+    state.snaps[old_id] = nil
+  end
+  return m
+end
+
+local function send_to_peers(peers, obj, except_id)
   if not peers then return 0 end
   local payload = json_encode(obj)
   local sent = 0
@@ -550,66 +566,73 @@ local function room_broadcast(room, obj, except_id)
   return sent
 end
 
-local function touch_persisted_room(room)
-  for i = #state.room_order, 1, -1 do
-    if state.room_order[i] == room then table.remove(state.room_order, i) end
-  end
-  table.insert(state.room_order, 1, room)
-  while #state.room_order > MAX_PERSISTED_ROOMS do
-    -- Evict oldest room that has zero live WS peers (keeps active rooms intact, O(1) KV rent!)
-    local evict_idx = nil
-    for i = #state.room_order, 2, -1 do
-      local cand = state.room_order[i]
-      if cand ~= "commons" and not ws_rooms[cand] then
-        evict_idx = i
-        break
-      end
-    end
-    if not evict_idx then break end
-    local old_name = table.remove(state.room_order, evict_idx)
-    local old_rm = state.rooms[old_name]
-    state.rooms[old_name] = nil
-    if kv then pcall(kv.erase, kv, "r:" .. old_name) end
-    local old_sha = old_rm and old_rm.current and old_rm.current.sha256 or nil
-    if old_sha and kv and not is_sha_referenced(old_sha) then
-      pcall(kv.erase, kv, "b:" .. old_sha)
-    end
-  end
-  save_room_index()
+local function machine_broadcast(mid, obj, except_id)
+  return send_to_peers(ws_machines[mid], obj, except_id)
 end
 
--- ---- Core Cast Transaction (Shared by HTTP POST, Streamable HTTP MCP & Owner `on_l2call`) ----
-local function perform_cast(room, body, is_owner_call)
-  if not is_valid_room(room) then
-    return nil, 400, "E_BAD_ROOM: room must match ^[a-z0-9-]{1,32}$"
+local function topic_join(ws, topic)
+  topic = tostring(topic or ""):sub(1, 96)
+  if #topic == 0 then return false end
+  if ws.topics[topic] then return true end
+  local peers = ws_topics[topic]
+  if not peers then
+    if ws_topic_count >= MAX_TOPICS then return false end
+    peers = {}
+    ws_topics[topic] = peers
+    ws_topic_count = ws_topic_count + 1
+  end
+  if count_table(peers) >= MAX_PEERS_PER_TOPIC then return false end
+  peers[ws.id] = ws
+  ws.topics[topic] = true
+  return true
+end
+
+local function topic_leave_all(ws)
+  if not ws or not ws.topics then return end
+  for tp, _ in pairs(ws.topics) do
+    local peers = ws_topics[tp]
+    if peers and peers[ws.id] then
+      peers[ws.id] = nil
+      if count_table(peers) == 0 then
+        ws_topics[tp] = nil
+        ws_topic_count = math.max(0, ws_topic_count - 1)
+      end
+    end
+  end
+  ws.topics = {}
+end
+
+-- ---- Ephemeral Live Cast to One Machine Cable (0 KV Rent!) ----
+local function perform_cast(mid, body, is_owner_call)
+  if not is_valid_machine(mid) then
+    return nil, 400, "E_BAD_MACHINE: machine_id must be 16..32 lowercase hex chars"
   end
   if not is_owner_call then
     if state.public_paused then
       return nil, 503, "E_PAUSED: public casting is temporarily paused"
     end
     if not consume_cast_token() then
-      return nil, 429, "E_RATE_LIMIT: room cast rate limit reached; try again shortly"
+      return nil, 429, "E_RATE_LIMIT: rate limit reached; try again shortly"
     end
   end
   if type(body) ~= "table" then
     return nil, 400, "E_BAD_JSON: expected JSON object"
   end
 
-  -- Support unlimited-size immutable `/c/<sha256>` ref-casting (0 LuaJIT RAM / 0 KV blob rent!)
   local cas_ref = (type(body.ref) == "string" and (body.source == nil or body.source == "")) and trim(body.ref) or ""
   if #cas_ref > 0 then
-    local sha_ref = cas_ref:gsub("^/c/", "")
+    local sha_ref = cas_ref:gsub("^/c/", ""):gsub("^blob/", ""):gsub("^stage/", "")
     if not is_hex64(sha_ref) then
       return nil, 400, "E_BAD_HEADER: ref must be /c/<64-hex-sha256>"
     end
-    local rm = load_room_meta(room) or { seq = 0 }
-    local next_seq = (rm.seq or 0) + 1
+    local m = touch_machine(mid)
+    local next_seq = (m.seq or 0) + 1
     local name = tostring(body.name or ("c-" .. sha_ref:sub(1, 10) .. ".spell")):sub(1, 64)
     local title = tostring(body.title or name):sub(1, 96)
     local caption = tostring(body.caption or ""):sub(1, 200)
     local ts_ms = now_ms()
     local meta = {
-      room = room,
+      machine_id = mid,
       seq = next_seq,
       updated_ms = ts_ms,
       name = name,
@@ -622,14 +645,14 @@ local function perform_cast(room, body, is_owner_call)
       stack = { _empty_array = true },
       extra_spells = {},
     }
-    state.rooms[room] = { seq = next_seq, current = meta }
-    state.snaps[room] = nil
-    kv_put_safe("r:" .. room, json_encode(meta), KEY_DEPOSIT_RAW)
-    touch_persisted_room(room)
+    m.seq = next_seq
+    m.current = meta
+    m.last_ack = nil
+    state.snaps[mid] = nil
     state.stats.casts = state.stats.casts + 1
-    local notified = room_broadcast(room, {
+    local notified = machine_broadcast(mid, {
       type = "cast",
-      room = room,
+      machine_id = mid,
       seq = next_seq,
       sha256 = sha_ref,
       true_name = "/c/" .. sha_ref,
@@ -640,12 +663,12 @@ local function perform_cast(room, body, is_owner_call)
     }, nil)
     return {
       ok = true,
-      room = room,
+      machine_id = mid,
       seq = next_seq,
       sha256 = sha_ref,
       true_name = "/c/" .. sha_ref,
       ref = "/c/" .. sha_ref,
-      notified_peers = notified,
+      notified_tabs = notified,
     }, 200
   end
 
@@ -665,30 +688,24 @@ local function perform_cast(room, body, is_owner_call)
       local eok, eerr = validate_spell(esrc)
       if not eok then return nil, 400, eerr end
       local esha = sha256_hex(esrc)
-      local pok, perr = kv_put_safe("b:" .. esha, esrc, KEY_DEPOSIT_RAW)
-      if not pok then
-        return nil, 503, "E_FUEL: service storage unavailable (" .. tostring(perr) .. ")"
-      end
-      extra_sealed[tostring(ek)] = { sha256 = esha, true_name = "/c/" .. esha, ref = "blob/" .. esha }
+      stage_put(esha, esrc)
+      extra_sealed[tostring(ek)] = { sha256 = esha, true_name = "/c/" .. esha, ref = "stage/" .. esha }
     end
   end
 
   local sha = sha256_hex(src)
-  local pok, perr = kv_put_safe("b:" .. sha, src, KEY_DEPOSIT_RAW)
-  if not pok then
-    return nil, 503, "E_FUEL: service storage unavailable (" .. tostring(perr) .. ")"
-  end
+  stage_put(sha, src)
 
-  local rm = load_room_meta(room) or { seq = 0 }
-  local next_seq = (rm.seq or 0) + 1
+  local m = touch_machine(mid)
+  local next_seq = (m.seq or 0) + 1
   local stack = extract_stack(src)
-  local name = tostring(body.name or "dream.spell"):sub(1, 64)
+  local name = tostring(body.name or "program.spell"):sub(1, 64)
   local title = tostring(body.title or name):sub(1, 96)
   local caption = tostring(body.caption or ""):sub(1, 200)
   local ts_ms = now_ms()
 
   local meta = {
-    room = room,
+    machine_id = mid,
     seq = next_seq,
     updated_ms = ts_ms,
     name = name,
@@ -696,23 +713,84 @@ local function perform_cast(room, body, is_owner_call)
     caption = caption,
     sha256 = sha,
     true_name = "/c/" .. sha,
-    ref = "blob/" .. sha,
+    ref = "stage/" .. sha,
     bytes = #src,
     stack = stack,
     extra_spells = extra_sealed,
   }
-  state.rooms[room] = { seq = next_seq, current = meta }
-  state.snaps[room] = nil -- Drop pre-cast snapshot so `look` never serves a stale image
-  kv_put_safe("r:" .. room, json_encode(meta), KEY_DEPOSIT_RAW)
-  touch_persisted_room(room)
+  m.seq = next_seq
+  m.current = meta
+  m.last_ack = nil
+  state.snaps[mid] = nil
 
-  -- Maintain bounded O(1)-rent Sea ring (evicting oldest unreferenced blobs)
-  table.insert(state.sea, 1, {
-    room = room,
+  state.stats.casts = state.stats.casts + 1
+  local ws_msg = {
+    type = "cast",
+    machine_id = mid,
     seq = next_seq,
+    sha256 = sha,
+    true_name = "/c/" .. sha,
+    ref = "stage/" .. sha,
+    name = name,
+    title = title,
+    caption = caption,
+    extra_spells = extra_sealed,
+  }
+  if #src <= 12288 then ws_msg.source = src end
+  local notified = machine_broadcast(mid, ws_msg, nil)
+
+  return {
+    ok = true,
+    machine_id = mid,
+    seq = next_seq,
+    sha256 = sha,
+    true_name = "/c/" .. sha,
+    ref = "stage/" .. sha,
+    bytes = #src,
+    stack = stack,
+    notified_tabs = notified,
+  }, 200
+end
+
+-- ---- Immutable Public Publish (Seals into `ces.kv` + World Map Atlas -> Returns `#c=<sha256>` Share URL!) ----
+local function perform_publish(body, origin_base, is_owner_call)
+  if not is_owner_call then
+    if state.public_paused then
+      return nil, 503, "E_PAUSED: public publishing is temporarily paused"
+    end
+    if not consume_cast_token() then
+      return nil, 429, "E_RATE_LIMIT: publish rate limit reached; try again shortly"
+    end
+  end
+  if type(body) ~= "table" then
+    return nil, 400, "E_BAD_JSON: expected JSON object"
+  end
+
+  local src = body.source
+  local ok_v, err_v = validate_spell(src)
+  if not ok_v then return nil, 400, err_v end
+
+  local sha = sha256_hex(src)
+  local pok, perr = kv_put_safe("b:" .. sha, src, KEY_DEPOSIT_RAW)
+  if not pok then
+    return nil, 503, "E_FUEL: service storage unavailable (" .. tostring(perr) .. ")"
+  end
+
+  local stack = extract_stack(src)
+  local name = tostring(body.name or "program.spell"):sub(1, 64)
+  local title = tostring(body.title or name):sub(1, 96)
+  local caption = tostring(body.caption or ""):sub(1, 200)
+  local ts_ms = now_ms()
+
+  -- Deduplicate existing entry with same sha256 before prepending newest-first
+  for i = #state.sea, 1, -1 do
+    if state.sea[i].sha256 == sha then table.remove(state.sea, i) end
+  end
+  table.insert(state.sea, 1, {
     updated_ms = ts_ms,
     name = name,
     title = title,
+    caption = caption,
     sha256 = sha,
     true_name = "/c/" .. sha,
     ref = "blob/" .. sha,
@@ -726,35 +804,19 @@ local function perform_cast(room, body, is_owner_call)
     end
   end
   save_sea_index()
-
-  state.stats.casts = state.stats.casts + 1
-  local ws_msg = {
-    type = "cast",
-    room = room,
-    seq = next_seq,
-    sha256 = sha,
-    true_name = "/c/" .. sha,
-    ref = "blob/" .. sha,
-    name = name,
-    title = title,
-    caption = caption,
-    extra_spells = extra_sealed,
-  }
-  -- Inline small spells (<= 12 KiB) straight into the WS broadcast for instant 0-RTT morph;
-  -- larger spells fetch & SHA-256-verify from GET /blob/<sha256>.
-  if #src <= 12288 then ws_msg.source = src end
-  local notified = room_broadcast(room, ws_msg, nil)
+  state.stats.publishes = state.stats.publishes + 1
 
   return {
     ok = true,
-    room = room,
-    seq = next_seq,
     sha256 = sha,
     true_name = "/c/" .. sha,
     ref = "blob/" .. sha,
+    blob_url = origin_base .. "/blob/" .. sha,
+    share_url = origin_base .. "/#c=" .. sha,
+    name = name,
+    title = title,
     bytes = #src,
     stack = stack,
-    notified_peers = notified,
   }, 200
 end
 
@@ -771,21 +833,20 @@ local GLASS_CSP = table.concat({
   "form-action 'none'",
 }, "; ")
 
-local function render_glass_shell(prefix, room, origin_base)
+local function render_glass_shell(prefix, origin_base)
   local cfg_json = json_encode({
     base = prefix,
-    room = room,
     assets = state.assets,
   }):gsub("<", "\\u003c")
 
   local agent_json = json_encode({
     spec = "SPELL/1 (1.0-rc.1)",
-    room = room,
-    room_url = origin_base .. "/r/" .. room,
-    mcp_url = origin_base .. "/r/" .. room .. "/mcp",
+    service_url = origin_base .. "/",
+    mcp_template = origin_base .. "/m/<machine-id>/mcp",
     mcp_transport = "streamable-http",
-    cast_url = origin_base .. "/r/" .. room .. "/cast",
-    state_url = origin_base .. "/r/" .. room .. "/state",
+    publish_url = origin_base .. "/publish",
+    atlas_url = origin_base .. "/atlas",
+    sea_url = origin_base .. "/sea",
     agent_url = origin_base .. "/agent.json",
     pack = "/c/" .. tostring(state.assets.pack or ""),
   }):gsub("<", "\\u003c")
@@ -797,7 +858,7 @@ local function render_glass_shell(prefix, room, origin_base)
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="]] .. GLASS_CSP .. [[">
 <title>spell</title>
-<style>html,body{margin:0;width:100%;height:100%;background:#050504;overflow:hidden}</style>
+<style>html,body{margin:0;width:100%;height:100%;background:#0b0c0e;overflow:hidden}</style>
 </head>
 <body>
 <script type="application/json" id="magic-agent-manifest">]] .. agent_json .. [[</script>
@@ -849,7 +910,7 @@ local function render_glass_shell(prefix, room, origin_base)
     addTxt('spell-worker-src', H.worker);
     runJs(H.sha256);
     runJs(H.runtime);
-    window.__SPELL_REMOTE__ = { base: CFG.base, room: CFG.room, pack: '/c/' + packHash };
+    window.__SPELL_REMOTE__ = { base: CFG.base, pack: '/c/' + packHash };
     window.__SPELL_PAYLOAD__ = Object.assign({}, H.kernel, { spells: P.files, hashes: P.hashes || {} });
     window.__SPELL_WASM_B64__ = u8ToB64(new Uint8Array(wasmBuf));
     runJs(H.app_js);
@@ -992,7 +1053,7 @@ local function build_live_atlas(origin_base, cas_origin)
           used_by = {},
           pins = {},
           summary = (type(e.title) == "string" and #e.title > 0)
-            and (e.title .. " (room:" .. tostring(e.room or "commons") .. ")")
+            and ((type(e.caption) == "string" and #e.caption > 0) and (e.title .. " — " .. e.caption) or e.title)
             or ("#! " .. table.concat(st_arr, " -> ")),
           sources = { bsrc },
         }
@@ -1232,12 +1293,12 @@ local MCP_PROMPTS = {
   },
 }
 
-local function store_room_snap(room, snap)
-  state.snaps[room] = snap
+local function store_machine_snap(mid, snap)
+  state.snaps[mid] = snap
   for i = #state.snap_order, 1, -1 do
-    if state.snap_order[i] == room then table.remove(state.snap_order, i) end
+    if state.snap_order[i] == mid then table.remove(state.snap_order, i) end
   end
-  table.insert(state.snap_order, 1, room)
+  table.insert(state.snap_order, 1, mid)
   while #state.snap_order > MAX_LIVE_SNAPS do
     local old = table.remove(state.snap_order)
     if old then state.snaps[old] = nil end
@@ -1252,7 +1313,7 @@ end
 local MCP_TOOLS = {
   {
     name = "read_guide",
-    description = "Read exact SPELL/1 dialect ABIs, compiler rules, and verified runnable examples BEFORE your first cast. Start with topic='c-kit' for production 640x400 apps/tools/games (font, 2D, UI buttons/sliders, keyboard typing, WebAudio). Topics: overview, c-kit, c-wasm, lua-wasm, coral-room, tracker, classic, all.",
+    description = "Read exact SPELL/1 dialect ABIs, compiler rules, dynamic viewport resolution, local persistent disk (store_get/store_put), sys_boot, and runnable examples BEFORE your first cast. Start with topic='c-kit'. Topics: c-kit, overview, c-wasm, lua-wasm, coral-room, tracker, classic, all.",
     inputSchema = {
       type = "object",
       properties = {
@@ -1262,49 +1323,59 @@ local MCP_TOOLS = {
   },
   {
     name = "cast",
-    description = "Validate a SPELL/1 file (#! <tongue>, up to 192 KiB inline) OR point a room at an unlimited-size immutable /c/<sha256> via ref, and broadcast live over WebSocket to every open browser tab.",
+    description = "Validate a SPELL/1 program (#! <tongue>, up to 192 KiB inline) OR load an immutable /c/<sha256> via ref directly onto this user's private live browser machine (ephemeral 0-KV-rent cable; persisted in the user's browser IndexedDB). Call publish when ready to mint a permanent shareable #c=<sha256> URL.",
     inputSchema = {
       type = "object",
       properties = {
         source = { type = "string", description = "Plain-text .spell file starting with #! <tongue> (max 192 KiB; omit if using ref)" },
-        ref = { type = "string", description = "Optional immutable /c/<64-hex-sha256> reference for unlimited-size sealed spells" },
+        ref = { type = "string", description = "Optional immutable /c/<64-hex-sha256> reference to boot onto the machine" },
         name = { type = "string", description = "Short filename, e.g. studio.c.spell" },
-        title = { type = "string", description = "Short label for this file" },
-        caption = { type = "string", description = "Optional 1-line note" },
-        room = { type = "string", description = "Optional room slug ^[a-z0-9-]{1,32}$ (defaults to this MCP URL's room)" },
+        title = { type = "string", description = "Short label for this program" },
+        caption = { type = "string", description = "Optional 1-line description" },
         extra_spells = { type = "object", description = "Optional map of helper filename -> source text (max 8)" },
       },
     },
   },
   {
-    name = "look",
-    description = "COMPUTER VISION: View the live rendered screenshot (320x200 JPEG image + WASM32 telemetry) captured directly from the user's connected browser CRT tab! Pass optional x,y,w,h (0..640, 0..400) with refresh=true to inspect any 320x200 region at crisp 1:1 native pixels.",
+    name = "publish",
+    description = "Seal a SPELL/1 program (or this machine's currently cast program if source is omitted) to immutable content-addressed storage and the World Map Atlas, returning a permanent read-only share_url (https://.../#c=<sha256>) that anyone can open or fork.",
     inputSchema = {
       type = "object",
       properties = {
-        room = { type = "string", description = "Optional room slug ^[a-z0-9-]{1,32}$ (defaults to this MCP URL's room)" },
+        source = { type = "string", description = "Optional .spell source to publish (defaults to this machine's currently cast source)" },
+        name = { type = "string", description = "Short filename, e.g. sp16.c.spell" },
+        title = { type = "string", description = "Human-readable title" },
+        caption = { type = "string", description = "Short description for the World Map Atlas" },
+      },
+    },
+  },
+  {
+    name = "look",
+    description = "COMPUTER VISION: View the live rendered screenshot (JPEG image + WASM32 telemetry) captured directly from the user's connected browser machine! Pass optional x,y,w,h with refresh=true to inspect any 320x200 region at crisp 1:1 native pixels (supports up to 2048x1600 HD canvases).",
+    inputSchema = {
+      type = "object",
+      properties = {
         refresh = { type = "boolean", description = "If true, asks the live browser tab to capture a fresh frame for the next look call" },
-        x = { type = "number", description = "Optional 1:1 native-pixel crop left edge (0..624)" },
-        y = { type = "number", description = "Optional 1:1 native-pixel crop top edge (0..384)" },
-        w = { type = "number", description = "Optional crop width (16..640; <=320 gives exact 1:1 pixels)" },
-        h = { type = "number", description = "Optional crop height (16..400; <=200 gives exact 1:1 pixels)" },
+        x = { type = "number", description = "Optional 1:1 native-pixel crop left edge (0..2032)" },
+        y = { type = "number", description = "Optional 1:1 native-pixel crop top edge (0..1584)" },
+        w = { type = "number", description = "Optional crop width (16..2048; <=320 gives exact 1:1 pixels)" },
+        h = { type = "number", description = "Optional crop height (16..1600; <=200 gives exact 1:1 pixels)" },
       },
     },
   },
   {
     name = "peek",
-    description = "Read the active room file, connected browser peer count, real browser WASM32 Worker boot/error ack status, and source. Set include_image=true to also attach the live CRT screenshot.",
+    description = "Inspect this machine's active program, connected browser tab count, real WASM32 Worker boot/error ack telemetry, canvas dimensions, and source. Set include_image=true to also attach the live screenshot.",
     inputSchema = {
       type = "object",
       properties = {
-        room = { type = "string", description = "Optional room slug ^[a-z0-9-]{1,32}$ (defaults to this MCP URL's room)" },
         include_image = { type = "boolean", description = "If true and a live browser snapshot exists, attach it as an MCP image block" },
       },
     },
   },
   {
     name = "sea",
-    description = "List recent files written to this service's bounded room index.",
+    description = "List recently published immutable programs in this service's bounded Sea catalog.",
     inputSchema = {
       type = "object",
       properties = {
@@ -1314,7 +1385,7 @@ local MCP_TOOLS = {
   },
   {
     name = "fetch_blob",
-    description = "Read the raw .spell source stored under a 64-hex SHA-256.",
+    description = "Read the raw .spell source stored under a 64-hex SHA-256 (published immutable blob or staged program).",
     inputSchema = {
       type = "object",
       properties = {
@@ -1325,7 +1396,7 @@ local MCP_TOOLS = {
   },
   {
     name = "list_tongues",
-    description = "List built-in SPELL/1 languages, 60 FPS WASM32 compilers (#! c-wasm, #! lua-wasm), multiplayer #! coral-room, and mounted pack URL.",
+    description = "List built-in SPELL/1 languages, 60 FPS WASM32 compilers (#! c-kit, #! c-wasm, #! lua-wasm), multiplayer #! coral-room, and mounted pack URL.",
     inputSchema = {
       type = "object",
       properties = {},
@@ -1333,25 +1404,25 @@ local MCP_TOOLS = {
   },
   {
     name = "atlas_search",
-    description = "Search the content-indexed spell-atlas/1 World Map (mounted pack + live room casts) by query, kind (tongue|layer|program), parent tongue, or OCap pin.",
+    description = "Search the content-indexed spell-atlas/1 World Map (mounted pack + published immutable programs, OSes, IDEs, tools, games) by query, kind (tongue|layer|program), parent tongue, or OCap pin.",
     inputSchema = {
       type = "object",
       properties = {
         query = { type = "string", description = "Space-separated search tokens (name, hash prefix, summary, or tongue)" },
         kind = { type = "string", description = "Optional filter: tongue, layer, or program" },
-        parent = { type = "string", description = "Optional parent tongue name or sha256 (e.g. c-wasm, coral-room)" },
-        pin = { type = "string", description = "Optional OCap pin filter (surface, compute, chan, cas, net, clock, proc)" },
+        parent = { type = "string", description = "Optional parent tongue name or sha256 (e.g. c-kit, c-wasm, coral-room)" },
+        pin = { type = "string", description = "Optional OCap pin filter (surface, compute, chan, cas, store, net, clock, proc)" },
         limit = { type = "number", description = "Max results (1..100, default 30)" },
       },
     },
   },
   {
     name = "atlas_inspect",
-    description = "Inspect a node in the spell-atlas/1 World Map by name or /c/<sha256>: returns metadata, #! parents, reverse used_by backlinks, sourcing URLs, and live source when in working memory.",
+    description = "Inspect a node in the spell-atlas/1 World Map by name or /c/<sha256>: returns metadata, #! parents, reverse used_by backlinks, share_url, sourcing URLs, and published source.",
     inputSchema = {
       type = "object",
       properties = {
-        ref = { type = "string", description = "Logical name (e.g. c-wasm), 64-hex sha256, /c/<sha256>, or >=8-char hex prefix" },
+        ref = { type = "string", description = "Logical name (e.g. c-kit), 64-hex sha256, /c/<sha256>, or >=8-char hex prefix" },
       },
       required = { "ref" },
     },
@@ -1411,7 +1482,7 @@ local function mcp_error(id, code, msg)
   })
 end
 
-local function handle_mcp_request(req, default_room, origin_base, cas_origin)
+local function handle_mcp_request(req, machine_id, origin_base, cas_origin)
   local ct = (req.headers["content-type"] or ""):lower()
   if not ct:find("application/json", 1, true) then
     return json_resp(415, { ok = false, err = "E_UNSUPPORTED_MEDIA: require Content-Type: application/json" })
@@ -1424,7 +1495,6 @@ local function handle_mcp_request(req, default_room, origin_base, cas_origin)
   local m = rpc.method
   local params = type(rpc.params) == "table" and rpc.params or {}
 
-  -- JSON-RPC notifications (no id, e.g. notifications/initialized) return 202 Accepted per MCP spec.
   if id == nil then
     return make_resp(202, "text/plain; charset=utf-8", "", {
       ["Cache-Control"] = "no-store",
@@ -1443,8 +1513,8 @@ local function handle_mcp_request(req, default_room, origin_base, cas_origin)
           resources = { listChanged = false },
           prompts = { listChanged = false },
         },
-        serverInfo = { name = "spell", version = "0.3.0" },
-        instructions = "Zero-VPS SPELL/1 live 640x400 WASM32 CRT room '" .. default_room .. "' (" .. origin_base .. "/r/" .. default_room .. "). Aim for PRODUCTION-QUALITY interactive software/tools/games (never blurry 1 KB abstract pixel blobs). ALWAYS call read_guide({topic:'c-kit'}) before your first cast to use the pre-loaded 640x400 font, 2D graphics, buttons/sliders/panels, full keyboard typing (on_char), and WebAudio (snd_beep). After cast, verify with peek and call look to SEE the live rendered screenshot and visually polish.",
+        serverInfo = { name = "spell", version = "0.4.0" },
+        instructions = "Personal phantom-localhost SPELL/1 WASM32 machine '" .. machine_id .. "' (" .. origin_base .. "/). Supports up to 1,048,576 pixels (1280x800, 1280x720, or dynamic native viewport via frame_w()==0), persistent browser disk (store_get/store_put), self-bootstrapping sys_boot('/c/<sha256>'), full keyboard on_char, and polyphonic WebAudio snd_beep. Call read_guide({topic:'c-kit'}) before your first cast, search the World Map via atlas_search to load or fork existing OSes/IDEs/tools, verify visually with peek & look, and call publish to mint a permanent shareable #c=<sha256> URL.",
       },
     })
   elseif m == "ping" then
@@ -1475,18 +1545,18 @@ local function handle_mcp_request(req, default_room, origin_base, cas_origin)
       return mcp_error(id, -32602, "Unknown prompt: " .. pname)
     end
     local pargs = type(params.arguments) == "table" and params.arguments or {}
-    local idea = tostring(pargs.idea or "an interactive 60 FPS phosphor demo"):sub(1, 512)
+    local idea = tostring(pargs.idea or "an interactive 60 FPS desktop tool"):sub(1, 512)
     return mcp_json_resp(200, {
       jsonrpc = "2.0",
       id = id,
       result = {
-        description = "Create and visually verify a live SPELL/1 world on the browser CRT.",
+        description = "Build, visually inspect, and publish a live SPELL/1 program on this machine.",
         messages = {
           {
             role = "user",
             content = {
               type = "text",
-              text = "Build this live on the connected SPELL/1 640x400 WASM32 CRT: " .. idea .. ". First call read_guide({topic:'c-kit'}) for the 640x400 app/game stdlib (font, 2D, buttons/sliders, on_char, snd_beep), then cast it, check peek for real WASM32 telemetry, call look to inspect the actual rendered screenshot with your own eyes, and refine until sharp.",
+              text = "Build this live on the user's SPELL/1 WASM32 machine: " .. idea .. ". Call read_guide({topic:'c-kit'}) first (supports 640x400 up to 1280x800 or dynamic native viewport frame_w()==0, persistent store_get/store_put, sys_boot, on_char, snd_beep), cast it, inspect with peek and look, polish until sharp, and call publish to mint a permanent #c=<sha256> share link.",
             },
           },
         },
@@ -1511,50 +1581,46 @@ local function handle_mcp_request(req, default_room, origin_base, cas_origin)
         return mcp_tool_result(id, { ok = false, err = "Unknown topic '" .. topic .. "'. Valid: overview, c-kit, c-wasm, lua-wasm, coral-room, tracker, classic, all" }, true)
       end
     elseif tname == "look" then
-      local rm_name = (type(args.room) == "string" and #args.room > 0) and args.room or default_room
-      if not is_valid_room(rm_name) then
-        return mcp_tool_result(id, { ok = false, err = "E_BAD_ROOM: invalid room name" }, true)
-      end
-      local peers = ws_rooms[rm_name] and count_table(ws_rooms[rm_name]) or 0
+      local tabs = ws_machines[machine_id] and count_table(ws_machines[machine_id]) or 0
       local cw = math.floor(tonumber(args.w) or 0)
       local ch = math.floor(tonumber(args.h) or 0)
       local has_crop = (cw > 0 and ch > 0)
       local req_msg = { type = "snap_req", ts_ms = now_ms() }
       if has_crop then
-        req_msg.x = math.max(0, math.min(624, math.floor(tonumber(args.x) or 0)))
-        req_msg.y = math.max(0, math.min(384, math.floor(tonumber(args.y) or 0)))
-        req_msg.w = math.max(16, math.min(640, cw))
-        req_msg.h = math.max(16, math.min(400, ch))
+        req_msg.x = math.max(0, math.min(2032, math.floor(tonumber(args.x) or 0)))
+        req_msg.y = math.max(0, math.min(1584, math.floor(tonumber(args.y) or 0)))
+        req_msg.w = math.max(16, math.min(2048, cw))
+        req_msg.h = math.max(16, math.min(1600, ch))
       end
       local refresh_sent = false
-      if (args.refresh == true or has_crop) and peers > 0 then
-        room_broadcast(rm_name, req_msg, nil)
+      if (args.refresh == true or has_crop) and tabs > 0 then
+        machine_broadcast(machine_id, req_msg, nil)
         refresh_sent = true
       end
-      local rm = load_room_meta(rm_name)
-      local snap = state.snaps[rm_name]
-      if not snap and peers > 0 and not refresh_sent then
-        room_broadcast(rm_name, req_msg, nil)
+      local mst = state.machines[machine_id]
+      local snap = state.snaps[machine_id]
+      if not snap and tabs > 0 and not refresh_sent then
+        machine_broadcast(machine_id, req_msg, nil)
         refresh_sent = true
       end
       if not snap then
         return mcp_tool_result(id, {
           ok = true,
           has_image = false,
-          room = rm_name,
-          peers = peers,
+          machine_id = machine_id,
+          connected_tabs = tabs,
           refresh_requested = refresh_sent,
-          note = peers > 0
-            and "Browser peer connected; snapshot not received yet. Wait ~300ms after cast (or call look with refresh=true) and call look again."
-            or ("No live browser tab currently connected to " .. origin_base .. "/r/" .. rm_name),
-          last_ack = rm and rm.last_ack or nil,
+          note = tabs > 0
+            and "Browser tab connected; snapshot not received yet. Wait ~300ms after cast (or call look with refresh=true) and call look again."
+            or ("No live browser tab connected for machine " .. machine_id .. " — open " .. origin_base .. "/"),
+          last_ack = mst and mst.last_ack or nil,
         }, false)
       end
       local meta = {
         ok = true,
         has_image = true,
-        room = rm_name,
-        peers = peers,
+        machine_id = machine_id,
+        connected_tabs = tabs,
         seq = snap.seq,
         w = snap.w,
         h = snap.h,
@@ -1562,55 +1628,76 @@ local function handle_mcp_request(req, default_room, origin_base, cas_origin)
         crop = snap.crop,
         age_ms = math.max(0, now_ms() - (snap.ts_ms or 0)),
         refresh_requested = refresh_sent,
-        room_url = origin_base .. "/r/" .. rm_name,
-        current_name = rm and rm.current and rm.current.name or "magic-home.spell",
-        last_ack = rm and rm.last_ack or nil,
+        current_name = (mst and mst.current and mst.current.name) or (mst and mst.last_ack and mst.last_ack.name) or "magic-home.spell",
+        last_ack = mst and mst.last_ack or nil,
       }
       return mcp_tool_result(id, meta, false, snap)
     elseif tname == "cast" then
-      local rm_name = (type(args.room) == "string" and #args.room > 0) and args.room or default_room
-      local res, _, cerr = perform_cast(rm_name, args, false)
+      local res, _, cerr = perform_cast(machine_id, args, false)
       if not res then return mcp_tool_result(id, { ok = false, err = cerr }, true) end
-      res.room_url = origin_base .. "/r/" .. rm_name
+      return mcp_tool_result(id, res, false)
+    elseif tname == "publish" then
+      local pub_args = {}
+      for k, v in pairs(args) do pub_args[k] = v end
+      if type(pub_args.source) ~= "string" or #pub_args.source == 0 then
+        local mst = state.machines[machine_id]
+        local cur_sha = (mst and mst.current and mst.current.sha256) or (mst and mst.last_ack and mst.last_ack.sha256) or ""
+        local staged = (#cur_sha == 64) and (state.stage[cur_sha] or (kv and kv:get("b:" .. cur_sha))) or nil
+        if type(staged) ~= "string" or #staged == 0 then
+          return mcp_tool_result(id, { ok = false, err = "E_NOT_FOUND: pass source or cast a program onto this machine first" }, true)
+        end
+        pub_args.source = staged
+        if not pub_args.name and mst and mst.current then pub_args.name = mst.current.name end
+        if not pub_args.title and mst and mst.current then pub_args.title = mst.current.title end
+        if not pub_args.caption and mst and mst.current then pub_args.caption = mst.current.caption end
+      end
+      local res, _, perr = perform_publish(pub_args, origin_base, false)
+      if not res then return mcp_tool_result(id, { ok = false, err = perr }, true) end
       return mcp_tool_result(id, res, false)
     elseif tname == "peek" then
-      local rm_name = (type(args.room) == "string" and #args.room > 0) and args.room or default_room
-      if not is_valid_room(rm_name) then
-        return mcp_tool_result(id, { ok = false, err = "E_BAD_ROOM: invalid room name" }, true)
-      end
-      local rm = load_room_meta(rm_name)
-      local peers = ws_rooms[rm_name] and count_table(ws_rooms[rm_name]) or 0
-      local snap = (args.include_image == true) and state.snaps[rm_name] or nil
-      if not rm or not rm.current then
+      local mst = state.machines[machine_id]
+      local tabs = ws_machines[machine_id] and count_table(ws_machines[machine_id]) or 0
+      local snap = (args.include_image == true) and state.snaps[machine_id] or nil
+      if not mst or (not mst.current and not mst.last_ack) then
         return mcp_tool_result(id, {
-          ok = true, empty = true, room = rm_name, peers = peers,
-          has_image = state.snaps[rm_name] ~= nil,
-          room_url = origin_base .. "/r/" .. rm_name,
+          ok = true, empty = true, machine_id = machine_id, connected_tabs = tabs,
+          has_image = state.snaps[machine_id] ~= nil,
         }, false, snap)
       end
       local out = {}
-      for k, v in pairs(rm.current) do out[k] = v end
+      if mst.current then
+        for k, v in pairs(mst.current) do out[k] = v end
+      end
       out.ok = true
-      out.empty = false
-      out.peers = peers
-      out.has_image = state.snaps[rm_name] ~= nil
-      out.room_url = origin_base .. "/r/" .. rm_name
-      if rm.last_ack then out.last_ack = rm.last_ack end
-      local raw = kv and kv:get("b:" .. rm.current.sha256) or nil
-      if type(raw) == "string" then out.source = raw end
+      out.empty = (mst.current == nil and mst.last_ack == nil)
+      out.machine_id = machine_id
+      out.connected_tabs = tabs
+      out.has_image = state.snaps[machine_id] ~= nil
+      if mst.last_ack then out.last_ack = mst.last_ack end
+      local cur_sha = (mst.current and mst.current.sha256) or (mst.last_ack and mst.last_ack.sha256) or ""
+      if is_hex64(cur_sha) then
+        local raw = state.stage[cur_sha] or (kv and kv:get("b:" .. cur_sha)) or nil
+        if type(raw) == "string" then out.source = raw end
+      end
       return mcp_tool_result(id, out, false, snap)
     elseif tname == "sea" then
       local lim = math.min(MAX_SEA_RING, math.max(1, math.floor(tonumber(args.limit) or 20)))
       local entries = {}
-      for i = 1, math.min(#state.sea, lim) do entries[i] = state.sea[i] end
+      for i = 1, math.min(#state.sea, lim) do
+        local e = state.sea[i]
+        local row = {}
+        for k, v in pairs(e) do row[k] = v end
+        if is_hex64(e.sha256) then row.share_url = origin_base .. "/#c=" .. e.sha256 end
+        entries[i] = row
+      end
       if #entries == 0 then entries = { _empty_array = true } end
       return mcp_tool_result(id, { ok = true, count = #state.sea, entries = entries }, false)
     elseif tname == "fetch_blob" then
-      local sha = tostring(args.sha256 or ""):gsub("^/c/", "")
+      local sha = tostring(args.sha256 or ""):gsub("^/c/", ""):gsub("^blob/", ""):gsub("^stage/", "")
       if not is_hex64(sha) then
         return mcp_tool_result(id, { ok = false, err = "E_BAD_HEADER: expected 64-hex sha256" }, true)
       end
-      local raw = kv and kv:get("b:" .. sha) or nil
+      local raw = (kv and kv:get("b:" .. sha)) or state.stage[sha] or nil
       if type(raw) ~= "string" then
         local pack_idx = get_pack_index()
         local gmap = get_guide_map()
@@ -1624,7 +1711,7 @@ local function handle_mcp_request(req, default_room, origin_base, cas_origin)
               or "Call read_guide({topic:'overview'}) or fetch the immutable spell-pack/1 bundle at pack_url."
             return mcp_tool_result(id, {
               ok = false,
-              err = "E_IN_PACK: '" .. tostring(pe.n or sha) .. "' is bundled in the immutable spell-pack/1 (not in room KV). " .. hint,
+              err = "E_IN_PACK: '" .. tostring(pe.n or sha) .. "' is bundled in the immutable spell-pack/1 (not in KV). " .. hint,
               name = pe.n,
               guide_topic = type(gmap[bare]) == "string" and bare or nil,
               pack_url = (#pack_h == 64) and (cas_origin .. "/c/" .. pack_h) or "",
@@ -1633,24 +1720,26 @@ local function handle_mcp_request(req, default_room, origin_base, cas_origin)
         end
         return mcp_tool_result(id, { ok = false, err = "E_NOT_FOUND" }, true)
       end
-      return mcp_tool_result(id, { ok = true, sha256 = sha, true_name = "/c/" .. sha, bytes = #raw, source = raw }, false)
+      return mcp_tool_result(id, {
+        ok = true, sha256 = sha, true_name = "/c/" .. sha,
+        share_url = origin_base .. "/#c=" .. sha, bytes = #raw, source = raw,
+      }, false)
     elseif tname == "list_tongues" then
       local pack_h = tostring(state.assets.pack or "")
       return mcp_tool_result(id, {
         ok = true,
         spec = "SPELL/1 (1.0-rc.1)",
-        room = default_room,
-        room_url = origin_base .. "/r/" .. default_room,
-        mcp_url = origin_base .. "/r/" .. default_room .. "/mcp",
+        machine_id = machine_id,
+        mcp_url = origin_base .. "/m/" .. machine_id .. "/mcp",
         atlas_url = origin_base .. "/atlas",
         pack_url = (#pack_h == 64) and (cas_origin .. "/c/" .. pack_h) or "",
         fast_aot_tongues = { "c-kit", "c-wasm", "lua-wasm", "bf-wasm" },
         multiplayer_tongues = { "coral-room", "sea" },
         composable_layers = { "amber-crt", "profile", "wasm-jit", "interp", "alias", "sea" },
-        pins = { "surface", "compute", "chan", "cas", "net", "clock", "proc" },
-        c_kit_hint = "RECOMMENDED: Start with `#! c-kit` (640x400 C99->WASM32 with pre-injected 95-glyph 5x7 font, 2D vector/alpha drawing, buttons/sliders/panels, keyboard on_char, and polyphonic WebAudio snd_beep). Call read_guide({topic:'c-kit'}).",
-        c_wasm_hint = "Raw pixel shader mode: `#! c-wasm` with `int render(int t)` writing `fb[y*640+x] = (-16777216)|r|(g<<8)|(b<<16)`.",
-        coral_room_hint = "Start with `#! coral-room` followed by `x y #rrggbb` lines (0..39, 0..19) for instant live multi-tab WebSocket pixel canvas.",
+        pins = { "surface", "compute", "chan", "cas", "store", "net", "clock", "proc" },
+        c_kit_hint = "RECOMMENDED: Start with `#! c-kit` (C99->WASM32 up to 1,048,576 px: 640x400 default, 1280x720/1280x800, or dynamic native viewport frame_w()==0, plus 95-glyph 5x7 font, 2D/alpha, buttons/sliders, on_char, polyphonic snd_beep, persistent store_get/store_put, and sys_boot). Call read_guide({topic:'c-kit'}).",
+        c_wasm_hint = "Raw pixel shader mode: `#! c-wasm` with `int render(int t)` writing `fb[y*W+x]`.",
+        coral_room_hint = "Start with `#! coral-room` followed by `x y #rrggbb` lines (0..39, 0..19) for live multi-tab WebSocket pixel canvas synced automatically by app SHA-256.",
       }, false)
     elseif tname == "atlas_search" then
       local atlas, name_to_sha = build_live_atlas(origin_base, cas_origin)
@@ -1681,11 +1770,12 @@ local function handle_mcp_request(req, default_room, origin_base, cas_origin)
         ok = true,
         node = nd,
         true_name = "/c/" .. nd.sha256,
+        share_url = origin_base .. "/#c=" .. nd.sha256,
         parent_nodes = sum_list(nd.parents),
         used_by_nodes = sum_list(nd.used_by),
         pack_url = (#pack_h == 64) and (cas_origin .. "/c/" .. pack_h) or "",
       }
-      local raw = kv and kv:get("b:" .. nd.sha256) or nil
+      local raw = (kv and kv:get("b:" .. nd.sha256)) or state.stage[nd.sha256] or nil
       if type(raw) == "string" then
         out.source = raw
       else
@@ -1734,54 +1824,38 @@ local function handle_http_request(req)
   local origin_base = cas_origin .. prefix
 
   if (method == "GET" or method == "HEAD") and (path == "/" or path == "/index.html") then
-    return make_resp(200, "text/html; charset=utf-8", render_glass_shell(prefix, "commons", origin_base), {
+    return make_resp(200, "text/html; charset=utf-8", render_glass_shell(prefix, origin_base), {
       ["Content-Security-Policy"] = GLASS_CSP,
       ["Cache-Control"] = "no-store",
     })
   end
 
-  if path == "/mcp" then
-    if method == "POST" then return handle_mcp_request(req, "commons", origin_base, cas_origin) end
-    if method == "OPTIONS" or method == "DELETE" then
-      return make_resp(204, "text/plain; charset=utf-8", "", { ["Allow"] = "POST, OPTIONS, DELETE", ["Mcp-Protocol-Version"] = MCP_PROTOCOL_VERSION })
-    end
-    return make_resp(405, "text/plain; charset=utf-8", "Method Not Allowed: POST JSON-RPC 2.0 to /mcp", { ["Allow"] = "POST, OPTIONS, DELETE" })
-  end
-
-  if path:sub(1, 3) == "/r/" then
+  -- Private Ephemeral Machine MCP Cable (`POST /m/<machine-id>/mcp`)
+  if path:sub(1, 3) == "/m/" then
     local rest = path:sub(4)
     local slash = rest:find("/", 1, true)
-    local room = slash and rest:sub(1, slash - 1) or rest
+    local mid = slash and rest:sub(1, slash - 1) or rest
     local tail = slash and rest:sub(slash) or ""
-    if not is_valid_room(room) then
-      return json_resp(400, { ok = false, err = "E_BAD_ROOM: invalid room name" })
+    if not is_valid_machine(mid) then
+      return json_resp(400, { ok = false, err = "E_BAD_MACHINE: machine_id must be 16..32 lowercase hex chars" })
     end
     if tail == "/mcp" then
-      if method == "POST" then return handle_mcp_request(req, room, origin_base, cas_origin) end
+      if method == "POST" then return handle_mcp_request(req, mid, origin_base, cas_origin) end
       if method == "OPTIONS" or method == "DELETE" then
         return make_resp(204, "text/plain; charset=utf-8", "", { ["Allow"] = "POST, OPTIONS, DELETE", ["Mcp-Protocol-Version"] = MCP_PROTOCOL_VERSION })
       end
-      return make_resp(405, "text/plain; charset=utf-8", "Method Not Allowed: POST JSON-RPC 2.0 to /r/" .. room .. "/mcp", { ["Allow"] = "POST, OPTIONS, DELETE" })
+      return make_resp(405, "text/plain; charset=utf-8", "Method Not Allowed: POST JSON-RPC 2.0 to /m/" .. mid .. "/mcp", { ["Allow"] = "POST, OPTIONS, DELETE" })
     end
-    if (method == "GET" or method == "HEAD") then
-      if tail == "" or tail == "/" then
-        return make_resp(200, "text/html; charset=utf-8", render_glass_shell(prefix, room, origin_base), {
-          ["Content-Security-Policy"] = GLASS_CSP,
-          ["Cache-Control"] = "no-store",
-        })
-      elseif tail == "/state" then
-        local rm = load_room_meta(room)
-        local peers = ws_rooms[room] and count_table(ws_rooms[room]) or 0
-        if not rm or not rm.current then
-          return json_resp(200, { ok = true, empty = true, room = room, peers = peers }, { ["Cache-Control"] = "no-store" })
-        end
-        local out = {}
-        for k, v in pairs(rm.current) do out[k] = v end
-        out.ok = true
-        out.peers = peers
-        if rm.last_ack then out.last_ack = rm.last_ack end
-        return json_resp(200, out, { ["Cache-Control"] = "no-store" })
+    if method == "POST" and tail == "/cast" then
+      local ct = (req.headers["content-type"] or ""):lower()
+      if not ct:find("application/json", 1, true) then
+        return json_resp(415, { ok = false, err = "E_UNSUPPORTED_MEDIA: require Content-Type: application/json" })
       end
+      local parsed, perr = json_decode(req.body or "")
+      if not parsed then return json_resp(400, { ok = false, err = "E_BAD_JSON: " .. tostring(perr) }) end
+      local res, status, err = perform_cast(mid, parsed, false)
+      if not res then return json_resp(status or 400, { ok = false, err = err }) end
+      return json_resp(200, res)
     end
   end
 
@@ -1791,22 +1865,21 @@ local function handle_http_request(req)
       name = "spell",
       spec = "SPELL/1 (1.0-rc.1)",
       service_url = origin_base .. "/",
-      room_url_template = origin_base .. "/r/<room>",
-      mcp_url = origin_base .. "/mcp",
-      room_mcp_template = origin_base .. "/r/<room>/mcp",
+      machine_mcp_template = origin_base .. "/m/<machine-id>/mcp",
       mcp_transport = "streamable-http",
-      room_cast = "POST " .. origin_base .. "/r/<room>/cast",
-      room_ws = (proto == "https" and "wss://" or "ws://") .. host .. prefix .. "/ws?room=<room>",
+      publish_url = origin_base .. "/publish",
+      machine_ws = (proto == "https" and "wss://" or "ws://") .. host .. prefix .. "/ws?m=<machine-id>",
       sea_url = origin_base .. "/sea",
       atlas_url = origin_base .. "/atlas",
       pack_url = (#pack_h == 64) and (cas_origin .. "/c/" .. pack_h) or "",
       blob_prefix = origin_base .. "/blob/",
       cas_prefix = cas_origin .. "/c/",
-      public_casting = not state.public_paused,
+      public_publishing = not state.public_paused,
       max_spell_bytes = MAX_SPELL_BYTES,
-      active_rooms = ws_room_count,
+      active_machines = ws_machine_count,
+      active_topics = ws_topic_count,
       sea_entries = #state.sea,
-      honest_scope = "Zero-VPS client-side 60 FPS WASM32 SPELL/1 worlds + live WebSocket rooms + remote Streamable HTTP MCP + content-indexed spell-atlas/1 + CES-bankrolled public Sea ring (ephemeral rent-funded storage, not a custodial database).",
+      honest_scope = "Zero-VPS phantom-localhost WASM32 SPELL/1 machine + ephemeral private MCP cable (/m/<id>/mcp) + immutable content-addressed publishing (/#c=<sha256> & spell-atlas/1) + orthogonal multiplayer chan.",
     }, { ["Cache-Control"] = "no-store" })
   end
 
@@ -1816,7 +1889,14 @@ local function handle_http_request(req)
   end
 
   if (method == "GET" or method == "HEAD") and path == "/sea" then
-    local entries = state.sea
+    local entries = {}
+    for i = 1, #state.sea do
+      local e = state.sea[i]
+      local row = {}
+      for k, v in pairs(e) do row[k] = v end
+      if is_hex64(e.sha256) then row.share_url = origin_base .. "/#c=" .. e.sha256 end
+      entries[i] = row
+    end
     if #entries == 0 then entries = { _empty_array = true } end
     return json_resp(200, { ok = true, count = #state.sea, entries = entries }, { ["Cache-Control"] = "no-store" })
   end
@@ -1835,20 +1915,30 @@ local function handle_http_request(req)
     })
   end
 
-  if method == "POST" and (path == "/cast" or (path:sub(1, 3) == "/r/" and path:sub(-5) == "/cast")) then
+  if (method == "GET" or method == "HEAD") and path:sub(1, 7) == "/stage/" then
+    local sha = path:sub(8)
+    if not is_hex64(sha) then
+      return make_resp(400, "text/plain; charset=utf-8", "E_BAD_HEADER")
+    end
+    local raw = state.stage[sha] or (kv and kv:get("b:" .. sha)) or nil
+    if type(raw) ~= "string" then
+      return make_resp(404, "text/plain; charset=utf-8", "E_NOT_FOUND")
+    end
+    return make_resp(200, "text/plain; charset=utf-8", raw, {
+      ["Cache-Control"] = "no-store",
+    })
+  end
+
+  if method == "POST" and path == "/publish" then
     local ct = (req.headers["content-type"] or ""):lower()
     if not ct:find("application/json", 1, true) then
       return json_resp(415, { ok = false, err = "E_UNSUPPORTED_MEDIA: require Content-Type: application/json" })
-    end
-    local room = "commons"
-    if path ~= "/cast" then
-      room = path:sub(4, #path - 5)
     end
     local parsed, perr = json_decode(req.body or "")
     if not parsed then
       return json_resp(400, { ok = false, err = "E_BAD_JSON: " .. tostring(perr) })
     end
-    local res, status, err = perform_cast(room, parsed, false)
+    local res, status, err = perform_publish(parsed, origin_base, false)
     if not res then
       return json_resp(status or 400, { ok = false, err = err })
     end
@@ -1858,52 +1948,40 @@ local function handle_http_request(req)
   return make_resp(404, "text/plain; charset=utf-8", "Not found")
 end
 
--- ---- WebSocket Handler (`progws.js` Over `ces.conn`) ----
+-- ---- WebSocket Handler (`progws.js` Over `ces.conn`: Ephemeral Machine Cable + Topic `chan`) ----
 local function handle_ws_open(ws)
   state.stats.ws_opens = state.stats.ws_opens + 1
   local q = parse_query(ws.query)
-  local room = q.room or "commons"
-  if not is_valid_room(room) then
-    ws.send(json_encode({ type = "error", err = "E_BAD_ROOM" }))
+  local mid = q.m or ""
+  if not is_valid_machine(mid) then
+    ws.send(json_encode({ type = "error", err = "E_BAD_MACHINE" }))
     ws.close()
     return
   end
-  local peers = ws_rooms[room]
+  local peers = ws_machines[mid]
   if not peers then
-    if ws_room_count >= MAX_ROOMS then
-      ws.send(json_encode({ type = "error", err = "E_FUEL: max active rooms reached" }))
+    if ws_machine_count >= MAX_MACHINES then
+      ws.send(json_encode({ type = "error", err = "E_FUEL: max active machines reached" }))
       ws.close()
       return
     end
     peers = {}
-    ws_rooms[room] = peers
-    ws_room_count = ws_room_count + 1
+    ws_machines[mid] = peers
+    ws_machine_count = ws_machine_count + 1
   end
-  if count_table(peers) >= MAX_PEERS_PER_ROOM then
-    ws.send(json_encode({ type = "error", err = "E_FUEL: room full" }))
+  if count_table(peers) >= MAX_TABS_PER_MACH then
+    ws.send(json_encode({ type = "error", err = "E_FUEL: max tabs per machine reached" }))
     ws.close()
     return
   end
+  ws.machine_id = mid
+  ws.topics = {}
   peers[ws.id] = ws
 
-  local skip_replay = (q.safe == "1")
-  local current = nil
-  if not skip_replay then
-    local rm = load_room_meta(room)
-    if rm and rm.current then
-      current = {}
-      for k, v in pairs(rm.current) do current[k] = v end
-      local raw = kv and kv:get("b:" .. current.sha256) or nil
-      if type(raw) == "string" and #raw <= 12288 then
-        current.source = raw
-      end
-    end
-  end
   ws.send(json_encode({
     type = "welcome",
-    room = room,
-    peers = count_table(peers),
-    current = current,
+    machine_id = mid,
+    connected_tabs = count_table(peers),
   }))
 
   local win_sec = math.floor(now_us() / 1000000)
@@ -1918,22 +1996,32 @@ local function handle_ws_open(ws)
 
     local msg = json_decode(payload)
     if type(msg) ~= "table" then return end
-    if msg.type == "chan" and type(msg.msg) == "string" then
+    if msg.type == "chan_join" and type(msg.topic) == "string" then
+      topic_join(ws, msg.topic)
+    elseif msg.type == "chan" and type(msg.msg) == "string" then
       state.stats.ws_msgs = state.stats.ws_msgs + 1
-      local topic = type(msg.topic) == "string" and msg.topic:sub(1, 64) or ""
-      room_broadcast(room, {
-        type = "chan",
-        topic = topic,
-        msg = msg.msg:sub(1, MAX_WS_FRAME - 128),
-      }, ws.id)
+      local topic = type(msg.topic) == "string" and msg.topic:sub(1, 96) or ""
+      if #topic > 0 then
+        topic_join(ws, topic)
+        send_to_peers(ws_topics[topic], {
+          type = "chan",
+          topic = topic,
+          msg = msg.msg:sub(1, MAX_WS_FRAME - 128),
+        }, ws.id)
+      end
     elseif msg.type == "ack" then
-      local rm = load_room_meta(room)
+      local mst = touch_machine(mid)
       local seq = math.floor(tonumber(msg.seq) or 0)
-      if rm and rm.current and seq > 0 and seq == rm.seq then
-        rm.last_ack = {
+      if seq == 0 or seq == mst.seq then
+        mst.last_ack = {
           seq = seq,
           ok = msg.ok == true,
           err = type(msg.err) == "string" and msg.err:sub(1, 512) or "",
+          name = type(msg.name) == "string" and msg.name:sub(1, 64) or nil,
+          title = type(msg.title) == "string" and msg.title:sub(1, 96) or nil,
+          sha256 = is_hex64(msg.sha256) and msg.sha256 or nil,
+          canvas_w = tonumber(msg.canvas_w) or nil,
+          canvas_h = tonumber(msg.canvas_h) or nil,
           bloom_ms = tonumber(msg.bloom_ms) or 0,
           tick_ms = tonumber(msg.tick_ms) or 0,
           fps = type(msg.fps) == "string" and msg.fps:sub(1, 96) or "",
@@ -1951,31 +2039,32 @@ local function handle_ws_open(ws)
         local w = math.max(16, math.min(640, math.floor(tonumber(msg.w) or 320)))
         local h = math.max(16, math.min(400, math.floor(tonumber(msg.h) or 200)))
         local seq = math.max(0, math.floor(tonumber(msg.seq) or 0))
-        local rm = load_room_meta(room)
-        local cur_seq = (rm and rm.seq) or 0
+        local mst = state.machines[mid]
+        local cur_seq = (mst and mst.seq) or 0
         if seq == cur_seq or cur_seq == 0 then
           local scrop = nil
           if type(msg.crop) == "table" and tonumber(msg.crop.w) and tonumber(msg.crop.h) then
             scrop = {
-              x = math.max(0, math.min(640, math.floor(tonumber(msg.crop.x) or 0))),
-              y = math.max(0, math.min(400, math.floor(tonumber(msg.crop.y) or 0))),
-              w = math.max(16, math.min(640, math.floor(tonumber(msg.crop.w) or 0))),
-              h = math.max(16, math.min(400, math.floor(tonumber(msg.crop.h) or 0))),
+              x = math.max(0, math.min(2048, math.floor(tonumber(msg.crop.x) or 0))),
+              y = math.max(0, math.min(1600, math.floor(tonumber(msg.crop.y) or 0))),
+              w = math.max(16, math.min(2048, math.floor(tonumber(msg.crop.w) or 0))),
+              h = math.max(16, math.min(1600, math.floor(tonumber(msg.crop.h) or 0))),
             }
           end
-          store_room_snap(room, { seq = seq, mime = mime, w = w, h = h, crop = scrop, data = msg.data, ts_ms = now_ms() })
+          store_machine_snap(mid, { seq = seq, mime = mime, w = w, h = h, crop = scrop, data = msg.data, ts_ms = now_ms() })
         end
       end
     end
   end
 
   ws.on_close = function()
-    local cur = ws_rooms[room]
+    topic_leave_all(ws)
+    local cur = ws_machines[mid]
     if cur and cur[ws.id] then
       cur[ws.id] = nil
       if count_table(cur) == 0 then
-        ws_rooms[room] = nil
-        ws_room_count = math.max(0, ws_room_count - 1)
+        ws_machines[mid] = nil
+        ws_machine_count = math.max(0, ws_machine_count - 1)
       end
     end
   end
@@ -2195,8 +2284,8 @@ local function handle_l2call(memo, info)
       service = "spell",
       spec = "SPELL/1",
       public_paused = state.public_paused,
-      active_rooms = ws_room_count,
-      persisted_rooms = #state.room_order,
+      active_machines = ws_machine_count,
+      active_topics = ws_topic_count,
       conns = conn_count,
       sea_entries = #state.sea,
       assets_pinned = (is_hex64(state.assets.wasm) and is_hex64(state.assets.host) and is_hex64(state.assets.pack)),
@@ -2206,14 +2295,9 @@ local function handle_l2call(memo, info)
   elseif cmd == "sea" then
     local entries = #state.sea > 0 and state.sea or { _empty_array = true }
     return json_encode({ ok = true, count = #state.sea, entries = entries })
-  elseif cmd == "room" then
-    local rm_name = #rest > 0 and rest or "commons"
-    if not is_valid_room(rm_name) then return json_encode({ ok = false, err = "E_BAD_ROOM" }) end
-    local rm = load_room_meta(rm_name)
-    return json_encode({ ok = true, room = rm_name, current = rm and rm.current or nil })
   end
 
-  -- Owner-only administration & signed zero-rate-limit casts
+  -- Owner-only administration & signed zero-rate-limit publishing
   if not is_owner(info) then
     return json_encode({ ok = false, err = "E_FORBIDDEN: owner signature required" })
   end
@@ -2233,20 +2317,12 @@ local function handle_l2call(memo, info)
     }
     kv_put_safe("sys:assets", json_encode(save_tbl), KEY_DEPOSIT_RAW * 2)
     return json_encode({ ok = true, rev = state.assets_rev, assets = state.assets })
-  elseif cmd == "cast" then
-    local rm_name, payload_json = split_first(rest)
-    local parsed, perr = json_decode(payload_json)
+  elseif cmd == "publish" then
+    local parsed, perr = json_decode(rest)
     if not parsed then return json_encode({ ok = false, err = "E_BAD_JSON: " .. tostring(perr) }) end
-    local res, _, cerr = perform_cast(rm_name, parsed, true)
+    local res, _, cerr = perform_publish(parsed, "", true)
     if not res then return json_encode({ ok = false, err = cerr }) end
     return json_encode(res)
-  elseif cmd == "reset" then
-    local rm_name = #rest > 0 and rest or "commons"
-    if not is_valid_room(rm_name) then return json_encode({ ok = false, err = "E_BAD_ROOM" }) end
-    state.rooms[rm_name] = nil
-    if kv then pcall(kv.erase, kv, "r:" .. rm_name) end
-    room_broadcast(rm_name, { type = "reset", room = rm_name, ts_ms = now_ms() }, nil)
-    return json_encode({ ok = true, reset = rm_name })
   elseif cmd == "purge" then
     local sha = trim(rest)
     if not is_hex64(sha) then return json_encode({ ok = false, err = "E_BAD_HEADER" }) end
@@ -2270,7 +2346,7 @@ end
 -- ---- Periodic + On-Wake Rent Upkeep (Per CES store.md: timers reset on 10m idle sleep!) ----
 local function keep_keys()
   if not kv then return end
-  local watch = { "sys:assets", "sys:cfg", "sea:idx", "r:idx", "r:commons" }
+  local watch = { "sys:assets", "sys:cfg", "sea:idx" }
   for i = 1, #watch do
     local st = kv:stat(watch[i])
     if st and st.exists and st.ttl_s and st.ttl_s < 5 * 86400 then
@@ -2330,7 +2406,6 @@ end
 
 function on_sleep()
   save_sea_index()
-  save_room_index()
 end
 
 if _G._SPELL_TEST_MODE then

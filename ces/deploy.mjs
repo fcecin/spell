@@ -410,12 +410,12 @@ try {
   const rj = JSON.parse(resolved.stdout.trim());
   const baseUrl = String(rj.url || '').replace(/\/$/, '');
   if (baseUrl) {
-    console.log(`\nRoom URL        : ${baseUrl}/r/commons`);
-    console.log(`Remote MCP URL  : ${baseUrl}/r/commons/mcp`);
+    console.log(`\nMachine URL     : ${baseUrl}/`);
+    console.log(`Agent Manifest  : ${baseUrl}/agent.json`);
+    console.log(`World Atlas     : ${baseUrl}/atlas`);
   }
   if (aliasWired && opts.alias && baseUrl) {
     const origin = new URL(baseUrl).origin;
-    console.log(`Alias Room URL  : ${origin}/service/${opts.alias}/r/commons`);
-    console.log(`Alias MCP URL   : ${origin}/service/${opts.alias}/r/commons/mcp`);
+    console.log(`Alias URL       : ${origin}/service/${opts.alias}/`);
   }
 } catch {}

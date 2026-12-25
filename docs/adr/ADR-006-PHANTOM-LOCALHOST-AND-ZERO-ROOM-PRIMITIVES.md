@@ -1,0 +1,42 @@
+# ADR-006: Phantom-Localhost Machines, Zero Rooms & Native Hardware Primitives
+
+- **Status:** Accepted & Implemented
+- **Date:** 2026-12-25
+- **Supersedes:** Mutable `/r/<room>` slots and the `magic-room.spell` green CRT landing splash.
+
+## Context
+
+The initial CES deployment exposed `/r/<room>` URLs (`/` defaulting to `/r/commons`) and booted a decorative green phosphor CRT screen (`magic-home.spell -> magic-room.spell`) before WebSocket `welcome` arrived. In practice this caused three compounding failures:
+
+1. **Concept explosion (`/r/<room>`):** One URL namespace was overloaded to mean (a) a published shareable app, (b) a single user's live workbench driven by their AI over MCP, and (c) a multiplayer session. Any stranger could overwrite `/r/commons` or `/r/studio`, and users could not tell who owned or could mutate what.
+2. **Fake CRT splash:** Opening an app URL flashed a hardcoded green CRT screen for ~150 ms before snapping into the actual app, contradicting the Black Hole invariant (*the URL just IS the running software*).
+3. **1985 VGA ceiling & stateless reloads:** A fixed `640×400` (`fb[256000]`) framebuffer and zero persistent local disk trapped apps as cartridges instead of letting an AI boot or fork a full pixel-perfect desktop OS or self-bootstrapping IDE on the user's machine.
+
+## Decision
+
+Collapse the entire product ontology down to **four orthogonal primitives**:
+
+### 1. Phantom-Localhost Personal Machine (`GET /`)
+- Opening the service URL provisions **your own personal WASM32 machine** in the browser.
+- On first visit, the browser generates a private 96-bit hex machine token (`spell-machine-id-v1` in `localStorage`) and persists the currently loaded program in `IndexedDB` (`spell-cas-v1` v2 -> `machine` store). Reloading `/` immediately restores **your** running machine without server-side room storage and without strangers stomping on your screen.
+- An empty brand-new machine renders a stark, bare-metal `#! c-kit` screen (`magic-home.spell`) displaying **only** your private MCP cable URL (`.../m/<machine-id>/mcp`, click to copy). Once anything is cast onto your machine, reloading boots straight into your loaded program.
+
+### 2. Ephemeral Private MCP Cable (`POST /m/<machine-id>/mcp` + `WS /ws?m=<machine-id>`)
+- The CES service keeps **zero** persisted room keys in `ces.kv`.
+- `cast` stages programs ephemerally in bounded RAM (`GET /stage/<sha256>`, 0 KV rent) and pushes directly over WebSocket to browser tabs matching `<machine-id>`.
+- `peek` and `look({ x, y, w, h, refresh })` read live WASM32 `ack` telemetry and 1:1 native-pixel JPEG screenshots (up to `2048×1600` crop bounds) strictly from RAM.
+
+### 3. Immutable Publishing (`publish` MCP Tool & `POST /publish` -> `/#c=<sha256>`)
+- Sharing software with others seals the `.spell` file into immutable content-addressed storage (`GET /blob/<sha256>` + Sea ring + `spell-atlas/1` World Map) and mints a permanent shareable URL: `https://.../#c=<sha256>`.
+- Opening a `#c=<sha256>` URL boots **only that exact verified program** directly (read-only view, zero splash, never clobbers the visitor's own saved machine state).
+- **Orthogonal Multiplayer (`chan`):** In-app multiplayer is decoupled from code-casting. Unnamed default `chan` messages automatically scope to `app:<sha256>`, so two independent machines running the same immutable `#c=<sha256>` app collaborate live without ever exposing code control (`cast`) to each other.
+
+### 4. Real 2026 Machine Hardware Primitives (`c-wasm.spell`, `c-kit.spell`, `harness.shimu`)
+- **Pixel-Perfect Dynamic Resolution (`int fb[1048576]`):** Framebuffer lifted to `1,048,576` RGBA32 pixels (4 MiB BSS, 73 WASM pages, 0 extra binary bytes). Fixed retro `640×400` remains the default for existing apps; exporting `frame_w() == 0` opts into exact viewport-adaptive pixel-perfect resolution (with `on_resize(w, h)`), or apps may choose explicit HD sizes (`1280×800`, `1280×720`, `1024×768`).
+- **Persistent Local Machine Disk (`store` Pin -> `IndexedDB`):** Synchronous C99 `store_get(key, out, cap)`, `store_put(key, val)`, and `store_del(key)` pre-loaded into WASM memory before `init()` and persisted to browser `IndexedDB` (`kv` store) across reloads and across apps (enabling real OSes, IDEs, saved sprites, and app registries with zero WASM imports).
+- **Self-Bootstrapping Chain-Boot (`sys_boot(ref)`):** Any `.spell` OS or launcher can invoke `sys_boot("/c/<sha256>")` to fetch, SHA-256 verify, and boot another immutable program directly on the machine.
+
+## Consequences
+
+- **Less design, more capability:** Entire classes of bugs (room vandalism, CRT flash races, `r:*` KV rent leaks, VGA cramping) vanish by construction.
+- **Self-bootstrapping OS ecosystem:** Instead of hardcoding an IDE or desktop shell into the host, any AI can search `spell-atlas/1`, boot an OS/IDE onto a user's phantom-localhost machine, fork it to fit, and `publish` the fork back to `/#c=<sha256>`.

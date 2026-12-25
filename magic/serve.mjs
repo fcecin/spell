@@ -64,23 +64,24 @@ const MAX_SNAP_B64 = 26000;
 const MAX_LIVE_SNAPS = 8;
 const MAX_SEA_RING = 64;
 const BOOT_H_MAX = 4096;
-const ROOM_RE = /^[a-z0-9-]{1,32}$/;
+const MACHINE_RE = /^[a-f0-9]{16,32}$/;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
-const wsRooms = new Map();     // room -> Set<wsRec>
-const roomCasts = new Map();   // room -> last cast object
-const roomAcks = new Map();    // room -> last browser ack object
-const roomSnaps = new Map();   // room -> { seq, mime, w, h, data, ts_ms } (bounded LRU <= 8)
-const seaRing = [];            // newest-first bounded ring of casts (<= MAX_SEA_RING)
+const wsMachines = new Map();  // machineId -> Set<wsRec>
+const wsTopics = new Map();    // topic -> Set<wsRec>
+const machineCasts = new Map(); // machineId -> last cast object
+const machineAcks = new Map();  // machineId -> last browser ack object
+const machineSnaps = new Map(); // machineId -> { seq, mime, w, h, crop, data, ts_ms } (bounded LRU <= 8)
+const seaRing = [];            // newest-first bounded ring of published programs (<= MAX_SEA_RING)
 const MCP_PROTOCOL_VERSION = '2025-03-26';
 let totalWsClients = 0;
 
-function storeRoomSnap(room, snap) {
-  roomSnaps.delete(room);
-  roomSnaps.set(room, snap);
-  while (roomSnaps.size > MAX_LIVE_SNAPS) {
-    const oldest = roomSnaps.keys().next().value;
-    roomSnaps.delete(oldest);
+function storeMachineSnap(mid, snap) {
+  machineSnaps.delete(mid);
+  machineSnaps.set(mid, snap);
+  while (machineSnaps.size > MAX_LIVE_SNAPS) {
+    const oldest = machineSnaps.keys().next().value;
+    machineSnaps.delete(oldest);
   }
 }
 
@@ -117,27 +118,38 @@ const MCP_TOOLS = [
   },
   {
     name: 'cast',
-    description: 'Validate a SPELL/1 document (#! <tongue>), store it in local CAS / Sea ring, and broadcast it live over WebSocket to every open browser window watching this room.',
+    description: 'Validate a SPELL/1 program (#! <tongue>) and broadcast it live over WebSocket to the connected browser machine.',
     inputSchema: {
       type: 'object',
       properties: {
         source: { type: 'string', description: 'Full plain-text .spell source starting with #! <tongue>' },
+        ref: { type: 'string', description: 'Optional /c/<sha256> ref to boot' },
         name: { type: 'string', description: 'Short filename, e.g. wave.c.spell' },
         title: { type: 'string', description: 'Short label for this file' },
         caption: { type: 'string', description: 'Optional 1-line note' },
-        room: { type: 'string', description: 'Optional room slug ^[a-z0-9-]{1,32}$' },
         extra_spells: { type: 'object', description: 'Optional helper tongue filename -> source map' },
       },
-      required: ['source'],
+    },
+  },
+  {
+    name: 'publish',
+    description: 'Seal a SPELL/1 program (or current machine program if source omitted) into local immutable CAS & Atlas, returning a shareable #c=<sha256> URL.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        source: { type: 'string' },
+        name: { type: 'string' },
+        title: { type: 'string' },
+        caption: { type: 'string' },
+      },
     },
   },
   {
     name: 'look',
-    description: 'COMPUTER VISION: View the live rendered 320x200 JPEG screenshot + WASM32 telemetry captured directly from the connected browser CRT tab. Pass optional x,y,w,h (0..640, 0..400) with refresh=true for crisp 1:1 native-pixel zoom crops.',
+    description: 'COMPUTER VISION: View the live rendered JPEG screenshot + WASM32 telemetry captured directly from the connected browser machine. Pass optional x,y,w,h with refresh=true for crisp 1:1 native-pixel zoom crops.',
     inputSchema: {
       type: 'object',
       properties: {
-        room: { type: 'string' },
         refresh: { type: 'boolean' },
         x: { type: 'number' },
         y: { type: 'number' },
@@ -148,8 +160,8 @@ const MCP_TOOLS = [
   },
   {
     name: 'peek',
-    description: 'Inspect the room current spell, live browser peer count, real browser WASM32 Worker ack telemetry, and full source.',
-    inputSchema: { type: 'object', properties: { room: { type: 'string' }, include_image: { type: 'boolean' } } },
+    description: 'Inspect the machine current program, connected tab count, real browser WASM32 Worker ack telemetry, and full source.',
+    inputSchema: { type: 'object', properties: { include_image: { type: 'boolean' } } },
   },
   {
     name: 'sea',
@@ -202,7 +214,7 @@ function sendMcpJson(res, status, obj) {
   res.end(body);
 }
 
-function handleMcpHttp(req, res, defaultRoom, port) {
+function handleMcpHttp(req, res, machineId, port) {
   const baseUrl = `http://${HOST}:${port}`;
   readJsonBody(req, res, (rpc) => {
     if (!rpc || typeof rpc !== 'object' || typeof rpc.method !== 'string') {
@@ -235,8 +247,8 @@ function handleMcpHttp(req, res, defaultRoom, port) {
             resources: { listChanged: false },
             prompts: { listChanged: false },
           },
-          serverInfo: { name: 'spell', version: '0.3.0' },
-          instructions: `SPELL/1 live 640x400 WASM32 CRT room '${defaultRoom}' at ${baseUrl}/r/${defaultRoom}. Call read_guide before your first cast, verify with peek, and call look to SEE the live browser CRT screenshot.`,
+          serverInfo: { name: 'spell', version: '0.4.0' },
+          instructions: `Personal SPELL/1 WASM32 machine '${machineId}' at ${baseUrl}/. Call read_guide({topic:'c-kit'}) before your first cast, verify with peek and look, and call publish to mint a shareable #c=<sha256> link.`,
         },
       });
       return;
@@ -269,13 +281,13 @@ function handleMcpHttp(req, res, defaultRoom, port) {
         sendMcpJson(res, 200, { jsonrpc: '2.0', id, error: { code: -32602, message: 'Unknown prompt: ' + pname } });
         return;
       }
-      const idea = String((params.arguments && params.arguments.idea) || 'an interactive 60 FPS phosphor demo').slice(0, 512);
+      const idea = String((params.arguments && params.arguments.idea) || 'an interactive 60 FPS desktop tool').slice(0, 512);
       sendMcpJson(res, 200, {
         jsonrpc: '2.0',
         id,
         result: {
-          description: 'Create and visually verify a live SPELL/1 world.',
-          messages: [{ role: 'user', content: { type: 'text', text: `Build this live on SPELL/1: ${idea}. Call read_guide first, cast it, check peek, then call look to inspect the actual rendered screenshot.` } }],
+          description: 'Build, visually verify, and publish a live SPELL/1 program.',
+          messages: [{ role: 'user', content: { type: 'text', text: `Build this live on SPELL/1: ${idea}. Call read_guide({topic:'c-kit'}) first, cast it, check peek, call look to inspect the rendered screenshot, and call publish to mint a #c=<sha256> share link.` } }],
         },
       });
       return;
@@ -290,64 +302,74 @@ function handleMcpHttp(req, res, defaultRoom, port) {
         return;
       }
       if (tname === 'look') {
-        const rm = (typeof args.room === 'string' && args.room.length > 0) ? args.room : defaultRoom;
-        if (!ROOM_RE.test(rm)) { toolRes({ ok: false, err: 'E_BAD_ROOM: invalid room name' }, true); return; }
-        const peers = totalRoomPeers(rm) + (rm === 'commons' ? clients.size : 0);
+        const tabs = totalMachineTabs(machineId) + (machineId === 'local' ? clients.size : 0);
         const cw = Math.floor(Number(args.w) || 0);
         const ch = Math.floor(Number(args.h) || 0);
         const hasCrop = cw > 0 && ch > 0;
         const reqMsg = { type: 'snap_req', ts_ms: Date.now() };
         if (hasCrop) {
-          reqMsg.x = Math.max(0, Math.min(624, Math.floor(Number(args.x) || 0)));
-          reqMsg.y = Math.max(0, Math.min(384, Math.floor(Number(args.y) || 0)));
-          reqMsg.w = Math.max(16, Math.min(640, cw));
-          reqMsg.h = Math.max(16, Math.min(400, ch));
+          reqMsg.x = Math.max(0, Math.min(2032, Math.floor(Number(args.x) || 0)));
+          reqMsg.y = Math.max(0, Math.min(1584, Math.floor(Number(args.y) || 0)));
+          reqMsg.w = Math.max(16, Math.min(2048, cw));
+          reqMsg.h = Math.max(16, Math.min(1600, ch));
         }
         let refreshSent = false;
-        if ((args.refresh === true || hasCrop) && totalRoomPeers(rm) > 0) {
-          broadcastRoomWs(rm, reqMsg);
+        if ((args.refresh === true || hasCrop) && totalMachineTabs(machineId) > 0) {
+          broadcastMachineWs(machineId, reqMsg);
           refreshSent = true;
         }
-        const ack = roomAcks.get(rm) || (rm === 'commons' ? readJsonFile(ACK_FILE) : null);
-        const snap = roomSnaps.get(rm);
-        if (!snap && totalRoomPeers(rm) > 0 && !refreshSent) {
-          broadcastRoomWs(rm, reqMsg);
+        const ack = machineAcks.get(machineId) || (machineId === 'local' ? readJsonFile(ACK_FILE) : null);
+        const snap = machineSnaps.get(machineId);
+        if (!snap && totalMachineTabs(machineId) > 0 && !refreshSent) {
+          broadcastMachineWs(machineId, reqMsg);
           refreshSent = true;
         }
         if (!snap) {
-          toolRes({ ok: true, has_image: false, room: rm, peers, refresh_requested: refreshSent, last_ack: ack || undefined }, false);
+          toolRes({ ok: true, has_image: false, machine_id: machineId, connected_tabs: tabs, refresh_requested: refreshSent, last_ack: ack || undefined }, false);
           return;
         }
         toolRes({
-          ok: true, has_image: true, room: rm, peers, seq: snap.seq, w: snap.w, h: snap.h, mime: snap.mime,
+          ok: true, has_image: true, machine_id: machineId, connected_tabs: tabs, seq: snap.seq, w: snap.w, h: snap.h, mime: snap.mime,
           crop: snap.crop || undefined,
-          age_ms: Math.max(0, Date.now() - snap.ts_ms), refresh_requested: refreshSent, room_url: `${baseUrl}/r/${rm}`, last_ack: ack || undefined,
+          age_ms: Math.max(0, Date.now() - snap.ts_ms), refresh_requested: refreshSent, last_ack: ack || undefined,
         }, false, snap);
         return;
       }
       if (tname === 'cast') {
-        const rm = (typeof args.room === 'string' && args.room.length > 0) ? args.room : defaultRoom;
-        if (!ROOM_RE.test(rm)) { toolRes({ ok: false, err: 'E_BAD_ROOM: invalid room name' }, true); return; }
         try {
-          const out = commitCast(args, port, rm);
-          out.room_url = `${baseUrl}/r/${rm}`;
+          const out = commitCast(args, port, machineId);
           toolRes(out, false);
         } catch (e) {
           toolRes({ ok: false, err: String(e && e.message || e) }, true);
         }
         return;
       }
+      if (tname === 'publish') {
+        try {
+          const pubArgs = Object.assign({}, args);
+          if (!pubArgs.source) {
+            const st = machineId === 'local' ? readJsonFile(STATE_FILE) : machineCasts.get(machineId);
+            if (!st || !st.source) throw new Error('E_NOT_FOUND: pass source or cast a program first');
+            pubArgs.source = st.source;
+            if (!pubArgs.name) pubArgs.name = st.name;
+            if (!pubArgs.title) pubArgs.title = st.title;
+            if (!pubArgs.caption) pubArgs.caption = st.caption;
+          }
+          toolRes(commitPublish(pubArgs, port), false);
+        } catch (e) {
+          toolRes({ ok: false, err: String(e && e.message || e) }, true);
+        }
+        return;
+      }
       if (tname === 'peek') {
-        const rm = (typeof args.room === 'string' && args.room.length > 0) ? args.room : defaultRoom;
-        if (!ROOM_RE.test(rm)) { toolRes({ ok: false, err: 'E_BAD_ROOM: invalid room name' }, true); return; }
-        const st = rm === 'commons' ? readJsonFile(STATE_FILE) : roomCasts.get(rm);
-        const ack = roomAcks.get(rm) || (rm === 'commons' ? readJsonFile(ACK_FILE) : null);
-        const snap = args.include_image === true ? roomSnaps.get(rm) : null;
-        const peers = totalRoomPeers(rm) + (rm === 'commons' ? clients.size : 0);
+        const st = machineId === 'local' ? readJsonFile(STATE_FILE) : machineCasts.get(machineId);
+        const ack = machineAcks.get(machineId) || (machineId === 'local' ? readJsonFile(ACK_FILE) : null);
+        const snap = args.include_image === true ? machineSnaps.get(machineId) : null;
+        const tabs = totalMachineTabs(machineId) + (machineId === 'local' ? clients.size : 0);
         if (!st || !st.source) {
-          toolRes({ ok: true, empty: true, room: rm, peers, has_image: roomSnaps.has(rm), room_url: `${baseUrl}/r/${rm}` }, false, snap);
+          toolRes({ ok: true, empty: true, machine_id: machineId, connected_tabs: tabs, has_image: machineSnaps.has(machineId), last_ack: ack || undefined }, false, snap);
         } else {
-          toolRes(Object.assign({}, st, { ok: true, empty: false, room: rm, peers, has_image: roomSnaps.has(rm), last_ack: ack || undefined, room_url: `${baseUrl}/r/${rm}` }), false, snap);
+          toolRes(Object.assign({}, st, { ok: true, empty: false, machine_id: machineId, connected_tabs: tabs, has_image: machineSnaps.has(machineId), last_ack: ack || undefined }), false, snap);
         }
         return;
       }
@@ -357,12 +379,12 @@ function handleMcpHttp(req, res, defaultRoom, port) {
         return;
       }
       if (tname === 'fetch_blob') {
-        const sha = String(args.sha256 || '').replace(/^\/c\//, '');
+        const sha = String(args.sha256 || '').replace(/^(\/c\/|blob\/|stage\/)/, '');
         if (!/^[0-9a-f]{64}$/.test(sha)) { toolRes({ ok: false, err: 'E_BAD_HEADER' }, true); return; }
         const fp = path.join(CAS_DIR, sha);
         let src = fs.existsSync(fp) ? fs.readFileSync(fp, 'utf8') : getRepoAtlasBundle().sourceBySha.get(sha);
         if (src === undefined) { toolRes({ ok: false, err: 'E_NOT_FOUND' }, true); return; }
-        toolRes({ ok: true, sha256: sha, true_name: '/c/' + sha, bytes: Buffer.byteLength(src, 'utf8'), source: src }, false);
+        toolRes({ ok: true, sha256: sha, true_name: '/c/' + sha, share_url: `${baseUrl}/#c=${sha}`, bytes: Buffer.byteLength(src, 'utf8'), source: src }, false);
         return;
       }
       if (tname === 'list_tongues') {
@@ -370,15 +392,14 @@ function handleMcpHttp(req, res, defaultRoom, port) {
         toolRes({
           ok: true,
           spec: 'SPELL/1 (1.0-rc.1)',
-          room: defaultRoom,
-          room_url: `${baseUrl}/r/${defaultRoom}`,
-          mcp_url: `${baseUrl}/r/${defaultRoom}/mcp`,
+          machine_id: machineId,
+          mcp_url: machineId === 'local' ? `${baseUrl}/mcp` : `${baseUrl}/m/${machineId}/mcp`,
           atlas_url: `${baseUrl}/atlas`,
           pack_ref: b.magicPack.ref,
           fast_aot_tongues: ['c-kit', 'c-wasm', 'lua-wasm', 'bf-wasm'],
           multiplayer_tongues: ['coral-room', 'sea'],
           composable_layers: ['amber-crt', 'profile', 'wasm-jit', 'interp', 'alias', 'sea'],
-          pins: ['surface', 'compute', 'chan', 'cas', 'net', 'clock', 'proc'],
+          pins: ['surface', 'compute', 'chan', 'cas', 'store', 'net', 'clock', 'proc'],
         }, false);
         return;
       }
@@ -449,29 +470,70 @@ function wsSendJson(rec, obj) {
   }
 }
 
-function broadcastRoomWs(room, obj, exceptRec = null) {
-  const set = wsRooms.get(room);
+function broadcastMachineWs(machineId, obj, exceptRec = null) {
+  const set = wsMachines.get(machineId);
+  if (!set) return 0;
+  let sent = 0;
+  for (const rec of Array.from(set)) {
+    if (rec !== exceptRec) { wsSendJson(rec, obj); sent += 1; }
+  }
+  return sent;
+}
+
+function broadcastAllMachinesWs(obj) {
+  let sent = 0;
+  for (const set of wsMachines.values()) {
+    for (const rec of Array.from(set)) { wsSendJson(rec, obj); sent += 1; }
+  }
+  return sent;
+}
+
+function joinWsTopic(rec, topic) {
+  const tp = String(topic || '').slice(0, 96);
+  if (!tp) return;
+  if (!rec.topics) rec.topics = new Set();
+  if (rec.topics.has(tp)) return;
+  let set = wsTopics.get(tp);
+  if (!set) { set = new Set(); wsTopics.set(tp, set); }
+  set.add(rec);
+  rec.topics.add(tp);
+}
+
+function leaveAllWsTopics(rec) {
+  if (!rec.topics) return;
+  for (const tp of rec.topics) {
+    const set = wsTopics.get(tp);
+    if (set) { set.delete(rec); if (set.size === 0) wsTopics.delete(tp); }
+  }
+  rec.topics.clear();
+}
+
+function broadcastTopicWs(topic, obj, exceptRec = null) {
+  const set = wsTopics.get(topic);
   if (!set) return;
   for (const rec of Array.from(set)) {
     if (rec !== exceptRec) wsSendJson(rec, obj);
   }
 }
 
-function totalRoomPeers(room) {
-  const set = wsRooms.get(room);
+function totalMachineTabs(machineId) {
+  const set = wsMachines.get(machineId);
   return set ? set.size : 0;
 }
 
-function recordSeaEntry(room, next) {
+function recordSeaEntry(next, baseUrl) {
   const sha = String(next.true_name || '').replace(/^\/c\//, '');
+  for (let i = seaRing.length - 1; i >= 0; i--) {
+    if (seaRing[i].sha256 === sha) seaRing.splice(i, 1);
+  }
   seaRing.unshift({
-    room,
-    seq: next.seq,
     sha256: sha,
     true_name: next.true_name,
     ref: 'blob/' + sha,
+    share_url: `${baseUrl}/#c=${sha}`,
     name: next.name,
     title: next.title,
+    caption: next.caption || '',
     bytes: next.bytes,
     stack: next.stack,
     updated_ms: next.updated_ms,
@@ -690,7 +752,38 @@ function readJsonBody(req, res, onJson) {
   });
 }
 
-function commitCast(body, actualPort, room = 'commons') {
+function commitPublish(body, actualPort) {
+  const src = String(body.source || '');
+  validateSpellLine0(src);
+  const tref = writeCasBlob(src);
+  const sha = tref.slice(3);
+  const lines = src.split('\n');
+  const stack = [];
+  for (let i = 0; i < lines.length && i < 8; i++) {
+    const ln = lines[i].trim();
+    if (!ln.startsWith('#!')) break;
+    const rest = ln.slice(2).trim();
+    if (rest) stack.push(rest.split(/[ \t]+/)[0]);
+  }
+  const baseUrl = `http://${HOST}:${actualPort}`;
+  const rec = {
+    updated_ms: Date.now(),
+    name: String(body.name || 'program.spell'),
+    title: String(body.title || body.name || 'program'),
+    caption: String(body.caption || ''),
+    sha256: sha,
+    true_name: tref,
+    ref: 'blob/' + sha,
+    blob_url: `${baseUrl}/blob/${sha}`,
+    share_url: `${baseUrl}/#c=${sha}`,
+    bytes: Buffer.byteLength(src, 'utf8'),
+    stack,
+  };
+  recordSeaEntry(rec, baseUrl);
+  return Object.assign({ ok: true }, rec);
+}
+
+function commitCast(body, actualPort, machineId = 'local') {
   const src = String(body.source || '');
   validateSpellLine0(src);
   const extraRaw = (body.extra_spells && typeof body.extra_spells === 'object') ? body.extra_spells : {};
@@ -704,7 +797,7 @@ function commitCast(body, actualPort, room = 'commons') {
   }
   const tref = writeCasBlob(src);
   const sha = tref.slice(3);
-  const prev = room === 'commons' ? readJsonFile(STATE_FILE) : roomCasts.get(room);
+  const prev = machineId === 'local' ? readJsonFile(STATE_FILE) : machineCasts.get(machineId);
   const prevSeq = (prev && typeof prev.seq === 'number') ? prev.seq : 0;
   const lines = src.split('\n');
   const stack = [];
@@ -715,11 +808,11 @@ function commitCast(body, actualPort, room = 'commons') {
     if (rest) stack.push(rest.split(/[ \t]+/)[0]);
   }
   const next = {
-    room,
+    machine_id: machineId,
     seq: prevSeq + 1,
     updated_ms: Date.now(),
-    name: String(body.name || 'dream.spell'),
-    title: String(body.title || body.name || 'dream'),
+    name: String(body.name || 'program.spell'),
+    title: String(body.title || body.name || 'program'),
     caption: String(body.caption || ''),
     source: src,
     sha256: sha,
@@ -730,22 +823,11 @@ function commitCast(body, actualPort, room = 'commons') {
     extra_spells: extraSealed,
     published_url: String(body.published_url || ''),
   };
-  roomCasts.set(room, next);
-  roomSnaps.delete(room); // Drop pre-cast snapshot so `look` never serves a stale image
-  recordSeaEntry(room, next);
-  if (room === 'commons') {
-    atomicWriteJson(STATE_FILE, next);
-    lastStateHash = crypto.createHash('sha256').update(JSON.stringify(next), 'utf8').digest('hex');
-    try {
-      const st = fs.statSync(STATE_FILE);
-      lastStatSig = `${st.mtimeMs}:${st.size}`;
-    } catch {}
-    if (clients.size > 0 || totalRoomPeers(room) > 0) deliveredAtBySeq.set(next.seq, Date.now());
-    broadcastEvent('cast', next);
-  }
-  broadcastRoomWs(room, {
+  machineCasts.set(machineId, next);
+  machineSnaps.delete(machineId);
+  const wsPayload = {
     type: 'cast',
-    room,
+    machine_id: machineId,
     seq: next.seq,
     sha256: sha,
     true_name: tref,
@@ -756,18 +838,33 @@ function commitCast(body, actualPort, room = 'commons') {
     source: src,
     extra_spells: extraSealed,
     published_url: next.published_url,
-  });
+  };
+  let notified = 0;
+  if (machineId === 'local') {
+    atomicWriteJson(STATE_FILE, next);
+    lastStateHash = crypto.createHash('sha256').update(JSON.stringify(next), 'utf8').digest('hex');
+    try {
+      const st = fs.statSync(STATE_FILE);
+      lastStatSig = `${st.mtimeMs}:${st.size}`;
+    } catch {}
+    if (clients.size > 0 || totalWsClients > 0) deliveredAtBySeq.set(next.seq, Date.now());
+    broadcastEvent('cast', next);
+    notified = clients.size + broadcastAllMachinesWs(wsPayload);
+  } else {
+    notified = broadcastMachineWs(machineId, wsPayload);
+  }
   return {
     ok: true,
-    room,
+    machine_id: machineId,
     seq: next.seq,
     sha256: sha,
     true_name: next.true_name,
     ref: 'blob/' + sha,
     bytes: next.bytes,
     stack: next.stack,
-    glass_clients: clients.size + totalRoomPeers(room),
-    glass_url: room === 'commons' ? `http://${HOST}:${actualPort}/` : `http://${HOST}:${actualPort}/r/${room}`,
+    notified_tabs: notified,
+    glass_clients: notified,
+    glass_url: `http://${HOST}:${actualPort}/`,
   };
 }
 
@@ -788,8 +885,7 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  const roomPageMatch = u.pathname.match(/^\/r\/([a-z0-9-]{1,32})\/?$/);
-  if (u.pathname === '/' || u.pathname === '/index.html' || roomPageMatch) {
+  if (u.pathname === '/' || u.pathname === '/index.html') {
     if (!fs.existsSync(HTML_PATH)) {
       res.writeHead(500, { 'Content-Type': 'text/plain' });
       res.end('magic/index.html missing — run: node magic/build.mjs');
@@ -808,11 +904,11 @@ const server = http.createServer((req, res) => {
       glass_url: `http://${HOST}:${actualPort}/`,
       mcp_command: 'shimu --mcp magic/mcp.shimu',
       mcp_url: `http://${HOST}:${actualPort}/mcp`,
-      room_mcp_template: `http://${HOST}:${actualPort}/r/<room>/mcp`,
+      machine_mcp_template: `http://${HOST}:${actualPort}/m/<machine-id>/mcp`,
       mcp_transport: 'streamable-http',
       http_cast: `POST http://${HOST}:${actualPort}/cast`,
-      room_cast: `POST http://${HOST}:${actualPort}/r/<room>/cast`,
-      room_ws: `ws://${HOST}:${actualPort}/ws?room=<room>`,
+      publish_url: `POST http://${HOST}:${actualPort}/publish`,
+      machine_ws: `ws://${HOST}:${actualPort}/ws?m=<machine-id>`,
       sea_url: `http://${HOST}:${actualPort}/sea`,
       atlas_url: `http://${HOST}:${actualPort}/atlas`,
       http_ack: `GET/POST http://${HOST}:${actualPort}/ack`,
@@ -822,25 +918,24 @@ const server = http.createServer((req, res) => {
       cas_prefix: `http://${HOST}:${actualPort}/c/`,
       blob_prefix: `http://${HOST}:${actualPort}/blob/`,
       ai_manual: 'AI.md',
-      tools: ['cast', 'list_tongues', 'peek', 'seal', 'publish_ces', 'open_room', 'reset'],
+      tools: ['read_guide', 'cast', 'publish', 'look', 'peek', 'sea', 'fetch_blob', 'list_tongues', 'atlas_search', 'atlas_inspect', 'atlas_packs'],
       glass_clients: clients.size + totalWsClients,
-      honest_scope: 'Client-side 60 FPS worlds, public /c/<sha256> CES commons, and live WebSocket multiplayer rooms. Not a custodial SaaS database.',
+      honest_scope: 'Local phantom-localhost WASM32 machine, ephemeral private MCP cable (/m/<id>/mcp), immutable #c=<sha256> publishing, and orthogonal multiplayer chan.',
     }, null, 2) + '\n');
     return;
   }
 
-  const roomCastMatch = u.pathname.match(/^\/r\/([a-z0-9-]{1,32})\/cast$/);
-  const roomStateMatch = u.pathname.match(/^\/r\/([a-z0-9-]{1,32})\/state$/);
-  const roomMcpMatch = u.pathname.match(/^\/r\/([a-z0-9-]{1,32})\/mcp$/);
+  const machCastMatch = u.pathname.match(/^\/m\/([a-f0-9]{16,32})\/cast$/);
+  const machMcpMatch = u.pathname.match(/^\/m\/([a-f0-9]{16,32})\/mcp$/);
 
-  if (req.method === 'POST' && (u.pathname === '/cast' || u.pathname === '/ack' || u.pathname === '/reset' || u.pathname === '/mcp' || roomCastMatch || roomMcpMatch)) {
+  if (req.method === 'POST' && (u.pathname === '/cast' || u.pathname === '/publish' || u.pathname === '/ack' || u.pathname === '/reset' || u.pathname === '/mcp' || machCastMatch || machMcpMatch)) {
     if (!isAllowedOrigin(req.headers.origin, actualPort)) {
       sendJson(res, 403, { ok: false, err: `E_FORBIDDEN: cross-origin ${u.pathname} denied` });
       return;
     }
   }
 
-  if (u.pathname === '/mcp' || roomMcpMatch) {
+  if (u.pathname === '/mcp' || machMcpMatch) {
     if (req.method === 'OPTIONS' || req.method === 'DELETE') {
       res.writeHead(204, { 'Allow': 'POST, OPTIONS, DELETE', 'Mcp-Protocol-Version': MCP_PROTOCOL_VERSION });
       res.end();
@@ -851,15 +946,27 @@ const server = http.createServer((req, res) => {
       res.end('Method Not Allowed: POST JSON-RPC 2.0 to MCP endpoint');
       return;
     }
-    handleMcpHttp(req, res, roomMcpMatch ? roomMcpMatch[1] : 'commons', actualPort);
+    handleMcpHttp(req, res, machMcpMatch ? machMcpMatch[1] : 'local', actualPort);
     return;
   }
 
-  if ((u.pathname === '/cast' || roomCastMatch) && req.method === 'POST') {
-    const targetRoom = roomCastMatch ? roomCastMatch[1] : 'commons';
+  if ((u.pathname === '/cast' || machCastMatch) && req.method === 'POST') {
+    const targetMid = machCastMatch ? machCastMatch[1] : 'local';
     readJsonBody(req, res, (body) => {
       try {
-        sendJson(res, 200, commitCast(body, actualPort, targetRoom));
+        sendJson(res, 200, commitCast(body, actualPort, targetMid));
+      } catch (e) {
+        const status = (e && e.httpStatus) || 400;
+        sendJson(res, status, { ok: false, err: String(e && e.message || e) });
+      }
+    });
+    return;
+  }
+
+  if (u.pathname === '/publish' && req.method === 'POST') {
+    readJsonBody(req, res, (body) => {
+      try {
+        sendJson(res, 200, commitPublish(body, actualPort));
       } catch (e) {
         const status = (e && e.httpStatus) || 400;
         sendJson(res, status, { ok: false, err: String(e && e.message || e) });
@@ -880,21 +987,11 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  if (roomStateMatch && req.method === 'GET') {
-    const rm = roomStateMatch[1];
-    const st = rm === 'commons' ? readJsonFile(STATE_FILE) : roomCasts.get(rm);
-    const ack = roomAcks.get(rm) || (rm === 'commons' ? readJsonFile(ACK_FILE) : null);
-    const peers = totalRoomPeers(rm) + (rm === 'commons' ? clients.size : 0);
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify(st ? Object.assign({}, st, { ok: true, peers, last_ack: ack || undefined }) : { ok: true, empty: true, room: rm, peers }));
-    return;
-  }
-
   if (u.pathname === '/ack' && req.method === 'POST') {
     readJsonBody(req, res, (body) => {
       const ack = sanitizeAck(body);
       atomicWriteJson(ACK_FILE, ack);
-      roomAcks.set('commons', ack);
+      machineAcks.set('local', ack);
       sendJson(res, 200, { ok: true, seq: ack.seq });
     });
     return;
@@ -910,12 +1007,12 @@ const server = http.createServer((req, res) => {
   if (u.pathname === '/reset' && req.method === 'POST') {
     try { fs.unlinkSync(STATE_FILE); } catch {}
     try { fs.unlinkSync(ACK_FILE); } catch {}
-    roomCasts.delete('commons');
+    machineCasts.delete('local');
     lastStateHash = '';
     lastStatSig = '';
     deliveredAtBySeq.clear();
     broadcastEvent('reset', { ts_ms: Date.now() });
-    broadcastRoomWs('commons', { type: 'reset', ts_ms: Date.now() });
+    broadcastAllMachinesWs({ type: 'reset', ts_ms: Date.now() });
     sendJson(res, 200, { ok: true, reset: true });
     return;
   }
@@ -940,7 +1037,6 @@ const server = http.createServer((req, res) => {
     if (!skipReplay && cur && cur.source) {
       const firstDeliv = deliveredAtBySeq.get(cur.seq) || 0;
       const hungUnacked = firstDeliv > 0 && (!ack || ack.seq !== cur.seq) && (Date.now() - firstDeliv) > 6000;
-      // Anti-replay: never blindly replay a cast whose last ack failed OR hung unacked > 6s!
       if ((ack && ack.seq === cur.seq && ack.ok === false) || hungUnacked) {
         sseSend(res, 'last_failed', {
           seq: cur.seq,
@@ -957,13 +1053,13 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  if (/^\/(c|blob)\/[0-9a-f]{64}$/.test(u.pathname)) {
+  if (/^\/(c|blob|stage)\/[0-9a-f]{64}$/.test(u.pathname)) {
     const h = u.pathname.slice(u.pathname.lastIndexOf('/') + 1);
     const fp = path.join(CAS_DIR, h);
     if (fs.existsSync(fp)) {
       res.writeHead(200, {
-        'Content-Type': u.pathname.startsWith('/blob/') ? 'text/plain; charset=utf-8' : 'application/octet-stream',
-        'Cache-Control': 'public, max-age=31536000, immutable',
+        'Content-Type': u.pathname.startsWith('/c/') ? 'application/octet-stream' : 'text/plain; charset=utf-8',
+        'Cache-Control': u.pathname.startsWith('/stage/') ? 'no-store' : 'public, max-age=31536000, immutable',
         'X-Content-Type-Options': 'nosniff',
       });
       res.end(fs.readFileSync(fp));
@@ -978,7 +1074,7 @@ const server = http.createServer((req, res) => {
   res.end('Not found');
 });
 
-// Pure-Node RFC 6455 WebSocket upgrade for `/ws?room=<room>` (exact parity with `ces/spell_service.lua`)
+// Pure-Node RFC 6455 WebSocket upgrade for `/ws?m=<machine-id>` (exact parity with `ces/spell_service.lua`)
 server.on('upgrade', (req, socket) => {
   const reject = (status, msg) => {
     try { socket.write(`HTTP/1.1 ${status} ${msg}\r\nConnection: close\r\n\r\n`); } catch {}
@@ -991,8 +1087,8 @@ server.on('upgrade', (req, socket) => {
   let u;
   try { u = new URL(req.url || '/', `http://${HOST}:${actualPort}`); } catch { return reject(400, 'Bad Request'); }
   if (u.pathname !== '/ws') return reject(404, 'Not Found');
-  const room = u.searchParams.get('room') || 'commons';
-  if (!ROOM_RE.test(room)) return reject(400, 'Bad Room');
+  const mid = u.searchParams.get('m') || '';
+  if (!MACHINE_RE.test(mid)) return reject(400, 'Bad Machine ID');
   const wsKey = String(req.headers['sec-websocket-key'] || '').trim();
   if (!wsKey || wsKey.length > 64) return reject(400, 'Bad WebSocket Key');
 
@@ -1004,53 +1100,27 @@ server.on('upgrade', (req, socket) => {
     `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
   );
 
-  let set = wsRooms.get(room);
-  if (!set) { set = new Set(); wsRooms.set(room, set); }
+  let set = wsMachines.get(mid);
+  if (!set) { set = new Set(); wsMachines.set(mid, set); }
   const rec = {
-    room,
+    machineId: mid,
+    topics: new Set(),
     socket,
     closed: false,
     close() {
       if (this.closed) return;
       this.closed = true;
+      leaveAllWsTopics(this);
       totalWsClients = Math.max(0, totalWsClients - 1);
       set.delete(this);
-      if (set.size === 0) wsRooms.delete(room);
+      if (set.size === 0) wsMachines.delete(mid);
       try { socket.destroy(); } catch {}
     },
   };
   set.add(rec);
   totalWsClients += 1;
 
-  // Send initial welcome (with anti-replay for commons, matching /events)
-  const skipReplay = u.searchParams.get('safe') === '1';
-  let welcomeCurrent = null;
-  let failedNotice = null;
-  if (!skipReplay) {
-    const cur = room === 'commons' ? readJsonFile(STATE_FILE) : roomCasts.get(room);
-    if (cur && cur.source) {
-      if (room === 'commons') {
-        const ack = readJsonFile(ACK_FILE);
-        const firstDeliv = deliveredAtBySeq.get(cur.seq) || 0;
-        const hungUnacked = firstDeliv > 0 && (!ack || ack.seq !== cur.seq) && (Date.now() - firstDeliv) > 6000;
-        if ((ack && ack.seq === cur.seq && ack.ok === false) || hungUnacked) {
-          failedNotice = {
-            type: 'last_failed',
-            seq: cur.seq,
-            name: cur.name,
-            err: (ack && ack.err) ? ack.err : 'previous cast hung without /ack',
-          };
-        } else {
-          if (!firstDeliv) deliveredAtBySeq.set(cur.seq, Date.now());
-          welcomeCurrent = cur;
-        }
-      } else {
-        welcomeCurrent = cur;
-      }
-    }
-  }
-  wsSendJson(rec, { type: 'welcome', room, peers: set.size, current: welcomeCurrent });
-  if (failedNotice) wsSendJson(rec, failedNotice);
+  wsSendJson(rec, { type: 'welcome', machine_id: mid, connected_tabs: set.size });
 
   let rxBuf = Buffer.alloc(0);
   socket.on('data', (chunk) => {
@@ -1085,46 +1155,51 @@ server.on('upgrade', (req, socket) => {
       }
       rxBuf = rxBuf.subarray(need);
 
-      if (opcode === 0x8) { rec.close(); return; } // Close
-      if (opcode === 0x9) { // Ping -> Pong
+      if (opcode === 0x8) { rec.close(); return; }
+      if (opcode === 0x9) {
         const pong = wsEncodeFrame(0xA, payload);
         if (pong) try { socket.write(pong); } catch { rec.close(); }
         continue;
       }
-      if (opcode === 0x1) { // Text JSON
+      if (opcode === 0x1) {
         let msg;
         try { msg = JSON.parse(payload.toString('utf8')); } catch { continue; }
-        if (msg && msg.type === 'chan' && typeof msg.msg === 'string') {
-          broadcastRoomWs(room, {
-            type: 'chan',
-            topic: String(msg.topic || '').slice(0, 64),
-            msg: msg.msg.slice(0, MAX_WS_FRAME - 128),
-          }, rec);
+        if (msg && msg.type === 'chan_join' && typeof msg.topic === 'string') {
+          joinWsTopic(rec, msg.topic);
+        } else if (msg && msg.type === 'chan' && typeof msg.msg === 'string') {
+          const tp = String(msg.topic || '').slice(0, 96);
+          if (tp) {
+            joinWsTopic(rec, tp);
+            broadcastTopicWs(tp, {
+              type: 'chan',
+              topic: tp,
+              msg: msg.msg.slice(0, MAX_WS_FRAME - 128),
+            }, rec);
+          }
         } else if (msg && msg.type === 'ack') {
-          const cur = room === 'commons' ? readJsonFile(STATE_FILE) : roomCasts.get(room);
+          const cur = machineCasts.get(mid);
           const ack = sanitizeAck(msg);
-          if (cur && ack.seq > 0 && ack.seq === Number(cur.seq)) {
-            roomAcks.set(room, ack);
-            if (room === 'commons') atomicWriteJson(ACK_FILE, ack);
+          if (!cur || ack.seq === 0 || ack.seq === Number(cur.seq)) {
+            machineAcks.set(mid, ack);
           }
         } else if (msg && msg.type === 'snap') {
           const mime = String(msg.mime || '');
           const data = String(msg.data || '');
           if ((mime === 'image/jpeg' || mime === 'image/png' || mime === 'image/webp') &&
               data.length >= 16 && data.length <= MAX_SNAP_B64 && /^[A-Za-z0-9+/=]+$/.test(data)) {
-            const cur = room === 'commons' ? readJsonFile(STATE_FILE) : roomCasts.get(room);
+            const cur = machineCasts.get(mid);
             const curSeq = (cur && Number(cur.seq)) || 0;
             const seq = Math.max(0, Math.floor(Number(msg.seq) || 0));
             if (seq === curSeq || curSeq === 0) {
               const scrop = (msg.crop && typeof msg.crop === 'object' && Number(msg.crop.w) > 0 && Number(msg.crop.h) > 0)
                 ? {
-                  x: Math.max(0, Math.min(640, Math.floor(Number(msg.crop.x) || 0))),
-                  y: Math.max(0, Math.min(400, Math.floor(Number(msg.crop.y) || 0))),
-                  w: Math.max(16, Math.min(640, Math.floor(Number(msg.crop.w)))),
-                  h: Math.max(16, Math.min(400, Math.floor(Number(msg.crop.h)))),
+                  x: Math.max(0, Math.min(2048, Math.floor(Number(msg.crop.x) || 0))),
+                  y: Math.max(0, Math.min(1600, Math.floor(Number(msg.crop.y) || 0))),
+                  w: Math.max(16, Math.min(2048, Math.floor(Number(msg.crop.w)))),
+                  h: Math.max(16, Math.min(1600, Math.floor(Number(msg.crop.h)))),
                 }
                 : null;
-              storeRoomSnap(room, {
+              storeMachineSnap(mid, {
                 seq, mime,
                 w: Math.max(16, Math.min(640, Math.floor(Number(msg.w) || 320))),
                 h: Math.max(16, Math.min(400, Math.floor(Number(msg.h) || 200))),

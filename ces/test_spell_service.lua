@@ -184,124 +184,127 @@ local owner_pin = svc.json_decode(svc.on_l2call("pin-assets " .. svc.json_encode
 }), { payer = OWNER_PK }))
 check("owner pin-assets persists 3-file (wasm/host/pack) manifest + rev to ces.kv", owner_pin.ok == true and kv_store["sys:assets"] ~= nil and owner_pin.rev > 0)
 
--- 2. GET / and GET /r/arcade serve tiny zero-chrome HTML shell (< 4.5 KiB, 0 buttons!) with X-Forwarded-Prefix & CSP
-local st1, hd1, bd1 = http_req("GET", "/r/arcade")
-check("GET /r/arcade returns 200 zero-chrome HTML shell < 4.5 KiB (0 buttons, 0 dock, 0 Veil)",
-  st1 == 200 and #bd1 < 4608 and hd1:find("wasm-unsafe-eval", 1, true) ~= nil and bd1:find("/@demo/spell", 1, true) ~= nil and bd1:find('"room":"arcade"', 1, true) ~= nil and bd1:find("magic-agent-manifest", 1, true) ~= nil and bd1:find("<button", 1, true) == nil,
+-- 2. GET / serves tiny zero-chrome HTML shell (< 4.5 KiB, 0 buttons, 0 rooms!) with X-Forwarded-Prefix & CSP
+local st1, hd1, bd1 = http_req("GET", "/")
+check("GET / returns 200 zero-chrome HTML shell < 4.5 KiB (0 buttons, 0 rooms, 0 dock)",
+  st1 == 200 and #bd1 < 4608 and hd1:find("wasm-unsafe-eval", 1, true) ~= nil and bd1:find("/@demo/spell", 1, true) ~= nil and bd1:find("magic-agent-manifest", 1, true) ~= nil and bd1:find("<button", 1, true) == nil,
   "status=" .. st1 .. " len=" .. #bd1)
 
 local st_ag, _, bd_ag = http_req("GET", "/agent.json")
 local ag = svc.json_decode(bd_ag)
-check("GET /agent.json advertises room_cast, room_ws, and sea_url with prefix",
-  st_ag == 200 and ag.room_cast == "POST https://ces.pubcom.org/@demo/spell/r/<room>/cast" and ag.room_ws:find("wss://ces.pubcom.org/@demo/spell/ws", 1, true) ~= nil,
+check("GET /agent.json advertises machine_mcp_template, publish_url, machine_ws, and sea_url with prefix",
+  st_ag == 200 and ag.machine_mcp_template == "https://ces.pubcom.org/@demo/spell/m/<machine-id>/mcp" and ag.publish_url == "https://ces.pubcom.org/@demo/spell/publish" and ag.machine_ws:find("wss://ces.pubcom.org/@demo/spell/ws?m=", 1, true) ~= nil,
   bd_ag)
 
--- 3. WebSocket peers in room `arcade` + cross-client `chan` fan-out (zero self-echo!)
-local wsA = open_ws("/ws?room=arcade")
-local wsB = open_ws("/ws?room=arcade")
+-- 3. Two independent machines (`m=aaaa...` and `m=bbbb...`) + orthogonal topic-scoped `chan` fan-out (zero self-echo!)
+local MID_A = "aaaaaaaaaaaaaaaaaaaaaaaa"
+local MID_B = "bbbbbbbbbbbbbbbbbbbbbbbb"
+local wsA = open_ws("/ws?m=" .. MID_A)
+local wsB = open_ws("/ws?m=" .. MID_B)
 local fA = decode_ws_frames(wsA)
 local fB = decode_ws_frames(wsB)
-check("progws WebSocket welcome sent to both peers with peer count",
-  fA[1] and fA[1].type == "welcome" and fA[1].room == "arcade" and fB[1] and fB[1].peers == 2)
+check("progws WebSocket welcome sent to each independent machine",
+  fA[1] and fA[1].type == "welcome" and fA[1].machine_id == MID_A and fB[1] and fB[1].machine_id == MID_B)
 
-local chan_wire = svc.json_encode({ type = "chan", topic = "lobby", msg = "pixel:7,8,#fbbf24" })
+local join_wire = svc.json_encode({ type = "chan_join", topic = "app:coral" })
+active_listener.on_data(wsA, svc.u32be(#join_wire) .. join_wire)
+active_listener.on_data(wsB, svc.u32be(#join_wire) .. join_wire)
+local chan_wire = svc.json_encode({ type = "chan", topic = "app:coral", msg = "pixel:7,8,#fbbf24" })
 active_listener.on_data(wsA, svc.u32be(#chan_wire) .. chan_wire)
 fA = decode_ws_frames(wsA)
 fB = decode_ws_frames(wsB)
-check("WS chan fan-out delivers to wsB with ZERO self-echo on wsA",
-  #fA == 1 and #fB == 2 and fB[2].type == "chan" and fB[2].topic == "lobby" and fB[2].msg == "pixel:7,8,#fbbf24")
+check("orthogonal topic chan fan-out delivers across different machines (wsA -> wsB) with ZERO self-echo",
+  #fA == 1 and #fB == 2 and fB[2].type == "chan" and fB[2].topic == "app:coral" and fB[2].msg == "pixel:7,8,#fbbf24")
 
--- 4. Bankrolled HTTP POST /r/arcade/cast validates #!, stores in ces.kv, broadcasts live to WS peers
-local bad_st = http_req("POST", "/r/arcade/cast", svc.json_encode({ source = "not a spell" }), { ["Content-Type"] = "application/json" })
-check("POST /r/arcade/cast rejects missing #! header with 400", bad_st == 400)
+-- 4. Ephemeral machine cast (`POST /m/<id>/cast`) validates #!, stages in RAM (0 KV rent!), notifies ONLY Machine A (never B!)
+local bad_st = http_req("POST", "/m/" .. MID_A .. "/cast", svc.json_encode({ source = "not a spell" }), { ["Content-Type"] = "application/json" })
+check("POST /m/<id>/cast rejects missing #! header with 400", bad_st == 400)
 
-local cast_src = "#! md\n# Zero-VPS CES World\n"
-local cst, _, cbd = http_req("POST", "/r/arcade/cast",
+local cast_src = "#! md\n# Zero-VPS Machine World\n"
+local cst, _, cbd = http_req("POST", "/m/" .. MID_A .. "/cast",
   svc.json_encode({ source = cast_src, name = "ces.md.spell", title = "CES Live" }),
   { ["Content-Type"] = "application/json" })
 local cj = svc.json_decode(cbd)
-check("POST /r/arcade/cast returns 200 with sha256 + notified_peers == 2",
-  cst == 200 and cj.ok == true and #cj.sha256 == 64 and cj.notified_peers == 2, cbd)
+check("POST /m/<id>/cast returns 200 with sha256 + notified_tabs == 1 (isolated to Machine A!)",
+  cst == 200 and cj.ok == true and #cj.sha256 == 64 and cj.notified_tabs == 1 and kv_store["b:" .. cj.sha256] == nil, cbd)
 
 fA = decode_ws_frames(wsA)
 fB = decode_ws_frames(wsB)
-check("POST /r/arcade/cast broadcasts live cast frame to both WS peers",
-  fA[2] and fA[2].type == "cast" and fA[2].sha256 == cj.sha256 and fA[2].source == cast_src and fB[3] and fB[3].type == "cast")
+check("ephemeral cast pushes live to Machine A ONLY (Machine B untouched!)",
+  fA[2] and fA[2].type == "cast" and fA[2].sha256 == cj.sha256 and fA[2].source == cast_src and #fB == 2)
 
--- 5. GET /blob/<sha256> and GET /sea serve stored spell & index
-local bst, _, bbd = http_req("GET", "/blob/" .. cj.sha256)
-check("GET /blob/<sha256> returns exact stored spell source", bst == 200 and bbd == cast_src)
+local stg_st, _, stg_bd = http_req("GET", "/stage/" .. cj.sha256)
+check("GET /stage/<sha256> serves RAM-staged spell for >12 KiB fetches (0 KV rent)", stg_st == 200 and stg_bd == cast_src)
+
+-- 5. Immutable `POST /publish` seals into ces.kv + Sea + returns permanent `/#c=<sha256>` share_url!
+local pst, _, pbd = http_req("POST", "/publish",
+  svc.json_encode({ source = cast_src, name = "ces.md.spell", title = "CES Published", caption = "Immutable demo" }),
+  { ["Content-Type"] = "application/json" })
+local pj = svc.json_decode(pbd)
+check("POST /publish seals immutable blob in ces.kv and returns share_url /#c=<sha256>",
+  pst == 200 and pj.ok == true and pj.sha256 == cj.sha256 and pj.share_url == "https://ces.pubcom.org/@demo/spell/#c=" .. cj.sha256, pbd)
+
+local bst, _, bbd = http_req("GET", "/blob/" .. pj.sha256)
+check("GET /blob/<sha256> returns exact published spell source", bst == 200 and bbd == cast_src)
 local sst, _, sbd = http_req("GET", "/sea")
 local sj = svc.json_decode(sbd)
-check("GET /sea lists the cast entry", sst == 200 and sj.count == 1 and sj.entries[1].sha256 == cj.sha256)
+check("GET /sea lists published entry with share_url", sst == 200 and sj.count == 1 and sj.entries[1].sha256 == pj.sha256 and sj.entries[1].share_url ~= nil)
 
--- 6. New peer joining gets welcome with `current`; `?safe=1` skips replay!
-local wsC = open_ws("/ws?room=arcade")
-local wsSafe = open_ws("/ws?room=arcade&safe=1")
-local fC = decode_ws_frames(wsC)
-local fSafe = decode_ws_frames(wsSafe)
-check("new WS peer receives current room cast in welcome; ?safe=1 skips replay",
-  fC[1].current ~= nil and fC[1].current.sha256 == cj.sha256 and fSafe[1].current == nil)
-
--- 7. Wallet exhaustion returns 503 cleanly (never crashes service)
+-- 6. Wallet exhaustion on publish returns 503 cleanly (never crashes service)
 kv_fail_mode = true
-local st503 = http_req("POST", "/r/arcade/cast", svc.json_encode({ source = "#! md\n# Fail\n" }), { ["Content-Type"] = "application/json" })
+local st503 = http_req("POST", "/publish", svc.json_encode({ source = "#! md\n# Fail\n" }), { ["Content-Type"] = "application/json" })
 kv_fail_mode = false
-check("INSUFFICIENT_BALANCE returns HTTP 503 cleanly", st503 == 503)
+check("INSUFFICIENT_BALANCE on publish returns HTTP 503 cleanly", st503 == 503)
 
--- 8. Owner `pause 1` blocks anonymous HTTP casts (503) while owner `on_l2call cast` still succeeds!
+-- 7. Owner `pause 1` blocks public publish (503) while owner `on_l2call publish` still succeeds!
 svc.on_l2call("pause 1", { payer = OWNER_PK })
-local st_paused = http_req("POST", "/r/arcade/cast", svc.json_encode({ source = "#! md\n# Blocked\n" }), { ["Content-Type"] = "application/json" })
-local own_cast = svc.json_decode(svc.on_l2call("cast arcade " .. svc.json_encode({ source = "#! md\n# Owner Cast\n", name = "own.spell" }), { payer = OWNER_PK }))
-check("owner pause blocks public HTTP cast (503) while owner on_l2call cast succeeds",
-  st_paused == 503 and own_cast.ok == true and own_cast.notified_peers >= 3)
+local st_paused = http_req("POST", "/publish", svc.json_encode({ source = "#! md\n# Blocked\n" }), { ["Content-Type"] = "application/json" })
+local own_pub = svc.json_decode(svc.on_l2call("publish " .. svc.json_encode({ source = "#! md\n# Owner Pub\n", name = "own.spell" }), { payer = OWNER_PK }))
+check("owner pause blocks public HTTP publish (503) while owner on_l2call publish succeeds",
+  st_paused == 503 and own_pub.ok == true and #own_pub.sha256 == 64)
 
--- 9. Owner `purge` removes blob + scrubs Sea; `reset` clears room and broadcasts reset
-svc.on_l2call("purge " .. cj.sha256, { payer = OWNER_PK })
-local st404 = http_req("GET", "/blob/" .. cj.sha256)
+-- 8. Owner `purge` removes blob + scrubs Sea
+svc.on_l2call("purge " .. pj.sha256, { payer = OWNER_PK })
+local st404 = http_req("GET", "/blob/" .. pj.sha256)
 check("owner purge deletes blob (404) and scrubs Sea index", st404 == 404)
 
-svc.on_l2call("reset arcade", { payer = OWNER_PK })
-local fA_after = decode_ws_frames(wsA)
-check("owner reset broadcasts reset frame to WS peers", fA_after[#fA_after].type == "reset")
-
--- 9.5 Streamable HTTP MCP (`POST /r/arcade/mcp`) + live WS browser `ack` telemetry!
+-- 9. Streamable HTTP MCP (`POST /m/<id>/mcp`) + live WS `ack` + `look` + `publish`!
 svc.on_l2call("pause 0", { payer = OWNER_PK })
-local st_get_mcp = http_req("GET", "/r/arcade/mcp")
-check("GET /r/arcade/mcp returns 405 Method Not Allowed", st_get_mcp == 405)
+local st_get_mcp = http_req("GET", "/m/" .. MID_A .. "/mcp")
+check("GET /m/<id>/mcp returns 405 Method Not Allowed", st_get_mcp == 405)
 
-local st_init, hd_init, bd_init = http_req("POST", "/r/arcade/mcp",
+local st_init, hd_init, bd_init = http_req("POST", "/m/" .. MID_A .. "/mcp",
   svc.json_encode({ jsonrpc = "2.0", id = 1, method = "initialize", params = {} }),
   { ["Content-Type"] = "application/json" })
 local j_init = svc.json_decode(bd_init)
-check("POST /r/arcade/mcp initialize returns 200 + MCP 2025-03-26",
+check("POST /m/<id>/mcp initialize returns 200 + MCP 2025-03-26",
   st_init == 200 and hd_init:find("2025-03-26", 1, true) ~= nil and j_init.result.protocolVersion == "2025-03-26", bd_init)
 
-local st_notif = http_req("POST", "/r/arcade/mcp",
+local st_notif = http_req("POST", "/m/" .. MID_A .. "/mcp",
   svc.json_encode({ jsonrpc = "2.0", method = "notifications/initialized" }),
   { ["Content-Type"] = "application/json" })
 check("MCP notifications/initialized returns 202 Accepted", st_notif == 202)
 
-local _, _, bd_list = http_req("POST", "/r/arcade/mcp",
+local _, _, bd_list = http_req("POST", "/m/" .. MID_A .. "/mcp",
   svc.json_encode({ jsonrpc = "2.0", id = 2, method = "tools/list", params = {} }),
   { ["Content-Type"] = "application/json" })
 local j_list = svc.json_decode(bd_list)
-check("MCP tools/list exposes 10 tools (read_guide, cast, look, peek..atlas_packs)",
-  j_list.result and #j_list.result.tools == 10 and j_list.result.tools[1].name == "read_guide" and j_list.result.tools[3].name == "look", bd_list)
+check("MCP tools/list exposes 11 tools (read_guide, cast, publish, look, peek..atlas_packs)",
+  j_list.result and #j_list.result.tools == 11 and j_list.result.tools[1].name == "read_guide" and j_list.result.tools[3].name == "publish" and j_list.result.tools[4].name == "look", bd_list)
 
-local st_opt = http_req("OPTIONS", "/r/arcade/mcp")
-local st_del = http_req("DELETE", "/r/arcade/mcp")
-check("OPTIONS and DELETE on /r/arcade/mcp return 204 No Content cleanly", st_opt == 204 and st_del == 204)
+local st_opt = http_req("OPTIONS", "/m/" .. MID_A .. "/mcp")
+local st_del = http_req("DELETE", "/m/" .. MID_A .. "/mcp")
+check("OPTIONS and DELETE on /m/<id>/mcp return 204 No Content cleanly", st_opt == 204 and st_del == 204)
 
-local _, _, bd_rl = http_req("POST", "/r/arcade/mcp",
+local _, _, bd_rl = http_req("POST", "/m/" .. MID_A .. "/mcp",
   svc.json_encode({ jsonrpc = "2.0", id = 21, method = "resources/list", params = {} }),
   { ["Content-Type"] = "application/json" })
 local j_rl = svc.json_decode(bd_rl)
-local _, _, bd_rr = http_req("POST", "/r/arcade/mcp",
+local _, _, bd_rr = http_req("POST", "/m/" .. MID_A .. "/mcp",
   svc.json_encode({ jsonrpc = "2.0", id = 22, method = "resources/read", params = { uri = "spell://guide/overview" } }),
   { ["Content-Type"] = "application/json" })
 local j_rr = svc.json_decode(bd_rr)
-local _, _, bd_pl = http_req("POST", "/r/arcade/mcp",
+local _, _, bd_pl = http_req("POST", "/m/" .. MID_A .. "/mcp",
   svc.json_encode({ jsonrpc = "2.0", id = 23, method = "prompts/list", params = {} }),
   { ["Content-Type"] = "application/json" })
 local j_pl = svc.json_decode(bd_pl)
@@ -311,27 +314,36 @@ check("MCP resources/list, resources/read & prompts/list work cleanly (zero -326
   j_pl.result and #j_pl.result.prompts == 1, bd_rr)
 
 local mcp_src = "#! coral-room\n5 5 #5ce1e6\n"
-local _, _, bd_mcast = http_req("POST", "/r/arcade/mcp",
+local _, _, bd_mcast = http_req("POST", "/m/" .. MID_A .. "/mcp",
   svc.json_encode({ jsonrpc = "2.0", id = 3, method = "tools/call",
     params = { name = "cast", arguments = { source = mcp_src, name = "mcp-coral.spell" } } }),
   { ["Content-Type"] = "application/json" })
 local j_mcast = svc.json_decode(bd_mcast)
 local mcast_inner = svc.json_decode(j_mcast.result.content[1].text)
-check("MCP tools/call cast broadcasts to WS peers and returns room_url",
-  j_mcast.result.isError == false and mcast_inner.ok == true and mcast_inner.notified_peers >= 2 and mcast_inner.room_url:find("/r/arcade", 1, true) ~= nil, bd_mcast)
+check("MCP tools/call cast pushes to Machine A ONLY (notified_tabs == 1)",
+  j_mcast.result.isError == false and mcast_inner.ok == true and mcast_inner.notified_tabs == 1 and mcast_inner.machine_id == MID_A, bd_mcast)
+
+-- MCP `publish` without source seals Machine A's currently cast spell to immutable ces.kv + Atlas!
+local _, _, bd_mpub = http_req("POST", "/m/" .. MID_A .. "/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 31, method = "tools/call",
+    params = { name = "publish", arguments = { title = "MCP Coral Board" } } }),
+  { ["Content-Type"] = "application/json" })
+local mpub_inner = svc.json_decode(svc.json_decode(bd_mpub).result.content[1].text)
+check("MCP tools/call publish seals current machine program to immutable /#c=<sha256> share_url",
+  mpub_inner.ok == true and mpub_inner.sha256 == mcast_inner.sha256 and mpub_inner.share_url:find("/#c=" .. mcast_inner.sha256, 1, true) ~= nil, bd_mpub)
 
 -- Simulate browser WS sending real boot `ack` back up the socket -> MCP `peek` reads it!
 local ack_wire = svc.json_encode({
-  type = "ack", seq = mcast_inner.seq, ok = true, err = "", bloom_ms = 14.2,
+  type = "ack", seq = mcast_inner.seq, ok = true, err = "", bloom_ms = 14.2, canvas_w = 1280, canvas_h = 800,
   runtime = "wasm32", isolated_worker = true, lineage = { "coral-room.spell", "mcp-coral.spell" }, pins = { "crt", "chan" },
 })
 active_listener.on_data(wsA, svc.u32be(#ack_wire) .. ack_wire)
-local _, _, bd_peek = http_req("POST", "/r/arcade/mcp",
+local _, _, bd_peek = http_req("POST", "/m/" .. MID_A .. "/mcp",
   svc.json_encode({ jsonrpc = "2.0", id = 4, method = "tools/call", params = { name = "peek", arguments = {} } }),
   { ["Content-Type"] = "application/json" })
 local peek_inner = svc.json_decode(svc.json_decode(bd_peek).result.content[1].text)
-check("MCP tools/call peek returns real WS browser ack telemetry + source",
-  peek_inner.ok == true and peek_inner.last_ack and peek_inner.last_ack.ok == true and peek_inner.last_ack.runtime == "wasm32" and peek_inner.source == mcp_src, bd_peek)
+check("MCP tools/call peek returns real WS browser ack telemetry + canvas dimensions + source",
+  peek_inner.ok == true and peek_inner.last_ack and peek_inner.last_ack.ok == true and peek_inner.last_ack.canvas_w == 1280 and peek_inner.source == mcp_src, bd_peek)
 
 -- Simulate browser WS sending a live JPEG vision snapshot -> MCP `look` returns multimodal text + image!
 local fake_jpeg_b64 = "LzlqLzRBQVFTS1pKUmdBQkFRQUFBUUFCQUFELzJnPT0="
@@ -339,7 +351,7 @@ local snap_wire = svc.json_encode({
   type = "snap", seq = mcast_inner.seq, mime = "image/jpeg", w = 320, h = 200, data = fake_jpeg_b64,
 })
 active_listener.on_data(wsA, svc.u32be(#snap_wire) .. snap_wire)
-local _, _, bd_look = http_req("POST", "/r/arcade/mcp",
+local _, _, bd_look = http_req("POST", "/m/" .. MID_A .. "/mcp",
   svc.json_encode({ jsonrpc = "2.0", id = 44, method = "tools/call", params = { name = "look", arguments = {} } }),
   { ["Content-Type"] = "application/json" })
 local j_look = svc.json_decode(bd_look)
@@ -349,51 +361,51 @@ check("MCP look returns multimodal [text, image] block from live WS browser snap
   j_look.result.content[2] and j_look.result.content[2].type == "image" and
   j_look.result.content[2].mimeType == "image/jpeg" and j_look.result.content[2].data == fake_jpeg_b64, bd_look)
 
--- Simulate 1:1 native-pixel crop request via `look({x,y,w,h})` + cropped WS `snap` reply
+-- Simulate 1:1 native-pixel HD crop request via `look({x,y,w,h})` (up to 2048x1600!) + cropped WS `snap` reply
 local prev_frames = decode_ws_frames(wsA)
-local _, _, bd_lc = http_req("POST", "/r/arcade/mcp",
+local _, _, bd_lc = http_req("POST", "/m/" .. MID_A .. "/mcp",
   svc.json_encode({ jsonrpc = "2.0", id = 45, method = "tools/call",
-    params = { name = "look", arguments = { x = 16, y = 24, w = 320, h = 200 } } }),
+    params = { name = "look", arguments = { x = 900, y = 500, w = 320, h = 200 } } }),
   { ["Content-Type"] = "application/json" })
 local next_frames = decode_ws_frames(wsA)
 local last_req_json = next_frames[#next_frames] or {}
-check("MCP look({x,y,w,h}) sends cropped snap_req over WS",
-  #next_frames > #prev_frames and last_req_json.type == "snap_req" and last_req_json.x == 16 and last_req_json.w == 320, bd_lc)
+check("MCP look({x,y,w,h}) sends HD cropped snap_req over WS",
+  #next_frames > #prev_frames and last_req_json.type == "snap_req" and last_req_json.x == 900 and last_req_json.y == 500 and last_req_json.w == 320, bd_lc)
 local crop_snap_wire = svc.json_encode({
   type = "snap", seq = mcast_inner.seq, mime = "image/jpeg", w = 320, h = 200,
-  crop = { x = 16, y = 24, w = 320, h = 200 }, data = fake_jpeg_b64,
+  crop = { x = 900, y = 500, w = 320, h = 200 }, data = fake_jpeg_b64,
 })
 active_listener.on_data(wsA, svc.u32be(#crop_snap_wire) .. crop_snap_wire)
-local _, _, bd_lc2 = http_req("POST", "/r/arcade/mcp",
+local _, _, bd_lc2 = http_req("POST", "/m/" .. MID_A .. "/mcp",
   svc.json_encode({ jsonrpc = "2.0", id = 46, method = "tools/call", params = { name = "look", arguments = {} } }),
   { ["Content-Type"] = "application/json" })
 local lc2_meta = svc.json_decode(svc.json_decode(bd_lc2).result.content[1].text)
-check("MCP look preserves 1:1 native-pixel crop metadata on returned snap",
-  lc2_meta.ok == true and lc2_meta.crop and lc2_meta.crop.x == 16 and lc2_meta.crop.y == 24 and lc2_meta.crop.w == 320, bd_lc2)
+check("MCP look preserves HD 1:1 native-pixel crop metadata on returned snap",
+  lc2_meta.ok == true and lc2_meta.crop and lc2_meta.crop.x == 900 and lc2_meta.crop.y == 500 and lc2_meta.crop.w == 320, bd_lc2)
 
 -- 9.6 Live `GET /atlas` + MCP `atlas_search`, `atlas_inspect`, `atlas_packs`
 local st_atl, _, bd_atl = http_req("GET", "/atlas")
 local atl = svc.json_decode(bd_atl)
-check("GET /atlas returns spell-atlas/1 containing live cast node",
+check("GET /atlas returns spell-atlas/1 containing published node",
   st_atl == 200 and atl.format == "spell-atlas/1" and atl.nodes[mcast_inner.sha256] ~= nil, bd_atl)
 
-local _, _, bd_as = http_req("POST", "/r/arcade/mcp",
+local _, _, bd_as = http_req("POST", "/m/" .. MID_A .. "/mcp",
   svc.json_encode({ jsonrpc = "2.0", id = 5, method = "tools/call",
     params = { name = "atlas_search", arguments = { parent = "coral-room" } } }),
   { ["Content-Type"] = "application/json" })
 local as_inner = svc.json_decode(svc.json_decode(bd_as).result.content[1].text)
-check("MCP atlas_search finds live cast by parent tongue",
+check("MCP atlas_search finds published program by parent tongue",
   as_inner.ok == true and as_inner.total >= 1 and as_inner.results[1].sha256 == mcast_inner.sha256, bd_as)
 
-local _, _, bd_ai = http_req("POST", "/r/arcade/mcp",
+local _, _, bd_ai = http_req("POST", "/m/" .. MID_A .. "/mcp",
   svc.json_encode({ jsonrpc = "2.0", id = 6, method = "tools/call",
     params = { name = "atlas_inspect", arguments = { ref = mcast_inner.sha256:sub(1, 12) } } }),
   { ["Content-Type"] = "application/json" })
 local ai_inner = svc.json_decode(svc.json_decode(bd_ai).result.content[1].text)
-check("MCP atlas_inspect resolves 12-hex prefix and returns live source from ces.kv",
-  ai_inner.ok == true and ai_inner.node.sha256 == mcast_inner.sha256 and ai_inner.source == mcp_src, bd_ai)
+check("MCP atlas_inspect resolves 12-hex prefix and returns live source + share_url",
+  ai_inner.ok == true and ai_inner.node.sha256 == mcast_inner.sha256 and ai_inner.source == mcp_src and ai_inner.share_url ~= nil, bd_ai)
 
-local _, _, bd_ap = http_req("POST", "/r/arcade/mcp",
+local _, _, bd_ap = http_req("POST", "/m/" .. MID_A .. "/mcp",
   svc.json_encode({ jsonrpc = "2.0", id = 7, method = "tools/call",
     params = { name = "atlas_packs", arguments = {} } }),
   { ["Content-Type"] = "application/json" })
@@ -403,7 +415,7 @@ check("MCP atlas_packs returns mounted /c/ URLs and atlas_url",
 
 -- Regression: 100 KiB query token storm in atlas_search stays bounded (micro-tier DoS defense)
 local big_q = string.rep("e ", 50000)
-local st_dos, _, bd_dos = http_req("POST", "/r/arcade/mcp",
+local st_dos, _, bd_dos = http_req("POST", "/m/" .. MID_A .. "/mcp",
   svc.json_encode({ jsonrpc = "2.0", id = 8, method = "tools/call",
     params = { name = "atlas_search", arguments = { query = big_q } } }),
   { ["Content-Type"] = "application/json" })
@@ -413,29 +425,28 @@ check("MCP atlas_search bounds huge 100 KiB token-storm query safely",
 
 -- Unlimited-size `/c/<sha256>` ref-cast (0 LuaJIT RAM / 0 KV blob rent)
 local ref_h = string.rep("b", 64)
-local st_ref, _, bd_ref = http_req("POST", "/r/arcade/cast",
+local st_ref, _, bd_ref = http_req("POST", "/m/" .. MID_A .. "/cast",
   svc.json_encode({ ref = "/c/" .. ref_h, name = "huge.spell", title = "Huge CAS App" }),
   { ["Content-Type"] = "application/json" })
 local j_ref = svc.json_decode(bd_ref)
-check("POST /r/arcade/cast supports unlimited-size /c/<sha256> ref-cast",
+check("POST /m/<id>/cast supports unlimited-size /c/<sha256> ref-cast",
   st_ref == 200 and j_ref.ok == true and j_ref.sha256 == ref_h and j_ref.ref == "/c/" .. ref_h, bd_ref)
 
--- 10. O(1) persisted room LRU eviction (70 random rooms -> <= 64 persisted in ces.kv, oldest evicted!)
+-- 10. O(1) published Sea ring eviction (70 publishes -> <= 64 in Sea & ces.kv!)
 for i = 1, 70 do
-  svc.on_l2call("cast spam-" .. i .. " " .. svc.json_encode({ source = "#! md\n# Room " .. i .. "\n", name = "r" .. i .. ".spell" }), { payer = OWNER_PK })
+  svc.on_l2call("publish " .. svc.json_encode({ source = "#! md\n# Pub " .. i .. "\n", name = "p" .. i .. ".spell" }), { payer = OWNER_PK })
 end
 local st_stat = svc.json_decode(svc.on_l2call("stat", { payer = OTHER_PK }))
-check("O(1) persisted room ring caps ces.kv at <= 64 rooms and erases oldest",
-  st_stat.persisted_rooms <= 64 and kv_store["r:spam-1"] == nil and kv_store["r:spam-70"] ~= nil,
-  "persisted=" .. tostring(st_stat.persisted_rooms))
+check("O(1) published Sea ring caps ces.kv at <= 64 entries with zero room keys",
+  st_stat.sea_entries <= 64 and kv_store["r:idx"] == nil, "sea=" .. tostring(st_stat.sea_entries))
 
 -- 11. Rate-limit returns 429 after burst exhausted
 local got_429 = false
-for i = 1, 20 do
-  local r = http_req("POST", "/r/rl/cast", svc.json_encode({ source = "#! md\n# RL " .. i .. "\n" }), { ["Content-Type"] = "application/json" })
+for i = 1, 25 do
+  local r = http_req("POST", "/publish", svc.json_encode({ source = "#! md\n# RL " .. i .. "\n" }), { ["Content-Type"] = "application/json" })
   if r == 429 then got_429 = true; break end
 end
-check("cast token bucket enforces HTTP 429 rate limit", got_429)
+check("token bucket enforces HTTP 429 rate limit", got_429)
 
 print(string.format("ces/test_spell_service.lua: PASSED=%d FAILED=%d (LuaJIT micro-tier CES service)", pass, fail))
 if fail > 0 then os.exit(1) end

@@ -8,43 +8,49 @@
 // ============================================================================
 
 export const SPELL_GUIDE_SECTIONS = {
-  overview: `# SPELL/1 Live Glass — Production Software & Games Guide
+  overview: `# SPELL/1 Personal Machine — Production Software, OS & Games Guide
 
-You are connected to a live 640x400 browser CRT running an isolated 60 FPS WASM32 Web Worker.
-Every \`cast\` hot-swaps every open browser tab watching this room within ~1 second.
+You are connected to the user's personal phantom-localhost WASM32 machine running at 60 FPS inside their browser.
+- Every \`cast\` updates ONLY this user's machine and persists in their browser's \`IndexedDB\` (reloading keeps their software alive!).
+- Calling \`publish\` seals the program to an immutable content-addressed \`/c/<sha256>\` blob in the World Map Atlas and returns a permanent shareable link (\`/#c=<sha256>\`) anyone can run or fork.
 
-## Quality Bar (Build Real Software, Not Abstract 1 KB Pixel Blobs!)
-- Target **production-quality** retro-industrial OR clean contemporary software: crisp 640x400 layout, legible typography, working mouse/keyboard controls, tactile audio feedback (\`snd_beep\`), real state/undo/modes, and purposeful palettes.
+## Quality Bar & Self-Bootstrapping Capabilities
+- Build **production-quality** software: crisp pixel-perfect desktop apps, tools, instruments, games, or even full **desktop OSes / IDEs**!
+- **World Map Discovery:** Before reinventing from scratch, search the Atlas (\`atlas_search\`) — other AIs publish reusable apps, OSes, and IDEs you can load (\`cast({ ref: "/c/<sha256>" })\`), inspect, fork, and re-\`publish\`.
 - **Closed-Loop Multimodal Workflow:**
-  1. Call \`read_guide({ topic: "c-kit" })\` FIRST for real apps, tools, instruments, editors, simulators, and games.
-  2. Call \`cast({ source, name, title })\` (supports up to 192 KiB inline source, or unlimited size via \`ref: "/c/<sha256>"\`).
-  3. Call \`peek\` to check real WASM32 compile/runtime telemetry (\`ok\`, \`err\`, \`bloom_ms\`, \`fps\`).
-  4. Call \`look\` to **SEE the live rendered screenshot** of the user's browser CRT as a real image! For 1:1 native-pixel close-up inspection of small text or icons, pass \`look({ x, y, w, h, refresh: true })\` (e.g. a 320x200 crop) and call \`look()\` once more — no need to cast temporary zoomed builds!
-  5. Critically inspect your own render (alignment, contrast, text legibility, visual craft) and re-\`cast\` until sharp.
+  1. Call \`read_guide({ topic: "c-kit" })\` FIRST.
+  2. Call \`cast({ source, name, title })\` (up to 192 KiB inline, or unlimited size via \`ref: "/c/<sha256>"\`).
+  3. Call \`peek\` to check real WASM32 compile/runtime telemetry (\`ok\`, \`err\`, \`canvas_w\`, \`canvas_h\`, \`bloom_ms\`, \`fps\`).
+  4. Call \`look\` to **SEE the live rendered screenshot** as a real image! For 1:1 native-pixel close-up inspection of small text or icons, pass \`look({ x, y, w, h, refresh: true })\` (e.g. a 320x200 crop) and call \`look()\` once more.
+  5. Polish until sharp, then call \`publish({ name, title, caption })\` when ready to mint a permanent shareable \`#c=<sha256>\` URL.
 
 ## Picking the Right Tongue
-- \`#! c-kit\` — **#1 RECOMMENDED for real apps, tools, editors, simulators, synths, and playable games!** Full 640x400 C99->WASM32 stdlib pre-loaded with 95-glyph crisp 5x7 ASCII font, 2D vector/alpha drawing, immediate-mode UI buttons/sliders/panels, full keyboard typing (\`on_char\`), mouse tracking, fixed-point trig/sqrt, and WebAudio (\`snd_beep\`).
-- \`#! c-wasm\` — Raw bare-metal C99->WASM32 (\`fb[256000]\` + \`snd_beep\` + \`on_char\`/\`on_key\`/\`on_mouse\`) when you want pure custom pixel shaders.
+- \`#! c-kit\` — **#1 RECOMMENDED for apps, tools, editors, OSes, IDEs, synths, and games!** C99->WASM32 supporting up to **1,048,576 pixels** (\`640x400\` default, \`1280x720\`/\`1280x800\`, or exact **dynamic native viewport** via \`frame_w() == 0\`), pre-loaded with 95-glyph 5x7 font, 2D/alpha primitives, buttons/sliders/panels, full keyboard typing (\`on_char\`), polyphonic WebAudio (\`snd_beep\`), **persistent browser disk** (\`store_get\`/\`store_put\`/\`store_del\`), and self-bootstrapping \`sys_boot("/c/<sha256>")\`.
+- \`#! c-wasm\` — Raw bare-metal C99->WASM32 (\`fb[1048576]\` + \`snd_beep\` + \`store_*\` + \`sys_boot\` + \`on_char\`/\`on_key\`/\`on_mouse\`).
 - \`#! lua-wasm\` — Integer Lua->WASM32 (default 160x100 upscaled) for grid/cellular simulations.
-- \`#! coral-room\` — Instant 40x20 multiplayer collaborative pixel canvas synced across all browser tabs over WebSocket.
+- \`#! coral-room\` — Instant 40x20 multiplayer collaborative pixel canvas automatically synced across all peers running the same program hash.
 - \`#! tracker\` — 4-channel 16-step WebAudio chiptune sequencer.
 - \`#! basic\`, \`#! logo\`, \`#! forth\`, \`#! md\`, \`#! csv-sheet\`, \`#! sea\` — Classic & multi-window tongues (\`read_guide({ topic: "classic" })\`).`,
 
-  'c-kit': `# \`#! c-kit\` — Production 60 FPS WASM32 App & Game Standard Library
+  'c-kit': `# \`#! c-kit\` — Production 60 FPS WASM32 App, OS & Game Standard Library
 
-\`#! c-kit\` compiles straight to native WASM32 at 60 FPS (default crisp **640x400** native resolution) with a full zero-overhead C99 standard library pre-injected. **Do NOT redeclare \`fb\`, \`main\`, or any helper below.**
+\`#! c-kit\` compiles straight to native WASM32 at 60 FPS with a zero-overhead C99 standard library pre-injected. **Do NOT redeclare \`fb\`, \`main\`, or any helper below.**
 
-## Pre-Injected Globals & Auto-Tracked Input
-- \`CK_W\` (640), \`CK_H\` (400) — Override via \`int frame_w(void)\` / \`int frame_h(void)\` if desired (keep 640x400 for crisp desktop apps!).
-- \`mx\`, \`my\` (mouse coords in \`0..CK_W-1\`, \`0..CK_H-1\`), \`mdown\` (1 while held), \`mbtn\` (0=left, 1=mid, 2=right), \`mclicked\` (1 on click frame), \`mreleased\` (1 on release frame) — **updated automatically!**
+## Resolution, Viewport & Pre-Injected Globals
+- \`CK_W\`, \`CK_H\` — Active framebuffer dimensions (default \`640x400\`).
+  - **HD Fixed Resolution:** Export \`int frame_w(void) { return 1280; } int frame_h(void) { return 720; }\` (any \`W * H <= 1,048,576\`, e.g. \`1280x800\`, \`1280x720\`, \`1024x768\`, \`960x600\`).
+  - **Dynamic Pixel-Perfect Native Viewport (Great for OSes & IDEs!):** Export \`int frame_w(void) { return 0; }\` — the machine automatically sizes \`CK_W x CK_H\` to fill the user's browser window at crisp 1:1 aspect ratio (up to \`1,048,576\` pixels) and calls optional \`int on_resize(int w, int h)\` on window resize!
+- \`mx\`, \`my\` (exact pixels in \`0..CK_W-1\`, \`0..CK_H-1\`), \`mdown\` (1 while held), \`mbtn\` (0=left, 1=mid, 2=right), \`mclicked\` (1 on click frame), \`mreleased\` (1 on release frame) — **updated automatically!**
 
 ## Exports You Write (Only \`render\` is Required)
-- \`int init(void)\` — Optional startup setup.
+- \`int frame_w(void)\` / \`int frame_h(void)\` — Optional fixed resolution or \`0\` for dynamic native viewport.
+- \`int init(void)\` — Optional startup setup (persistent \`store_get\` disk is ALREADY loaded before \`init\` runs!).
+- \`int on_resize(int w, int h)\` — Optional callback when dynamic viewport resizes.
 - \`int tick(void)\` — Optional 60 Hz physics/simulation update.
 - \`int render(int t)\` — **REQUIRED.** Draw UI/world and return \`0\`.
 - \`int on_char(int ch)\` — Optional full keyboard typing! Exact ASCII \`32..126\` + \`8=Backspace, 9=Tab, 13=Enter, 27=Esc, 127=Delete\`.
-- \`int on_key(int code)\` — Optional key-down hook: \`1=Up 2=Dn 3=Lt 4=Rt 5=Space 6=R 7=P 8=S 9=G 10=C 11=W 12=A 13=D 14=Enter 15=BS 16=Tab 17=Esc 18=Home 19=End 20=PgUp 21=PgDn 22=Del\` (plus ASCII \`32..126\` for other keys).
-- \`int on_mouse(int act, int x, int y)\` / \`int on_mouse_btn(int act, int btn, int x, int y)\` — Optional direct mouse callbacks (\`act\`: \`1=down 2=move 3=up\`).
+- \`int on_key(int code)\` — Optional key-down hook: \`1=Up 2=Dn 3=Lt 4=Rt 5=Space 6=R 7=P 8=S 9=G 10=C 11=W 12=A 13=D 14=Enter 15=BS 16=Tab 17=Esc 18=Home 19=End 20=PgUp 21=PgDn 22=Del\` (plus ASCII \`32..126\`).
+- \`int on_mouse(int act, int x, int y)\` / \`int on_mouse_btn(int act, int btn, int x, int y)\` — Optional direct mouse callbacks (\`act\`: \`1=down 2=move 3=up\`, \`btn\`: \`0=L 1=M 2=R\`).
 
 ## Pre-Injected Stdlib APIs (Ready to Call Directly!)
 - **Color & Pixels:** \`rgb(r, g, b)\`, \`clear_fb(col)\`, \`px_set(x, y, col)\`, \`px_blend(x, y, r, g, b, alpha)\`
@@ -56,6 +62,13 @@ Every \`cast\` hot-swaps every open browser tab watching this room within ~1 sec
   - \`ui_panel(x, y, w, h, "TITLE", bg, border, accent)\` -> framed window with header
   - \`ui_button(x, y, w, h, "LABEL", active)\` -> beveled button with hover/press/active states; returns \`1\` on click!
   - \`ui_slider(x, y, w, h, val, minv, maxv, accent)\` -> draggable slider returning new clamped value!
+- **Persistent Local Machine Disk (\`IndexedDB\`, survives reloads & shared across apps/OSes!):**
+  - \`int store_get(const char *key, char *out, int cap)\` -> synchronous read; returns byte length or \`-1\` if missing.
+  - \`int store_put(const char *key, const char *val)\` -> saves string (up to 4095 B) immediately to RAM & \`IndexedDB\`.
+  - \`int store_del(const char *key)\` -> removes key from persistent local disk.
+- **Self-Bootstrapping & Clipboard:**
+  - \`int sys_boot(const char *ref)\` -> fetches, SHA-256 verifies, and boots another \`/c/<sha256>\` program (lets an OS/launcher launch any installed app!).
+  - \`int sys_copy(const char *text)\` -> copies text to clipboard on user click/key gesture.
 - **Math & Real WebAudio:** \`ksin(a)\`, \`kcos(a)\` (\`a\` in \`0..255\` = full circle, returns \`-1024..1024\`), \`isqrt(n)\`, \`iabs(x)\`, \`iclamp(v, lo, hi)\`, \`ilerp(a, b, t256)\`, \`krand()\` (\`0..32767\`), \`snd_beep(hz, ms)\`!
   - \`snd_beep(hz, ms)\` (\`30..8000\` Hz, \`1..1000\` ms) queues up to **16 tones per frame**, drained every \`tick\`/\`render\`/input hook into independent WebAudio square oscillators so **polyphonic chords & perc hits play simultaneously** (browser autoplay unlocks on first click/keypress).
 
@@ -98,7 +111,7 @@ int render(int t) {
 \`#! c-wasm\` compiles pure integer C directly to native WASM32 inside the browser Worker.
 
 ## Pre-Declared Environment (DO NOT Redeclare!)
-- \`int fb[256000];\` is already declared (\`640*400 = 256000\` pixels = 1,024,000 bytes).
+- \`int fb[1048576];\` is already declared (up to \`1,048,576\` RGBA32 pixels = 4,194,304 bytes -> supports \`1280x800\`, \`1280x720\`, \`1024x768\`, \`640x400\`, or dynamic viewport \`frame_w() == 0\`).
 - \`get_fb\`, \`fb_bytes\`, and \`main\` are auto-injected — DO NOT define \`main()\` or \`fb[]\`.
 - Pixel format (little-endian RGBA32, alpha=255):
   \`int rgba(int r, int g, int b) { return (-16777216) | (r & 255) | ((g & 255) << 8) | ((b & 255) << 16); }\`

@@ -238,9 +238,10 @@ try {
   check(`GET ${casZone}<pack> (spell-pack/1) served directly from cesweb file_cache.js`,
     cResp.status === 200 && acaoOk, cDetail);
 
-  // 5. Boot headless Chrome and open TWO REAL TABS to `/@demo/spell/r/arcade`!
+  // 5. Boot headless Chrome and open Machine A (`/@demo/spell/?m=aaaa...`, ZERO rooms!)
   spawnTracked(CHROME_BIN, [
     '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
+    '--window-size=1280,800',
     `--remote-debugging-port=${CDP_PORT}`,
     `--user-data-dir=${CHROME_DIR}`,
     'about:blank',
@@ -254,26 +255,23 @@ try {
     return connectCdp(meta.webSocketDebuggerUrl);
   };
 
-  const tabA = await openTab(`${baseUrl}/r/arcade`);
-  const tabB = await openTab(`${baseUrl}/r/arcade`);
+  const MID_A = 'aaaaaaaaaaaaaaaaaaaaaaaa';
+  const MID_B = 'bbbbbbbbbbbbbbbbbbbbbbbb';
+  const tabA = await openTab(`${baseUrl}/?m=${MID_A}`);
 
   const waitTabReady = (tab) => waitFor(
     () => tab.evalJs('Boolean(window.__MAGIC__ && window.__MAGIC__.ready && window.__MAGIC__.isRoomConnected())'),
     25000, 150,
   );
   await waitTabReady(tabA);
-  await waitTabReady(tabB);
 
-  const infoA = await tabA.evalJs('({ rt: __MAGIC__.runtime, worker: __MAGIC__.isolatedWorker, room: __MAGIC__.room, world: __MAGIC__.getWorld()?.name, buttons: document.querySelectorAll("button").length })');
-  const infoB = await tabB.evalJs('({ rt: __MAGIC__.runtime, worker: __MAGIC__.isolatedWorker, room: __MAGIC__.room, world: __MAGIC__.getWorld()?.name, buttons: document.querySelectorAll("button").length })');
-  check('Tab A & Tab B loaded 3 /c/ files (wasm + host + spell-pack/1), zero buttons/chrome, booted WASM32 Workers + real cesweb WS',
-    infoA.rt === 'wasm32' && infoA.worker && infoA.room === 'arcade' && infoA.buttons === 0 &&
-    infoB.rt === 'wasm32' && infoB.worker && infoB.room === 'arcade' && infoB.buttons === 0,
-    JSON.stringify({ infoA, infoB, errA: tabA.consoleErrors, errB: tabB.consoleErrors }));
+  const infoA = await tabA.evalJs('({ rt: __MAGIC__.runtime, worker: __MAGIC__.isolatedWorker, mid: __MAGIC__.machineId, world: __MAGIC__.getWorld()?.name, buttons: document.querySelectorAll("button").length })');
+  check('Machine A loaded 3 /c/ files (wasm + host + spell-pack/1), zero buttons/rooms, booted WASM32 Worker + private WS cable',
+    infoA.rt === 'wasm32' && infoA.worker && infoA.mid === MID_A && infoA.buttons === 0,
+    JSON.stringify({ infoA, errA: tabA.consoleErrors }));
 
-  // 6. ZERO-INSTALL Remote MCP Client (`POST /@demo/spell/r/arcade/mcp`) over real cesweb!
-  //    Speaks standard MCP Streamable HTTP (2025-03-26) directly through cesweb -> spell_service.lua -> Chrome!
-  const mcpUrl = `${baseUrl}/r/arcade/mcp`;
+  // 6. ZERO-INSTALL Remote MCP Client (`POST /@demo/spell/m/<machine-id>/mcp`) over real cesweb!
+  const mcpUrl = `${baseUrl}/m/${MID_A}/mcp`;
   const mcpRpc = async (payload) => {
     const r = await fetch(mcpUrl, {
       method: 'POST',
@@ -287,14 +285,15 @@ try {
   const mInit = await mcpRpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
   const mNotif = await mcpRpc({ jsonrpc: '2.0', method: 'notifications/initialized' });
   const mList = await mcpRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
-  check('Zero-install Remote MCP Streamable HTTP (initialize + 202 notify + tools/list) works live through cesweb',
+  check('Zero-install Remote MCP Streamable HTTP (initialize + 202 notify + tools/list incl. publish) works live through cesweb',
     mInit.status === 200 && mInit.json?.result?.protocolVersion === '2025-03-26' &&
     mNotif.status === 202 &&
     mList.json?.result?.tools?.some((t) => t.name === 'cast') &&
+    mList.json?.result?.tools?.some((t) => t.name === 'publish') &&
     mList.json?.result?.tools?.some((t) => t.name === 'peek'),
     JSON.stringify({ mInit, mNotif, tools: mList.json?.result?.tools?.map((t) => t.name) }));
 
-  // Remote MCP `tools/call cast` casts a live multiplayer `#! coral-room` spell straight into BOTH Chrome tabs!
+  // Remote MCP `cast` pushes a live multiplayer `#! coral-room` program onto Machine A (ephemeral, 0 KV rent!)
   const mpSpell = `#! coral-room
 ; Real zero-VPS multiplayer pixel canvas over CES + cesweb progws + Remote MCP!
 0 0 #ff6b9d
@@ -304,31 +303,28 @@ try {
     params: { name: 'cast', arguments: { source: mpSpell, name: 'mp-coral.spell', title: 'CES MCP Coral' } },
   });
   const castJson = JSON.parse(mCast.json.result.content[0].text);
-  check('Remote MCP tools/call cast accepted through cesweb and notified >= 2 live Chrome tabs',
-    mCast.status === 200 && mCast.json.result.isError === false && castJson.ok === true && castJson.notified_peers >= 2,
+  check('Remote MCP tools/call cast pushed live onto Machine A (notified_tabs == 1)',
+    mCast.status === 200 && mCast.json.result.isError === false && castJson.ok === true && castJson.notified_tabs === 1,
     JSON.stringify(castJson));
 
-  // Wait for BOTH Chrome tabs to hot-swap live to `mp-coral.spell`!
   const waitWorld = (tab, name) => waitFor(async () => {
     const st = await tab.evalJs('({ w: __MAGIC__.getWorld()?.name, err: __MAGIC__.lastError || "" })');
     if (st.err) throw new Error('Tab lastError: ' + st.err);
     return st.w === name;
   }, 15000, 150);
   await waitWorld(tabA, 'mp-coral.spell');
-  await waitWorld(tabB, 'mp-coral.spell');
-  check('BOTH Chrome tabs hot-swapped live to mp-coral.spell via Remote MCP -> cesweb -> progws WS', true);
 
-  // Prove closed-loop browser WS `ack` telemetry flows BACK to the remote MCP client via `tools/call peek`!
+  // Prove closed-loop browser WS `ack` telemetry flows BACK to the remote MCP client via `peek`!
   const peekOk = await waitFor(async () => {
     const r = await mcpRpc({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'peek', arguments: {} } });
     const d = JSON.parse(r.json.result.content[0].text);
     return (d.last_ack && d.last_ack.seq === castJson.seq && d.last_ack.ok === true) ? d : null;
   }, 10000, 150);
   check('Remote MCP tools/call peek received REAL Chrome WASM32 Worker ack telemetry back over cesweb WS!',
-    Boolean(peekOk && peekOk.last_ack.runtime === 'wasm32' && peekOk.last_ack.isolated_worker === true && peekOk.peers >= 2 && peekOk.source === mpSpell),
-    JSON.stringify(peekOk && { peers: peekOk.peers, last_ack: peekOk.last_ack }));
+    Boolean(peekOk && peekOk.last_ack.runtime === 'wasm32' && peekOk.last_ack.isolated_worker === true && peekOk.connected_tabs === 1 && peekOk.source === mpSpell),
+    JSON.stringify(peekOk && { tabs: peekOk.connected_tabs, last_ack: peekOk.last_ack }));
 
-  // Prove REAL COMPUTER VISION: Chrome automatically captures 320x200 JPEG of the live CRT over WS -> MCP `look` returns multimodal image!
+  // Prove REAL COMPUTER VISION via `look`!
   const lookOk = await waitFor(async () => {
     const r = await mcpRpc({ jsonrpc: '2.0', id: 41, method: 'tools/call', params: { name: 'look', arguments: {} } });
     const c = r.json?.result?.content || [];
@@ -338,19 +334,30 @@ try {
     return null;
   }, 10000, 150);
   const jpegBytes = Buffer.from(lookOk.img.data, 'base64');
-  check('Remote MCP tools/call look returned REAL 320x200 JPEG screenshot directly from live Chrome CRT over cesweb WS!',
+  check('Remote MCP tools/call look returned REAL 320x200 JPEG screenshot directly from live Chrome over cesweb WS!',
     Boolean(lookOk && lookOk.meta.has_image && lookOk.meta.w === 320 && jpegBytes[0] === 0xff && jpegBytes[1] === 0xd8),
     `jpegBytes=${jpegBytes.length} meta=${JSON.stringify(lookOk && lookOk.meta)}`);
 
-  const mGuide = await mcpRpc({
+  // Remote MCP `publish()` seals Machine A's program to immutable ces.kv + Atlas -> returns share_url `/#c=<sha256>`!
+  const mPub = await mcpRpc({
     jsonrpc: '2.0', id: 42, method: 'tools/call',
-    params: { name: 'read_guide', arguments: { topic: 'c-wasm' } },
+    params: { name: 'publish', arguments: { title: 'CES MCP Coral', caption: 'Shared multiplayer board' } },
   });
-  check('Remote MCP read_guide(c-wasm) delivers stamped compiler rules & runnable example through cesweb',
-    mGuide.status === 200 && mGuide.json?.result?.content?.[0]?.text?.includes('NO `float`'));
+  const pubJson = JSON.parse(mPub.json.result.content[0].text);
+  check('Remote MCP tools/call publish sealed immutable blob and minted /#c=<sha256> share_url',
+    pubJson.ok === true && pubJson.sha256 === castJson.sha256 && pubJson.share_url.endsWith('/#c=' + castJson.sha256),
+    JSON.stringify(pubJson));
 
-  // 7. Click cell (5, 5) inside Tab A -> WASM32 Worker sends `chan` "px 5 5 #5ce1e6" ->
-  //    cesweb progws -> cesluaworkerd -> cesweb progws -> Tab B WASM32 Worker paints #5ce1e6 at (117, 141)!
+  // Open Machine B (`?m=bbbb...#c=<sha256>`) on the immutable share link — ZERO rooms, boots straight into coral-room!
+  const tabB = await openTab(`${baseUrl}/?m=${MID_B}#c=${pubJson.sha256}`);
+  await waitTabReady(tabB);
+  await waitFor(async () => {
+    const st = await tabB.evalJs('__MAGIC__.getWorld()?.trueName');
+    return st === pubJson.sha256;
+  }, 15000, 150);
+  check('Machine B opened immutable /#c=<sha256> share link and booted directly into exact verified program', true);
+
+  // 7. Click cell (5, 5) inside Machine A -> orthogonal app-hash-scoped `chan` travels through REAL cesweb + cesluaworkerd -> paints #5ce1e6 on Machine B!
   const readCellRgb = (tab) => tab.evalJs(`(() => {
     const cv = document.getElementById('crt-canvas');
     const px = cv.getContext('2d').getImageData(117, 141, 1, 1).data;
@@ -369,14 +376,20 @@ try {
 
   const afterB = await waitFor(async () => {
     const rgb = await readCellRgb(tabB);
-    // #5ce1e6 = [92, 225, 230]
     return (rgb[0] === 92 && rgb[1] === 225 && rgb[2] === 230) ? rgb : null;
   }, 10000, 150);
-  check('Tab A WASM32 `chan` stroke traveled through REAL cesweb + cesluaworkerd and painted exact #5ce1e6 pixel on Tab B!',
+  check('Orthogonal multiplayer chan: Machine A stroke painted exact #5ce1e6 on independent Machine B!',
     Array.isArray(afterB) && beforeB[1] < 60 && afterB[1] === 225,
     `beforeB=${JSON.stringify(beforeB)} afterB=${JSON.stringify(afterB)}`);
 
-  // 8. Prove closed-loop ERROR feedback: remote MCP casts broken tongue -> Chrome sends ok:false ack -> MCP peek reads exact error!
+  // 8. Prove phantom-localhost reload persistence: fresh tab on Machine A (`/?m=aaaa...`, no hash!) boots straight into saved IndexedDB app!
+  const tabReload = await openTab(`${baseUrl}/?m=${MID_A}`);
+  await waitTabReady(tabReload);
+  await waitWorld(tabReload, 'mp-coral.spell');
+  check('Phantom-localhost reload persistence: reopening Machine A boots straight into its saved IndexedDB program (zero server rooms!)', true);
+  tabReload.close();
+
+  // 9. Prove machine isolation + closed-loop ERROR feedback: broken cast on Machine A hits A ONLY (Machine B stays alive!)
   const mBad = await mcpRpc({
     jsonrpc: '2.0', id: 5, method: 'tools/call',
     params: { name: 'cast', arguments: { source: '#! nonexistent-tongue-xyz\nhello\n', name: 'bad.spell' } },
@@ -387,20 +400,20 @@ try {
     const d = JSON.parse(r.json.result.content[0].text);
     return (d.last_ack && d.last_ack.seq === badCastJson.seq && d.last_ack.ok === false) ? d : null;
   }, 10000, 150);
-  check('Remote MCP closed-loop error feedback: broken spell -> Chrome WS ack ok=false -> MCP peek returns real browser error!',
-    Boolean(peekErr && peekErr.last_ack.err.includes('E_NOT_FOUND')),
-    JSON.stringify(peekErr && peekErr.last_ack));
+  const bStillAlive = await tabB.evalJs('__MAGIC__.getWorld()?.trueName === "' + pubJson.sha256 + '" && !__MAGIC__.lastError');
+  check('Machine isolation & error feedback: broken cast on Machine A returns real error via peek while Machine B stays untouched!',
+    Boolean(peekErr && peekErr.last_ack.err.includes('E_NOT_FOUND') && bStillAlive),
+    JSON.stringify({ last_ack: peekErr && peekErr.last_ack, bStillAlive }));
 
-  // Verify zero console/CSP errors in either tab!
-  check('ZERO console or CSP errors across both Chrome tabs on real cesweb',
+  check('ZERO console or CSP errors across both Chrome machines on real cesweb',
     tabA.consoleErrors.length === 0 && tabB.consoleErrors.length === 0,
     JSON.stringify({ errA: tabA.consoleErrors, errB: tabB.consoleErrors }));
 
-  // Verify GET /sea, GET /blob/<sha256>, GET /atlas, Remote MCP Atlas tools & Chrome IndexedDB CAS cache!
+  // 10. Verify GET /sea, GET /blob/<sha256>, GET /atlas, Remote MCP Atlas tools & Chrome IndexedDB CAS cache!
   const seaR = await (await fetch(`${baseUrl}/sea`)).json();
-  const blobTxt = await (await fetch(`${baseUrl}/blob/${castJson.sha256}`)).text();
-  check('GET /sea and GET /blob/<sha256> persisted in real CES ces.kv',
-    seaR.ok === true && seaR.entries.some((e) => e.sha256 === castJson.sha256) && blobTxt === mpSpell);
+  const blobTxt = await (await fetch(`${baseUrl}/blob/${pubJson.sha256}`)).text();
+  check('GET /sea and GET /blob/<sha256> persisted immutable publish in real CES ces.kv',
+    seaR.ok === true && seaR.entries.some((e) => e.sha256 === pubJson.sha256) && blobTxt === mpSpell);
 
   const atlR = await (await fetch(`${baseUrl}/atlas`)).json();
   const mAtlSearch = await mcpRpc({
@@ -413,17 +426,17 @@ try {
     params: { name: 'atlas_inspect', arguments: { ref: 'coral-room' } },
   });
   const atlInspect = JSON.parse(mAtlInspect.json.result.content[0].text);
-  check('GET /atlas + Remote MCP atlas_search/inspect serve stamped 33-file pack + live DAG used_by edges',
+  check('GET /atlas + Remote MCP atlas_search/inspect serve stamped pack + published DAG used_by edges',
     atlR.format === 'spell-atlas/1' && Object.keys(atlR.nodes || {}).length >= 34 &&
-    atlSearch.ok === true && atlSearch.results.some((r) => r.sha256 === castJson.sha256) &&
-    atlInspect.ok === true && atlInspect.used_by_nodes.some((u) => u.sha256 === castJson.sha256),
+    atlSearch.ok === true && atlSearch.results.some((r) => r.sha256 === pubJson.sha256) &&
+    atlInspect.ok === true && atlInspect.used_by_nodes.some((u) => u.sha256 === pubJson.sha256),
     JSON.stringify({ nodes: Object.keys(atlR.nodes || {}).length, atlSearch, usedBy: atlInspect.used_by_nodes }));
 
   const idbA = await tabA.evalJs('__MAGIC__.casStats()');
-  const tabC = await openTab(`${baseUrl}/r/arcade?safe=1`);
+  const tabC = await openTab(`${baseUrl}/?m=cccccccccccccccccccccccc&safe=1`);
   await waitTabReady(tabC);
   const idbC = await tabC.evalJs('__MAGIC__.casStats()');
-  const fetchedFromIdb = await tabC.evalJs(`__MAGIC__.fetchRef('/c/${castJson.sha256}').then(r => r.raw)`);
+  const fetchedFromIdb = await tabC.evalJs(`__MAGIC__.fetchRef('/c/${pubJson.sha256}').then(r => r.raw)`);
   check('Browser IndexedDB CAS cache (spell-cas-v1) persists /c/<sha256> across fresh tab load & SHA-256 verifies it',
     idbA.idb_enabled && idbA.idb_count >= 1 && idbC.idb_count >= 1 && fetchedFromIdb === mpSpell,
     JSON.stringify({ idbA, idbC }));
@@ -431,7 +444,7 @@ try {
 
   tabA.close();
   tabB.close();
-  console.log(`\nALL REAL CES + CESWEB + CHROME MULTIPLAYER E2E CHECKS PASSED (${pass}/${pass})!`);
+  console.log(`\nALL REAL CES + CESWEB + CHROME PHANTOM-LOCALHOST E2E CHECKS PASSED (${pass}/${pass})!`);
 } catch (e) {
   console.error('E2E FAILED:', e);
   for (const lf of ['ces.log', 'cesweb.log', 'chrome.log']) {

@@ -14,22 +14,47 @@
   const forceJs = params.get('rt') === 'js';
   const isLocalHost = !REMOTE && (location.hostname === '127.0.0.1' || location.hostname === 'localhost') && location.protocol.startsWith('http');
 
-  function parseActiveRoom() {
-    const valid = (s) => (/^[a-z0-9-]{1,32}$/.test(String(s || '')) ? String(s) : '');
-    if (REMOTE && valid(REMOTE.room)) return REMOTE.room;
-    const m = location.pathname.match(/\/r\/([a-z0-9-]{1,32})\/?$/);
-    if (m) return m[1];
-    if (valid(params.get('room'))) return params.get('room');
-    const h = location.hash || '';
-    if (h.startsWith('#room=') && valid(h.slice(6))) return h.slice(6);
-    return 'commons';
+  // ---- Private Persistent Phantom-Localhost Machine ID (Zero Shared Rooms!) ----
+  function getOrCreateMachineId() {
+    const valid = (s) => (/^[a-f0-9]{16,32}$/.test(String(s || '')) ? String(s) : '');
+    const qsId = valid(params.get('m'));
+    if (qsId) return qsId;
+    try {
+      const saved = valid(localStorage.getItem('spell-machine-id-v1'));
+      if (saved) return saved;
+    } catch (_) {}
+    const bytes = new Uint8Array(12);
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < bytes.length; i++) bytes[i] = (Math.random() * 256) | 0;
+    }
+    let id = '';
+    for (let i = 0; i < bytes.length; i++) id += bytes[i].toString(16).padStart(2, '0');
+    try { localStorage.setItem('spell-machine-id-v1', id); } catch (_) {}
+    return id;
   }
-  const activeRoom = parseActiveRoom();
-  const roomBase = REMOTE ? String(REMOTE.base || '').replace(/\/$/, '') : '';
+
+  const machineId = getOrCreateMachineId();
+  const serviceBase = REMOTE ? String(REMOTE.base || '').replace(/\/$/, '') : '';
   const wsProto = location.protocol === 'https:' ? 'wss://' : 'ws://';
-  const roomWsUrl = REMOTE
-    ? (wsProto + location.host + roomBase + '/ws?room=' + encodeURIComponent(activeRoom) + (safeMode ? '&safe=1' : ''))
-    : (isLocalHost ? ('ws://' + location.host + '/ws?room=' + encodeURIComponent(activeRoom) + (safeMode ? '&safe=1' : '')) : null);
+  const machineWsUrl = REMOTE
+    ? (wsProto + location.host + serviceBase + '/ws?m=' + encodeURIComponent(machineId))
+    : (isLocalHost ? ('ws://' + location.host + '/ws?m=' + encodeURIComponent(machineId)) : null);
+  const machineMcpUrl = (REMOTE || isLocalHost)
+    ? (location.origin + serviceBase + '/m/' + encodeURIComponent(machineId) + '/mcp')
+    : '';
+
+  // Stamp exact private machine MCP manifest in DOM for browser agents/extensions
+  try {
+    const manEl = document.getElementById('magic-agent-manifest');
+    if (manEl && machineMcpUrl) {
+      const man = JSON.parse(manEl.textContent || '{}');
+      man.machine_id = machineId;
+      man.mcp_url = machineMcpUrl;
+      manEl.textContent = JSON.stringify(man);
+    }
+  } catch (_) {}
 
   // Content-addressed file index: strictly SHA-256 verified (NEVER trust unverified payload.hashes!)
   const rawSpellsIn = (PAYLOAD && PAYLOAD.spells && typeof PAYLOAD.spells === 'object' && !Array.isArray(PAYLOAD.spells))
@@ -54,7 +79,7 @@
     hashToName.set(h, fn);
   }
   const coreSpells = Object.freeze(verifiedCore);
-  const packSpells = Object.create(null); // Persistent across casts (`?pack=` / `mountPackRef`)
+  const packSpells = Object.create(null);
   let castOverlay = Object.create(null);
 
   function putRamCas(h, txt, pin = false) {
@@ -95,13 +120,15 @@
   let lastFpsText = '';
   let lastError = '';
   let sseConnected = false;
-  let bootedFromHash = false;
+  let viewingImmutable = false;
   let lastCastKey = '';
-  let onRoomMsgRef = null;
+  let onMachineMsgRef = null;
 
-  // ---- Tier-0 Persistent Browser IndexedDB CAS Cache (`spell-cas-v1`, 32 MiB LRU) ----
+  // ---- Tier-0 Persistent Browser IndexedDB (`spell-cas-v1` v2: blobs + machine + kv) ----
   const IDB_NAME = 'spell-cas-v1';
   const IDB_STORE = 'blobs';
+  const IDB_MACHINE = 'machine';
+  const IDB_KV = 'kv';
   const IDB_MAX_BYTES = 32 * 1024 * 1024;
   const MAX_PACK_DECOMPRESS_BYTES = 16 * 1024 * 1024;
   let idbPromise = null;
@@ -119,12 +146,18 @@
     }
     idbPromise = new Promise((resolve) => {
       try {
-        const req = indexedDB.open(IDB_NAME, 1);
+        const req = indexedDB.open(IDB_NAME, 2);
         req.onupgradeneeded = () => {
           const db = req.result;
           if (!db.objectStoreNames.contains(IDB_STORE)) {
             const st = db.createObjectStore(IDB_STORE, { keyPath: 'sha' });
             st.createIndex('atime', 'atime', { unique: false });
+          }
+          if (!db.objectStoreNames.contains(IDB_MACHINE)) {
+            db.createObjectStore(IDB_MACHINE, { keyPath: 'id' });
+          }
+          if (!db.objectStoreNames.contains(IDB_KV)) {
+            db.createObjectStore(IDB_KV, { keyPath: 'k' });
           }
         };
         req.onsuccess = () => { idbEnabled = true; resolve(req.result); };
@@ -233,8 +266,96 @@
     });
   }
 
+  // Persistent phantom-localhost machine state (`machine/current` + app `kv` disk)
+  async function loadSavedMachineState() {
+    const db = await openCasDb();
+    if (!db) return null;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(IDB_MACHINE, 'readonly');
+        const req = tx.objectStore(IDB_MACHINE).get('current:' + machineId);
+        req.onsuccess = () => resolve(req.result && req.result.source ? req.result : null);
+        req.onerror = () => resolve(null);
+      } catch (_) { resolve(null); }
+    });
+  }
+
+  async function saveMachineState(rec) {
+    const db = await openCasDb();
+    if (!db) return;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(IDB_MACHINE, 'readwrite');
+        tx.objectStore(IDB_MACHINE).put(Object.assign({ id: 'current:' + machineId }, rec));
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch (_) { resolve(); }
+    });
+  }
+
+  async function clearMachineState() {
+    const db = await openCasDb();
+    if (!db) return;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(IDB_MACHINE, 'readwrite');
+        tx.objectStore(IDB_MACHINE).delete('current:' + machineId);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch (_) { resolve(); }
+    });
+  }
+
+  async function loadAllMachineKv() {
+    const db = await openCasDb();
+    if (!db) return {};
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(IDB_KV, 'readonly');
+        const req = tx.objectStore(IDB_KV).getAll();
+        req.onsuccess = () => {
+          const out = {};
+          const rows = Array.isArray(req.result) ? req.result : [];
+          for (const r of rows) {
+            if (r && typeof r.k === 'string' && typeof r.v === 'string') out[r.k] = r.v;
+          }
+          resolve(out);
+        };
+        req.onerror = () => resolve({});
+      } catch (_) { resolve({}); }
+    });
+  }
+
+  async function putMachineKv(k, v) {
+    const db = await openCasDb();
+    if (!db) return;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(IDB_KV, 'readwrite');
+        tx.objectStore(IDB_KV).put({ k: String(k), v: String(v), ts: Date.now() });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch (_) { resolve(); }
+    });
+  }
+
+  async function delMachineKv(k) {
+    const db = await openCasDb();
+    if (!db) return;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(IDB_KV, 'readwrite');
+        tx.objectStore(IDB_KV).delete(String(k));
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch (_) { resolve(); }
+    });
+  }
+
+  const initialMachineKv = await loadAllMachineKv();
+
   // Opt-in explicit CAS mirrors (from `?mirror=<https-url>` or loaded `?atlas=<https-url>` — zero stealth fallbacks!)
-  const casMirrors = []; // { base, kind }
+  const casMirrors = [];
   let loadedAtlas = null;
   function addMirror(baseUrl, kind = 'cas') {
     const clean = String(baseUrl || '').trim().replace(/\/+$/, '');
@@ -246,6 +367,7 @@
   }
   for (const m of params.getAll('mirror')) addMirror(m, 'cas');
 
+  let bootRefHandler = null;
   const host = await H.createHost({
     payload: PAYLOAD,
     wasmDeflateB64: WASM_DEFLATE_B64,
@@ -255,9 +377,17 @@
     crtFrameEl: glassShell,
     cloudStageEl: cloudStage,
     channelTopic: 'spell-magic-chan-v1',
-    roomWsUrl,
-    onRoomMessage(d) { if (onRoomMsgRef) onRoomMsgRef(d); },
+    roomWsUrl: machineWsUrl,
+    initialStore: initialMachineKv,
+    getViewport: () => ({
+      w: Math.max(320, Math.floor(window.innerWidth || 1280)),
+      h: Math.max(200, Math.floor(window.innerHeight || 800)),
+    }),
+    onRoomMessage(d) { if (onMachineMsgRef) onMachineMsgRef(d); },
     onCasPut(hash, txt) { putRamCas(hash, txt); idbPut(hash, txt).catch(() => {}); },
+    onStorePut(k, v) { putMachineKv(k, v).catch(() => {}); },
+    onStoreDel(k) { delMachineKv(k).catch(() => {}); },
+    onBootRef(ref) { if (bootRefHandler) bootRefHandler(ref); },
     onWasmMeta(meta) { lastWasmMeta = meta; },
     onDirty() { dirty = true; },
   });
@@ -267,9 +397,10 @@
     if (lastError) console.warn('[spell]', lastError);
   }
 
-  // ---- Multi-Source Content-Addressed Fetcher (Tier-0 RAM/IDB -> Origin -> Explicit Mirrors) ----
+  // ---- Multi-Source Content-Addressed Fetcher (Tier-0 RAM/IDB -> Origin -> Stage -> Explicit Mirrors) ----
   const ORIGIN_ROOT = location.protocol.startsWith('http') ? location.origin : null;
-  const BLOB_BASE = (REMOTE || isLocalHost) ? (location.origin + roomBase + '/blob/') : null;
+  const BLOB_BASE = (REMOTE || isLocalHost) ? (location.origin + serviceBase + '/blob/') : null;
+  const STAGE_BASE = (REMOTE || isLocalHost) ? (location.origin + serviceBase + '/stage/') : null;
   const dec = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true });
 
   function isCoreSpellName(k) {
@@ -278,7 +409,6 @@
            Object.prototype.hasOwnProperty.call(coreSpells, norm);
   }
 
-  // Mount a content-addressed `spell-pack/1` bundle (`/c/<sha256>`, plain or gzipped JSON) with 16 MiB cap.
   async function mountPackBytes(bytes, overlayMap) {
     let rawBytes = bytes;
     if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b && typeof DecompressionStream !== 'undefined') {
@@ -309,6 +439,7 @@
 
   function casSourceUrls(h) {
     const urls = [];
+    if (STAGE_BASE) urls.push(STAGE_BASE + h);
     if (BLOB_BASE) urls.push(BLOB_BASE + h);
     if (ORIGIN_ROOT) {
       urls.push(ORIGIN_ROOT + '/c/' + h);
@@ -344,10 +475,9 @@
     if (Object.prototype.hasOwnProperty.call(coreSpells, clean + '.spell')) return { name: clean + '.spell', raw: coreSpells[clean + '.spell'] };
     if (Object.prototype.hasOwnProperty.call(packSpells, clean + '.spell')) return { name: clean + '.spell', raw: packSpells[clean + '.spell'] };
     if (Object.prototype.hasOwnProperty.call(ov, clean + '.spell')) return { name: clean + '.spell', raw: ov[clean + '.spell'] };
-    if (/^(\/c\/|blob\/)[0-9a-f]{64}$/.test(clean)) {
-      const h = clean.startsWith('blob/') ? clean.slice(5) : clean.slice(3);
+    if (/^(\/c\/|blob\/|stage\/)[0-9a-f]{64}$/.test(clean)) {
+      const h = clean.slice(clean.length - 64);
       if (casMap.has(h)) return { name: hashToName.get(h) || ('c-' + h.slice(0, 10) + '.spell'), raw: casMap.get(h) };
-      // Tier-0b: Persistent IndexedDB CAS cache (re-verifies SHA-256 on every read!)
       const cached = await idbGet(h);
       if (cached !== null) {
         if (H.sha256Str(cached) === h) {
@@ -391,7 +521,7 @@
     throw new Error('E_NOT_FOUND: ' + clean);
   }
 
-  // Optional `?atlas=<url>` bootstrap (registers verified mirrors + hash->name hints)
+  // Optional `?atlas=<url>` bootstrap
   const atlasParam = params.get('atlas');
   if (atlasParam) {
     try {
@@ -415,7 +545,6 @@
     } catch (e) { reportErr('atlas load failed: ' + String(e && e.message || e)); }
   }
 
-  // Optional `?pack=/c/<sha256>` mount when not already mounted by CES remote shell
   const qsPack = params.get('pack');
   if (qsPack && !REMOTE) {
     try { await mountPackRef(qsPack); } catch (e) { reportErr(e && e.message || e); }
@@ -453,11 +582,10 @@
   }
 
   async function postAck(ackObj) {
-    if (!ackObj.seq) return;
-    if (roomWsUrl && host && typeof host.sendRoomJson === 'function') {
+    if (machineWsUrl && host && typeof host.sendRoomJson === 'function') {
       host.sendRoomJson(Object.assign({ type: 'ack' }, ackObj));
     }
-    if (!isLocalHost) return;
+    if (!isLocalHost || !ackObj.seq) return;
     try {
       await fetch('/ack', {
         method: 'POST',
@@ -494,7 +622,7 @@
       const baseH = Math.max(16, Math.round(sh * scale));
       const attempts = hasCrop
         ? [[baseW, baseH, 0.88], [baseW, baseH, 0.68], [Math.max(16, Math.round(baseW * 0.75)), Math.max(16, Math.round(baseH * 0.75)), 0.58]]
-        : [[320, 200, 0.76], [320, 200, 0.50], [240, 150, 0.55]];
+        : [[baseW, baseH, 0.76], [baseW, baseH, 0.50], [Math.max(16, Math.round(baseW * 0.75)), Math.max(16, Math.round(baseH * 0.75)), 0.55]];
       for (const [w, h, q] of attempts) {
         if (snapCanvas.width !== w || snapCanvas.height !== h) {
           snapCanvas.width = w;
@@ -514,7 +642,7 @@
   }
 
   function sendLiveSnap(seq, crop) {
-    if (!roomWsUrl || !host || typeof host.sendRoomJson !== 'function') return false;
+    if (!machineWsUrl || !host || typeof host.sendRoomJson !== 'function') return false;
     const snap = captureSnapData(crop);
     if (!snap) return false;
     const payload = {
@@ -546,6 +674,7 @@
     lastWasmMeta = null;
     const myOverlay = Object.assign(Object.create(null), packSpells);
     const seq = Number(opts.seq) || 0;
+    const persist = opts.persist !== false;
     const t0 = performance.now();
     try {
       const src = String(opts.source || '');
@@ -553,6 +682,7 @@
       const title = String(opts.title || name.replace(/\.spell$/, ''));
       const caption = String(opts.caption || '');
       const extras = opts.extra_spells || {};
+      const extraResolved = Object.create(null);
       const neededCas = Object.create(null);
       for (const [pk, pv] of Object.entries(packSpells)) {
         neededCas[H.sha256Str(pv)] = pv;
@@ -568,6 +698,7 @@
         }
         if (esrc && !isCoreSpellName(ek)) {
           myOverlay[ek] = esrc;
+          extraResolved[ek] = esrc;
           const eh = H.sha256Str(esrc);
           putRamCas(eh, esrc);
           neededCas[eh] = esrc;
@@ -581,6 +712,11 @@
       await warmChain(src, null, neededCas, myOverlay);
       if (myGen !== castGen) return false;
       castOverlay = myOverlay;
+
+      // Orthogonal multiplayer: default unnamed `chan` bus scopes cleanly to this exact program's SHA-256
+      if (typeof host.setDefaultChanTopic === 'function') {
+        host.setDefaultChanTopic('app:' + h);
+      }
 
       bootStarted = true;
       const res = await host.boot(src, name, myOverlay, neededCas);
@@ -603,10 +739,24 @@
         ? (tickMs.toFixed(1) + ' ms/tick · boot ' + bootMs.toFixed(1) + ' ms')
         : ((meta.clocks || 'event-driven') + ' · boot ' + bootMs.toFixed(1) + ' ms');
       canvas.focus();
+
+      // Persist onto your phantom-localhost machine (IndexedDB) so reload keeps YOUR stuff running!
+      if (persist && !viewingImmutable && name !== 'magic-home.spell') {
+        saveMachineState({
+          name, title, caption, source: src, sha256: h,
+          extra_spells: extraResolved, updated_ms: Date.now(),
+        }).catch(() => {});
+      }
+
       await postAck({
         seq,
         ok: true,
         err: '',
+        name,
+        title,
+        sha256: h,
+        canvas_w: canvas.width,
+        canvas_h: canvas.height,
         bloom_ms: bootMs,
         tick_ms: tickMs,
         fps: lastFpsText,
@@ -616,7 +766,6 @@
         runtime: host.runtime,
         isolated_worker: host.isolatedWorker,
       });
-      // Send immediate post-boot frame + follow-up animated frame so `look` never sees a stale seq
       scheduleSnap(myGen, seq, 60);
       if (hasTickLoop) scheduleSnap(myGen, seq, 450);
       return true;
@@ -637,25 +786,34 @@
     }
   }
 
-  function bootHomeSpell() {
+  function bootEmptyMachine() {
     if (coreSpells['magic-home.spell']) {
-      const mcpUrl = (REMOTE || isLocalHost)
-        ? (location.origin + roomBase + '/r/' + encodeURIComponent(activeRoom) + '/mcp')
-        : '';
-      const src = mcpUrl
-        ? (coreSpells['magic-home.spell'].trimEnd() + '\n' + mcpUrl + '\n')
-        : coreSpells['magic-home.spell'];
-      return runSpell({ name: 'magic-home.spell', title: 'spell', source: src });
+      const base = coreSpells['magic-home.spell'];
+      const safeUrl = machineMcpUrl.replace(/["\\\r\n]/g, '');
+      const nl = base.indexOf('\n');
+      const src = (nl >= 0 && safeUrl)
+        ? (base.slice(0, nl + 1) + '#define MACHINE_MCP_URL "' + safeUrl + '"\n' + base.slice(nl + 1))
+        : base;
+      return runSpell({ name: 'magic-home.spell', title: 'spell', source: src, persist: false });
     }
     return Promise.resolve(false);
   }
+
+  bootRefHandler = async (ref) => {
+    try {
+      const got = await fetchRef(ref);
+      await runSpell({ name: got.name, title: got.name, source: got.raw, persist: !viewingImmutable });
+    } catch (e) {
+      reportErr('sys_boot failed: ' + String(e && e.message || e));
+    }
+  };
 
   function handleRuntimeError(e) {
     paused = true;
     const emsg = String(e && e.message || e);
     reportErr(emsg);
-    if (curWorld && curWorld.seq) {
-      postAck({ seq: curWorld.seq, ok: false, err: emsg, runtime: host.runtime, isolated_worker: host.isolatedWorker });
+    if (curWorld) {
+      postAck({ seq: curWorld.seq || 0, ok: false, err: emsg, runtime: host.runtime, isolated_worker: host.isolatedWorker });
     }
   }
 
@@ -690,6 +848,20 @@
   });
   canvas.addEventListener('pointermove', (e) => { if (!paused && curWorld) pendingMove = H.canvasPoint(canvas, e); });
 
+  let resizeTimer = null;
+  window.addEventListener('resize', () => {
+    if (resizeTimer) clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      resizeTimer = null;
+      if (!paused && curWorld && typeof host.sendResize === 'function') {
+        host.sendResize(
+          Math.max(320, Math.floor(window.innerWidth || 1280)),
+          Math.max(200, Math.floor(window.innerHeight || 800))
+        ).then(() => { dirty = true; }).catch(() => {});
+      }
+    }, 80);
+  });
+
   async function applyIncomingRun(data) {
     if (!data || typeof data !== 'object') return;
     const sha = String(data.sha256 || '').replace(/^\/c\//, '') ||
@@ -708,25 +880,32 @@
     }
     if (!source) return;
     lastCastKey = key;
-    await runSpell(Object.assign({}, data, { source }));
+    viewingImmutable = false;
+    await runSpell(Object.assign({}, data, { source, persist: true }));
   }
 
-  let roomWelcomeSeen = false;
-  let homeFallbackTimer = null;
-  function clearHomeFallback() {
-    if (homeFallbackTimer) { clearTimeout(homeFallbackTimer); homeFallbackTimer = null; }
-  }
-
-  onRoomMsgRef = async (d) => {
+  onMachineMsgRef = async (d) => {
     try {
       if (d.type === 'welcome') {
-        roomWelcomeSeen = true;
-        clearHomeFallback();
-        if (!safeMode && !bootedFromHash && d.current) await applyIncomingRun(d.current);
-        else if (!curWorld) await bootHomeSpell();
-        else scheduleSnap(castGen, curWorld.seq || 0, 300);
+        if (curWorld) {
+          scheduleSnap(castGen, curWorld.seq || 0, 120);
+          postAck({
+            seq: curWorld.seq || 0,
+            ok: true,
+            err: '',
+            name: curWorld.name,
+            title: curWorld.title,
+            sha256: curWorld.trueName,
+            canvas_w: canvas.width,
+            canvas_h: canvas.height,
+            fps: lastFpsText,
+            lineage: (curWorld.meta && curWorld.meta.lineage) || [],
+            pins: (curWorld.meta && curWorld.meta.pins) || [],
+            runtime: host.runtime,
+            isolated_worker: host.isolatedWorker,
+          });
+        }
       } else if (d.type === 'cast') {
-        clearHomeFallback();
         await applyIncomingRun(d);
       } else if (d.type === 'snap_req') {
         if (curWorld && !paused) {
@@ -736,51 +915,68 @@
           sendLiveSnap(curWorld.seq || 0, crop);
         }
       } else if (d.type === 'last_failed') {
-        clearHomeFallback();
-        if (!curWorld) await bootHomeSpell();
         reportErr('Skipped crashed run #' + d.seq + ' (' + d.name + '): ' + d.err);
       } else if (d.type === 'reset') {
-        clearHomeFallback();
         lastCastKey = '';
-        await bootHomeSpell();
+        await clearMachineState();
+        await bootEmptyMachine();
       }
     } catch (e) {
       reportErr(e && e.message || e);
     }
   };
 
-  // ---- Boot from URL Hash OR Room Welcome (No Green CRT Flash Before Room App!) ----
+  // ---- Boot Priority: (1) Immutable Hash URL (#c= / #play= / #gh=) -> (2) Saved Local Machine -> (3) Empty Bare Metal ----
   let bootedInitial = false;
   let initialErr = '';
-  const hash = location.hash || '';
-  if (!safeMode && hash.startsWith('#play=')) {
-    try {
+  async function bootFromHash(rawHash) {
+    const hash = String(rawHash || '');
+    if (hash.startsWith('#play=')) {
       const decSrc = await H.decompressSpell(hash.slice(6));
-      bootedInitial = await runSpell({ name: 'shared.spell', title: 'shared', source: decSrc });
-      bootedFromHash = bootedInitial;
-    } catch (e) { initialErr = String(e && e.message || e); }
-  } else if (!safeMode && (hash.startsWith('#c=') || hash.startsWith('#gh='))) {
-    try {
+      viewingImmutable = true;
+      return runSpell({ name: 'shared.spell', title: 'shared', source: decSrc, persist: false });
+    }
+    if (hash.startsWith('#c=') || hash.startsWith('#gh=')) {
       const ref = hash.startsWith('#c=')
         ? ('/c/' + decodeURIComponent(hash.slice(3)).replace(/^\/c\//, ''))
         : ('gh:' + decodeURIComponent(hash.slice(4)));
       const got = await fetchRef(ref);
-      bootedInitial = await runSpell({ name: got.name, title: got.name, source: got.raw });
-      bootedFromHash = bootedInitial;
+      viewingImmutable = true;
+      return runSpell({ name: got.name, title: got.name, source: got.raw, persist: false });
+    }
+    return false;
+  }
+
+  if (!safeMode && (location.hash.startsWith('#play=') || location.hash.startsWith('#c=') || location.hash.startsWith('#gh='))) {
+    try {
+      bootedInitial = await bootFromHash(location.hash);
+    } catch (e) { initialErr = String(e && e.message || e); }
+  }
+  if (!bootedInitial && !safeMode) {
+    try {
+      const saved = await loadSavedMachineState();
+      if (saved && saved.source) {
+        bootedInitial = await runSpell(Object.assign({}, saved, { persist: false }));
+      }
     } catch (e) { initialErr = String(e && e.message || e); }
   }
   if (!bootedInitial) {
-    if (roomWsUrl && !safeMode && !roomWelcomeSeen) {
-      // Wait briefly for room `welcome` so populated rooms boot straight into their app with zero CRT flash
-      homeFallbackTimer = setTimeout(() => {
-        homeFallbackTimer = null;
-        if (!curWorld) bootHomeSpell();
-      }, 1500);
-    } else {
-      await bootHomeSpell();
-    }
+    await bootEmptyMachine();
     if (initialErr) reportErr(initialErr);
   }
+
+  window.addEventListener('hashchange', async () => {
+    try {
+      if (location.hash.startsWith('#play=') || location.hash.startsWith('#c=') || location.hash.startsWith('#gh=')) {
+        await bootFromHash(location.hash);
+      } else {
+        viewingImmutable = false;
+        const saved = await loadSavedMachineState();
+        if (saved && saved.source) await runSpell(Object.assign({}, saved, { persist: false }));
+        else await bootEmptyMachine();
+      }
+    } catch (e) { reportErr(e && e.message || e); }
+  });
 
   // Keep /events connected on localhost (for local stdio MCP closed-loop parity alongside WS)
   if (isLocalHost && typeof EventSource !== 'undefined') {
@@ -797,7 +993,8 @@
     });
     es.addEventListener('reset', async () => {
       lastCastKey = '';
-      await bootHomeSpell();
+      await clearMachineState();
+      await bootEmptyMachine();
     });
     es.onerror = () => { sseConnected = false; };
   }
@@ -825,11 +1022,13 @@
   window.__MAGIC__ = {
     get runtime() { return host.runtime; },
     get isolatedWorker() { return host.isolatedWorker; },
-    get room() { return activeRoom; },
+    get machineId() { return machineId; },
+    get mcpUrl() { return machineMcpUrl; },
     get lastError() { return lastError; },
     manifestSpell: runSpell,
     runSpell,
-    bootHomeSpell,
+    bootEmptyMachine,
+    bootHomeSpell: bootEmptyMachine,
     mountPackBytes,
     mountPackRef,
     fetchRef,

@@ -212,10 +212,10 @@ try {
   const rState = await rawReq({ port, reqPath: '/state', headers: { Host: validHost } });
   check('/state is empty after POST /reset', JSON.parse(rState.body).empty === true);
 
-  // 8. Room WebSocket (`/ws?room=arcade`): CSWSH Origin check + cross-client `chan` fan-out + `/r/<room>/cast` + `/sea` + `/blob/`
+  // 8. Machine WebSocket (`/ws?m=<id>`): CSWSH Origin check + orthogonal topic `chan` fan-out + `/m/<id>/cast` + `/publish` + `/sea` + `/blob/`
   const cswshStatus = await new Promise((resolve) => {
     const req = http.request({
-      host: '127.0.0.1', port, path: '/ws?room=arcade', method: 'GET',
+      host: '127.0.0.1', port, path: '/ws?m=aaaaaaaaaaaaaaaaaaaaaaaa', method: 'GET',
       headers: {
         Host: validHost,
         Origin: 'https://evil.example',
@@ -252,88 +252,104 @@ try {
     tick();
   });
 
-  const peerA = await openWs(`ws://127.0.0.1:${port}/ws?room=arcade`);
-  const peerB = await openWs(`ws://127.0.0.1:${port}/ws?room=arcade`);
+  const MID_A = 'aaaaaaaaaaaaaaaaaaaaaaaa';
+  const MID_B = 'bbbbbbbbbbbbbbbbbbbbbbbb';
+  const peerA = await openWs(`ws://127.0.0.1:${port}/ws?m=${MID_A}`);
+  const peerB = await openWs(`ws://127.0.0.1:${port}/ws?m=${MID_B}`);
   const wA = await waitForMsg(peerA.msgs, (m) => m.type === 'welcome');
   const wB = await waitForMsg(peerB.msgs, (m) => m.type === 'welcome');
-  check('WS peerA + peerB receive room welcome with peer count >= 2',
-    wA && wA.room === 'arcade' && wB && wB.peers >= 2, JSON.stringify({ wA, wB }));
+  check('WS peerA + peerB receive independent machine welcomes',
+    wA && wA.machine_id === MID_A && wB && wB.machine_id === MID_B, JSON.stringify({ wA, wB }));
 
-  // Cross-client `chan` broadcast with zero self-echo!
-  peerA.ws.send(JSON.stringify({ type: 'chan', topic: 'lobby', msg: 'stroke:3,4,#5ce1e6' }));
+  // Orthogonal topic-scoped `chan` broadcast across different machines with zero self-echo!
+  peerA.ws.send(JSON.stringify({ type: 'chan_join', topic: 'app:coral' }));
+  peerB.ws.send(JSON.stringify({ type: 'chan_join', topic: 'app:coral' }));
+  await new Promise((r) => setTimeout(r, 30));
+  peerA.ws.send(JSON.stringify({ type: 'chan', topic: 'app:coral', msg: 'stroke:3,4,#5ce1e6' }));
   const gotChanB = await waitForMsg(peerB.msgs, (m) => m.type === 'chan' && m.msg === 'stroke:3,4,#5ce1e6');
   await new Promise((r) => setTimeout(r, 60));
   const selfEchoA = peerA.msgs.find((m) => m.type === 'chan' && m.msg === 'stroke:3,4,#5ce1e6');
-  check('WS cross-client chan fan-out delivers to peerB with ZERO self-echo on peerA',
-    Boolean(gotChanB && gotChanB.topic === 'lobby' && !selfEchoA), JSON.stringify({ gotChanB, selfEchoA }));
+  check('WS orthogonal topic chan delivers across machines with ZERO self-echo',
+    Boolean(gotChanB && gotChanB.topic === 'app:coral' && !selfEchoA), JSON.stringify({ gotChanB, selfEchoA }));
 
-  // Room cast -> broadcasts live to BOTH peers + populates /sea and /blob/<sha256>
-  const rRoomCast = await rawReq({
-    port, method: 'POST', reqPath: '/r/arcade/cast',
+  // Machine cast -> notifies ONLY Machine A (Machine B untouched!)
+  const rMachCast = await rawReq({
+    port, method: 'POST', reqPath: `/m/${MID_A}/cast`,
     headers: { Host: validHost, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ source: '#! md\n# Arcade Room Live\n', name: 'arcade.md.spell', title: 'Arcade Live' }),
+    body: JSON.stringify({ source: '#! md\n# Machine A Live\n', name: 'machine-a.md.spell', title: 'Machine A' }),
   });
-  check('POST /r/arcade/cast returns 200 with sha256 + blob ref', rRoomCast.status === 200);
-  const rcJson = JSON.parse(rRoomCast.body);
+  check('POST /m/<id>/cast returns 200 with sha256', rMachCast.status === 200);
+  const rcJson = JSON.parse(rMachCast.body);
   const castA = await waitForMsg(peerA.msgs, (m) => m.type === 'cast' && m.sha256 === rcJson.sha256);
-  const castB = await waitForMsg(peerB.msgs, (m) => m.type === 'cast' && m.sha256 === rcJson.sha256);
-  check('POST /r/arcade/cast broadcasts live cast event to both WS peers', Boolean(castA && castB));
+  await new Promise((r) => setTimeout(r, 60));
+  const castB = peerB.msgs.find((m) => m.type === 'cast' && m.sha256 === rcJson.sha256);
+  check('POST /m/<id>/cast pushes live ONLY to Machine A (Machine B isolated!)', Boolean(castA && !castB));
+
+  // Immutable publish -> populates /sea, /blob/<sha256>, and /atlas with #c=<sha256> share_url
+  const rPub = await rawReq({
+    port, method: 'POST', reqPath: '/publish',
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ source: '#! md\n# Machine A Live\n', name: 'machine-a.md.spell', title: 'Machine A' }),
+  });
+  const pubJson = JSON.parse(rPub.body);
+  check('POST /publish returns immutable share_url /#c=<sha256>',
+    rPub.status === 200 && pubJson.ok === true && pubJson.share_url.endsWith('/#c=' + rcJson.sha256), rPub.body);
 
   const rSea = await rawReq({ port, reqPath: '/sea', headers: { Host: validHost } });
   const seaJson = JSON.parse(rSea.body);
-  check('GET /sea lists recent room cast with sha256',
-    rSea.status === 200 && seaJson.entries.some((e) => e.sha256 === rcJson.sha256 && e.room === 'arcade'),
+  check('GET /sea lists published program with sha256 & share_url',
+    rSea.status === 200 && seaJson.entries.some((e) => e.sha256 === rcJson.sha256 && e.share_url),
     rSea.body);
   const rBlob = await rawReq({ port, reqPath: '/blob/' + rcJson.sha256, headers: { Host: validHost } });
   check('GET /blob/<sha256> serves exact spell text',
-    rBlob.status === 200 && rBlob.body === '#! md\n# Arcade Room Live\n', rBlob.body);
+    rBlob.status === 200 && rBlob.body === '#! md\n# Machine A Live\n', rBlob.body);
 
-  // 9. Streamable HTTP MCP (`/r/arcade/mcp`): Origin check, initialize, 202 notify, cast, WS ack -> peek!
+  // 9. Streamable HTTP MCP (`/m/<id>/mcp`): Origin check, initialize, 202 notify, publish, WS ack -> peek!
   const rMcpOrigin = await rawReq({
-    port, method: 'POST', reqPath: '/r/arcade/mcp',
+    port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
     headers: { Host: validHost, Origin: 'https://evil.example', 'Content-Type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
   });
-  check('Cross-origin POST /r/arcade/mcp rejected with 403', rMcpOrigin.status === 403, String(rMcpOrigin.status));
+  check('Cross-origin POST /m/<id>/mcp rejected with 403', rMcpOrigin.status === 403, String(rMcpOrigin.status));
 
   const rMcpInit = await rawReq({
-    port, method: 'POST', reqPath: '/r/arcade/mcp',
+    port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
     headers: { Host: validHost, 'Content-Type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
   });
-  check('POST /r/arcade/mcp initialize returns 200 + protocolVersion 2025-03-26',
+  check('POST /m/<id>/mcp initialize returns 200 + protocolVersion 2025-03-26',
     rMcpInit.status === 200 && JSON.parse(rMcpInit.body).result?.protocolVersion === '2025-03-26', rMcpInit.body);
 
   const rMcpNotif = await rawReq({
-    port, method: 'POST', reqPath: '/r/arcade/mcp',
+    port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
     headers: { Host: validHost, 'Content-Type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
   });
-  check('POST /r/arcade/mcp notification returns 202', rMcpNotif.status === 202, String(rMcpNotif.status));
+  check('POST /m/<id>/mcp notification returns 202', rMcpNotif.status === 202, String(rMcpNotif.status));
 
   peerA.ws.send(JSON.stringify({
     type: 'ack', seq: rcJson.seq, ok: true, bloom_ms: 9.5, runtime: 'wasm32', isolated_worker: true,
   }));
   await new Promise((r) => setTimeout(r, 40));
   const rMcpPeek = await rawReq({
-    port, method: 'POST', reqPath: '/r/arcade/mcp',
+    port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
     headers: { Host: validHost, 'Content-Type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'peek', arguments: {} } }),
   });
   const peekTxt = JSON.parse(JSON.parse(rMcpPeek.body).result.content[0].text);
-  check('POST /r/arcade/mcp peek returns WS browser ack telemetry + source',
-    peekTxt.ok === true && peekTxt.last_ack?.ok === true && peekTxt.last_ack?.runtime === 'wasm32' && peekTxt.source.includes('Arcade Room Live'),
+  check('POST /m/<id>/mcp peek returns WS browser ack telemetry + source',
+    peekTxt.ok === true && peekTxt.last_ack?.ok === true && peekTxt.last_ack?.runtime === 'wasm32' && peekTxt.source.includes('Machine A Live'),
     rMcpPeek.body);
 
   // 10. GET /atlas + MCP atlas_search / atlas_inspect / atlas_packs
   const rAtlas = await rawReq({ port, reqPath: '/atlas', headers: { Host: validHost } });
   const atlJson = JSON.parse(rAtlas.body);
-  check('GET /atlas returns spell-atlas/1 merging repo pack + live room cast',
+  check('GET /atlas returns spell-atlas/1 merging repo pack + published program',
     rAtlas.status === 200 && atlJson.format === 'spell-atlas/1' && Boolean(atlJson.nodes[rcJson.sha256]) && Object.keys(atlJson.nodes).length >= 50,
     `nodes=${Object.keys(atlJson.nodes || {}).length}`);
 
   const rAS = await rawReq({
-    port, method: 'POST', reqPath: '/r/arcade/mcp',
+    port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
     headers: { Host: validHost, 'Content-Type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'atlas_search', arguments: { query: 'mandelbrot' } } }),
   });
@@ -342,7 +358,7 @@ try {
     asTxt.ok === true && asTxt.total >= 2, rAS.body);
 
   const rAI = await rawReq({
-    port, method: 'POST', reqPath: '/r/arcade/mcp',
+    port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
     headers: { Host: validHost, 'Content-Type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'atlas_inspect', arguments: { ref: 'c-wasm' } } }),
   });
@@ -351,7 +367,7 @@ try {
     aiTxt.ok === true && aiTxt.used_by_nodes.length >= 1 && typeof aiTxt.source === 'string' && aiTxt.source.includes('c-wasm'), rAI.body);
 
   const rAP = await rawReq({
-    port, method: 'POST', reqPath: '/r/arcade/mcp',
+    port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
     headers: { Host: validHost, 'Content-Type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'atlas_packs', arguments: {} } }),
   });
@@ -361,16 +377,16 @@ try {
 
   // 11. MCP literacy (read_guide, resources/list, resources/read, prompts/list) & vision (WS snap -> look image block)
   const rRG = await rawReq({
-    port, method: 'POST', reqPath: '/r/arcade/mcp',
+    port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
     headers: { Host: validHost, 'Content-Type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'read_guide', arguments: { topic: 'c-wasm' } } }),
   });
   const rgTxt = JSON.parse(rRG.body).result.content[0].text;
-  check('MCP read_guide(c-wasm) returns exact integer-only compiler rules',
-    rgTxt.includes('NO `float`') && rgTxt.includes('on_key') && rgTxt.includes('int fb[256000]'));
+  check('MCP read_guide(c-wasm) returns exact integer-only compiler rules & 1M-pixel fb',
+    rgTxt.includes('NO `float`') && rgTxt.includes('on_key') && rgTxt.includes('int fb[1048576]'));
 
   const rRes = await rawReq({
-    port, method: 'POST', reqPath: '/r/arcade/mcp',
+    port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
     headers: { Host: validHost, 'Content-Type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'resources/list', params: {} }),
   });
@@ -381,7 +397,7 @@ try {
   peerA.ws.send(JSON.stringify({ type: 'snap', seq: rcJson.seq, mime: 'image/jpeg', w: 320, h: 200, data: fakeSnapB64 }));
   await new Promise((r) => setTimeout(r, 40));
   const rLook = await rawReq({
-    port, method: 'POST', reqPath: '/r/arcade/mcp',
+    port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
     headers: { Host: validHost, 'Content-Type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'look', arguments: {} } }),
   });
@@ -392,7 +408,7 @@ try {
   peerA.ws.close();
   peerB.ws.close();
 
-  console.log(`magic/test_serve.mjs: PASSED=${pass} FAILED=0 (Host/Origin/413/Line-0/CAS/Ack/Anti-Replay/Reset/WS-Room/MCP-HTTP)`);
+  console.log(`magic/test_serve.mjs: PASSED=${pass} FAILED=0 (Host/Origin/413/Line-0/CAS/Ack/Anti-Replay/Reset/WS-Machine/MCP-HTTP)`);
 } finally {
   child.kill('SIGTERM');
   fs.rmSync(TMP_STATE, { recursive: true, force: true });
