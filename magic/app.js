@@ -712,8 +712,8 @@
     resetBtn.type = 'button';
     resetBtn.id = 'spell-nav-reset';
     resetBtn.className = 'spell-nav-btn hidden';
-    resetBtn.textContent = 'Reset';
-    resetBtn.title = 'Reset personal machine back to default cartridge';
+    resetBtn.textContent = 'Home';
+    resetBtn.title = 'Return personal machine to SPELL/OS home';
     resetBtn.addEventListener('click', async () => {
       lastCastKey = '';
       bootStack.length = 0;

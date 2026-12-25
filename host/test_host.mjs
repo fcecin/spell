@@ -3389,7 +3389,7 @@ int render(int t) {
       });
       const wtDrawCmds = (wtStep.ops || []).filter((o) => o.kind === 'surface_draw' && o.sid === 's0').flatMap((o) => o.cmds || []);
       const wtTexts = wtDrawCmds.filter((c) => c[0] === 'text').map((c) => c[3]);
-      const wtHasBg = wtDrawCmds.some((c) => c[0] === 'rect' && c[5] === 'rgba(20,17,15,0.88)');
+      const wtHasBg = wtDrawCmds.some((c) => c[0] === 'rect' && c[5] === 'rgba(20,17,15,0.92)');
       const wtHasAmberBd = wtDrawCmds.some((c) => c[0] === 'rect' && c[5] === '#e8a830' && c[6] === false);
       check('Round-1 §3: #! wiretap intercepts real chan TX/RX + net count + wire preview and renders warm bottom-left strip',
         wtHasBg && wtHasAmberBd &&
@@ -3430,9 +3430,9 @@ int render(int t) {
         bcastMsgs: [{ topic: '', msg: 'M|d614|HERO|Kael' }],
       });
       const fStack = rStack.frames.find((f) => f.sid === 's0');
-      // Child usable height = 260 - 14 = 246; wiretap strip sits bottom-left at x=6, y=246-32-6=208
-      // In s0 coords: x = 20 + 6 = 26, y = 20 + 14 + 208 = 242 -> amber border #e8a830 (232, 168, 48)!
-      const wtBorderPx = pxAt(fStack, 20 + 6, 20 + 14 + (246 - 32 - 6));
+      // Child usable 460x246; wiretap strip sits bottom-right (sw=246, sh=30, sx=460-246-6=208, sy=246-30-4=212)
+      // In s0 coords: x = 20 + 208 = 228, y = 20 + 14 + 212 = 246 -> amber border #e8a830 (232, 168, 48)!
+      const wtBorderPx = pxAt(fStack, 20 + 208, 20 + 14 + (246 - 30 - 4));
       check('Round-1 §2+§3: win_wrap stacks wiretap -> amber-crt -> c-kit -> c-wasm and renders bottom-left wiretap strip inside portal',
         storeOpVal(rStack, 's1_lin') === 'wiretap -> amber-crt -> c-kit -> c-wasm' &&
         wtBorderPx[0] === 232 && wtBorderPx[1] === 168 && wtBorderPx[2] === 48,
