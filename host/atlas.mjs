@@ -39,6 +39,7 @@ export const MAGIC_PACK_ALLOWLIST = new Set([
   'forms.spell',
   'forth.spell',
   'frame.spell',
+  'halftone.spell',
   'interp.spell',
   'logo.spell',
   'lua-wasm.spell',
@@ -58,6 +59,7 @@ export const MAGIC_PACK_ALLOWLIST = new Set([
   'tiny-c.spell',
   'tracker.spell',
   'wasm-jit.spell',
+  'wiretap.spell',
   'xray.spell',
 ]);
 
@@ -66,11 +68,13 @@ const LAYER_NAMES = new Set([
   'alias.spell',
   'amber-crt.spell',
   'frame.spell',
+  'halftone.spell',
   'interp.spell',
   'profile.spell',
   'rio.spell',
   'sea.spell',
   'wasm-jit.spell',
+  'wiretap.spell',
 ]);
 const TONGUE_NAMES = new Set([
   'arcade.spell',
@@ -740,7 +744,7 @@ export function exportCompactIndex(atlas) {
       n: (nd.names && nd.names[0]) || ('c-' + nd.sha256.slice(0, 10) + '.spell'),
       k: nd.kind || 'program',
       b: Number(nd.bytes) || 0,
-      s: String(nd.summary || '').slice(0, 64),
+      s: String(nd.summary || '').slice(0, 48),
     };
     if (Array.isArray(nd.stack) && nd.stack.length > 0) row.st = nd.stack;
     if (Array.isArray(nd.parents) && nd.parents.length > 0) row.p = nd.parents;

@@ -612,6 +612,13 @@
     }
 
     const PORTAL_FALLBACK_U32 = 0xFF161210;
+    const HOST_RAIL_H = 14;
+    const HOST_RAIL_BG_U32 = 0xFF17191C;   // #1c1917 warm espresso-charcoal
+    const HOST_RAIL_LINE_U32 = 0xFF30353B; // #3b3530 warm 1px bottom hairline
+
+    function embedChildHeight(ch) {
+      return ch > 18 ? (ch - HOST_RAIL_H) : ch;
+    }
 
     function pushSurfaceEvent(sid, ev) {
       let q = surfaceEvents.get(sid);
@@ -744,6 +751,19 @@
         const rb0 = hasRamp ? Number(ramp[4]) : 0;
         const rb1 = hasRamp ? Number(ramp[5]) : 0;
 
+        const railBgU32 = hasRamp
+          ? (() => {
+              const [nr, ng, nb] = mapRgbWithRamp(0x1c, 0x19, 0x17, ramp);
+              return ((0xFF000000 | (nb << 16) | (ng << 8) | nr) >>> 0);
+            })()
+          : HOST_RAIL_BG_U32;
+        const railLineU32 = hasRamp
+          ? (() => {
+              const [nr, ng, nb] = mapRgbWithRamp(0x3b, 0x35, 0x30, ramp);
+              return ((0xFF000000 | (nb << 16) | (ng << 8) | nr) >>> 0);
+            })()
+          : HOST_RAIL_LINE_U32;
+
         for (let s = 1; s <= 7; s++) {
           const emb = embedBySlot[s];
           if (!emb || !emb.visible || emb.cw <= 0 || emb.ch <= 0) continue;
@@ -756,6 +776,11 @@
           const x1 = Math.min(w, ecx + ecw);
           const y1 = Math.min(h, ecy + ech);
           if (x0 >= x1 || y0 >= y1) continue;
+
+          const hasRail = ech > 18;
+          const railH = hasRail ? HOST_RAIL_H : 0;
+          const childY0 = ecy + railH;
+          const childH = Math.max(1, ech - railH);
 
           const hasChildPx = Boolean(emb.hasFrame && emb.rgba32 && emb.bufW > 0 && emb.bufH > 0);
           const needRampChild = hasRamp && !emb.ramped;
@@ -780,9 +805,24 @@
 
           for (let py = y0; py < y1; py++) {
             const rowOff = py * w;
+            if (hasRail && py < childY0) {
+              const railPx = (py === childY0 - 1) ? railLineU32 : railBgU32;
+              for (let px = x0; px < x1; px++) {
+                const idx = rowOff + px;
+                const tag = src32 ? (src32[idx] >>> 24) : srcView[(idx << 2) + 3];
+                if (tag !== s) continue;
+                visPx++;
+                if (px < visMinX) visMinX = px;
+                if (px > visMaxX) visMaxX = px;
+                if (py < visMinY) visMinY = py;
+                if (py > visMaxY) visMaxY = py;
+                out32[idx] = railPx;
+              }
+              continue;
+            }
             let childRowOff = 0;
             if (hasChildPx) {
-              let sy = (((py - ecy) * childBufH) / ech) | 0;
+              let sy = (((py - childY0) * childBufH) / childH) | 0;
               if (sy < 0) sy = 0;
               else if (sy >= childBufH) sy = childBufH - 1;
               childRowOff = sy * childBufW;
@@ -817,21 +857,28 @@
 
           if (visPx > 0 && emb.badge && (emb.badgeLocked || emb.hasFrame)) {
             const rawLbl = String(emb.badge).slice(0, 48);
-            const maxBw = Math.max(40, ecw - 8);
-            const bw = Math.min(Math.max(40, rawLbl.length * 6 + 10), maxBw);
-            const bh = 14;
+            const maxBw = Math.max(36, ecw - 8);
+            const bw = Math.min(Math.max(36, rawLbl.length * 6 + 10), maxBw);
             const label = rawLbl.slice(0, Math.max(4, Math.floor((bw - 10) / 6)));
-            const rectOwned = (bx, by) => {
-              if (bx < 0 || by < 0 || bx + bw > w || by + bh > h) return false;
-              const mx = bx + (bw >> 1), my = by + (bh >> 1);
+            const isPriv = /\b(net|proc)\b/.test(rawLbl);
+            const fgBase = isPriv ? '#e8a830' : '#ece5d8';
+            const bdBase = isPriv ? '#b88220' : '#4a433d';
+            const fgCol = hasRamp ? applyCssRamp(fgBase, ramp) : fgBase;
+            const bdCol = hasRamp ? applyCssRamp(bdBase, ramp) : bdBase;
+            const rectOwned = (bx, by, rw, rh) => {
+              if (bx < 0 || by < 0 || bx + rw > w || by + rh > h) return false;
+              const mx = bx + (rw >> 1), my = by + (rh >> 1);
+              const q1 = bx + (rw >> 2), q3 = bx + ((rw * 3) >> 2);
               const pts = [
                 bx, by,
-                bx + bw - 1, by,
-                bx, by + bh - 1,
-                bx + bw - 1, by + bh - 1,
+                bx + rw - 1, by,
+                bx, by + rh - 1,
+                bx + rw - 1, by + rh - 1,
                 mx, my,
                 mx, by,
-                mx, by + bh - 1,
+                mx, by + rh - 1,
+                q1, my,
+                q3, my,
               ];
               for (let k = 0; k < pts.length; k += 2) {
                 const tidx = pts[k + 1] * w + pts[k];
@@ -840,27 +887,34 @@
               }
               return true;
             };
-            let bx = -1, by = -1;
-            const trX = ecx + ecw - bw - 4, trY = ecy + 4;
-            const tlX = ecx + 4, tlY = ecy + 4;
-            if (rectOwned(trX, trY)) {
-              bx = trX; by = trY;
-            } else if (rectOwned(tlX, tlY)) {
-              bx = tlX; by = tlY;
-            } else if ((visMaxX - visMinX + 1) >= bw + 6 && (visMaxY - visMinY + 1) >= bh + 6) {
-              const fbX = visMinX + 4, fbY = visMinY + 4;
-              if (rectOwned(fbX, fbY)) {
-                bx = fbX; by = fbY;
+            const railBh = 13;
+            const trX = ecx + ecw - bw - 4;
+            const tlX = ecx + 4;
+            if (hasRail && rectOwned(trX, ecy, bw, railBh)) {
+              pendingHostBadges.push(['text', trX + 5, ecy + 2, label, fgCol, 1, '5x7']);
+            } else if (hasRail && rectOwned(tlX, ecy, bw, railBh)) {
+              pendingHostBadges.push(['text', tlX + 5, ecy + 2, label, fgCol, 1, '5x7']);
+            } else {
+              const fbBh = 14;
+              let bx = -1, by = -1;
+              if (!hasRail && rectOwned(trX, ecy + 2, bw, fbBh)) {
+                bx = trX; by = ecy + 2;
+              } else if (!hasRail && rectOwned(tlX, ecy + 2, bw, fbBh)) {
+                bx = tlX; by = ecy + 2;
+              } else if ((visMaxX - visMinX + 1) >= bw + 6 && (visMaxY - visMinY + 1) >= fbBh + 6) {
+                const fbX = visMinX + 4, fbY = visMinY + 4;
+                if (rectOwned(fbX, fbY, bw, fbBh)) {
+                  bx = fbX; by = fbY;
+                }
               }
-            }
-            if (bx >= 0 && by >= 0) {
-              const bdCol = hasRamp ? applyCssRamp('#4a6080', ramp) : '#4a6080';
-              const fgCol = hasRamp ? applyCssRamp('#9ec5e8', ramp) : '#9ec5e8';
-              pendingHostBadges.push(
-                ['rect', bx, by, bw, bh, 'rgba(10,14,22,0.82)', true],
-                ['rect', bx, by, bw, bh, bdCol, false],
-                ['text', bx + 5, by + 2, label, fgCol, 1, '5x7'],
-              );
+              if (bx >= 0 && by >= 0) {
+                const bgCol = hasRamp ? applyCssRamp('rgba(28,25,23,0.90)', ramp) : 'rgba(28,25,23,0.90)';
+                pendingHostBadges.push(
+                  ['rect', bx, by, bw, fbBh, bgCol, true],
+                  ['rect', bx, by, bw, fbBh, bdCol, false],
+                  ['text', bx + 5, by + 2, label, fgCol, 1, '5x7'],
+                );
+              }
             }
           }
         }
@@ -1001,11 +1055,13 @@
             if (slot < 1 || slot > 7 || embedBySlot[slot] !== null || embedSurfaces.has(sid)) {
               throw new Error('E_FUEL: invalid or duplicate embedded portal slot ' + slot);
             }
+            const childH = embedChildHeight(h);
+            surfaceDims.set(sid, { w, h: childH });
             const emb = {
               sid,
               slot,
               w,
-              h,
+              h: childH,
               cx: 0,
               cy: 0,
               cw: w,
@@ -1041,7 +1097,6 @@
           const cw = Math.max(0, Math.min(2048, Number(args[3]) | 0));
           const ch = Math.max(0, Math.min(1600, Number(args[4]) | 0));
           const visible = args.length >= 6 ? Boolean(args[5]) : true;
-          if (cw > 0 && ch > 0) surfaceDims.set(sid, { w: cw, h: ch });
           const emb = embedSurfaces.get(sid);
           if (emb) {
             emb.cx = cx;
@@ -1049,10 +1104,14 @@
             emb.cw = cw;
             emb.ch = ch;
             if (cw > 0 && ch > 0) {
+              const childH = embedChildHeight(ch);
               emb.w = cw;
-              emb.h = ch;
+              emb.h = childH;
+              surfaceDims.set(sid, { w: cw, h: childH });
             }
             emb.visible = visible;
+          } else if (cw > 0 && ch > 0) {
+            surfaceDims.set(sid, { w: cw, h: ch });
           }
           return true;
         }
@@ -1381,7 +1440,8 @@
           if (ptr < 0 || ptr + src.length > mem.length) {
             throw new Error('E_WASM_OOB: write-bytes out of bounds at ' + ptr);
           }
-          for (let i = 0; i < src.length; i++) mem[ptr + i] = src[i] & 255;
+          if (src instanceof Uint8Array) mem.set(src, ptr);
+          else for (let i = 0; i < src.length; i++) mem[ptr + i] = src[i] & 255;
           return src.length;
         }
         return null;

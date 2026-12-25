@@ -440,6 +440,11 @@
       const [ar, ag, ab] = mapRgb(parseInt(col[1],16)*17, parseInt(col[2],16)*17, parseInt(col[3],16)*17);
       return 'rgb(' + ar + ',' + ag + ',' + ab + ')';
     }
+    const m = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9.]+))?\s*\)$/i.exec(col);
+    if (m) {
+      const [ar, ag, ab] = mapRgb(Number(m[1]) || 0, Number(m[2]) || 0, Number(m[3]) || 0);
+      return m[4] !== undefined ? ('rgba(' + ar + ',' + ag + ',' + ab + ',' + m[4] + ')') : ('rgb(' + ar + ',' + ag + ',' + ab + ')');
+    }
     return col;
   }
 

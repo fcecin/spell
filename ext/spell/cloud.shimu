@@ -668,16 +668,21 @@
             ((and (= cmd "place") (>= (len av) 4))
              (let ((cx (to-int (nth av 0)))
                    (cy (to-int (nth av 1)))
-                   (cw (max 64 (min 1280 (to-int (nth av 2)))))
-                   (ch (max 64 (min 800  (to-int (nth av 3)))))
+                   (raw-cw (to-int (nth av 2)))
+                   (raw-ch (to-int (nth av 3)))
                    (vis (if (>= (len av) 5) (to-flag (nth av 4)) true))
                    (old-w (get s "w" 640))
-                   (old-h (get s "h" 400)))
-               (let ((resized (or (!= cw old-w) (!= ch old-h))))
-                 (set! surfs (assoc surfs sid (assoc s "w" cw "h" ch "cx" cx "cy" cy "cw" cw "ch" ch "visible" vis)))
-                 (when browser-host
-                   (hc "surface" "place" (list sid cx cy cw ch vis)))
-                 resized)))
+                   (old-h (get s "h" 400))
+                   (old-cw (get s "cw" (get s "w" 640)))
+                   (old-ch (get s "ch" (get s "h" 400))))
+               (let ((cw (if (and (not vis) (<= raw-cw 0)) old-cw (max 64 (min 1280 raw-cw))))
+                     (ch (if (and (not vis) (<= raw-ch 0)) old-ch (max 64 (min 800  raw-ch)))))
+                 (let ((child-h (if (and (get s "embed" false) (> ch 18)) (- ch 14) ch)))
+                   (let ((resized (and vis (or (!= cw old-w) (!= child-h old-h)))))
+                     (set! surfs (assoc surfs sid (assoc s "w" cw "h" child-h "cx" cx "cy" cy "cw" cw "ch" ch "visible" vis)))
+                     (when browser-host
+                       (hc "surface" "place" (list sid cx cy cw ch vis)))
+                     resized)))))
             ((and (= cmd "mute") (>= (len av) 1))
              (let ((fl (to-flag (nth av 0))))
                (set! surfs (assoc surfs sid (assoc s "muted" fl)))
@@ -826,10 +831,10 @@
                 (set! slot req-slot))))
           (set! seq (+ seq 1))
           (if browser-host
-            (do
+            (let ((child-h (if (and embed (> h 18)) (- h 14) h)))
               (when (not (get so "root" false))
                 (hc "surface" "open" (list sid w h title "[surface]" embed slot)))
-              (set! surfs (assoc surfs sid (map "id" sid "w" w "h" h "title" title "kind" kind
+              (set! surfs (assoc surfs sid (map "id" sid "w" w "h" child-h "title" title "kind" kind
                                                 "root" (get so "root" false) "pins_badge" "[surface]"
                                                 "embed" embed "slot" slot
                                                 "cx" 0 "cy" 0 "cw" w "ch" h "visible" false "muted" false

@@ -1421,13 +1421,27 @@
     dirty = true;
     return true;
   }
+  function isAppKeyChord(k, e) {
+    if (e.ctrlKey || e.metaKey) {
+      if (k === 'v') return false;
+      return k === 's' || k === 'enter' || k === 'q';
+    }
+    if (e.altKey && !e.ctrlKey && !e.metaKey) {
+      return k === 'p' || (k.length === 1 && k >= '1' && k <= '7');
+    }
+    return false;
+  }
   function sendKey(act, e) {
     if (paused || !curWorld) return;
     if (e.isComposing || e.key === 'Process') return;
     unlockAudio();
     const k = H.normKey(e);
     const mods = keyMods(e);
-    if (['space', 'left', 'right', 'up', 'down', 'tab', 'backspace', 'home'].includes(k)) e.preventDefault();
+    if (!isNavOrInputFocused()) {
+      if (['space', 'left', 'right', 'up', 'down', 'tab', 'backspace', 'home'].includes(k) || (act === 'down' && isAppKeyChord(k, e))) {
+        e.preventDefault();
+      }
+    }
     host.sendKey(k, act, H.keyText(e), mods).then(() => { dirty = true; }).catch(handleRuntimeError);
   }
   window.addEventListener('keydown', (e) => {
@@ -1435,6 +1449,10 @@
       e.preventDefault();
       e.stopPropagation();
       triggerBootBack();
+      return;
+    }
+    if (!paused && curWorld && !isNavOrInputFocused()) {
+      if (isAppKeyChord(H.normKey(e), e)) e.preventDefault();
     }
   }, true);
   canvas.addEventListener('keydown', (e) => {

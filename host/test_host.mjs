@@ -2019,7 +2019,7 @@ int render(int t) {
       badgeTextsFull.length === 2 && !badgeTextsFull.some((c) => c[1] < 160),
       JSON.stringify(badgeTextsFull));
 
-    // Partial top-right occlusion of slot 1 -> slot 1 badge falls back to top-left (x = cx + 4 + 5 = 19, y = cy + 4 + 2 = 16)!
+    // Partial top-right occlusion of slot 1 -> slot 1 badge falls back to top-left inside 14px rail (x = cx + 4 + 5 = 19, y = cy + 2 = 12)!
     await rioCore.handle({ cmd: 'key', key: 'p', action: 'down', text: 'p' });
     const rOccTr = await rioCore.handle({ cmd: 'step', doTick: false });
     const lastOpTr = rOccTr.ops[rOccTr.ops.length - 1];
@@ -2027,8 +2027,8 @@ int render(int t) {
       ? lastOpTr.cmds.filter((c) => c[0] === 'text')
       : [];
     const slot1Fallback = badgeTextsTr.find((c) => c[1] < 120);
-    check('Wave-2 §18.2: top-right occluded slot 1 host badge falls back cleanly to top-left (cx+4, cy+4)',
-      Boolean(slot1Fallback) && slot1Fallback[1] === 19 && slot1Fallback[2] === 16,
+    check('Wave-2 §18.2: top-right occluded slot 1 host badge falls back cleanly to top-left inside 14px rail (cx+4, cy+2)',
+      Boolean(slot1Fallback) && slot1Fallback[1] === 19 && slot1Fallback[2] === 12,
       JSON.stringify(badgeTextsTr));
 
     // Entire top 30px occluded -> badge falls back to (visMinX+4, visMinY+4) = (14, 44) -> text at (19, 46)!
@@ -2092,11 +2092,11 @@ int render(int t) {
       foundCoralPink && foundTrackerGold,
       JSON.stringify({ foundCoralPink, foundTrackerGold }));
 
-    // Verify OffscreenCanvas path when OffscreenCanvas IS available
+    // Verify OffscreenCanvas path when OffscreenCanvas IS available (child row 0 sits cleanly below 14px rail at y=10+14=24)
     sandbox.OffscreenCanvas = origOffscreen;
     const rOff = await rioCore.handle({ cmd: 'boot', name: 'rio_2d_off.c.spell', source: coralTrackerDesk });
     const fOff = rOff.frames.find((f) => f.sid === 's0');
-    const offPx0 = pxAt(fOff, 10, 10); // FakeOffscreenCanvas sets _buf[0]=77 on fillRect!
+    const offPx0 = pxAt(fOff, 10, 24); // FakeOffscreenCanvas sets _buf[0]=77 on fillRect!
     check('Wave-2 §18.4: OffscreenCanvas embedded 2D path flushes via getImageData once on present/s0 blit',
       offPx0[0] === 77 && offPx0[3] === 255,
       JSON.stringify(offPx0));
@@ -2178,10 +2178,11 @@ int init(void) {
 int on_key(int c) {
   if (c == 6) { w_cw = 480; w_ch = 300; win_place(1, 20, 20, 480, 300, 1); }
   else if (c == 7) { w_cw = 720; w_ch = 440; win_place(1, 20, 20, 720, 440, 1); }
-  else if (c == 8) { win_mouse(1, 1, 0, 0, 0); }
-  else if (c == 9) { win_mouse(1, 1, 0, 123, 77); }
-  else if (c == 10) { win_mouse(1, 1, 0, 479, 299); }
-  else if (c == 11) { win_mouse(1, 1, 0, 701, 419); }
+  else if (c == 8) { win_mouse(1, 1, 0, 0, 14); }
+  else if (c == 9) { win_mouse(1, 1, 0, 123, 77 + 14); }
+  else if (c == 10) { win_mouse(1, 1, 0, 479, 285 + 14); }
+  else if (c == 11) { win_mouse(1, 1, 0, 701, 419 + 14); }
+  else if (c == 12) { win_mouse(1, 1, 0, 50, 5); } // click inside 14px rail -> ignored!
   return 0;
 }
 int render(int t) {
@@ -2192,41 +2193,43 @@ int render(int t) {
 `;
     const rInit = await rsCore.handle({ cmd: 'boot', name: 'rio_resize.c.spell', source: resizeDesk });
     const fInit = rInit.frames.find((f) => f.sid === 's0');
-    const dim0 = pxAt(fInit, 20, 20); // (320>>2=80, 200>>2=50, rs_cnt=0)
-    check('Wave-2 §18.5: per-surface viewport initializes auto-vp child to exact 320x200 (not s0 1280x800)',
-      dim0[0] === 80 && dim0[1] === 50 && dim0[2] === 0, JSON.stringify(dim0));
+    const dim0 = pxAt(fInit, 20, 34); // child row 0 sits at y=20+14=34; (320>>2=80, (200-14)>>2=46, rs_cnt=0)
+    check('Wave-2 §18.5: per-surface viewport initializes auto-vp child to exact 320x186 (minus 14px rail, not s0 1280x800)',
+      dim0[0] === 80 && dim0[1] === 46 && dim0[2] === 0, JSON.stringify(dim0));
 
-    // Live resize to 480x300
+    // Live resize to 480x300 (child usable area = 480x286)
     await rsCore.handle({ cmd: 'key', key: 'r', action: 'down', text: 'r' });
     const rRes1 = await rsCore.handle({ cmd: 'step', doTick: false });
     const fRes1 = rRes1.frames.find((f) => f.sid === 's0');
-    const dim1 = pxAt(fRes1, 20, 20); // (480>>2=120, 300>>2=75, rs_cnt=1)
-    check('Wave-2 §18.5: win_place resize delivers on_resize and updates child CK_W/CK_H to 480x300',
-      dim1[0] === 120 && dim1[1] === 75 && dim1[2] === 1, JSON.stringify(dim1));
+    const dim1 = pxAt(fRes1, 20, 34); // (480>>2=120, 286>>2=71, rs_cnt=1)
+    check('Wave-2 §18.5: win_place resize delivers on_resize and updates child CK_W/CK_H to 480x286',
+      dim1[0] === 120 && dim1[1] === 71 && dim1[2] === 1, JSON.stringify(dim1));
 
-    // Bijective win_mouse clicks at (0,0), (123,77), (479,299) on 480x300 portal!
+    // Bijective win_mouse clicks at (0,0), (123,77), (479,285) below 14px rail on 480x300 portal + rail click ignored!
     const decodeClick = (fr) => {
-      const p = pxAt(fr, 21, 20);
-      return [p[0] | ((p[2] & 15) << 8), p[1] | (((p[2] >> 4) & 15) << 8), pxAt(fr, 22, 20)[0]];
+      const p = pxAt(fr, 21, 34);
+      return [p[0] | ((p[2] & 15) << 8), p[1] | (((p[2] >> 4) & 15) << 8), pxAt(fr, 22, 34)[0]];
     };
+    await rsCore.handle({ cmd: 'key', key: 'a', action: 'down', text: 'a' }); // click in 14px rail (y=5) -> clk stays 0!
+    const cRail = decodeClick((await rsCore.handle({ cmd: 'step', doTick: false })).frames.find((f) => f.sid === 's0'));
     await rsCore.handle({ cmd: 'key', key: 's', action: 'down', text: 's' });
     const c0 = decodeClick((await rsCore.handle({ cmd: 'step', doTick: false })).frames.find((f) => f.sid === 's0'));
     await rsCore.handle({ cmd: 'key', key: 'g', action: 'down', text: 'g' });
     const c1 = decodeClick((await rsCore.handle({ cmd: 'step', doTick: false })).frames.find((f) => f.sid === 's0'));
     await rsCore.handle({ cmd: 'key', key: 'c', action: 'down', text: 'c' });
     const c2 = decodeClick((await rsCore.handle({ cmd: 'step', doTick: false })).frames.find((f) => f.sid === 's0'));
-    check('Wave-2 §18.5: bijective win_mouse maps (0,0), (123,77), (479,299) to exact child mx/my on 480x300 portal',
-      c0[0] === 0 && c0[1] === 0 && c1[0] === 123 && c1[1] === 77 && c2[0] === 479 && c2[1] === 299 && c2[2] === 3,
-      JSON.stringify({ c0, c1, c2 }));
+    check('Wave-2 §18.5: bijective win_mouse ignores rail click (ly<14) & maps ly-14 cleanly to (0,0), (123,77), (479,285)',
+      cRail[2] === 0 && c0[0] === 0 && c0[1] === 0 && c1[0] === 123 && c1[1] === 77 && c2[0] === 479 && c2[1] === 285 && c2[2] === 3,
+      JSON.stringify({ cRail, c0, c1, c2 }));
 
-    // HD resize (>640x400: 720x440) + exact 1:1 mouse click at (701, 419)!
+    // HD resize (>640x400: 720x440 -> child 720x426) + exact 1:1 mouse click at (701, 419)!
     await rsCore.handle({ cmd: 'key', key: 'p', action: 'down', text: 'p' });
     const rRes2 = await rsCore.handle({ cmd: 'step', doTick: false });
-    const dim2 = pxAt(rRes2.frames.find((f) => f.sid === 's0'), 20, 20);
+    const dim2 = pxAt(rRes2.frames.find((f) => f.sid === 's0'), 20, 34);
     await rsCore.handle({ cmd: 'key', key: 'w', action: 'down', text: 'w' });
     const c3 = decodeClick((await rsCore.handle({ cmd: 'step', doTick: false })).frames.find((f) => f.sid === 's0'));
-    check('Wave-2 §18.5: HD resize (720x440 > 640x400) + exact 1:1 win_mouse at (701, 419)',
-      dim2[0] === 180 && dim2[1] === 110 && dim2[2] === 2 && c3[0] === 701 && c3[1] === 419,
+    check('Wave-2 §18.5: HD resize (720x426 > 640x400) + exact 1:1 win_mouse at (701, 419)',
+      dim2[0] === 180 && dim2[1] === 106 && dim2[2] === 2 && c3[0] === 701 && c3[1] === 419,
       JSON.stringify({ dim2, c3 }));
   }
 
@@ -2617,8 +2620,8 @@ int render(int t) { clear_fb(rgb(0,0,0)); fill_rect(10, 10, 120, 80, win_portal(
     await fiCore.handle({ cmd: 'key', key: 'enter', action: 'down', text: '' });
     const rKey = await fiCore.handle({ cmd: 'step', doTick: false });
     const fKey = rKey.frames.find((f) => f.sid === 's0');
-    const kp0 = pxAt(fKey, 10, 10); // (kc=2, cc=2, last_k=14)
-    const kp1 = pxAt(fKey, 11, 10); // (last_ch=13)
+    const kp0 = pxAt(fKey, 10, 24); // child row 0 at y=10+14=24: (kc=2, cc=2, last_k=14)
+    const kp1 = pxAt(fKey, 11, 24); // (last_ch=13)
     check('Wave-2 §18.9: win_key merges paired on_char + on_key forwarding without double-firing child hooks',
       kp0[0] === 2 && kp0[1] === 2 && kp0[2] === 14 && kp1[0] === 13,
       JSON.stringify({ kp0, kp1 }));
@@ -2681,6 +2684,7 @@ int init(void) {
   win_spawn(4, ${JSON.stringify(trackerKeysSrc)}, 160, 120, 0);
   win_spawn(5, ${JSON.stringify(noKeysSrc)}, 160, 120, 0);
   win_spawn(6, "bad_floor_val.spell", 160, 120, 0);
+  win_focus(1);
   return 0;
 }
 int on_key(int c) {
@@ -2689,6 +2693,7 @@ int on_key(int c) {
   else if (c == 8) win_wrap(1, "");              // 's': unwrap all
   else if (c == 9) win_wrap(2, "amber-crt");     // 'g': wrap symbolic spell
   else if (c == 10) win_wrap(1, "no_such_ly");   // 'c': broken layer -> WIN_CRASHED + real win_err
+  else if (c == 11) win_src_req(2);              // 'w': load slot 2 source into shared 64KiB _rio_full
   return 0;
 }
 int render(int t) {
@@ -2703,8 +2708,8 @@ int render(int t) {
     store_put("s3_keys", k3);
     store_put("s4_keys", k4);
     store_put("s5_keys", k5);
-    if (win_read_src(2, sb, 1024) > 0) store_put("s2_src_head", sb);
   }
+  if (win_read_src(2, sb, 1024) > 0) store_put("s2_src_head", sb);
   if (win_read_src(1, sb, 1024) > 0) store_put("s1_src", sb);
   if (win_stat(1) == WIN_CRASHED) {
     win_err(1, b, 256);
@@ -2736,10 +2741,12 @@ int render(int t) {
       pBase[0] === 40 && pBase[1] === 120 && pBase[2] === 255,
       JSON.stringify({ s1Lin: storeOpVal(r0, 's1_lin'), s2Lin: storeOpVal(r0, 's2_lin'), pBase }));
 
-    check('win_read_src synchronously returns exact verified base UTF-8 source for inline AND symbolic spells',
+    await core.handle({ cmd: 'key', key: 'w', action: 'down', text: 'w' }); // win_src_req(2)
+    const rSrc2 = await core.handle({ cmd: 'step', doTick: false });
+    check('win_read_src synchronously returns exact verified base UTF-8 source for focused inline AND win_src_req symbolic spells',
       storeOpVal(r0, 's1_src') === colorChildSrc &&
-      String(storeOpVal(r0, 's2_src_head') || '').startsWith('#! c-wasm\n'),
-      JSON.stringify({ s1Match: storeOpVal(r0, 's1_src') === colorChildSrc, s2Head: String(storeOpVal(r0, 's2_src_head') || '').slice(0, 32) }));
+      String(storeOpVal(rSrc2, 's2_src_head') || '').startsWith('#! c-wasm\n'),
+      JSON.stringify({ s1Match: storeOpVal(r0, 's1_src') === colorChildSrc, s2Head: String(storeOpVal(rSrc2, 's2_src_head') || '').slice(0, 32) }));
 
     check('win_keys parses #! keys:, /* keys: ... */, ; keys: and returns "" when undeclared',
       storeOpVal(r0, 's1_keys') === '[Arrows] Move  [Space] Fire' &&
@@ -2764,16 +2771,18 @@ int render(int t) {
       pAmb[0] === expAmb[0] && pAmb[1] === expAmb[1] && pAmb[2] === expAmb[2],
       JSON.stringify({ lin: storeOpVal(rAmb, 's1_lin'), pAmb, expAmb }));
 
-    // 2. Stack win_wrap(1, "profile") on top of amber-crt -> 2-layer tower + profile border drawn!
+    // 2. Stack win_wrap(1, "profile") on top of amber-crt -> 2-layer tower + warm darkroom bottom-right profile border drawn!
     await core.handle({ cmd: 'key', key: 'p', action: 'down', text: 'p' });
     const rProf = await core.handle({ cmd: 'step', doTick: false });
     const fProf = rProf.frames.find((f) => f.sid === 's0');
     const pProfBg = pxAt(fProf, 100, 150);     // still P3 amber outside profile box!
-    const pProfBorder = pxAt(fProf, 20 + 344, 20 + 28); // profile #7bf1a8 border (123, 241, 168)
-    check('win_wrap(1, "profile") composes profile -> amber-crt -> c-kit -> c-wasm & renders live overlay',
+    // Child usable dims = 600 x (360-14) = 600 x 346 -> bottom-right profile box at (600-280-6, 346-54-6) = (314, 286)
+    // In s0 coords: x = 20 + 314 = 334, y = 20 + 14 + 286 = 320; border is IBM P3 amber #f0b034 (240, 176, 52)!
+    const pProfBorder = pxAt(fProf, 20 + 314, 20 + 14 + 286);
+    check('win_wrap(1, "profile") composes profile -> amber-crt -> c-kit -> c-wasm & renders warm bottom-right overlay',
       storeOpVal(rProf, 's1_lin') === 'profile -> amber-crt -> c-kit -> c-wasm' &&
       pProfBg[0] === expAmb[0] && pProfBg[1] === expAmb[1] && pProfBg[2] === expAmb[2] &&
-      pProfBorder[0] === 123 && pProfBorder[1] === 241 && pProfBorder[2] === 168,
+      pProfBorder[0] === 240 && pProfBorder[1] === 176 && pProfBorder[2] === 52,
       JSON.stringify({ lin: storeOpVal(rProf, 's1_lin'), pProfBg, pProfBorder }));
 
     // 3. Call win_wrap(1, "amber-crt") again -> toggles amber-crt OFF while keeping profile!
@@ -2790,7 +2799,7 @@ int render(int t) {
     const rUnwrap = await core.handle({ cmd: 'step', doTick: false });
     const fUnwrap = rUnwrap.frames.find((f) => f.sid === 's0');
     const pUnwrapBg = pxAt(fUnwrap, 100, 150);
-    const pUnwrapNoProf = pxAt(fUnwrap, 20 + 344, 20 + 28);
+    const pUnwrapNoProf = pxAt(fUnwrap, 20 + 314, 20 + 14 + 286);
     check('win_wrap(1, "") unwraps all layers back to base spell & restores pixels',
       storeOpVal(rUnwrap, 's1_lin') === 'c-kit -> c-wasm' &&
       pUnwrapBg[0] === 40 && pUnwrapBg[1] === 120 && pUnwrapBg[2] === 255 &&
@@ -2976,7 +2985,7 @@ int render(int t) { clear_fb(rgb(0,0,0)); fill_rect(10, 10, 120, 80, win_portal(
     await core.handle({ cmd: 'boot', name: 'rio_sync_store.c.spell', source: rioStoreDesk });
     await core.handle({ cmd: 'sync_store', store: { foo: 'bar' } });
     const rs = await core.handle({ cmd: 'step', doTick: true });
-    const rp = pxAt(rs.frames.find((f) => f.sid === 's0'), 10, 10);
+    const rp = pxAt(rs.frames.find((f) => f.sid === 's0'), 10, 24);
     check('sync_store also propagates live into embedded #! rio child with WIN_CAP_STORE',
       rp[0] === 3 && rp[1] === 98 && rp[2] === 114,
       JSON.stringify(rp));
@@ -3042,8 +3051,8 @@ int render(int t) { clear_fb(rgb(0,0,0)); fill_rect(10, 10, 120, 80, win_portal(
     await core.handle({ cmd: 'paste', text: 'hello\n' });
     const rps = await core.handle({ cmd: 'step', doTick: false });
     const rpf = rps.frames.find((f) => f.sid === 's0');
-    const rpp0 = pxAt(rpf, 10, 10); // cnt=6, buf[0]='h'(104)
-    const rpp1 = pxAt(rpf, 11, 10); // buf[5]=13
+    const rpp0 = pxAt(rpf, 10, 24); // child row 0 at y=10+14=24: cnt=6, buf[0]='h'(104)
+    const rpp1 = pxAt(rpf, 11, 24); // buf[5]=13
     check('cmd=paste flows cleanly through #! rio win_key into focused child portal',
       rpp0[0] === 6 && rpp0[2] === 104 && rpp1[0] === 13,
       JSON.stringify({ rpp0, rpp1 }));
@@ -3071,10 +3080,15 @@ int render(int t) {
     const ms1 = await core.handle({ cmd: 'step', doTick: false });
     const mf1 = ms1.frames.find((f) => f.sid === 's0');
     const mp0 = pxAt(mf1, 0, 0); // code=8 ('s'), mods=2 (Ctrl), mod_cnt=1
-    const mp1 = pxAt(mf1, 1, 0); // key_cnt=1, ch_cnt=1
-    check('cmd=key with mods=2 invokes on_key_mod(8, 2) while keeping on_key and on_char intact',
-      mp0[0] === 8 && mp0[1] === 2 && mp0[2] === 1 && mp1[0] === 1 && mp1[1] === 1,
-      JSON.stringify({ mp0, mp1 }));
+    const mp1 = pxAt(mf1, 1, 0); // key_cnt=1, ch_cnt=0 (Ctrl+S skips on_char!)
+    await core.handle({ cmd: 'key', key: 's', action: 'down', text: 'S', mods: 1 });
+    const ms1b = await core.handle({ cmd: 'step', doTick: false });
+    const mf1b = ms1b.frames.find((f) => f.sid === 's0');
+    const mp1b = pxAt(mf1b, 1, 0); // key_cnt=2, ch_cnt=1 (Shift+S still fires on_char!)
+    check('Ctrl+S (mods=2) invokes on_key_mod(8, 2) WITHOUT firing on_char, while Shift+S (mods=1) still fires on_char',
+      mp0[0] === 8 && mp0[1] === 2 && mp0[2] === 1 && mp1[0] === 1 && mp1[1] === 0 &&
+      mp1b[0] === 2 && mp1b[1] === 1,
+      JSON.stringify({ mp0, mp1, mp1b }));
 
     // Spell exporting ONLY on_key_mod (without on_key/on_char) still registers key hook and receives Ctrl+Shift+Enter!
     const modOnlySpell = `#! c-kit
@@ -3105,7 +3119,7 @@ int render(int t) { clear_fb(rgb(0,0,0)); fill_rect(10, 10, 120, 80, win_portal(
     await core.handle({ cmd: 'boot', name: 'rio_mod.c.spell', source: rioModDesk });
     await core.handle({ cmd: 'key', key: 's', action: 'down', text: '', mods: 2 });
     const rms = await core.handle({ cmd: 'step', doTick: false });
-    const rmp = pxAt(rms.frames.find((f) => f.sid === 's0'), 10, 10);
+    const rmp = pxAt(rms.frames.find((f) => f.sid === 's0'), 10, 24);
     check('Ctrl modifier (mods=2) flows through #! rio win_key into focused child on_key_mod(8, 2)',
       rmp[0] === 8 && rmp[1] === 2 && rmp[2] === 99,
       JSON.stringify(rmp));
@@ -3167,4 +3181,292 @@ int render(int t) { clear_fb(rgb(0,0,0)); fill_rect(10, 10, 120, 80, win_portal(
   }
 }
 
-console.log(`host/test_host.mjs: PASSED=${pass} FAILED=0 (RollingMAC/AmbientSeal/PerCastCAS/TopicChan/WatchdogM3M4/WasmCap/ChanMP/BootSrc/MultiWaveAudio/Ckit2D/SeedStoreSync/FrameLayer/NetHttpPolicy/PerfDefense/RioPortal/RioCascades/LiveSyncPasteMods)`);
+// ---- 23. Round-1: 14px Warm-Ink Host Event Horizon Rail, 64KiB Paged Source, `#! wiretap` & `#! halftone` ----
+{
+  const pxAt = (frame, x, y) => {
+    const u8 = new Uint8ClampedArray(frame.buf);
+    const o = (y * frame.w + x) * 4;
+    return [u8[o], u8[o + 1], u8[o + 2], u8[o + 3]];
+  };
+  const storeOpVal = (res, key) => {
+    const hits = (res.ops || []).filter((o) => o.kind === 'store_put' && o.key === key);
+    return hits.length > 0 ? hits[hits.length - 1].val : null;
+  };
+
+  // 23a: 14px Warm-Ink Host Event Horizon top rail — zero child HUD overlap, warm parchment vs amber badges, ZERO cyan-slate
+  {
+    const railCore = sandbox.__SPELL_CREATE_CORE__(() => {});
+    await railCore.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+
+    const hudChild = [
+      '#! c-kit',
+      'int frame_w(void) { return 0; }',
+      'int last_x = -1; int last_y = -1; int clk = 0;',
+      'int render(int t) {',
+      '  if (mclicked) { last_x = mx; last_y = my; clk = clk + 1; }',
+      '  clear_fb(rgb(20, 40, 80));',
+      '  fill_rect(0, 0, CK_W, 8, rgb(245, 200, 40));',
+      '  px_set(0, 10, rgb(clk, last_x & 255, last_y & 255));',
+      '  return 0;',
+      '}',
+    ].join('\n') + '\n';
+
+    const railDesk = `#! rio
+#! c-kit
+int init(void) {
+  win_spawn(1, ${JSON.stringify(hudChild)}, 260, 140, WIN_CAP_COMPUTE);
+  win_place(1, 20, 20, 260, 140, 1);
+  win_spawn(2, ${JSON.stringify(hudChild)}, 260, 140, WIN_CAP_COMPUTE | WIN_CAP_NET | WIN_CAP_PROC_RO);
+  win_place(2, 310, 20, 260, 140, 1);
+  return 0;
+}
+int on_key(int c) {
+  if (c == 6) win_mouse(1, 1, 0, 50, 6);        // inside 14px rail -> ignored!
+  else if (c == 7) win_mouse(1, 1, 0, 50, 14);  // child y = 0!
+  else if (c == 8) win_mouse(1, 1, 0, 50, 56);  // child y = 42!
+  return 0;
+}
+int render(int t) {
+  clear_fb(rgb(0, 0, 0));
+  fill_rect(20, 20, 260, 140, win_portal(1));
+  fill_rect(310, 20, 260, 140, win_portal(2));
+  return 0;
+}
+`;
+    const r0 = await railCore.handle({ cmd: 'boot', name: 'rio_rail_test.c.spell', source: railDesk });
+    const f0 = r0.frames.find((f) => f.sid === 's0');
+    const railTopPx = pxAt(f0, 25, 20);       // #1c1917 -> (28, 25, 23, 255)
+    const railMidPx = pxAt(f0, 270, 26);      // #1c1917 -> (28, 25, 23, 255)
+    const railLinePx = pxAt(f0, 100, 33);     // y=20+13 hairline #3b3530 -> (59, 53, 48, 255)
+    const childRow0Left = pxAt(f0, 20, 34);   // y=20+14 child top HUD row left -> (245, 200, 40, 255)
+    const childRow0Right = pxAt(f0, 279, 34); // y=20+14 child top HUD row right -> (245, 200, 40, 255)
+
+    const allBadgeOps = (r0.ops || []).filter((o) => o.kind === 'surface_draw' && o.sid === 's0');
+    const badgeCmds = allBadgeOps.flatMap((o) => o.cmds || []);
+    const badgeTexts = badgeCmds.filter((c) => c[0] === 'text');
+    const s1Badge = badgeTexts.find((c) => c[1] >= 20 && c[1] < 280);
+    const s2Badge = badgeTexts.find((c) => c[1] >= 310 && c[1] < 570);
+    const serializedOps = JSON.stringify(badgeCmds);
+
+    check('Round-1 §1: 14px Host Event Horizon top rail paints #1c1917 + 1px #3b3530 hairline and leaves child top HUD row y=0 100% untouched',
+      railTopPx[0] === 28 && railTopPx[1] === 25 && railTopPx[2] === 23 &&
+      railMidPx[0] === 28 && railMidPx[1] === 25 && railMidPx[2] === 23 &&
+      railLinePx[0] === 59 && railLinePx[1] === 53 && railLinePx[2] === 48 &&
+      childRow0Left[0] === 245 && childRow0Left[1] === 200 && childRow0Left[2] === 40 &&
+      childRow0Right[0] === 245 && childRow0Right[1] === 200 && childRow0Right[2] === 40,
+      JSON.stringify({ railTopPx, railMidPx, railLinePx, childRow0Left, childRow0Right }));
+
+    check('Round-1 §1: host rail badges use warm parchment (#ece5d8) for standard pins and warm amber (#e8a830) for net/proc (ZERO cyan-slate)',
+      Boolean(s1Badge && s1Badge[2] === 22 && s1Badge[4] === '#ece5d8') &&
+      Boolean(s2Badge && s2Badge[2] === 22 && s2Badge[4] === '#e8a830') &&
+      !serializedOps.includes('#4a6080') && !serializedOps.includes('#9ec5e8'),
+      JSON.stringify({ s1Badge, s2Badge }));
+
+    // Mouse rail rejection + 1px-accurate ly - 14 offset
+    await railCore.handle({ cmd: 'key', key: 'r', action: 'down', text: 'r' });
+    const fRailClk = (await railCore.handle({ cmd: 'step', doTick: false })).frames.find((f) => f.sid === 's0');
+    const m0 = pxAt(fRailClk, 20, 34 + 10);
+    await railCore.handle({ cmd: 'key', key: 'p', action: 'down', text: 'p' });
+    const fY0Clk = (await railCore.handle({ cmd: 'step', doTick: false })).frames.find((f) => f.sid === 's0');
+    const m1 = pxAt(fY0Clk, 20, 34 + 10);
+    await railCore.handle({ cmd: 'key', key: 's', action: 'down', text: 's' });
+    const fY42Clk = (await railCore.handle({ cmd: 'step', doTick: false })).frames.find((f) => f.sid === 's0');
+    const m2 = pxAt(fY42Clk, 20, 34 + 10);
+    check('Round-1 §1: win_mouse ignores clicks inside 14px rail and maps ly-14 to exact child y=0 and y=42',
+      m0[0] === 0 && m1[0] === 1 && m1[1] === 50 && m1[2] === 0 && m2[0] === 2 && m2[1] === 50 && m2[2] === 42,
+      JSON.stringify({ m0, m1, m2 }));
+  }
+
+  // 23b: Full 55+ KiB paged source readback via win_src_len + win_src_req + win_read_src_at + win_read_src
+  {
+    const bigCore = sandbox.__SPELL_CREATE_CORE__(() => {});
+    await bigCore.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+
+    const headMark = '#! c-kit\n/* HEAD_55K */\nint render(int t){ clear_fb(rgb(12,24,36)); return 0; }\n/* ';
+    const mid20Mark = 'MID_20K_MARK';
+    const mid40Mark = 'MID_40K_MARK';
+    const tailMark = ' TAIL_55K_END */\n';
+    const padTo = (cur, targetLen) => cur + 'a'.repeat(Math.max(0, targetLen - cur.length));
+    let bigSrc = padTo(headMark, 20000) + mid20Mark;
+    bigSrc = padTo(bigSrc, 40000) + mid40Mark;
+    bigSrc = padTo(bigSrc, 55000 - tailMark.length) + tailMark;
+    assert.equal(bigSrc.length, 55000);
+    const bigSha = WU.sha256Str(bigSrc);
+    const smallSrc = '#! md\n# Small Slot 2\n';
+
+    const bigDesk = `#! rio
+#! c-kit
+int init(void) {
+  win_spawn(2, ${JSON.stringify(smallSrc)}, 200, 120, 0);
+  win_spawn(1, "/c/${bigSha}", 200, 120, WIN_CAP_COMPUTE);
+  win_place(1, 10, 10, 200, 120, 1);
+  return 0;
+}
+int on_key(int c) {
+  if (c == 6) win_focus(2);
+  else if (c == 7) win_src_req(1);
+  return 0;
+}
+int render(int t) {
+  int l1 = win_src_len(1);
+  int l2 = win_src_len(2);
+  char b[64];
+  if (l1 == 55000) {
+    store_put("len1", "55000");
+    win_read_src(1, b, 24); store_put("head1", b);
+    win_read_src_at(1, 20000, b, 13); store_put("mid20", b);
+    win_read_src_at(1, 40000, b, 13); store_put("mid40", b);
+    win_read_src_at(1, 55000 - 17, b, 32); store_put("tail1", b);
+  } else {
+    store_put("len1", "0");
+  }
+  if (l2 > 0) {
+    win_read_src(2, b, 32); store_put("src2", b);
+  } else {
+    store_put("src2", "");
+  }
+  clear_fb(rgb(0, 0, 0));
+  fill_rect(10, 10, 200, 120, win_portal(1));
+  return 0;
+}
+`;
+    const rb0 = await bigCore.handle({
+      cmd: 'boot', name: 'rio_bigsrc.c.spell', source: bigDesk,
+      cas: { [bigSha]: bigSrc },
+    });
+    check('Round-1 §2: 55,000 B spell auto-loads into shared 64 KiB _rio_full with zero truncation (head, 20K, 40K, tail)',
+      storeOpVal(rb0, 'len1') === '55000' &&
+      storeOpVal(rb0, 'head1') === '#! c-kit\n/* HEAD_55K */' &&
+      storeOpVal(rb0, 'mid20') === mid20Mark &&
+      storeOpVal(rb0, 'mid40') === mid40Mark &&
+      storeOpVal(rb0, 'tail1') === tailMark,
+      JSON.stringify({
+        len1: storeOpVal(rb0, 'len1'), head1: storeOpVal(rb0, 'head1'),
+        mid20: storeOpVal(rb0, 'mid20'), mid40: storeOpVal(rb0, 'mid40'), tail1: storeOpVal(rb0, 'tail1'),
+      }));
+
+    // Switch to slot 2 via win_focus(2), then request slot 1 back via win_src_req(1)
+    await bigCore.handle({ cmd: 'key', key: 'r', action: 'down', text: 'r' });
+    const rb2 = await bigCore.handle({ cmd: 'step', doTick: false });
+    await bigCore.handle({ cmd: 'key', key: 'p', action: 'down', text: 'p' });
+    const rb1 = await bigCore.handle({ cmd: 'step', doTick: false });
+    check('Round-1 §2: win_focus(2) & win_src_req(1) swap shared 64 KiB _rio_full cleanly between slots',
+      storeOpVal(rb2, 'len1') === '0' && storeOpVal(rb2, 'src2') === smallSrc &&
+      storeOpVal(rb1, 'len1') === '55000' && storeOpVal(rb1, 'tail1') === tailMark,
+      JSON.stringify({ rb2Len1: storeOpVal(rb2, 'len1'), rb2Src2: storeOpVal(rb2, 'src2'), rb1Len1: storeOpVal(rb1, 'len1') }));
+  }
+
+  // 23c: `#! wiretap` live FPS + chan TX/RX + net interception, multi-layer stacking & `#! halftone` serigraph plate
+  {
+    const origOffscreen = sandbox.OffscreenCanvas;
+    try {
+      sandbox.OffscreenCanvas = undefined; // verify draw2dSoftware composites wiretap & halftone pixels in portals too
+      const wtCore = sandbox.__SPELL_CREATE_CORE__(() => {});
+      await wtCore.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+
+      const wireChild = [
+        '#! c-kit',
+        'int frame_w(void) { return 0; }',
+        'int sent = 0;',
+        'int tick(void) {',
+        '  if (sent == 0) { sent = 1; chan_send("M|d614|HERO|Kael"); chan_send("M|d614|POS|42,18"); net_get("sea?latest=1"); }',
+        '  char tmp[128];',
+        '  while (chan_recv(tmp, 128) >= 0) {}',
+        '  return 0;',
+        '}',
+        'int render(int t) {',
+        '  clear_fb(rgb(255, 255, 255));',
+        '  fill_rect(100, 60, 40, 40, rgb(0, 0, 0));',
+        '  return 0;',
+        '}',
+      ].join('\n') + '\n';
+
+      // Standalone #! wiretap on s0: inspect exact bottom-left strip draw commands (FPS, TX:2, RX:2, net:1, wire preview)
+      await wtCore.handle({ cmd: 'boot', name: 'wt_solo.c.spell', source: '#! wiretap\n' + wireChild });
+      const wtStep = await wtCore.handle({
+        cmd: 'step', doTick: true,
+        bcastMsgs: [{ topic: '', msg: 'M|peer|ECHO|1' }, { topic: '', msg: 'M|peer|ECHO|2' }],
+      });
+      const wtDrawCmds = (wtStep.ops || []).filter((o) => o.kind === 'surface_draw' && o.sid === 's0').flatMap((o) => o.cmds || []);
+      const wtTexts = wtDrawCmds.filter((c) => c[0] === 'text').map((c) => c[3]);
+      const wtHasBg = wtDrawCmds.some((c) => c[0] === 'rect' && c[5] === 'rgba(20,17,15,0.88)');
+      const wtHasAmberBd = wtDrawCmds.some((c) => c[0] === 'rect' && c[5] === '#e8a830' && c[6] === false);
+      check('Round-1 §3: #! wiretap intercepts real chan TX/RX + net count + wire preview and renders warm bottom-left strip',
+        wtHasBg && wtHasAmberBd &&
+        wtTexts.some((t) => t.includes('WT ') && t.includes('fps ') && t.includes('chan TX:2 RX:2') && t.includes('net:1')) &&
+        wtTexts.some((t) => t.includes('M|peer|ECHO|2') || t.includes('M|d614|')),
+        JSON.stringify({ wtTexts, wtHasBg, wtHasAmberBd }));
+
+      // Inside #! rio: stack wiretap -> amber-crt, unwrap, then halftone + wiretap -> halftone!
+      const stackDesk = `#! rio
+#! c-kit
+int init(void) {
+  win_spawn(1, ${JSON.stringify(wireChild)}, 460, 260, WIN_CAP_COMPUTE | WIN_CAP_CHAN | WIN_CAP_CLOCK | WIN_CAP_NET);
+  win_place(1, 20, 20, 460, 260, 1);
+  return 0;
+}
+int on_key(int c) {
+  if (c == 6) win_wrap(1, "amber-crt");
+  else if (c == 7) win_wrap(1, "wiretap");
+  else if (c == 8) win_wrap(1, "");
+  else if (c == 9) win_wrap(1, "halftone");
+  return 0;
+}
+int render(int t) {
+  char lb[256];
+  win_lineage(1, lb, 256);
+  store_put("s1_lin", lb);
+  clear_fb(rgb(0, 0, 0));
+  fill_rect(20, 20, 460, 260, win_portal(1));
+  return 0;
+}
+`;
+      await wtCore.handle({ cmd: 'boot', name: 'rio_stack.c.spell', source: stackDesk });
+      await wtCore.handle({ cmd: 'key', key: 'r', action: 'down', text: 'r' }); // +amber-crt
+      await wtCore.handle({ cmd: 'step', doTick: false });
+      await wtCore.handle({ cmd: 'key', key: 'p', action: 'down', text: 'p' }); // +wiretap on top of amber-crt
+      const rStack = await wtCore.handle({
+        cmd: 'step', doTick: true,
+        bcastMsgs: [{ topic: '', msg: 'M|d614|HERO|Kael' }],
+      });
+      const fStack = rStack.frames.find((f) => f.sid === 's0');
+      // Child usable height = 260 - 14 = 246; wiretap strip sits bottom-left at x=6, y=246-32-6=208
+      // In s0 coords: x = 20 + 6 = 26, y = 20 + 14 + 208 = 242 -> amber border #e8a830 (232, 168, 48)!
+      const wtBorderPx = pxAt(fStack, 20 + 6, 20 + 14 + (246 - 32 - 6));
+      check('Round-1 §2+§3: win_wrap stacks wiretap -> amber-crt -> c-kit -> c-wasm and renders bottom-left wiretap strip inside portal',
+        storeOpVal(rStack, 's1_lin') === 'wiretap -> amber-crt -> c-kit -> c-wasm' &&
+        wtBorderPx[0] === 232 && wtBorderPx[1] === 168 && wtBorderPx[2] === 48,
+        JSON.stringify({ lin: storeOpVal(rStack, 's1_lin'), wtBorderPx }));
+
+      // Unwrap "", then wrap with "halftone" (Serigraph Print-Plate!)
+      await wtCore.handle({ cmd: 'key', key: 's', action: 'down', text: 's' });
+      await wtCore.handle({ cmd: 'step', doTick: false });
+      await wtCore.handle({ cmd: 'key', key: 'g', action: 'down', text: 'g' });
+      const rHt = await wtCore.handle({ cmd: 'step', doTick: false });
+      const fHt = rHt.frames.find((f) => f.sid === 's0');
+      const htWhite = pxAt(fHt, 20 + 200, 20 + 14 + 100); // white -> cotton rag (246, 241, 230)
+      const htBlack = pxAt(fHt, 20 + 120, 20 + 14 + 80);  // black -> Prussian cobalt (20, 38, 72)
+      const htCross = pxAt(fHt, 20 + 8, 20 + 14 + 8);     // top-left registration crosshair center (#1d4e89 = 29, 78, 137)
+      check('Round-1 Addendum: win_wrap(1, "halftone") applies cobalt/cotton-rag serigraph plate ramp + corner register marks',
+        storeOpVal(rHt, 's1_lin') === 'halftone -> c-kit -> c-wasm' &&
+        htWhite[0] === 246 && htWhite[1] === 241 && htWhite[2] === 230 &&
+        htBlack[0] === 20 && htBlack[1] === 38 && htBlack[2] === 72 &&
+        htCross[0] === 29 && htCross[1] === 78 && htCross[2] === 137,
+        JSON.stringify({ lin: storeOpVal(rHt, 's1_lin'), htWhite, htBlack, htCross }));
+
+      // Stack wiretap on top of halftone -> wiretap -> halftone -> c-kit -> c-wasm, then unwrap "" -> c-kit -> c-wasm!
+      await wtCore.handle({ cmd: 'key', key: 'p', action: 'down', text: 'p' });
+      const rHtWt = await wtCore.handle({ cmd: 'step', doTick: false });
+      await wtCore.handle({ cmd: 'key', key: 's', action: 'down', text: 's' });
+      const rUnw = await wtCore.handle({ cmd: 'step', doTick: false });
+      check('Round-1 §2: win_wrap composes wiretap -> halftone -> c-kit -> c-wasm and unwraps cleanly with ""',
+        storeOpVal(rHtWt, 's1_lin') === 'wiretap -> halftone -> c-kit -> c-wasm' &&
+        storeOpVal(rUnw, 's1_lin') === 'c-kit -> c-wasm',
+        JSON.stringify({ htWt: storeOpVal(rHtWt, 's1_lin'), unw: storeOpVal(rUnw, 's1_lin') }));
+    } finally {
+      sandbox.OffscreenCanvas = origOffscreen;
+    }
+  }
+}
+
+console.log(`host/test_host.mjs: PASSED=${pass} FAILED=0 (RollingMAC/AmbientSeal/PerCastCAS/TopicChan/WatchdogM3M4/WasmCap/ChanMP/BootSrc/MultiWaveAudio/Ckit2D/SeedStoreSync/FrameLayer/NetHttpPolicy/PerfDefense/RioPortal/RioCascades/LiveSyncPasteMods/Rail64KWiretapHalftone)`);

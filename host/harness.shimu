@@ -71,7 +71,7 @@
           (drain-beeps! (fn () (let ((o _beeps)) (set! _beeps (_list)) o)))
           (hw-ref    (map "get" (fn () hw) "set" (fn (nh) (set! hw nh) nh)))
           (clock-pin (fn (c _a)
-                       (cond ((_eq c "mono-ms") (_mono))
+                       (cond ((or (_eq c "mono-ms") (_eq c "now")) (_mono))
                              ((_eq c "seed") (try (_hc "clock" "seed" (_list)) (catch _ (_mono))))
                              (else (_error (_str "clock pin: unknown command '" c "'"))))))
           (cas-obj   (cloud/new-cas))

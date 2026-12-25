@@ -26,6 +26,9 @@
         (focused-slot 0)
         (last-key-mods 0)
         (src-ver-seq 0)
+        (full-src-slot 0)
+        (full-src-loaded-slot 0)
+        (full-src-loaded-ver -1)
         (slots      (map))
         (slot-gen   (map))
         (slot-sync  (map))
@@ -65,7 +68,8 @@
       "char _rio_sp_buf[65536]; int _rio_sp_off = 0;\n"
       "int _rio_stat[8]; int _rio_frames[8];\n"
       "char _rio_title[1024]; char _rio_badge[512]; char _rio_err[2048];\n"
-      "char _rio_lin[2048]; char _rio_keys[1024]; char _rio_src[114688];\n"
+      "char _rio_lin[2048]; char _rio_keys[1024];\n"
+      "char _rio_full[65536]; int _rio_full_slot = 0; int _rio_full_len = 0;\n"
       "int _rio_ev_kind[64]; char _rio_ev_data[16384];\n"
       "int _rio_ev_head[8]; int _rio_ev_tail[8]; int _rio_ev_cnt[8];\n"
       "int _rio_out(char *out, int cap, const char *src) {\n"
@@ -90,7 +94,7 @@
       "int win_spawn(int slot, const char *ref_or_src, int w, int h, int caps) {\n"
       "  if (slot < 1 || slot > 7 || !ref_or_src || _rio_cn >= 64) return -1;\n"
       "  int n = 0;\n"
-      "  while (ref_or_src[n] && n < 32767) n = n + 1;\n"
+      "  while (ref_or_src[n] && n < 65535) n = n + 1;\n"
       "  if (_rio_sp_off + n + 1 > 65536) return -1;\n"
       "  int off = _rio_sp_off;\n"
       "  char *d = _rio_sp_buf + off;\n"
@@ -108,7 +112,7 @@
       "  _rio_err[slot << 8] = 0;\n"
       "  _rio_lin[slot << 8] = 0;\n"
       "  _rio_keys[slot << 7] = 0;\n"
-      "  _rio_src[(slot - 1) << 14] = 0;\n"
+      "  if (_rio_full_slot == slot) { _rio_full_slot = 0; _rio_full_len = 0; _rio_full[0] = 0; }\n"
       "  _rio_ev_head[slot] = 0; _rio_ev_tail[slot] = 0; _rio_ev_cnt[slot] = 0;\n"
       "  return 0;\n"
       "}\n"
@@ -141,7 +145,7 @@
       "  _rio_err[slot << 8] = 0;\n"
       "  _rio_lin[slot << 8] = 0;\n"
       "  _rio_keys[slot << 7] = 0;\n"
-      "  _rio_src[(slot - 1) << 14] = 0;\n"
+      "  if (_rio_full_slot == slot) { _rio_full_slot = 0; _rio_full_len = 0; _rio_full[0] = 0; }\n"
       "  _rio_ev_head[slot] = 0; _rio_ev_tail[slot] = 0; _rio_ev_cnt[slot] = 0;\n"
       "  return 0;\n"
       "}\n"
@@ -180,8 +184,29 @@
       "int win_lineage(int slot, char *out, int cap) {\n"
       "  return (slot >= 1 && slot <= 7) ? _rio_out(out, cap, _rio_lin + (slot << 8)) : _rio_out(out, cap, \"\");\n"
       "}\n"
+      "int win_src_len(int slot) {\n"
+      "  return (slot >= 1 && slot <= 7 && _rio_full_slot == slot) ? _rio_full_len : 0;\n"
+      "}\n"
+      "int win_src_req(int slot) {\n"
+      "  if (slot < 1 || slot > 7) return -1;\n"
+      "  return _rio_push(10, slot, 0, 0, 0, 0) < 0 ? -1 : 0;\n"
+      "}\n"
+      "int win_read_src_at(int slot, int off, char *out, int cap) {\n"
+      "  if (!out || cap <= 0) return 0;\n"
+      "  if (slot < 1 || slot > 7 || _rio_full_slot != slot || off < 0 || off >= _rio_full_len) {\n"
+      "    out[0] = 0;\n"
+      "    return 0;\n"
+      "  }\n"
+      "  int avail = _rio_full_len - off;\n"
+      "  int lim = cap - 1;\n"
+      "  if (avail < lim) lim = avail;\n"
+      "  int i = 0;\n"
+      "  while (i < lim) { out[i] = _rio_full[off + i]; i = i + 1; }\n"
+      "  out[i] = 0;\n"
+      "  return i;\n"
+      "}\n"
       "int win_read_src(int slot, char *out, int cap) {\n"
-      "  return (slot >= 1 && slot <= 7) ? _rio_out(out, cap, _rio_src + ((slot - 1) << 14)) : _rio_out(out, cap, \"\");\n"
+      "  return win_read_src_at(slot, 0, out, cap);\n"
       "}\n"
       "int win_keys(int slot, char *out, int cap) {\n"
       "  return (slot >= 1 && slot <= 7) ? _rio_out(out, cap, _rio_keys + (slot << 7)) : _rio_out(out, cap, \"\");\n"
@@ -212,18 +237,21 @@
       "int rio_err_ptr(int slot) { return (int)(_rio_err + ((slot & 7) << 8)); }\n"
       "int rio_lin_ptr(int slot) { return (int)(_rio_lin + ((slot & 7) << 8)); }\n"
       "int rio_keys_ptr(int slot) { return (int)(_rio_keys + ((slot & 7) << 7)); }\n"
-      "int rio_src_ptr(int slot) { return (slot >= 1 && slot <= 7) ? (int)(_rio_src + ((slot - 1) << 14)) : (int)_rio_src; }\n"
-      "int rio_src_term(int slot, int n) {\n"
-      "  if (slot >= 1 && slot <= 7) {\n"
-      "    if (n < 0) n = 0; else if (n > 16383) n = 16383;\n"
-      "    int base = (slot - 1) << 14;\n"
-      "    if (n == 16383) {\n"
-      "      while (n > 0 && ((unsigned char)_rio_src[base + n - 1] & 192) == 128) n = n - 1;\n"
-      "      if (n > 0 && ((unsigned char)_rio_src[base + n - 1] & 128) != 0) n = n - 1;\n"
-      "    }\n"
-      "    _rio_src[base + n] = 0;\n"
+      "int rio_full_ptr(void) { return (int)_rio_full; }\n"
+      "int rio_full_term(int slot, int n) {\n"
+      "  if (slot < 1 || slot > 7) {\n"
+      "    _rio_full_slot = 0; _rio_full_len = 0; _rio_full[0] = 0;\n"
+      "    return 0;\n"
       "  }\n"
-      "  return 0;\n"
+      "  if (n < 0) n = 0; else if (n > 65535) n = 65535;\n"
+      "  if (n == 65535) {\n"
+      "    while (n > 0 && ((unsigned char)_rio_full[n - 1] & 192) == 128) n = n - 1;\n"
+      "    if (n > 0 && ((unsigned char)_rio_full[n - 1] & 128) != 0) n = n - 1;\n"
+      "  }\n"
+      "  _rio_full[n] = 0;\n"
+      "  _rio_full_slot = slot;\n"
+      "  _rio_full_len = n;\n"
+      "  return n;\n"
       "}\n"
       "int rio_ev_free(int slot) { return (slot >= 1 && slot <= 7) ? (8 - _rio_ev_cnt[slot]) : 0; }\n"
       "int rio_ev_ptr(int slot) {\n"
@@ -276,15 +304,15 @@
             (let ((slice (if (> (len bs) lim) (list/slice bs 0 lim) bs)))
               (try (orig-comp "write-bytes" (list parent-wid ptr (push slice 0))) (catch _ nil))))))
 
-      (defn write-src-buf! (slot txt)
+      (defn write-full-src! (slot txt)
         (when (not (nil? parent-wid))
           (let ((s (if (str? txt) txt ""))
-                (ptr (try (orig-comp "call" (list parent-wid "rio_src_ptr" slot)) (catch _ 0))))
-            (if (= (str/len s) 0)
-              (try (orig-comp "call" (list parent-wid "rio_src_term" slot 0)) (catch _ nil))
-              (let ((wb (try (orig-comp "write-bytes" (list parent-wid ptr s 16383)) (catch _ -1))))
+                (ptr (try (orig-comp "call" (list parent-wid "rio_full_ptr")) (catch _ 0))))
+            (if (or (< slot 1) (> slot 7) (= (str/len s) 0))
+              (try (orig-comp "call" (list parent-wid "rio_full_term" slot 0)) (catch _ nil))
+              (let ((wb (try (orig-comp "write-bytes" (list parent-wid ptr s 65535)) (catch _ -1))))
                 (let ((n (if (int? wb) wb 0)))
-                  (try (orig-comp "call" (list parent-wid "rio_src_term" slot n)) (catch _ nil))))))))
+                  (try (orig-comp "call" (list parent-wid "rio_full_term" slot n)) (catch _ nil))))))))
 
       (defn norm-layer-name (s)
         (let ((t (str/trim (to-str s))))
@@ -428,6 +456,10 @@
         (set! stepped (dissoc stepped (sk slot)))
         (reset-sync! slot)
         (when (= focused-slot slot) (set! focused-slot 0))
+        (when (= full-src-slot slot) (set! full-src-slot 0))
+        (when (= full-src-loaded-slot slot)
+          (set! full-src-loaded-slot 0)
+          (set! full-src-loaded-ver -1))
         true)
 
       (defn fail-slot! (slot emsg)
@@ -436,7 +468,8 @@
         (let ((prev (or (get-slot slot) (map))))
           (set-slot! slot (assoc prev
             "pid" nil "surf" nil "stat" 3 "err" (non-empty-err emsg "spawn failed") "frames" (get prev "frames" 0)))
-          (set! stepped (dissoc stepped (sk slot)))))
+          (set! stepped (dissoc stepped (sk slot)))
+          (set! full-src-slot slot)))
 
       (defn build-child-pins (caps)
         (let ((cp (map)))
@@ -544,6 +577,7 @@
                                   "lineage" lin "keys" kstr
                                   "caps" caps "ref" ref))
                                 (set! stepped (dissoc stepped (sk slot)))
+                                (set! full-src-slot slot)
                                 (poll-slot-events! slot))))))))))))))
 
       ; Extract /c/<64-hex> refs from top consecutive #! lines
@@ -675,6 +709,9 @@
       (defn handle-spawn! (slot target w h caps)
         ; Preserve any prior placement geometry for this slot if already placed before spawn;
         ; on explicit respawn of a slot, kill old pid + close old surface BEFORE opening new surface!
+        (when (= full-src-loaded-slot slot)
+          (set! full-src-loaded-slot 0)
+          (set! full-src-loaded-ver -1))
         (let ((prev (get-slot slot))
               (prev-placed (if (map? (get-slot slot)) (get (get-slot slot) "placed" nil) nil))
               (cw (max 64 (min 1280 (if (> w 0) w 640))))
@@ -926,16 +963,25 @@
                           ((= op 3)
                            (let ((s (get-slot slot)))
                              (when (and (map? s) (= (get s "stat" 0) 2) (not (nil? (get s "pid" nil))))
-                               (let ((act (nth c 2)) (btn (nth c 3)) (lx (nth c 4)) (ly (nth c 5)))
-                                 (let ((act-s (cond ((= act 1) "down") ((= act 2) "move") ((= act 3) "up") (else "")))
-                                       (raw-btn (if (= act 2) (if (> btn 0) (+ btn 1) 0) (+ (max 0 btn) 1))))
-                                   (when (> (str/len act-s) 0)
-                                     (let ((ok (orig-proc "event" (list (get s "pid")
-                                                 (map "type" "mouse" "action" act-s "button" raw-btn "x" lx "y" ly "local" true)))))
-                                       (if ok
-                                         (poll-slot-events! slot)
-                                         (let ((st (try (orig-proc "stat" (list (get s "pid"))) (catch _ nil))))
-                                           (set-slot! slot (assoc s "stat" 3 "err" (non-empty-err (if (map? st) (get st "last_err" "") "") "mouse error"))))))))))))
+                               (let ((act (nth c 2)) (btn (nth c 3)) (lx (nth c 4)) (ly (nth c 5))
+                                     (pl  (get s "placed" nil)))
+                                 (let ((full-cw (if (and (map? pl) (> (get pl "cw" 0) 0)) (get pl "cw") (get s "w" 640)))
+                                       (full-ch (if (and (map? pl) (> (get pl "ch" 0) 0)) (get pl "ch") (get s "h" 400))))
+                                   (let ((rail-h (if (> full-ch 18) 14 0)))
+                                     (when (or (>= ly rail-h) (= act 3))
+                                       (let ((cly (max 0 (- ly rail-h)))
+                                             (ch-child (max 16 (- full-ch rail-h)))
+                                             (act-s (cond ((= act 1) "down") ((= act 2) "move") ((= act 3) "up") (else "")))
+                                             (raw-btn (if (= act 2) (if (> btn 0) (+ btn 1) 0) (+ (max 0 btn) 1))))
+                                         (when (> (str/len act-s) 0)
+                                           (let ((ok (orig-proc "event" (list (get s "pid")
+                                                       (map "type" "mouse" "action" act-s "button" raw-btn
+                                                            "x" lx "y" cly "cw" full-cw "ch" ch-child "local" true)))))
+                                             (if ok
+                                               (poll-slot-events! slot)
+                                               (let ((st (try (orig-proc "stat" (list (get s "pid"))) (catch _ nil))))
+                                                 (set-slot! slot (assoc s "stat" 3 "err" (non-empty-err (if (map? st) (get st "last_err" "") "") "mouse error")))
+                                                 (set! full-src-slot slot)))))))))))))
                           ; 4: KEY (code, act, ch)
                           ((= op 4)
                            (let ((code (nth c 2)) (act (nth c 3)) (ch (nth c 4)))
@@ -950,7 +996,9 @@
                                (deliver-key! slot code act ch))))
                           ; 5: FOCUS
                           ((= op 5)
-                           (set! focused-slot slot))
+                           (set! focused-slot slot)
+                           (when (and (>= slot 1) (<= slot 7))
+                             (set! full-src-slot slot)))
                           ; 6: KILL
                           ((= op 6)
                            (kill-slot! slot))
@@ -968,6 +1016,10 @@
                           ; 9: SET_CAPS (new_caps)
                           ((= op 9)
                            (handle-set-caps! slot (nth c 2)))
+                          ; 10: SRC_REQ (load full 64 KiB source for slot)
+                          ((= op 10)
+                           (when (and (>= slot 1) (<= slot 7))
+                             (set! full-src-slot slot)))
                           (else nil))))
                     (set! ci (+ ci 1)))))))))
 
@@ -991,6 +1043,7 @@
                    (let ((st (try (orig-proc "stat" (list pid)) (catch _ nil))))
                      (let ((emsg (non-empty-err (if (map? st) (get st "last_err" "") "") "child crashed")))
                        (set-slot! slot (assoc s "stat" 3 "err" emsg))
+                       (set! full-src-slot slot)
                        (reset-sync! slot))))
                   (else nil)))))))
 
@@ -1037,14 +1090,29 @@
                       (write-cstr! (orig-comp "call" (list parent-wid "rio_lin_ptr" slot)) lin 256))
                     (when (!= kstr p-keys)
                       (write-cstr! (orig-comp "call" (list parent-wid "rio_keys_ptr" slot)) kstr 128))
-                    (when (!= src-ver p-sver)
-                      (write-src-buf! slot (if (map? s) (get s "base_src" "") "")))
                     (when (or (!= st p-st) (!= frames p-fr) (!= title p-title) (!= badge p-badge)
                               (!= err p-err) (!= lin p-lin) (!= kstr p-keys) (!= src-ver p-sver))
                       (set! slot-sync (assoc slot-sync (sk slot)
                         (map "stat" st "frames" frames "title" title "badge" badge
                              "err" err "lineage" lin "keys" kstr "src_ver" src-ver)))))))
-              (set! slot (+ slot 1))))))
+              (set! slot (+ slot 1))))
+          (if (and (>= full-src-slot 1) (<= full-src-slot 7))
+            (let ((fs (get-slot full-src-slot)))
+              (if (map? fs)
+                (let ((sv (get fs "src_ver" 0))
+                      (bsrc (get fs "base_src" "")))
+                  (when (or (!= full-src-slot full-src-loaded-slot) (!= sv full-src-loaded-ver))
+                    (write-full-src! full-src-slot bsrc)
+                    (set! full-src-loaded-slot full-src-slot)
+                    (set! full-src-loaded-ver sv)))
+                (when (!= full-src-loaded-slot 0)
+                  (write-full-src! 0 "")
+                  (set! full-src-loaded-slot 0)
+                  (set! full-src-loaded-ver -1))))
+            (when (!= full-src-loaded-slot 0)
+              (write-full-src! 0 "")
+              (set! full-src-loaded-slot 0)
+              (set! full-src-loaded-ver -1)))))
 
       ; ---- Wrapped OCap Pins for Desktop Parent ONLY ----
       (let ((rio-comp

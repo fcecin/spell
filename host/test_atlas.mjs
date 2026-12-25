@@ -167,14 +167,22 @@ check('live /sea cast with smaller sha256 CANNOT hijack canonical c-wasm tongue 
   resolvedMandel.parent_nodes.some((p) => p.sha256 === realCwasm.node.sha256),
   JSON.stringify({ real: realCwasm.node.sha256, got: resolvedCwasm.node.sha256, spoof: spoofSha }));
 
-// 9. `frame.spell` is indexed as kind="layer" and found by atlas_search({ kind: "layer" })
+// 9. `frame.spell`, `wiretap.spell`, and `halftone.spell` are indexed as kind="layer"
 const sLayers = searchAtlas(atlas, { kind: 'layer' });
 const inspFrame = inspectNode(atlas, 'frame');
-check('searchAtlas({ kind: "layer" }) includes frame.spell with cas + surface pins',
+const inspWiretap = inspectNode(atlas, 'wiretap');
+const inspHalftone = inspectNode(atlas, 'halftone');
+check('searchAtlas({ kind: "layer" }) includes frame.spell, wiretap.spell, and halftone.spell with expected pins',
   sLayers.results.some((r) => r.names.includes('frame.spell')) &&
+  sLayers.results.some((r) => r.names.includes('wiretap.spell')) &&
+  sLayers.results.some((r) => r.names.includes('halftone.spell')) &&
   inspFrame.ok && inspFrame.node.kind === 'layer' &&
-  inspFrame.node.pins.includes('surface') && inspFrame.node.pins.includes('cas'),
-  JSON.stringify({ layers: sLayers.results.map((r) => r.names[0]), frame: inspFrame.node }));
+  inspFrame.node.pins.includes('surface') && inspFrame.node.pins.includes('cas') &&
+  inspWiretap.ok && inspWiretap.node.kind === 'layer' &&
+  inspWiretap.node.pins.includes('surface') && inspWiretap.node.pins.includes('chan') &&
+  inspHalftone.ok && inspHalftone.node.kind === 'layer' &&
+  inspHalftone.node.pins.includes('surface'),
+  JSON.stringify({ layers: sLayers.results.map((r) => r.names[0]), frame: inspFrame.node, wiretap: inspWiretap.node, halftone: inspHalftone.node }));
 
 // 10. `parseSpellMeta` infers c-kit + chan + store + net + cas pins and `atlasFromSea` preserves pins
 const ckitNetSrc = `#! c-kit
