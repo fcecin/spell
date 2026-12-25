@@ -35,7 +35,7 @@
 #define PNT_H 100
 #define PNT_PX 16000
 #define STILL_IDLE_T 2700
-#define P_CAPS_DEF 95
+#define P_CAPS_DEF 31
 
 int os_mat=0,c_desk_bg,c_desk_alt,c_desk_mark,c_bar_bg,c_bar_hi,c_bar_lo;
 int c_win_bg,c_well_bg,c_well_bd,c_bd_foc,c_bd_unfoc,c_tb_f0,c_tb_f1,c_tb_u0,c_tb_u1,c_tb_rule;
@@ -60,7 +60,7 @@ int p_capture_slot=0,p_hover_slot=0,p_last_mx=-1,p_last_my=-1,beam_active=0;
 char fs_data[262144],fs_name[128],big_tmp[65536];
 int fs_used[4],fs_len[4],fs_dirty[4];
 char peer_id[128],peer_handle[384],peer_pub[256],peer_sha[1088],peer_world[768],ch_buf[512];
-int peer_up[16],peer_seen[16],hb_timer=0,peer_scroll=0;
+int peer_up[16],peer_seen[16],hb_timer=0,last_hb_tick=-999,peer_scroll=0;
 char term_buf[7680],cmd_buf[120],hist_buf[960];
 int term_col[64],term_head=0,term_cnt=0,term_scroll=0,cmd_len=0,hist_cnt=0,hist_pos=-1;
 char g_name[960],g_title[1152],g_sha[1632],g_tongue[480],grim_filt[32];
@@ -541,7 +541,7 @@ int cmd_exec(const char *raw){
     char tok[256],sh[68],tt[48];if(!tok_trim(tok,256,arg))return term_push("usage: spawn <ref|n|alias|file>",3);
     int sl=-1,r=resolve_tok_sha(tok,sh,tt);
     if(r>0)sl=portal_spawn_sha(sh,tt,W_SH,P_CAPS_DEF);
-    else if(r==0){int fi=fs_find(tok);sl=(fi>=0)?portal_spawn_file(fi,W_SH,560,400):portal_spawn_core(tok,tok,0,W_SH,562,610,P_CAPS_DEF,-1);}
+    else if(r==0){int fi=fs_find(tok);sl=(fi>=0)?portal_spawn_file(fi,W_SH,560,400):portal_spawn_core(tok,tok,0,W_SH,562,610,P_CAPS_DEF|WIN_CAP_PROC_RO,-1);}
     else return term_push("spawn: index out of range",4);
     if(sl>0){sb_rst();sb_s("spawned P");sb_i(sl);sb_s(": ");sb_s(p_title_ptr(sl-1));term_push(sb,2);}return 0;
   }
@@ -807,6 +807,7 @@ int resolve_sha_prefix(const char *pfx,char *out,int cap){
   return s_cpy(out,cap,s);
 }
 int send_hb(void){
+  last_hb_tick=tick_cnt;
   int pw=find_target_portal_win();
   char as8[12],af[68],at[48];as8[0]='-';as8[1]=0;af[0]=0;at[0]='-';at[1]=0;
   if(pw>=WIN_PORTAL_BASE){
@@ -844,7 +845,7 @@ int peer_touch_rich(const char *pid,int up_s,const char *hdl,const char *pub8,co
     if(peer_sha[idx*68]&&!s_eq(prev,peer_sha+idx*68))wc=1;
   }
   if(w_in){if(!w_in[0]||s_eq(w_in,"-"))peer_world[idx*48]=0;else s_cpy(peer_world+idx*48,48,w_in);}
-  if(is_new){send_hb();vessel_shock_ink(140,peer_ink_idx(idx),64+((idx*53)&127),64+((idx*89)&127));}
+  if(is_new){if(tick_cnt-last_hb_tick>=30)send_hb();vessel_shock_ink(140,peer_ink_idx(idx),64+((idx*53)&127),64+((idx*89)&127));}
   else if(wc)vessel_shock_ink(160,peer_ink_idx(idx),64+((idx*53)&127),64+((idx*89)&127));
   return idx;
 }
@@ -866,7 +867,7 @@ int chan_pump(void){
     if(ch_buf[0]=='B'&&ch_buf[1]=='|'){
       int pos=2;char bf[24],bs[72],bt[64];pipe_tok(ch_buf,&pos,bf,24);pipe_tok(ch_buf,&pos,bs,72);pipe_tok(ch_buf,&pos,bt,64);
       const char *sh=s_starts(bs,"/c/")?(bs+3):bs;
-      if(bf[0]&&!s_eq(bf,my_pid_s)&&!s_eq(bf,my_handle)&&s_len(sh)>=16){
+      if(bf[0]&&!s_eq(bf,my_pid_s)&&!s_eq(bf,my_handle)&&s_len(sh)==64&&is_hex_str(sh,64)){
         char ps[8];s_cpy(ps,8,bf);int pi=peer_touch_rich(ps,0,bf,bf,sh,bt);
         s_cpy(beam_from,24,bf);s_cpy(beam_sha,72,sh);s_cpy(beam_title,64,bt[0]?bt:sh);beam_active=1;
         tp2("BEAM: ",beam_title,3);play_spell_chime(beam_sha);
@@ -1040,7 +1041,10 @@ int portal_pump(void){
     }
     for(int k=0;k<4;k++){
       p_ev[0]=0;int ev=win_poll_event(slot,p_ev,P_EV_CAP);if(ev==WIN_EV_NONE)break;
-      if(ev==WIN_EV_BOOT&&p_ev[0]){int is_s=s_starts(p_ev,"#!")?1:0;portal_spawn_core(p_ev,is_s?"child.spell":p_ev,is_s,w,520,376,P_CAPS_DEF,-1);}
+      if(ev==WIN_EV_BOOT&&p_ev[0]){
+        if(s_starts(p_ev,"/c/")&&s_len(p_ev+3)==64&&is_hex_str(p_ev+3,64))portal_spawn_sha(p_ev+3,p_ev,w,P_CAPS_DEF);
+        else if(!s_starts(p_ev,"#!"))portal_spawn_core(p_ev,p_ev,0,w,520,376,P_CAPS_DEF,-1);
+      }
       else if(ev==WIN_EV_TITLE&&p_ev[0]){s_cpy(p_title_ptr(p),P_TITLE_CAP,p_ev);send_hb();}else if(ev==WIN_EV_BACK){wm_close(w);break;}
     }
   }
@@ -1155,10 +1159,11 @@ int render_win_vessel(int wx,int wy,int ww,int wh,int ena){
       c_text_n(cx+23,ry+7,peer_handle[i*24]?(peer_handle+i*24):(peer_id+i*8),16,pcol);
       int wx0=cx+124,jbx=cx+cw-46;
       const char *pw=peer_world[i*48]?(peer_world+i*48):(peer_sha[i*68]?(peer_sha+i*68):"studio");
+      char fs[68];resolve_sha_prefix(peer_sha+i*68,fs,68);
+      int can_join=(s_len(fs)==64&&is_hex_str(fs,64))?1:0;
       c_text_n(wx0,ry+7,pw,(jbx-wx0-8)/6,has_w?c_fg_hi:c_fg_mut);
-      if(has_w&&c_btn(jbx,ry+3,40,16,"JOIN",2|bfl)){
-        char fs[68];resolve_sha_prefix(peer_sha+i*68,fs,68);
-        if(s_len(fs)>=16)portal_spawn_sha(fs,pw,W_VES,P_CAPS_DEF);else portal_spawn_core(pw,pw,0,W_VES,562,610,P_CAPS_DEF,-1);
+      if(can_join&&c_btn(jbx,ry+3,40,16,"JOIN",2|bfl)){
+        portal_spawn_sha(fs,pw,W_VES,P_CAPS_DEF);
         vessel_shock_ink(200,peer_ink_idx(i),128,128);
       }
     }

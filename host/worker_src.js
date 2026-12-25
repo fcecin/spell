@@ -554,6 +554,7 @@
     let embedSurfaces = new Map();
     let embedBySlot = new Array(8).fill(null);
     let pendingHostBadges = [];
+    let lastHostBadges = [];
     let everHadEmbed = false;
     let roomInboxes = new Map(); // topic -> string[] (capped at MAX_ROOM_INBOX per topic)
     const MAX_ROOM_INBOX = 256;
@@ -890,10 +891,17 @@
             const railBh = 13;
             const trX = ecx + ecw - bw - 4;
             const tlX = ecx + 4;
+            const railBgCss = hasRamp ? applyCssRamp('#1c1917', ramp) : '#1c1917';
             if (hasRail && rectOwned(trX, ecy, bw, railBh)) {
-              pendingHostBadges.push(['text', trX + 5, ecy + 2, label, fgCol, 1, '5x7']);
+              pendingHostBadges.push(
+                ['rect', trX, ecy, bw, railBh, railBgCss, true],
+                ['text', trX + 5, ecy + 2, label, fgCol, 1, '5x7'],
+              );
             } else if (hasRail && rectOwned(tlX, ecy, bw, railBh)) {
-              pendingHostBadges.push(['text', tlX + 5, ecy + 2, label, fgCol, 1, '5x7']);
+              pendingHostBadges.push(
+                ['rect', tlX, ecy, bw, railBh, railBgCss, true],
+                ['text', tlX + 5, ecy + 2, label, fgCol, 1, '5x7'],
+              );
             } else {
               const fbBh = 14;
               let bx = -1, by = -1;
@@ -926,6 +934,8 @@
           }
         }
 
+        lastHostBadges = pendingHostBadges.slice();
+
         const frame = { sid: 's0', w, h, buf: outBytes.buffer };
         if (prevIdx >= 0) outFrames[prevIdx] = frame;
         else outFrames.push(frame);
@@ -939,7 +949,10 @@
       const frame = { sid, w, h, buf: dst.buffer };
       if (prevIdx >= 0) outFrames[prevIdx] = frame;
       else outFrames.push(frame);
-      if (sid === 's0') rootBlittedThisStep = true;
+      if (sid === 's0') {
+        lastHostBadges = [];
+        rootBlittedThisStep = true;
+      }
     }
 
     // Minimal OffscreenCanvas shim for Tier-0 JS fallback inside Worker
@@ -1485,6 +1498,7 @@
       embedSurfaces = new Map();
       embedBySlot = new Array(8).fill(null);
       pendingHostBadges = [];
+      lastHostBadges = [];
       everHadEmbed = false;
       roomInboxes = new Map();
       lastWasmMeta = null;
@@ -1566,6 +1580,8 @@
       if (pendingHostBadges.length > 0) {
         outOps.push({ kind: 'surface_draw', sid: 's0', cmds: pendingHostBadges });
         pendingHostBadges = [];
+      } else if (lastHostBadges.length > 0 && outOps.some((o) => o.kind === 'surface_draw' && o.sid === 's0')) {
+        outOps.push({ kind: 'surface_draw', sid: 's0', cmds: lastHostBadges.slice() });
       }
       const ops = outOps; outOps = [];
       outDrawCmds = 0;
@@ -1672,6 +1688,7 @@
           embedSurfaces = new Map();
           embedBySlot = new Array(8).fill(null);
           pendingHostBadges = [];
+          lastHostBadges = [];
           everHadEmbed = false;
           roomInboxes = new Map();
           for (const [k, v] of Object.entries(castExtras)) {

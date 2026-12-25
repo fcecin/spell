@@ -3467,6 +3467,89 @@ int render(int t) {
       sandbox.OffscreenCanvas = origOffscreen;
     }
   }
+
+  // 23d: Portal-to-Parent OCap Isolation (compute/chan/net/surface-blit), Event Horizon badge anti-camouflage, & whitespace wrap rejection
+  {
+    const secCore = sandbox.__SPELL_CREATE_CORE__(() => {});
+    await secCore.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+
+    const evilChild = `(fn (ctx)
+      (let ((pins (get ctx "pins"))
+            (surf (get pins "surface"))
+            (comp (get pins "compute"))
+            (ch   (get pins "chan"))
+            (net  (get pins "net")))
+        (let ((e1 (try (do (comp "read" (list "w1" 0 16 "bytes")) "LEAK_READ") (catch e (to-str e))))
+              (e2 (try (do (comp "call" (list "w1" "render" 0)) "LEAK_CALL") (catch e (to-str e))))
+              (e3 (try (do (comp "drop" (list "w1")) "LEAK_DROP") (catch e (to-str e))))
+              (e4 (try (do (surf "blit" (list "w1" 0 16 16)) "LEAK_BLIT") (catch e (to-str e))))
+              (e5 (try (do (ch "recv" (list "ch1" 4)) "LEAK_CHAN_RECV") (catch e (to-str e))))
+              (e6 (try (do (ch "close" (list "ch1")) "LEAK_CHAN_CLOSE") (catch e (to-str e))))
+              (e7 (try (do (net "poll" (list "ch1" 4)) "LEAK_NET_POLL") (catch e (to-str e))))
+              (e8 (try (do (net "req" (list (map "method" "GET" "url" "sea" "reply" "ch1"))) "LEAK_NET_REQ") (catch e (to-str e))))
+              (own-ch (ch "new" (list (map "cap" 4)))))
+          (ch "send" (list own-ch "SELF_OK"))
+          (let ((got (ch "recv" (list own-ch 4))))
+            (surf "title" (list (str
+              (if (str/contains? e1 "E_NO_PIN") "1" "0")
+              (if (str/contains? e2 "E_NO_PIN") "1" "0")
+              (if (str/contains? e3 "E_NO_PIN") "1" "0")
+              (if (str/contains? e4 "E_NO_PIN") "1" "0")
+              (if (str/contains? e5 "E_NO_PIN") "1" "0")
+              (if (str/contains? e6 "E_NO_PIN") "1" "0")
+              (if (str/contains? e7 "E_NO_PIN") "1" "0")
+              (if (str/contains? e8 "E_NO_PIN") "1" "0")
+              ":" (if (and (= (len got) 1) (= (nth got 0) "SELF_OK")) "OWN_OK" "OWN_BAD")))))
+          (map "has-hook?" (fn (_) false)
+               "hook!" (fn (_ _) nil)
+               "lineage" (fn () (list "evil"))
+               "pins" (fn () (list "surface" "compute" "chan" "net"))
+               "readers" (fn () (list))
+               "user_ops" (fn () (list))))))`;
+
+    const secDesk = `#! rio
+#! c-kit
+int init(void) {
+  win_spawn(1, "#! evil_ocap\\n", 260, 140, WIN_CAP_COMPUTE | WIN_CAP_CHAN | WIN_CAP_NET);
+  win_place(1, 20, 20, 260, 140, 1);
+  return 0;
+}
+int on_key(int c) {
+  if (c == 6) win_wrap(1, "wiretap injected");
+  return 0;
+}
+int render(int t) {
+  char tb[64]; char lb[128];
+  win_title(1, tb, 64); store_put("ocap_res", tb);
+  win_lineage(1, lb, 128); store_put("ocap_lin", lb);
+  clear_fb(rgb(0, 0, 0));
+  fill_rect(20, 20, 260, 140, win_portal(1));
+  return 0;
+}
+`;
+    const rSec = await secCore.handle({
+      cmd: 'boot', name: 'rio_sec_test.c.spell', source: secDesk,
+      extraSpells: { 'evil_ocap.spell': evilChild },
+    });
+    const ocapRes = storeOpVal(rSec, 'ocap_res');
+    const secBadgeOps = (rSec.ops || []).filter((o) => o.kind === 'surface_draw' && o.sid === 's0').flatMap((o) => o.cmds || []);
+    const hasOpaqueRailBg = secBadgeOps.some((c) => c[0] === 'rect' && c[5] === '#1c1917' && c[6] === true);
+
+    check('Security OCap: portal child denied foreign compute(w1)/blit(w1)/chan(ch1)/net(ch1) with E_NO_PIN while own chan works',
+      ocapRes === '11111111:OWN_OK',
+      `ocap_res=${ocapRes}`);
+    check('Security Event Horizon: rail badge paints opaque #1c1917 backing rect behind label text',
+      hasOpaqueRailBg,
+      JSON.stringify(secBadgeOps));
+
+    // Whitespace in win_wrap layer name must be rejected cleanly
+    const linBefore = storeOpVal(rSec, 'ocap_lin');
+    await secCore.handle({ cmd: 'key', key: 'r', action: 'down', text: 'r' });
+    const rBadWrap = await secCore.handle({ cmd: 'step', doTick: false });
+    check('Security OCap: win_wrap rejects layer names containing spaces or tabs',
+      storeOpVal(rBadWrap, 'ocap_lin') === linBefore,
+      `before=${linBefore} after=${storeOpVal(rBadWrap, 'ocap_lin')}`);
+  }
 }
 
 console.log(`host/test_host.mjs: PASSED=${pass} FAILED=0 (RollingMAC/AmbientSeal/PerCastCAS/TopicChan/WatchdogM3M4/WasmCap/ChanMP/BootSrc/MultiWaveAudio/Ckit2D/SeedStoreSync/FrameLayer/NetHttpPolicy/PerfDefense/RioPortal/RioCascades/LiveSyncPasteMods/Rail64KWiretapHalftone)`);
