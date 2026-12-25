@@ -1,42 +1,214 @@
 #! c-kit
-/* Bare-metal empty machine: ONLY your private MCP cable (click to copy). */
-#ifndef MACHINE_MCP_URL
-#define MACHINE_MCP_URL ""
-#endif
+/* ============================================================================
+ * spells/magic-home.spell — Default Boot Cartridge (BIOS / Title Spell)
+ *
+ * The default cartridge that runs on an empty phantom-localhost machine until
+ * an AI connects via the bottom MCP Navigator Bar or a `#c=<sha256>` spell is
+ * loaded. Pure `#! c-kit` 60 FPS native-viewport interactive harmonic scope:
+ * move to bend the orbiting chalk field; click/drag to chime & drop ripples.
+ * Zero hardcoded starter-app buttons (nothing is first class).
+ * ============================================================================ */
 
-int copied_ticks = 0;
+#define N_MOTES 44
+#define N_WAVES 6
+
+int mote_a[44];
+int mote_r[44];
+int mote_sp[44];
+int mote_ph[44];
+int mote_col[44];
+
+int w_x[6];
+int w_y[6];
+int w_r[6];
+int w_life[6];
+int w_col[6];
+int w_idx = 0;
+
+int drag_cd = 0;
+int ptr_seen = 0;
+int last_mx = 0;
+int last_my = 0;
+
+int penta[8] = { 262, 294, 330, 392, 440, 523, 587, 659 };
+
 int frame_w(void) { return 0; }
 
-int render(int t) {
-  clear_fb(rgb(11, 12, 14));
-  const char *url = MACHINE_MCP_URL;
-  int cy = CK_H / 2 - 6;
-  if (url[0] != 0) {
-    int sc = (CK_W >= 900) ? 2 : 1;
-    int tw = draw_text_w(url, sc);
-    if (tw > CK_W - 64 && sc > 1) { sc = 1; tw = draw_text_w(url, 1); }
-    int ux = (CK_W - tw) / 2;
-    int uy = cy - (7 * sc) / 2;
-    int bx = ux - 18;
-    int by = uy - 12;
-    int bw = tw + 36;
-    int bh = 7 * sc + 24;
-    int hov = ui_hit(bx, by, bw, bh);
-    fill_round_rect(bx, by, bw, bh, 5, hov ? rgb(20, 24, 32) : rgb(15, 17, 21));
-    stroke_rect(bx, by, bw, bh, copied_ticks > 0 ? rgb(94, 196, 134) : (hov ? rgb(98, 198, 218) : rgb(38, 44, 56)));
-    draw_text(ux, uy, url, hov ? rgb(244, 248, 252) : rgb(204, 212, 224), sc);
-    if (hov && mclicked) {
-      sys_copy(url);
-      snd_play(660, 40, 1, 24);
-      copied_ticks = 110;
-    }
-    int sub_y = by + bh + 14;
-    if (copied_ticks > 0) {
-      copied_ticks--;
-      draw_text_center(CK_W / 2, sub_y, "copied MCP URL to clipboard", rgb(126, 218, 158), 1);
-    } else {
-      draw_text_center(CK_W / 2, sub_y, "click URL to copy  -  connect your AI agent via MCP", rgb(116, 126, 142), 1);
+int init(void) {
+  for (int i = 0; i < N_MOTES; i++) {
+    mote_a[i] = (i * 256) / N_MOTES;
+    mote_r[i] = 74 + ((i * 37) % 148);
+    mote_sp[i] = ((i & 1) ? 1 : -1) * (1 + (i % 3));
+    mote_ph[i] = (i * 19) & 255;
+    mote_col[i] = i % 3;
+  }
+  for (int i = 0; i < N_WAVES; i++) w_life[i] = 0;
+  return 0;
+}
+
+int spawn_wave(int x, int y, int sound) {
+  int i = w_idx;
+  w_idx = (w_idx + 1) % N_WAVES;
+  w_x[i] = x;
+  w_y[i] = y;
+  w_r[i] = 6;
+  w_life[i] = 90;
+  w_col[i] = (i & 1);
+  if (sound && CK_W > 0) {
+    int note = (x * 8) / CK_W;
+    note = iclamp(note, 0, 7);
+    snd_play(penta[note], 220, 1, 28);
+    snd_play((penta[note] * 3) / 2, 170, 2, 14);
+  }
+  return 0;
+}
+
+int tick(void) {
+  if (drag_cd > 0) drag_cd--;
+  for (int i = 0; i < N_WAVES; i++) {
+    if (w_life[i] > 0) {
+      w_r[i] += 3;
+      w_life[i] -= 2;
+      if (w_life[i] < 0) w_life[i] = 0;
     }
   }
+  return 0;
+}
+
+int draw_ring_alpha(int cx, int cy, int r, int cr, int cg, int cb, int a) {
+  if (r <= 1 || a <= 0) return 0;
+  int x = r;
+  int y = 0;
+  int err = 1 - x;
+  while (x >= y) {
+    px_blend(cx + x, cy + y, cr, cg, cb, a);
+    px_blend(cx + y, cy + x, cr, cg, cb, a);
+    px_blend(cx - y, cy + x, cr, cg, cb, a);
+    px_blend(cx - x, cy + y, cr, cg, cb, a);
+    px_blend(cx - x, cy - y, cr, cg, cb, a);
+    px_blend(cx - y, cy - x, cr, cg, cb, a);
+    px_blend(cx + y, cy - x, cr, cg, cb, a);
+    px_blend(cx + x, cy - y, cr, cg, cb, a);
+    y++;
+    if (err < 0) err += 2 * y + 1;
+    else { x--; err += 2 * (y - x + 1); }
+  }
+  return 0;
+}
+
+int draw_dot_glow(int cx, int cy, int cr, int cg, int cb, int rad) {
+  for (int dy = -rad; dy <= rad; dy++) {
+    for (int dx = -rad; dx <= rad; dx++) {
+      int d2 = dx * dx + dy * dy;
+      if (d2 <= rad * rad) {
+        int a = ((rad * rad - d2) * 210) / (rad * rad);
+        px_blend(cx + dx, cy + dy, cr, cg, cb, a);
+      }
+    }
+  }
+  return 0;
+}
+
+int render(int t) {
+  fill_grad_v(0, 0, CK_W, CK_H, rgb(10, 12, 17), rgb(7, 8, 12));
+
+  if (mx != last_mx || my != last_my) {
+    ptr_seen = 1;
+    last_mx = mx;
+    last_my = my;
+  }
+  if (mclicked) {
+    spawn_wave(mx, my, 1);
+    drag_cd = 10;
+  } else if (mdown && drag_cd == 0) {
+    spawn_wave(mx, my, 0);
+    drag_cd = 12;
+  }
+
+  int cx = CK_W / 2;
+  int cy = CK_H / 2 - 12;
+  int base_r = (CK_H < 520) ? 108 : 156;
+
+  /* Subtle darkroom perimeter vernier ticks */
+  int c_tick = rgb(24, 30, 42);
+  for (int x = 32; x < CK_W - 24; x += 64) {
+    fill_rect(x, 12, 1, 5, c_tick);
+    fill_rect(x, CK_H - 17, 1, 5, c_tick);
+  }
+  for (int y = 32; y < CK_H - 24; y += 64) {
+    fill_rect(12, y, 5, 1, c_tick);
+    fill_rect(CK_W - 17, y, 5, 1, c_tick);
+  }
+
+  /* Quiet crosshairs through chalk circle center */
+  int c_axis = rgb(18, 23, 33);
+  fill_rect(cx - base_r - 36, cy, (base_r + 36) * 2, 1, c_axis);
+  fill_rect(cx, cy - base_r - 28, 1, (base_r + 28) * 2, c_axis);
+
+  /* Concentric harmonic chalk circles */
+  int breath = (ksin(t * 2) >> 8);
+  draw_ring_alpha(cx, cy, base_r + breath, 72, 92, 122, 90);
+  draw_ring_alpha(cx, cy, (base_r * 68) / 100 - breath, 92, 178, 198, 62);
+  draw_ring_alpha(cx, cy, (base_r * 124) / 100, 178, 134, 68, 38);
+
+  /* Living Lissajous harmonic trace inside the chalk circle */
+  int lr = (base_r * 86) / 100;
+  for (int s = 0; s < 128; s++) {
+    int a = (s * 2 + t) & 255;
+    int px = cx + ((kcos(a * 2 + (t >> 1)) * lr) >> 10);
+    int py = cy + ((ksin(a * 3 - (t >> 2)) * ((lr * 58) / 100)) >> 10);
+    px_blend(px, py, 94, 196, 214, 34);
+  }
+
+  /* Orbiting luminous motes bending softly toward pointer */
+  for (int i = 0; i < N_MOTES; i++) {
+    int ang = (mote_a[i] + ((t * mote_sp[i]) >> 2)) & 255;
+    int rad = (mote_r[i] * base_r) / 156;
+    rad += (ksin(t * 2 + mote_ph[i]) >> 7);
+    int ox = cx + ((kcos(ang) * rad) >> 10);
+    int oy = cy + ((ksin(ang) * ((rad * 84) / 100)) >> 10);
+    if (ptr_seen) {
+      int dx = mx - ox;
+      int dy = my - oy;
+      int d2 = dx * dx + dy * dy;
+      if (d2 > 16 && d2 < 32000) {
+        int pull = (32000 - d2) / 1800;
+        ox += (dx * pull) / 24;
+        oy += (dy * pull) / 24;
+      }
+    }
+    if (mote_col[i] == 0) draw_dot_glow(ox, oy, 242, 186, 86, 3);
+    else if (mote_col[i] == 1) draw_dot_glow(ox, oy, 98, 214, 232, 3);
+    else draw_dot_glow(ox, oy, 224, 232, 244, 2);
+  }
+
+  /* Acoustic click ripples */
+  for (int i = 0; i < N_WAVES; i++) {
+    if (w_life[i] > 0) {
+      int a = (w_life[i] * 220) / 90;
+      if (w_col[i] == 0) draw_ring_alpha(w_x[i], w_y[i], w_r[i], 246, 192, 88, a);
+      else draw_ring_alpha(w_x[i], w_y[i], w_r[i], 96, 218, 236, a);
+      if (w_r[i] > 14) draw_ring_alpha(w_x[i], w_y[i], w_r[i] - 10, 220, 228, 242, a >> 2);
+    }
+  }
+
+  /* Crisp centered wordmark: S P E L L */
+  int sc = (CK_W >= 900) ? 4 : 3;
+  const char *brand = "S P E L L";
+  int bw = draw_text_w(brand, sc);
+  int bx = cx - bw / 2;
+  int by = cy - (7 * sc) / 2;
+  draw_text(bx + 1, by + 2, brand, rgb(6, 8, 12), sc);
+  draw_text(bx, by, brand, rgb(238, 242, 249), sc);
+
+  /* Crisp hairline accent bar beneath title */
+  int line_w = (bw * 60) / 100;
+  fill_rect(cx - line_w / 2, by + 7 * sc + 12, line_w, 1, rgb(76, 94, 120));
+  fill_rect(cx - 24, by + 7 * sc + 12, 48, 1, rgb(242, 186, 86));
+
+  /* Quiet downward cue pointing straight to the bottom MCP Navigator Bar */
+  int bob = (ksin(t * 4) > 300) ? 2 : 0;
+  draw_text_center(cx, CK_H - 32, "connect your AI agent via the MCP bar below", rgb(118, 130, 150), 1);
+  draw_text_center(cx, CK_H - 18 + bob, "v", rgb(96, 198, 216), 1);
   return 0;
 }

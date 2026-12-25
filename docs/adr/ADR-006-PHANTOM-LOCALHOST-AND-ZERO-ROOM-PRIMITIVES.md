@@ -16,10 +16,11 @@ The initial CES deployment exposed `/r/<room>` URLs (`/` defaulting to `/r/commo
 
 Collapse the entire product ontology down to **four orthogonal primitives**:
 
-### 1. Phantom-Localhost Personal Machine (`GET /`)
+### 1. Phantom-Localhost Personal Machine (`GET /`), Bottom Navigator Bar & Default BIOS Cartridge
 - Opening the service URL provisions **your own personal WASM32 machine** in the browser.
 - On first visit, the browser generates a private 96-bit hex machine token (`spell-machine-id-v1` in `localStorage`) and persists the currently loaded program in `IndexedDB` (`spell-cas-v1` v2 -> `machine` store). Reloading `/` immediately restores **your** running machine without server-side room storage and without strangers stomping on your screen.
-- An empty brand-new machine renders a stark, bare-metal `#! c-kit` screen (`magic-home.spell`) displaying **only** your private MCP cable URL (`.../m/<machine-id>/mcp`, click to copy). Once anything is cast onto your machine, reloading boots straight into your loaded program.
+- **Minimal Web Anchor (Collapsible 28px Bottom Navigator Bar):** Just like a browser's own URL bar sits outside web pages, the machine's MCP address, real synchronous clipboard Copy (`navigator.clipboard.writeText` + `execCommand('copy')` fallback inside the DOM click gesture — never an async Worker illusion), `← Back` boot-stack navigation, Reset, and a collapse toggle live in a razor-thin collapsible horizontal bar at the bottom (`0px` overlap on `#crt-canvas`).
+- **Default Boot Cartridge (`magic-home.spell`):** An empty machine boots a living, interactive bare-metal `#! c-kit` BIOS/title cartridge (*the Atari 2600 default cartridge*) that reacts to pointer/clicks with harmonic ripples and points down to the MCP Navigator Bar — zero hardcoded starter-app menus (`nothing is first class`). Once an AI casts onto your machine, reloading boots straight into your loaded program.
 
 ### 2. Ephemeral Private MCP Cable (`POST /m/<machine-id>/mcp` + `WS /ws?m=<machine-id>`)
 - The CES service keeps **zero** persisted room keys in `ces.kv`.

@@ -6,7 +6,7 @@
 
 In a thousand-year timeline of spells, *"ancient magic"* is never an absolute stratum — it is simply whatever `#!` layer sits one level below the metaphor you are inhabiting today.
 
-The host browser does **not** get to cheat by pasting HTML chrome, return bars, or menus outside the programmable world. Every time you feel tempted to solve a UX problem in the host shell (like *"how do I exit `RUN` in an IDE?"*), stop and ask what `spell` was built to do: **nest metaphors inside the black hole.**
+The host browser keeps only one razor-thin, collapsible horizontal **Navigator Bar** at the bottom — the exact equivalent of a browser's URL bar (real synchronous MCP copy-to-clipboard, `← Back`, Reset, collapse toggle). Inside the canvas, the only thing that ships on `/` is the living default BIOS/title cartridge (`magic-home.spell`, like an Atari 2600 boot cartridge) inviting you down to the MCP bar. Everything else — apps, IDEs, return frames, split debuggers, multi-level nested metaphors — lives inside the black hole:
 
 - One IDE wraps child programs in `#! frame` (a 90-line pure-spell layer drawing a clickable `<- BACK` pill directly onto the canvas and calling `sys_back()`).
 - Another IDE wraps child programs in `#! sea` to run code and live output side-by-side.

@@ -265,9 +265,9 @@ try {
   );
   await waitTabReady(tabA);
 
-  const infoA = await tabA.evalJs('({ rt: __MAGIC__.runtime, worker: __MAGIC__.isolatedWorker, mid: __MAGIC__.machineId, world: __MAGIC__.getWorld()?.name, buttons: document.querySelectorAll("button").length })');
-  check('Machine A loaded 3 /c/ files (wasm + host + spell-pack/1), zero buttons/rooms, booted WASM32 Worker + private WS cable',
-    infoA.rt === 'wasm32' && infoA.worker && infoA.mid === MID_A && infoA.buttons === 0,
+  const infoA = await tabA.evalJs('({ rt: __MAGIC__.runtime, worker: __MAGIC__.isolatedWorker, mid: __MAGIC__.machineId, world: __MAGIC__.getWorld()?.name, hasNavBar: Boolean(document.getElementById("spell-nav-bar")), navUrl: document.getElementById("spell-nav-url")?.value || "", hasCopy: Boolean(document.getElementById("spell-nav-copy")) })');
+  check('Machine A loaded 3 /c/ files (wasm + host + spell-pack/1), slim bottom MCP Navigator Bar, booted WASM32 Worker + private WS cable',
+    infoA.rt === 'wasm32' && infoA.worker && infoA.mid === MID_A && infoA.hasNavBar && infoA.navUrl.includes('/m/' + MID_A + '/mcp') && infoA.hasCopy,
     JSON.stringify({ infoA, errA: tabA.consoleErrors }));
 
   // 6. ZERO-INSTALL Remote MCP Client (`POST /@demo/spell/m/<machine-id>/mcp`) over real cesweb!

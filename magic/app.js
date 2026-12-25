@@ -370,13 +370,202 @@
   let bootRefHandler = null;
   let bootSrcHandler = null;
   let bootBackHandler = null;
+  const NAV_BAR_H = 28;
+  let navCollapsed = false;
   const bootStack = [];
   function currentViewport() {
+    const barH = navCollapsed ? 0 : NAV_BAR_H;
     return {
       w: Math.max(320, Math.floor(window.innerWidth || 1280)),
-      h: Math.max(200, Math.floor(window.innerHeight || 800)),
+      h: Math.max(200, Math.floor((window.innerHeight || 800) - barH)),
     };
   }
+  let navEls = null;
+  let copyResetTimer = null;
+  let wsLiveState = false;
+
+  async function copyTextReal(text) {
+    if (!text) return false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch (_) {}
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;';
+      document.body.appendChild(ta);
+      ta.select();
+      ta.setSelectionRange(0, text.length);
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return Boolean(ok);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function prettyNavName(rec) {
+    if (!rec) return 'spell';
+    if (rec.name === 'magic-home.spell') return 'spell';
+    const raw = String(rec.title || rec.name || '').trim();
+    if (!raw || /^c-[0-9a-f]{8,}(\.spell)?$/i.test(raw)) {
+      return rec.trueName ? ('#c/' + String(rec.trueName).slice(0, 8)) : 'spell';
+    }
+    return raw.replace(/(\.c)?\.spell$/i, '');
+  }
+
+  function mountNavBar() {
+    if (typeof document === 'undefined' || !document.body || navEls) return;
+    const bar = document.createElement('div');
+    bar.id = 'spell-nav-bar';
+    bar.className = 'spell-nav-bar';
+
+    const backBtn = document.createElement('button');
+    backBtn.type = 'button';
+    backBtn.id = 'spell-nav-back';
+    backBtn.className = 'spell-nav-btn hidden';
+    backBtn.textContent = '← Back';
+    backBtn.title = 'Return to previous (Shift+Esc or Browser Back)';
+    backBtn.addEventListener('click', () => { if (bootBackHandler) bootBackHandler(); });
+
+    const worldLbl = document.createElement('span');
+    worldLbl.id = 'spell-nav-world';
+    worldLbl.className = 'spell-nav-world';
+    worldLbl.textContent = 'spell';
+
+    const mcpWrap = document.createElement('div');
+    mcpWrap.className = 'spell-nav-mcp';
+    const led = document.createElement('span');
+    led.id = 'spell-nav-led';
+    led.className = 'spell-nav-led';
+    led.title = 'MCP WebSocket cable';
+    const lbl = document.createElement('span');
+    lbl.className = 'spell-nav-lbl';
+    lbl.textContent = 'MCP';
+    const urlInput = document.createElement('input');
+    urlInput.type = 'text';
+    urlInput.id = 'spell-nav-url';
+    urlInput.className = 'spell-nav-url';
+    urlInput.readOnly = true;
+    urlInput.spellcheck = false;
+    urlInput.setAttribute('aria-label', 'Personal machine MCP URL');
+    urlInput.value = machineMcpUrl || (location.origin + '/mcp');
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.id = 'spell-nav-copy';
+    copyBtn.className = 'spell-nav-btn';
+    copyBtn.textContent = 'Copy';
+    const doCopy = async () => {
+      const target = urlInput.value;
+      const ok = await copyTextReal(target);
+      if (copyResetTimer) clearTimeout(copyResetTimer);
+      if (ok) {
+        copyBtn.textContent = 'Copied';
+        copyBtn.classList.add('ok');
+      } else {
+        urlInput.focus();
+        urlInput.select();
+        copyBtn.textContent = 'Ctrl+C';
+        copyBtn.classList.remove('ok');
+      }
+      copyResetTimer = setTimeout(() => {
+        copyBtn.textContent = 'Copy';
+        copyBtn.classList.remove('ok');
+      }, 1800);
+    };
+    copyBtn.addEventListener('click', doCopy);
+    urlInput.addEventListener('click', () => { urlInput.select(); });
+    mcpWrap.appendChild(led);
+    mcpWrap.appendChild(lbl);
+    mcpWrap.appendChild(urlInput);
+    mcpWrap.appendChild(copyBtn);
+
+    const right = document.createElement('div');
+    right.className = 'spell-nav-right';
+    const resetBtn = document.createElement('button');
+    resetBtn.type = 'button';
+    resetBtn.id = 'spell-nav-reset';
+    resetBtn.className = 'spell-nav-btn hidden';
+    resetBtn.textContent = 'Reset';
+    resetBtn.title = 'Reset personal machine back to default cartridge';
+    resetBtn.addEventListener('click', async () => {
+      lastCastKey = '';
+      bootStack.length = 0;
+      viewingImmutable = false;
+      try { if (location.hash) history.replaceState(null, '', location.pathname + location.search); } catch (_) {}
+      await clearMachineState();
+      await bootEmptyMachine();
+      syncNavBar();
+    });
+
+    const hideBtn = document.createElement('button');
+    hideBtn.type = 'button';
+    hideBtn.id = 'spell-nav-hide';
+    hideBtn.className = 'spell-nav-btn';
+    hideBtn.textContent = '▾';
+    hideBtn.title = 'Collapse bar';
+    hideBtn.addEventListener('click', () => setNavCollapsed(true));
+    right.appendChild(resetBtn);
+    right.appendChild(hideBtn);
+
+    bar.appendChild(backBtn);
+    bar.appendChild(worldLbl);
+    bar.appendChild(mcpWrap);
+    bar.appendChild(right);
+    document.body.appendChild(bar);
+
+    const tab = document.createElement('div');
+    tab.id = 'spell-nav-tab';
+    tab.className = 'spell-nav-tab';
+    const tabBack = document.createElement('button');
+    tabBack.type = 'button';
+    tabBack.id = 'spell-nav-tab-back';
+    tabBack.textContent = '← Back';
+    tabBack.style.display = 'none';
+    tabBack.addEventListener('click', () => { if (bootBackHandler) bootBackHandler(); });
+    const showBtn = document.createElement('button');
+    showBtn.type = 'button';
+    showBtn.id = 'spell-nav-show';
+    showBtn.textContent = '▴ MCP';
+    showBtn.title = 'Expand bar';
+    showBtn.addEventListener('click', () => setNavCollapsed(false));
+    tab.appendChild(tabBack);
+    tab.appendChild(showBtn);
+    document.body.appendChild(tab);
+
+    navEls = { bar, backBtn, worldLbl, led, urlInput, copyBtn, resetBtn, tab, tabBack };
+    document.documentElement.style.setProperty('--nav-bar-h', NAV_BAR_H + 'px');
+  }
+
+  function setNavCollapsed(flag) {
+    navCollapsed = Boolean(flag);
+    document.documentElement.style.setProperty('--nav-bar-h', (navCollapsed ? 0 : NAV_BAR_H) + 'px');
+    syncNavBar();
+    if (!paused && curWorld && typeof host.sendResize === 'function') {
+      const vp = currentViewport();
+      host.sendResize(vp.w, vp.h).then(() => { dirty = true; }).catch(() => {});
+    }
+  }
+
+  function syncNavBar() {
+    if (!navEls) return;
+    navEls.bar.classList.toggle('hidden', navCollapsed);
+    navEls.tab.classList.toggle('visible', navCollapsed);
+    const hasBack = bootStack.length > 0;
+    navEls.backBtn.classList.toggle('hidden', !hasBack);
+    navEls.tabBack.style.display = hasBack ? 'inline' : 'none';
+    navEls.worldLbl.textContent = prettyNavName(curWorld);
+    navEls.led.classList.toggle('live', wsLiveState);
+    const showReset = Boolean(curWorld && curWorld.name !== 'magic-home.spell');
+    navEls.resetBtn.classList.toggle('hidden', !showReset);
+  }
+
+  mountNavBar();
+
   const host = await H.createHost({
     payload: PAYLOAD,
     wasmDeflateB64: WASM_DEFLATE_B64,
@@ -389,6 +578,7 @@
     roomWsUrl: machineWsUrl,
     initialStore: initialMachineKv,
     getViewport: currentViewport,
+    onRoomStatus(up) { wsLiveState = Boolean(up); syncNavBar(); },
     onRoomMessage(d) { if (onMachineMsgRef) onMachineMsgRef(d); },
     onCasPut(hash, txt) { putRamCas(hash, txt); idbPut(hash, txt).catch(() => {}); },
     onStorePut(k, v) { putMachineKv(k, v).catch(() => {}); },
@@ -750,6 +940,7 @@
       const bootMs = Math.round((performance.now() - t0) * 10) / 10;
       curWorld = { seq, name, title, caption, source: src, trueName: h, publishedUrl: opts.published_url || '', meta };
       paused = false;
+      syncNavBar();
       lastFpsText = hasTickLoop
         ? (tickMs.toFixed(1) + ' ms/tick · boot ' + bootMs.toFixed(1) + ' ms')
         : ((meta.clocks || 'event-driven') + ' · boot ' + bootMs.toFixed(1) + ' ms');
@@ -803,13 +994,7 @@
 
   function bootEmptyMachine() {
     if (coreSpells['magic-home.spell']) {
-      const base = coreSpells['magic-home.spell'];
-      const safeUrl = machineMcpUrl.replace(/["\\\r\n]/g, '');
-      const nl = base.indexOf('\n');
-      const src = (nl >= 0 && safeUrl)
-        ? (base.slice(0, nl + 1) + '#define MACHINE_MCP_URL "' + safeUrl + '"\n' + base.slice(nl + 1))
-        : base;
-      return runSpell({ name: 'magic-home.spell', title: 'spell', source: src, persist: false });
+      return runSpell({ name: 'magic-home.spell', title: 'spell', source: coreSpells['magic-home.spell'], persist: false });
     }
     return Promise.resolve(false);
   }
@@ -836,11 +1021,13 @@
     if (!parent) return;
     bootStack.push(parent);
     if (bootStack.length > 16) bootStack.shift();
+    syncNavBar();
     try { history.pushState({ spellBootDepth: bootStack.length }, ''); } catch (_) {}
   }
   async function popBootParent() {
     if (bootStack.length === 0) return false;
     const prev = bootStack.pop();
+    syncNavBar();
     viewingImmutable = Boolean(prev.viewingImmutable);
     return runSpell({
       name: prev.name,
@@ -1143,6 +1330,8 @@
     get mcpUrl() { return machineMcpUrl; },
     get lastError() { return lastError; },
     get bootDepth() { return bootStack.length; },
+    get navCollapsed() { return navCollapsed; },
+    setNavCollapsed,
     bootBack: () => popBootParent(),
     manifestSpell: runSpell,
     runSpell,
