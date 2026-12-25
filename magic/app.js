@@ -12,13 +12,27 @@
   const params = new URLSearchParams(location.search);
   const safeMode = params.has('safe');
   const forceJs = params.get('rt') === 'js';
-  const isLocalHost = !REMOTE && (location.hostname === '127.0.0.1' || location.hostname === 'localhost') && location.protocol.startsWith('http');
+  const isLoopbackOrigin = (
+    location.hostname === '127.0.0.1' ||
+    location.hostname === 'localhost' ||
+    location.hostname === '[::1]' ||
+    location.hostname === '::1' ||
+    location.protocol === 'file:'
+  );
+  const isLocalHost = !REMOTE && (
+    location.hostname === '127.0.0.1' ||
+    location.hostname === 'localhost' ||
+    location.hostname === '[::1]' ||
+    location.hostname === '::1'
+  ) && location.protocol.startsWith('http');
 
   // ---- Private Persistent Phantom-Localhost Machine ID (Zero Shared Rooms!) ----
   function getOrCreateMachineId() {
     const valid = (s) => (/^[a-f0-9]{16,32}$/.test(String(s || '')) ? String(s) : '');
-    const qsId = valid(params.get('m'));
-    if (qsId) return qsId;
+    if (isLoopbackOrigin) {
+      const qsId = valid(params.get('m'));
+      if (qsId) return qsId;
+    }
     try {
       const saved = valid(localStorage.getItem('spell-machine-id-v1'));
       if (saved) return saved;
@@ -111,6 +125,19 @@
     casMap.set(h, txt);
   }
 
+  const rawPackHash = (PAYLOAD && typeof PAYLOAD.pack_hash === 'string' && /^[0-9a-f]{64}$/.test(PAYLOAD.pack_hash))
+    ? PAYLOAD.pack_hash
+    : ((REMOTE && typeof REMOTE.pack === 'string' && /^\/c\/[0-9a-f]{64}$/.test(REMOTE.pack)) ? REMOTE.pack.slice(3) : '');
+  const isUntrustedPack = Boolean(
+    PAYLOAD && (
+      PAYLOAD.pack_untrusted === true ||
+      (PAYLOAD.pack_hash && PAYLOAD.default_pack_hash && PAYLOAD.pack_hash !== PAYLOAD.default_pack_hash)
+    )
+  );
+  const untrustedPackNs = isUntrustedPack ? ('pack:' + (rawPackHash || 'untrusted') + ':') : '';
+  const hasImmutableHash = (h) => h.startsWith('#play=') || h.startsWith('#c=') || h.startsWith('#gh=');
+  const initialHash = String(location.hash || '');
+
   let dirty = true;
   let paused = false;
   let hasTickLoop = false;
@@ -120,7 +147,8 @@
   let lastFpsText = '';
   let lastError = '';
   let sseConnected = false;
-  let viewingImmutable = false;
+  let viewingImmutable = isUntrustedPack || hasImmutableHash(initialHash);
+  let openedImmutableUrl = isUntrustedPack || hasImmutableHash(initialHash);
   let lastCastKey = '';
   let onMachineMsgRef = null;
 
@@ -445,21 +473,21 @@
 
   async function loadAllMachineKv() {
     const db = await openCasDb();
-    if (!db) return {};
+    if (!db) return Object.create(null);
     return new Promise((resolve) => {
       try {
         const tx = db.transaction(IDB_KV, 'readonly');
         const req = tx.objectStore(IDB_KV).getAll();
         req.onsuccess = () => {
-          const out = {};
+          const out = Object.create(null);
           const rows = Array.isArray(req.result) ? req.result : [];
           for (const r of rows) {
             if (r && typeof r.k === 'string' && typeof r.v === 'string') out[r.k] = r.v;
           }
           resolve(out);
         };
-        req.onerror = () => resolve({});
-      } catch (_) { resolve({}); }
+        req.onerror = () => resolve(Object.create(null));
+      } catch (_) { resolve(Object.create(null)); }
     });
   }
 
@@ -498,8 +526,34 @@
   let prevHealthyRoot = null;
   const activeMirrorKeys = new Set();
 
-  function isAppNamespacedKey(rawKey) {
-    return /^app:[0-9a-f]{64}:/.test(rawKey);
+  function isReservedNamespaceKey(rawKey) {
+    return rawKey.startsWith('app:') || rawKey.startsWith('pack:');
+  }
+
+  function activeNamespaceBytes(ns, nextKey, nextVal) {
+    let total = 0;
+    let seenNext = false;
+    for (const [rk, rv] of Object.entries(rawKvMap)) {
+      let lk = '';
+      if (ns) {
+        if (!rk.startsWith(ns)) continue;
+        lk = rk.slice(ns.length);
+      } else {
+        if (isReservedNamespaceKey(rk)) continue;
+        lk = rk;
+      }
+      if (!lk || lk === '__id_pub') continue;
+      if (nextKey !== undefined && lk === nextKey) {
+        seenNext = true;
+        if (nextVal !== null) total += enc.encode(lk).byteLength + enc.encode(String(nextVal)).byteLength;
+      } else {
+        total += enc.encode(lk).byteLength + enc.encode(String(rv)).byteLength;
+      }
+    }
+    if (nextKey !== undefined && !seenNext && nextVal !== null) {
+      total += enc.encode(nextKey).byteLength + enc.encode(String(nextVal)).byteLength;
+    }
+    return total;
   }
 
   const PIGMENT_CALLSIGNS = [
@@ -527,7 +581,7 @@
   }
 
   function buildStoreMirrorSnapshot() {
-    const snap = {};
+    const snap = Object.create(null);
     if (activeStoreNamespace) {
       for (const [rk, rv] of Object.entries(rawKvMap)) {
         if (rk.startsWith(activeStoreNamespace)) {
@@ -537,7 +591,7 @@
       }
     } else {
       for (const [rk, rv] of Object.entries(rawKvMap)) {
-        if (!isAppNamespacedKey(rk) && rk !== '__last_err' && rk !== '__id_pub') {
+        if (!isReservedNamespaceKey(rk) && rk !== '__last_err' && rk !== '__id_pub') {
           snap[rk] = rv;
         }
       }
@@ -717,17 +771,26 @@
     resetBtn.addEventListener('click', async () => {
       lastCastKey = '';
       bootStack.length = 0;
-      viewingImmutable = false;
       transientLastErr = '';
       lkgRecoveredFrom = '';
       prevHealthyRoot = null;
+      if (isUntrustedPack) {
+        viewingImmutable = true;
+        openedImmutableUrl = true;
+        try { if (location.hash) history.replaceState(null, '', location.pathname + location.search); } catch (_) {}
+        await bootEmptyMachine();
+        syncNavBar();
+        return;
+      }
+      viewingImmutable = false;
+      openedImmutableUrl = false;
       clearLkgBooting();
       try { if (location.hash) history.replaceState(null, '', location.pathname + location.search); } catch (_) {}
       await clearMachineState();
       await clearPreviousMachineState();
       if (Object.prototype.hasOwnProperty.call(rawKvMap, 'os_mat')) {
         delete rawKvMap['os_mat'];
-        idbKvDel('os_mat').catch(() => {});
+        delMachineKv('os_mat').catch(() => {});
       }
       await bootEmptyMachine();
       syncNavBar();
@@ -796,6 +859,25 @@
 
   mountNavBar();
 
+  let wsKeepaliveTimer = null;
+  function stopWsKeepalive() {
+    if (wsKeepaliveTimer !== null) {
+      try { clearInterval(wsKeepaliveTimer); } catch (_) {}
+      wsKeepaliveTimer = null;
+    }
+  }
+  function startWsKeepalive() {
+    stopWsKeepalive();
+    if (!machineWsUrl || typeof setInterval !== 'function') return;
+    wsKeepaliveTimer = setInterval(() => {
+      if (!wsLiveState) { stopWsKeepalive(); return; }
+      if (host && typeof host.sendRoomJson === 'function') {
+        host.sendRoomJson({ type: 'ping' });
+      }
+    }, 25000);
+    if (wsKeepaliveTimer && typeof wsKeepaliveTimer.unref === 'function') wsKeepaliveTimer.unref();
+  }
+
   const host = await H.createHost({
     payload: PAYLOAD,
     wasmDeflateB64: WASM_DEFLATE_B64,
@@ -810,29 +892,72 @@
     stepTimeoutMs: 4000,
     initialStore: {},
     getViewport: currentViewport,
-    onRoomStatus(up) { wsLiveState = Boolean(up); syncNavBar(); },
+    onRoomStatus(up) {
+      wsLiveState = Boolean(up);
+      if (wsLiveState) startWsKeepalive();
+      else stopWsKeepalive();
+      syncNavBar();
+    },
     onRoomMessage(d) { if (onMachineMsgRef) return onMachineMsgRef(d); },
     onCasPut(hash, txt) { putRamCas(hash, txt); idbPut(hash, txt).catch(() => {}); },
     onStorePut(k, v) {
       if (syncingStoreMirror) return;
       const key = String(k);
       const val = String(v);
-      if (key === '__id_pub') {
-        if (!activeStoreNamespace && sovereignId.pub) {
-          syncingStoreMirror = true;
-          try { host.setStoreKey('__id_pub', sovereignId.pub); } finally { syncingStoreMirror = false; }
+      const revertMirror = () => {
+        syncingStoreMirror = true;
+        try {
+          const rk = activeStoreNamespace ? (activeStoreNamespace + key) : key;
+          if (key === '__id_pub') {
+            if (!activeStoreNamespace && sovereignId.pub) host.setStoreKey('__id_pub', sovereignId.pub);
+            else host.delStoreKey('__id_pub');
+          } else if (Object.prototype.hasOwnProperty.call(rawKvMap, rk) && (activeStoreNamespace || !isReservedNamespaceKey(key))) {
+            host.setStoreKey(key, rawKvMap[rk]);
+          } else {
+            host.delStoreKey(key);
+          }
+        } finally {
+          syncingStoreMirror = false;
         }
+      };
+      if (!key || enc.encode(key).byteLength > MAX_STORE_KEY_BYTES) {
+        revertMirror();
+        return;
+      }
+      if (key === '__id_pub') {
+        revertMirror();
+        return;
+      }
+      if (!activeStoreNamespace && isReservedNamespaceKey(key)) {
+        revertMirror();
+        return;
+      }
+      if (key === '__last_err') {
+        if (viewingImmutable || activeStoreNamespace) {
+          revertMirror();
+          return;
+        }
+        const vb = enc.encode(val).byteLength;
+        if (vb > MAX_STORE_VALUE_BYTES || activeNamespaceBytes('', key, val) > MAX_STORE_TOTAL_BYTES) {
+          revertMirror();
+          return;
+        }
+        activeMirrorKeys.add(key);
+        transientLastErr = val;
+        rawKvMap[key] = val;
+        putMachineKv(key, val).catch(() => {});
+        return;
+      }
+      const vb = enc.encode(val).byteLength;
+      if (vb > MAX_STORE_VALUE_BYTES) {
+        revertMirror();
+        return;
+      }
+      if (activeNamespaceBytes(activeStoreNamespace, key, val) > MAX_STORE_TOTAL_BYTES) {
+        revertMirror();
         return;
       }
       activeMirrorKeys.add(key);
-      if (key === '__last_err') {
-        transientLastErr = val;
-        if (!activeStoreNamespace) {
-          rawKvMap[key] = val;
-          putMachineKv(key, val).catch(() => {});
-        }
-        return;
-      }
       const rawKey = activeStoreNamespace ? (activeStoreNamespace + key) : key;
       rawKvMap[rawKey] = val;
       putMachineKv(rawKey, val).catch(() => {});
@@ -847,15 +972,16 @@
         }
         return;
       }
-      activeMirrorKeys.delete(key);
+      if (!activeStoreNamespace && isReservedNamespaceKey(key)) return;
       if (key === '__last_err') {
+        if (viewingImmutable || activeStoreNamespace) return;
+        activeMirrorKeys.delete(key);
         transientLastErr = '';
-        if (!activeStoreNamespace) {
-          delete rawKvMap[key];
-          delMachineKv(key).catch(() => {});
-        }
+        delete rawKvMap[key];
+        delMachineKv(key).catch(() => {});
         return;
       }
+      activeMirrorKeys.delete(key);
       const rawKey = activeStoreNamespace ? (activeStoreNamespace + key) : key;
       delete rawKvMap[rawKey];
       delMachineKv(rawKey).catch(() => {});
@@ -867,6 +993,10 @@
     onWasmMeta(meta) { lastWasmMeta = meta; },
     onDirty() { dirty = true; },
   });
+  if (wsLiveState || host.roomConnected) {
+    wsLiveState = true;
+    startWsKeepalive();
+  }
 
   function reportErr(msg) {
     lastError = String(msg || '');
@@ -1159,8 +1289,9 @@
     lastWasmMeta = null;
     const myOverlay = Object.assign(Object.create(null), packSpells);
     const seq = Number(opts.seq) || 0;
-    const persist = opts.persist !== false;
-    const trackLkg = !viewingImmutable && String(opts.name || 'program.spell') !== 'magic-home.spell' && (persist || opts.lkgTrack === true);
+    const isolateStore = Boolean(opts.isolateStore);
+    const persist = opts.persist !== false && !viewingImmutable && !isUntrustedPack && !isolateStore;
+    const trackLkg = !viewingImmutable && !isUntrustedPack && !isolateStore && String(opts.name || 'program.spell') !== 'magic-home.spell' && (persist || opts.lkgTrack === true);
     let lkgMarked = false;
     const t0 = performance.now();
     try {
@@ -1205,8 +1336,11 @@
         host.setDefaultChanTopic('app:' + h);
       }
 
-      // Isolate persistent IDB_KV store by app:<sha256>: when viewing untrusted immutable links (#c=/#play=/#gh=)
-      syncStoreNamespace(viewingImmutable ? ('app:' + h + ':') : '');
+      // Isolate persistent IDB_KV store for untrusted ?pack=, immutable links (#c=/#play=/#gh=), and sys_boot children
+      const nextStoreNs = isUntrustedPack
+        ? untrustedPackNs
+        : ((viewingImmutable || isolateStore) ? ('app:' + h + ':') : '');
+      syncStoreNamespace(nextStoreNs);
 
       // 3-Slot Atomic LKG guard: mark lkg_booting BEFORE booting any non-default persisted root on /
       if (trackLkg) {
@@ -1229,7 +1363,7 @@
         if (myGen !== castGen) return false;
       }
       const bootMs = Math.round((performance.now() - t0) * 10) / 10;
-      curWorld = { seq, name, title, caption, source: src, trueName: h, publishedUrl: opts.published_url || '', meta };
+      curWorld = { seq, name, title, caption, source: src, trueName: h, publishedUrl: opts.published_url || '', meta, isolateStore };
       paused = false;
       syncNavBar();
       lastFpsText = hasTickLoop
@@ -1242,13 +1376,13 @@
         extra_spells: extraResolved, updated_ms: Date.now(),
       };
       // Persist onto your phantom-localhost machine (IndexedDB) & rotate previous healthy LKG slot
-      if (persist && !viewingImmutable && name !== 'magic-home.spell') {
+      if (persist && !viewingImmutable && !isUntrustedPack && !isolateStore && name !== 'magic-home.spell') {
         if (prevHealthyRoot && prevHealthyRoot.sha256 && prevHealthyRoot.sha256 !== h) {
           savePreviousMachineState(prevHealthyRoot).catch(() => {});
         }
         saveMachineState(savedRec).catch(() => {});
       }
-      if (!viewingImmutable && name !== 'magic-home.spell') {
+      if (!viewingImmutable && !isUntrustedPack && !isolateStore && name !== 'magic-home.spell') {
         prevHealthyRoot = savedRec;
       }
 
@@ -1315,6 +1449,7 @@
       caption: curWorld.caption,
       source: curWorld.source,
       viewingImmutable,
+      isolateStore: Boolean(curWorld.isolateStore),
     };
   }
   function pushBootParent(parent) {
@@ -1328,13 +1463,15 @@
     if (bootStack.length === 0) return false;
     const prev = bootStack.pop();
     syncNavBar();
-    viewingImmutable = Boolean(prev.viewingImmutable);
+    transientLastErr = '';
+    viewingImmutable = isUntrustedPack || openedImmutableUrl || Boolean(prev.viewingImmutable);
     return runSpell({
       name: prev.name,
       title: prev.title,
       caption: prev.caption,
       source: prev.source,
-      persist: !viewingImmutable,
+      persist: false,
+      isolateStore: Boolean(prev.isolateStore),
     });
   }
 
@@ -1343,25 +1480,51 @@
     transientLastErr = '';
     try {
       const got = await fetchRef(ref);
-      const ok = await runSpell({ name: got.name, title: got.name, source: got.raw, persist: !viewingImmutable });
+      const isTrustedHome = !isUntrustedPack && !openedImmutableUrl && !viewingImmutable &&
+        got.name === 'magic-home.spell' && got.raw === coreSpells['magic-home.spell'];
+      const ok = await runSpell({
+        name: got.name,
+        title: got.name,
+        source: got.raw,
+        persist: false,
+        isolateStore: !isTrustedHome,
+      });
       if (ok) {
-        if (typeof host.delStoreKey === 'function') host.delStoreKey('__last_err');
+        transientLastErr = '';
+        if (!viewingImmutable && !activeStoreNamespace && Object.prototype.hasOwnProperty.call(rawKvMap, '__last_err')) {
+          delete rawKvMap['__last_err'];
+          delMachineKv('__last_err').catch(() => {});
+        }
         if (parent) pushBootParent(parent);
       } else {
         const emsg = String(lastError || 'Boot failed').slice(0, 240);
-        if (typeof host.setStoreKey === 'function') host.setStoreKey('__last_err', emsg);
+        transientLastErr = emsg;
         if (parent) {
-          viewingImmutable = Boolean(parent.viewingImmutable);
-          await runSpell({ name: parent.name, title: parent.title, caption: parent.caption, source: parent.source, persist: !viewingImmutable });
+          viewingImmutable = isUntrustedPack || Boolean(parent.viewingImmutable);
+          await runSpell({
+            name: parent.name,
+            title: parent.title,
+            caption: parent.caption,
+            source: parent.source,
+            persist: false,
+            isolateStore: Boolean(parent.isolateStore),
+          });
         }
       }
     } catch (e) {
       const emsg = String(e && e.message || e).slice(0, 240);
       reportErr('sys_boot failed: ' + emsg);
-      if (typeof host.setStoreKey === 'function') host.setStoreKey('__last_err', emsg);
+      transientLastErr = emsg;
       if (parent) {
-        viewingImmutable = Boolean(parent.viewingImmutable);
-        await runSpell({ name: parent.name, title: parent.title, caption: parent.caption, source: parent.source, persist: !viewingImmutable });
+        viewingImmutable = isUntrustedPack || Boolean(parent.viewingImmutable);
+        await runSpell({
+          name: parent.name,
+          title: parent.title,
+          caption: parent.caption,
+          source: parent.source,
+          persist: false,
+          isolateStore: Boolean(parent.isolateStore),
+        });
       }
     }
   };
@@ -1375,25 +1538,51 @@
         throw new Error('E_BAD_HEADER: sys_boot_src requires a valid #! spell header');
       }
       const cleanName = String(name || 'sketch.spell').replace(/[\r\n\x00-\x1f\x7f/\\]/g, '').replace(/\.\./g, '').trim().slice(0, 63) || 'sketch.spell';
-      const ok = await runSpell({ name: cleanName, title: cleanName, source: src, persist: !viewingImmutable });
+      const isTrustedHome = !isUntrustedPack && !openedImmutableUrl && !viewingImmutable &&
+        cleanName === 'magic-home.spell' && src === coreSpells['magic-home.spell'];
+      const ok = await runSpell({
+        name: cleanName,
+        title: cleanName,
+        source: src,
+        persist: false,
+        isolateStore: !isTrustedHome,
+      });
       if (ok) {
-        if (typeof host.delStoreKey === 'function') host.delStoreKey('__last_err');
+        transientLastErr = '';
+        if (!viewingImmutable && !activeStoreNamespace && Object.prototype.hasOwnProperty.call(rawKvMap, '__last_err')) {
+          delete rawKvMap['__last_err'];
+          delMachineKv('__last_err').catch(() => {});
+        }
         if (parent) pushBootParent(parent);
       } else {
         const emsg = String(lastError || 'Compile or boot failed').slice(0, 240);
-        if (typeof host.setStoreKey === 'function') host.setStoreKey('__last_err', emsg);
+        transientLastErr = emsg;
         if (parent) {
-          viewingImmutable = Boolean(parent.viewingImmutable);
-          await runSpell({ name: parent.name, title: parent.title, caption: parent.caption, source: parent.source, persist: !viewingImmutable });
+          viewingImmutable = isUntrustedPack || Boolean(parent.viewingImmutable);
+          await runSpell({
+            name: parent.name,
+            title: parent.title,
+            caption: parent.caption,
+            source: parent.source,
+            persist: false,
+            isolateStore: Boolean(parent.isolateStore),
+          });
         }
       }
     } catch (e) {
       const emsg = String(e && e.message || e).slice(0, 240);
       reportErr('sys_boot_src failed: ' + emsg);
-      if (typeof host.setStoreKey === 'function') host.setStoreKey('__last_err', emsg);
+      transientLastErr = emsg;
       if (parent) {
-        viewingImmutable = Boolean(parent.viewingImmutable);
-        await runSpell({ name: parent.name, title: parent.title, caption: parent.caption, source: parent.source, persist: !viewingImmutable });
+        viewingImmutable = isUntrustedPack || Boolean(parent.viewingImmutable);
+        await runSpell({
+          name: parent.name,
+          title: parent.title,
+          caption: parent.caption,
+          source: parent.source,
+          persist: false,
+          isolateStore: Boolean(parent.isolateStore),
+        });
       }
     }
   };
@@ -1535,6 +1724,7 @@
 
   async function applyIncomingRun(data) {
     if (!data || typeof data !== 'object') return;
+    if (openedImmutableUrl || isUntrustedPack) return;
     const sha = String(data.sha256 || '').replace(/^\/c\//, '') ||
                 String(data.true_name || '').replace(/^\/c\//, '');
     const key = String(data.seq || 0) + ':' + sha + ':' + String(data.published_url || '');
@@ -1568,7 +1758,7 @@
         if (!lk || lk === '__last_err') continue;
         keys.push({ key: lk, bytes: enc.encode(String(rv)).byteLength });
       } else {
-        if (isAppNamespacedKey(rk) || rk === '__last_err' || rk === '__id_pub') continue;
+        if (isReservedNamespaceKey(rk) || rk === '__last_err' || rk === '__id_pub') continue;
         keys.push({ key: rk, bytes: enc.encode(String(rv)).byteLength });
       }
     }
@@ -1615,7 +1805,7 @@
     let total = 0;
     const seen = new Set();
     for (const [k, v] of Object.entries(rawKvMap)) {
-      if (isAppNamespacedKey(k) || k === '__id_pub') continue;
+      if (isReservedNamespaceKey(k) || k === '__id_pub') continue;
       seen.add(k);
       const val = (overrides && Object.prototype.hasOwnProperty.call(overrides, k)) ? overrides[k] : v;
       if (val === null) continue;
@@ -1623,7 +1813,7 @@
     }
     if (overrides) {
       for (const [k, v] of Object.entries(overrides)) {
-        if (seen.has(k) || v === null || isAppNamespacedKey(k) || k === '__id_pub') continue;
+        if (seen.has(k) || v === null || isReservedNamespaceKey(k) || k === '__id_pub') continue;
         total += enc.encode(k).byteLength + enc.encode(String(v)).byteLength;
       }
     }
@@ -1631,12 +1821,15 @@
   }
 
   async function handleRpcState(args) {
+    if (viewingImmutable || isUntrustedPack) {
+      return { ok: false, error: 'E_FORBIDDEN: machine_state unavailable in immutable view' };
+    }
     const op = String((args && args.op) || '').trim().toLowerCase();
     if (op === 'list') {
       const keys = [];
       let totalBytes = 0;
       for (const [k, v] of Object.entries(rawKvMap)) {
-        if (isAppNamespacedKey(k) || k === '__id_pub') continue;
+        if (isReservedNamespaceKey(k) || k === '__id_pub') continue;
         const vb = enc.encode(String(v)).byteLength;
         totalBytes += enc.encode(k).byteLength + vb;
         keys.push({ key: k, bytes: vb });
@@ -1646,7 +1839,7 @@
     }
     if (op === 'get') {
       const key = String((args && args.key) || '');
-      if (!key || enc.encode(key).byteLength > MAX_STORE_KEY_BYTES || isAppNamespacedKey(key)) {
+      if (!key || enc.encode(key).byteLength > MAX_STORE_KEY_BYTES || isReservedNamespaceKey(key)) {
         return { ok: false, error: 'E_BAD_ARGS: invalid key' };
       }
       if (key === '__id_pub') {
@@ -1662,7 +1855,7 @@
     }
     if (op === 'put') {
       const key = String((args && args.key) || '');
-      if (!key || enc.encode(key).byteLength > MAX_STORE_KEY_BYTES || isAppNamespacedKey(key)) {
+      if (!key || enc.encode(key).byteLength > MAX_STORE_KEY_BYTES || isReservedNamespaceKey(key)) {
         return { ok: false, error: 'E_BAD_ARGS: invalid key' };
       }
       if (key === '__id_pub') {
@@ -1688,7 +1881,7 @@
     }
     if (op === 'del') {
       const key = String((args && args.key) || '');
-      if (!key || enc.encode(key).byteLength > MAX_STORE_KEY_BYTES || isAppNamespacedKey(key)) {
+      if (!key || enc.encode(key).byteLength > MAX_STORE_KEY_BYTES || isReservedNamespaceKey(key)) {
         return { ok: false, error: 'E_BAD_ARGS: invalid key' };
       }
       if (key === '__id_pub') {
@@ -1702,9 +1895,9 @@
       return { ok: true, data: { key, deleted: existed, total_bytes: personalStoreBytes() } };
     }
     if (op === 'export') {
-      const bundle = {};
+      const bundle = Object.create(null);
       const keys = Object.keys(rawKvMap)
-        .filter((k) => !isAppNamespacedKey(k) && k !== '__id_pub' && k !== '__last_err')
+        .filter((k) => !isReservedNamespaceKey(k) && k !== '__id_pub' && k !== '__last_err')
         .sort();
       let totalBytes = 0;
       for (const k of keys) {
@@ -1719,7 +1912,7 @@
       if (!bundle || typeof bundle !== 'object' || Array.isArray(bundle)) {
         return { ok: false, error: 'E_BAD_ARGS: bundle must be an object' };
       }
-      const overrides = {};
+      const overrides = Object.create(null);
       const skipped = [];
       const toWrite = [];
       for (const [k, v] of Object.entries(bundle)) {
@@ -1727,7 +1920,7 @@
           skipped.push(k);
           continue;
         }
-        if (!k || enc.encode(k).byteLength > MAX_STORE_KEY_BYTES || isAppNamespacedKey(k) || typeof v !== 'string') {
+        if (!k || enc.encode(k).byteLength > MAX_STORE_KEY_BYTES || isReservedNamespaceKey(k) || typeof v !== 'string') {
           return { ok: false, error: 'E_BAD_ARGS: invalid bundle entry ' + String(k).slice(0, 32) };
         }
         if (enc.encode(v).byteLength > MAX_STORE_VALUE_BYTES) {
@@ -1874,6 +2067,7 @@
       } else if (d.type === 'last_failed') {
         reportErr('Skipped crashed run #' + d.seq + ' (' + d.name + '): ' + d.err);
       } else if (d.type === 'reset') {
+        if (openedImmutableUrl || isUntrustedPack) return;
         lastCastKey = '';
         bootStack.length = 0;
         viewingImmutable = false;
@@ -1916,7 +2110,7 @@
       bootedInitial = await bootFromHash(location.hash);
     } catch (e) { initialErr = String(e && e.message || e); }
   }
-  if (!bootedInitial && !safeMode) {
+  if (!bootedInitial && !safeMode && !isUntrustedPack) {
     try {
       const crashedSha = await readLkgBooting();
       const saved = await loadSavedMachineState();
@@ -1964,7 +2158,7 @@
     } catch (e) { initialErr = String(e && e.message || e); }
   }
   if (!bootedInitial) {
-    clearLkgBooting();
+    if (!isUntrustedPack) clearLkgBooting();
     await bootEmptyMachine();
     if (initialErr) reportErr(initialErr);
   }
@@ -1980,8 +2174,13 @@
       transientLastErr = '';
       if (location.hash.startsWith('#play=') || location.hash.startsWith('#c=') || location.hash.startsWith('#gh=')) {
         await bootFromHash(location.hash);
+      } else if (isUntrustedPack) {
+        viewingImmutable = true;
+        openedImmutableUrl = true;
+        await bootEmptyMachine();
       } else {
         viewingImmutable = false;
+        openedImmutableUrl = false;
         const saved = await loadSavedMachineState();
         if (saved && saved.source) await runSpell(Object.assign({}, saved, { persist: false }));
         else await bootEmptyMachine();
@@ -2003,6 +2202,7 @@
       } catch (_) {}
     });
     es.addEventListener('reset', async () => {
+      if (openedImmutableUrl || isUntrustedPack) return;
       lastCastKey = '';
       bootStack.length = 0;
       viewingImmutable = false;

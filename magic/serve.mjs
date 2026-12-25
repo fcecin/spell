@@ -5,7 +5,7 @@
 //   - Strict loopback `Host` header check (blocks DNS rebinding -> 403)
 //   - Strict exact `Origin` check on all mutating POST routes (/cast, /ack, /reset -> 403)
 //   - No wildcard `Access-Control-Allow-Origin: *` on local `/c/` blobs
-//   - Hard 1 MiB body limit returning HTTP 413 (zero silent truncation)
+//   - Hard 256 KiB HTTP body limit returning HTTP 413 (192 KiB inline spell cap, zero silent truncation)
 //   - Full SPELL/1 Line-0 header validation on `/cast`
 //   - Unique atomic tmp files + content-hash broadcast (fixes dropped `published_url`)
 //   - Bounded CAS disk quota (64 MiB) + `statSync`-gated polling + SSE backpressure drop
@@ -204,11 +204,18 @@ const CAS_DIR = path.join(STATE_DIR, 'cas');
 const STATE_FILE = path.join(STATE_DIR, 'current.json');
 const ACK_FILE = path.join(STATE_DIR, 'ack.json');
 
-const MAX_BODY_BYTES = 1024 * 1024;           // 1 MiB HTTP POST body limit
+const MAX_BODY_BYTES = 262144;                // 256 KiB HTTP POST body limit (matches CES)
+const MAX_SPELL_BYTES = 196608;               // 192 KiB inline spell source limit (matches CES & AI.md)
+const MAX_EXTRA_SPELLS = 8;                   // Max helper spells per cast (matches CES)
 const MAX_CAS_DIR_BYTES = 64 * 1024 * 1024;   // 64 MiB total CAS disk cap
 const MAX_SSE_BACKLOG = 512 * 1024;           // Drop wedged SSE clients > 512 KiB backlog
 const MAX_WS_CLIENTS = 64;
 const MAX_WS_FRAME = 32768;
+const MAX_MACHINE_CACHE = 128;                // Bounded LRU cap for machineCasts / machineAcks
+const MAX_TOPICS = 64;                        // Bounded topic cap for wsTopics (matches CES)
+const MAX_TOPICS_PER_WS = 4;                  // Per-socket topic LRU cap (matches CES)
+const MAX_PEERS_PER_TOPIC = 32;               // Per-topic peer cap (matches CES)
+const MAX_DELIVERED_SEQS = 512;               // Bounded LRU cap for deliveredAtBySeq
 const MAX_SNAP_B64 = 26000;
 const MAX_LIVE_SNAPS = 8;
 const MAX_SNAP_WAITERS = 16;
@@ -220,6 +227,15 @@ const MAX_SEA_RING = 64;
 const BOOT_H_MAX = 4096;
 const MACHINE_RE = /^[a-f0-9]{16,32}$/;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
+function lruSet(map, key, val, maxSize) {
+  map.delete(key);
+  map.set(key, val);
+  while (map.size > maxSize) {
+    const oldest = map.keys().next().value;
+    map.delete(oldest);
+  }
+}
 
 const wsMachines = new Map();  // machineId -> Set<wsRec>
 const wsTopics = new Map();    // topic -> Set<wsRec>
@@ -681,6 +697,8 @@ function sendMcpJson(res, status, obj) {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'Mcp-Protocol-Version': MCP_PROTOCOL_VERSION,
+    'X-Frame-Options': 'DENY',
+    'X-Content-Type-Options': 'nosniff',
   });
   res.end(body);
 }
@@ -990,7 +1008,7 @@ function handleMcpHttp(req, res, machineId, port) {
           pack_ref: b.magicPack.ref,
           fast_aot_tongues: ['c-kit', 'c-wasm', 'lua-wasm', 'bf-wasm'],
           multiplayer_tongues: ['coral-room', 'sea'],
-          composable_layers: ['frame', 'amber-crt', 'profile', 'wasm-jit', 'interp', 'alias', 'sea'],
+          composable_layers: ['frame', 'rio', 'wiretap', 'halftone', 'biti', 'amber-crt', 'profile', 'wasm-jit', 'interp', 'alias', 'sea'],
           pins: ['surface', 'compute', 'chan', 'cas', 'store', 'net', 'clock', 'proc'],
         }, false);
         return;
@@ -1239,15 +1257,39 @@ function broadcastAllMachinesWs(obj) {
   return sent;
 }
 
+function leaveWsTopic(rec, tp) {
+  if (!rec.topics || !rec.topics.has(tp)) return;
+  rec.topics.delete(tp);
+  const set = wsTopics.get(tp);
+  if (set) {
+    set.delete(rec);
+    if (set.size === 0) wsTopics.delete(tp);
+  }
+}
+
 function joinWsTopic(rec, topic) {
   const tp = String(topic || '').slice(0, 96);
-  if (!tp) return;
+  if (!tp) return false;
   if (!rec.topics) rec.topics = new Set();
-  if (rec.topics.has(tp)) return;
+  if (rec.topics.has(tp)) {
+    rec.topics.delete(tp);
+    rec.topics.add(tp);
+    return true;
+  }
+  while (rec.topics.size >= MAX_TOPICS_PER_WS) {
+    const oldest = rec.topics.values().next().value;
+    leaveWsTopic(rec, oldest);
+  }
   let set = wsTopics.get(tp);
-  if (!set) { set = new Set(); wsTopics.set(tp, set); }
+  if (!set) {
+    if (wsTopics.size >= MAX_TOPICS) return false;
+    set = new Set();
+    wsTopics.set(tp, set);
+  }
+  if (set.size >= MAX_PEERS_PER_TOPIC) return false;
   set.add(rec);
   rec.topics.add(tp);
+  return true;
 }
 
 function leaveAllWsTopics(rec) {
@@ -1372,12 +1414,17 @@ function writeCasBlob(src) {
   return '/c/' + h;
 }
 
-// Normative SPELL/1 Line-0 Header Validation (matches `boot.shimu`!)
+// Normative SPELL/1 Line-0 Header Validation (matches `boot.shimu` & CES!)
 function validateSpellLine0(src) {
   if (typeof src !== 'string' || src.length === 0) {
     throw new Error('E_BAD_HEADER: empty source');
   }
   const bytes = Buffer.from(src, 'utf8');
+  if (bytes.length > MAX_SPELL_BYTES) {
+    const err = new Error('E_FUEL: spell source exceeds 192 KiB inline cap (seal to /c/<sha256> and pass ref for unlimited size)');
+    err.httpStatus = 413;
+    throw err;
+  }
   if (bytes.length < 2 || bytes[0] !== 0x23 || bytes[1] !== 0x21) return; // floor-tape
   let nl = bytes.indexOf(0x0a);
   const lineEnd = nl < 0 ? bytes.length : nl;
@@ -1464,7 +1511,11 @@ function isAllowedOrigin(originHdr, actualPort) {
 }
 
 function sendJson(res, status, obj) {
-  res.writeHead(status, { 'Content-Type': 'application/json' });
+  res.writeHead(status, {
+    'Content-Type': 'application/json',
+    'X-Frame-Options': 'DENY',
+    'X-Content-Type-Options': 'nosniff',
+  });
   res.end(JSON.stringify(obj));
 }
 
@@ -1476,7 +1527,7 @@ function readJsonBody(req, res, onJson) {
   }
   const cl = Number(req.headers['content-length'] || 0);
   if (cl > MAX_BODY_BYTES) {
-    sendJson(res, 413, { ok: false, err: 'E_PAYLOAD_TOO_LARGE: body exceeds 1 MiB limit' });
+    sendJson(res, 413, { ok: false, err: 'E_PAYLOAD_TOO_LARGE: body exceeds 256 KiB limit' });
     req.resume();
     return;
   }
@@ -1488,7 +1539,7 @@ function readJsonBody(req, res, onJson) {
     total += c.length;
     if (total > MAX_BODY_BYTES) {
       aborted = true;
-      sendJson(res, 413, { ok: false, err: 'E_PAYLOAD_TOO_LARGE: body exceeds 1 MiB limit' });
+      sendJson(res, 413, { ok: false, err: 'E_PAYLOAD_TOO_LARGE: body exceeds 256 KiB limit' });
       req.resume();
       return;
     }
@@ -1567,7 +1618,7 @@ function commitCast(body, actualPort, machineId = 'local') {
       extra_spells: {},
       published_url: String(body.published_url || ''),
     };
-    machineCasts.set(machineId, next);
+    lruSet(machineCasts, machineId, next, MAX_MACHINE_CACHE);
     machineAcks.delete(machineId);
     machineSnaps.delete(machineId);
     const wsPayload = {
@@ -1593,7 +1644,7 @@ function commitCast(body, actualPort, machineId = 'local') {
         const st = fs.statSync(STATE_FILE);
         lastStatSig = `${st.mtimeMs}:${st.size}`;
       } catch {}
-      if (clients.size > 0 || totalWsClients > 0) deliveredAtBySeq.set(next.seq, Date.now());
+      if (clients.size > 0 || totalWsClients > 0) lruSet(deliveredAtBySeq, next.seq, Date.now(), MAX_DELIVERED_SEQS);
       broadcastEvent('cast', next);
       notified = clients.size + broadcastAllMachinesWs(wsPayload);
     } else {
@@ -1618,12 +1669,16 @@ function commitCast(body, actualPort, machineId = 'local') {
   validateSpellLine0(src);
   const extraRaw = (body.extra_spells && typeof body.extra_spells === 'object') ? body.extra_spells : {};
   const extraKeys = Object.keys(extraRaw);
-  if (extraKeys.length > 16) throw new Error('E_FUEL: too many extra_spells (max 16)');
+  if (extraKeys.length > MAX_EXTRA_SPELLS) throw new Error(`E_FUEL: too many extra_spells (max ${MAX_EXTRA_SPELLS})`);
   const extraSealed = {};
+  const extraWsSealed = {};
   for (const ek of extraKeys) {
     const ev = typeof extraRaw[ek] === 'string' ? extraRaw[ek] : String(extraRaw[ek] && extraRaw[ek].source || '');
     validateSpellLine0(ev);
-    extraSealed[ek] = { source: ev, true_name: writeCasBlob(ev) };
+    const etref = writeCasBlob(ev);
+    const esha = etref.slice(3);
+    extraSealed[ek] = { source: ev, true_name: etref };
+    extraWsSealed[ek] = { sha256: esha, true_name: etref, ref: 'stage/' + esha };
   }
   const tref = writeCasBlob(src);
   const sha = tref.slice(3);
@@ -1637,6 +1692,7 @@ function commitCast(body, actualPort, machineId = 'local') {
     const rest = ln.slice(2).trim();
     if (rest) stack.push(rest.split(/[ \t]+/)[0]);
   }
+  const srcBytes = Buffer.byteLength(src, 'utf8');
   const next = {
     machine_id: machineId,
     seq: prevSeq + 1,
@@ -1647,13 +1703,14 @@ function commitCast(body, actualPort, machineId = 'local') {
     source: src,
     sha256: sha,
     true_name: tref,
-    ref: 'blob/' + sha,
-    bytes: Buffer.byteLength(src, 'utf8'),
+    ref: srcBytes > 12288 ? ('/stage/' + sha) : ('blob/' + sha),
+    bytes: srcBytes,
     stack,
     extra_spells: extraSealed,
     published_url: String(body.published_url || ''),
   };
-  machineCasts.set(machineId, next);
+  lruSet(machineCasts, machineId, next, MAX_MACHINE_CACHE);
+  machineAcks.delete(machineId);
   machineSnaps.delete(machineId);
   const wsPayload = {
     type: 'cast',
@@ -1661,14 +1718,20 @@ function commitCast(body, actualPort, machineId = 'local') {
     seq: next.seq,
     sha256: sha,
     true_name: tref,
-    ref: 'blob/' + sha,
+    ref: srcBytes > 12288 ? ('/stage/' + sha) : ('blob/' + sha),
     name: next.name,
     title: next.title,
     caption: next.caption,
-    source: src,
-    extra_spells: extraSealed,
+    extra_spells: extraWsSealed,
     published_url: next.published_url,
   };
+  if (srcBytes <= 12288) {
+    wsPayload.source = src;
+    if (Buffer.byteLength(JSON.stringify(wsPayload), 'utf8') > MAX_WS_FRAME) {
+      delete wsPayload.source;
+      wsPayload.ref = '/stage/' + sha;
+    }
+  }
   let notified = 0;
   if (machineId === 'local') {
     atomicWriteJson(STATE_FILE, next);
@@ -1677,7 +1740,7 @@ function commitCast(body, actualPort, machineId = 'local') {
       const st = fs.statSync(STATE_FILE);
       lastStatSig = `${st.mtimeMs}:${st.size}`;
     } catch {}
-    if (clients.size > 0 || totalWsClients > 0) deliveredAtBySeq.set(next.seq, Date.now());
+    if (clients.size > 0 || totalWsClients > 0) lruSet(deliveredAtBySeq, next.seq, Date.now(), MAX_DELIVERED_SEQS);
     broadcastEvent('cast', next);
     notified = clients.size + broadcastAllMachinesWs(wsPayload);
   } else {
@@ -1689,7 +1752,7 @@ function commitCast(body, actualPort, machineId = 'local') {
     seq: next.seq,
     sha256: sha,
     true_name: next.true_name,
-    ref: 'blob/' + sha,
+    ref: next.ref,
     bytes: next.bytes,
     stack: next.stack,
     notified_tabs: notified,
@@ -1717,17 +1780,27 @@ const server = http.createServer((req, res) => {
 
   if (u.pathname === '/' || u.pathname === '/index.html') {
     if (!fs.existsSync(HTML_PATH)) {
-      res.writeHead(500, { 'Content-Type': 'text/plain' });
+      res.writeHead(500, { 'Content-Type': 'text/plain', 'X-Frame-Options': 'DENY', 'X-Content-Type-Options': 'nosniff' });
       res.end('magic/index.html missing — run: node magic/build.mjs');
       return;
     }
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Frame-Options': 'DENY',
+      'X-Content-Type-Options': 'nosniff',
+    });
     res.end(fs.readFileSync(HTML_PATH));
     return;
   }
 
   if (u.pathname === '/agent.json') {
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Frame-Options': 'DENY',
+      'X-Content-Type-Options': 'nosniff',
+    });
     res.end(JSON.stringify({
       name: 'magic',
       spec: 'SPELL/1 (1.0-rc.1)',
@@ -1767,12 +1840,22 @@ const server = http.createServer((req, res) => {
 
   if (u.pathname === '/mcp' || machMcpMatch) {
     if (req.method === 'OPTIONS' || req.method === 'DELETE') {
-      res.writeHead(204, { 'Allow': 'POST, OPTIONS, DELETE', 'Mcp-Protocol-Version': MCP_PROTOCOL_VERSION });
+      res.writeHead(204, {
+        'Allow': 'POST, OPTIONS, DELETE',
+        'Mcp-Protocol-Version': MCP_PROTOCOL_VERSION,
+        'X-Frame-Options': 'DENY',
+        'X-Content-Type-Options': 'nosniff',
+      });
       res.end();
       return;
     }
     if (req.method !== 'POST') {
-      res.writeHead(405, { 'Content-Type': 'text/plain', 'Allow': 'POST, OPTIONS, DELETE' });
+      res.writeHead(405, {
+        'Content-Type': 'text/plain',
+        'Allow': 'POST, OPTIONS, DELETE',
+        'X-Frame-Options': 'DENY',
+        'X-Content-Type-Options': 'nosniff',
+      });
       res.end('Method Not Allowed: POST JSON-RPC 2.0 to MCP endpoint');
       return;
     }
@@ -1808,14 +1891,30 @@ const server = http.createServer((req, res) => {
   if (u.pathname === '/sea' && req.method === 'GET') {
     const latestParam = u.searchParams.get('latest') || u.searchParams.get('latest_only') || u.searchParams.get('dedup') || '';
     const latestOnly = latestParam === '1' || latestParam === 'true';
-    const listed = listLocalSeaEntries(null, latestOnly);
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    const rawLimit = u.searchParams.get('limit');
+    let lim = null;
+    if (rawLimit !== null && rawLimit !== '') {
+      const n = Number(rawLimit);
+      if (Number.isFinite(n)) lim = Math.min(MAX_SEA_RING, Math.max(1, Math.floor(n)));
+    }
+    const listed = listLocalSeaEntries(lim, latestOnly);
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Frame-Options': 'DENY',
+      'X-Content-Type-Options': 'nosniff',
+    });
     res.end(JSON.stringify({ ok: true, count: listed.count, entries: listed.entries }));
     return;
   }
 
   if (u.pathname === '/atlas' && req.method === 'GET') {
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Frame-Options': 'DENY',
+      'X-Content-Type-Options': 'nosniff',
+    });
     res.end(JSON.stringify(buildLiveLocalAtlas(`http://${HOST}:${actualPort}`)));
     return;
   }
@@ -1824,7 +1923,7 @@ const server = http.createServer((req, res) => {
     readJsonBody(req, res, (body) => {
       const ack = sanitizeAck(body);
       atomicWriteJson(ACK_FILE, ack);
-      machineAcks.set('local', ack);
+      lruSet(machineAcks, 'local', ack, MAX_MACHINE_CACHE);
       sendJson(res, 200, { ok: true, seq: ack.seq });
     });
     return;
@@ -1832,7 +1931,12 @@ const server = http.createServer((req, res) => {
 
   if (u.pathname === '/ack' && req.method === 'GET') {
     const ack = readJsonFile(ACK_FILE);
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Frame-Options': 'DENY',
+      'X-Content-Type-Options': 'nosniff',
+    });
     res.end(JSON.stringify(ack || { empty: true }));
     return;
   }
@@ -1841,6 +1945,7 @@ const server = http.createServer((req, res) => {
     try { fs.unlinkSync(STATE_FILE); } catch {}
     try { fs.unlinkSync(ACK_FILE); } catch {}
     machineCasts.delete('local');
+    machineAcks.delete('local');
     lastStateHash = '';
     lastStatSig = '';
     deliveredAtBySeq.clear();
@@ -1852,7 +1957,12 @@ const server = http.createServer((req, res) => {
 
   if (u.pathname === '/state') {
     const raw = readStateRaw();
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Frame-Options': 'DENY',
+      'X-Content-Type-Options': 'nosniff',
+    });
     res.end(raw || '{"empty":true}');
     return;
   }
@@ -1862,6 +1972,8 @@ const server = http.createServer((req, res) => {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache, no-transform',
       'Connection': 'keep-alive',
+      'X-Frame-Options': 'DENY',
+      'X-Content-Type-Options': 'nosniff',
     });
     res.write(': magic glass connected\n\n');
     const cur = readJsonFile(STATE_FILE);
@@ -1877,7 +1989,7 @@ const server = http.createServer((req, res) => {
           err: (ack && ack.err) ? ack.err : 'previous cast hung without /ack',
         });
       } else {
-        if (!firstDeliv) deliveredAtBySeq.set(cur.seq, Date.now());
+        if (!firstDeliv) lruSet(deliveredAtBySeq, cur.seq, Date.now(), MAX_DELIVERED_SEQS);
         sseSend(res, 'cast', cur);
       }
     }
@@ -1898,17 +2010,18 @@ const server = http.createServer((req, res) => {
       res.writeHead(200, {
         'Content-Type': u.pathname.startsWith('/c/') ? 'application/octet-stream' : 'text/plain; charset=utf-8',
         'Cache-Control': u.pathname.startsWith('/stage/') ? 'no-store' : 'public, max-age=31536000, immutable',
+        'X-Frame-Options': 'DENY',
         'X-Content-Type-Options': 'nosniff',
       });
       res.end(data);
       return;
     }
-    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    res.writeHead(404, { 'Content-Type': 'text/plain', 'X-Frame-Options': 'DENY', 'X-Content-Type-Options': 'nosniff' });
     res.end('E_NOT_FOUND');
     return;
   }
 
-  res.writeHead(404, { 'Content-Type': 'text/plain' });
+  res.writeHead(404, { 'Content-Type': 'text/plain', 'X-Frame-Options': 'DENY', 'X-Content-Type-Options': 'nosniff' });
   res.end('Not found');
 });
 
@@ -2008,12 +2121,13 @@ server.on('upgrade', (req, socket) => {
         rec.lastMs = Date.now();
         let msg;
         try { msg = JSON.parse(payload.toString('utf8')); } catch { continue; }
-        if (msg && msg.type === 'chan_join' && typeof msg.topic === 'string') {
+        if (msg && msg.type === 'ping') {
+          continue;
+        } else if (msg && msg.type === 'chan_join' && typeof msg.topic === 'string') {
           joinWsTopic(rec, msg.topic);
         } else if (msg && msg.type === 'chan' && typeof msg.msg === 'string') {
           const tp = String(msg.topic || '').slice(0, 96);
-          if (tp) {
-            joinWsTopic(rec, tp);
+          if (tp && joinWsTopic(rec, tp)) {
             broadcastTopicWs(tp, {
               type: 'chan',
               topic: tp,
@@ -2024,7 +2138,7 @@ server.on('upgrade', (req, socket) => {
           const cur = machineCasts.get(mid);
           const ack = sanitizeAck(msg);
           if (!cur || ack.seq === 0 || ack.seq === Number(cur.seq)) {
-            machineAcks.set(mid, ack);
+            lruSet(machineAcks, mid, ack, MAX_MACHINE_CACHE);
           }
         } else if (msg && msg.type === 'snap') {
           const mime = String(msg.mime || '');

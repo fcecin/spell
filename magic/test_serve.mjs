@@ -114,14 +114,42 @@ try {
     check(`Cross-origin POST ${p} blocked with 403`, r.status === 403);
   }
 
-  // 3. Oversized > 1 MiB body rejected with 413 (no silent truncation!)
-  const hugeBody = JSON.stringify({ source: '#! md\n' + 'a'.repeat(1100000) });
+  // 3. Oversized > 256 KiB body rejected with 413 + > 192 KiB inline spell rejected + > 8 extra_spells rejected (AUD11-16 parity with CES!)
+  const hugeBody = JSON.stringify({ source: '#! md\n' + 'a'.repeat(300000) });
   const r413 = await rawReq({
     port, method: 'POST', reqPath: '/cast',
     headers: { Host: validHost, 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(hugeBody)) },
     body: hugeBody,
   });
-  check('Body > 1 MiB returns HTTP 413', r413.status === 413);
+  check('Body > 256 KiB returns HTTP 413 with security headers',
+    r413.status === 413 && r413.headers['x-frame-options'] === 'DENY' && r413.headers['x-content-type-options'] === 'nosniff');
+
+  const overSpellBody = JSON.stringify({ source: '#! md\n' + 'b'.repeat(200000) });
+  const rOverSpell = await rawReq({
+    port, method: 'POST', reqPath: '/cast',
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: overSpellBody,
+  });
+  check('Inline spell > 192 KiB (196608 B) returns HTTP 413 E_FUEL',
+    rOverSpell.status === 413 && rOverSpell.body.includes('E_FUEL'), rOverSpell.body);
+
+  const nineExtras = {};
+  for (let i = 0; i < 9; i++) nineExtras[`h${i}.spell`] = '#! md\n# ok\n';
+  const rTooManyExtras = await rawReq({
+    port, method: 'POST', reqPath: '/cast',
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ source: '#! md\n# main\n', extra_spells: nineExtras }),
+  });
+  check('extra_spells > 8 rejected with E_FUEL (MAX_EXTRA_SPELLS = 8 parity)',
+    rTooManyExtras.status === 400 && rTooManyExtras.body.includes('E_FUEL'), rTooManyExtras.body);
+
+  // 3b. Local HTML/API security headers (X-Frame-Options: DENY & X-Content-Type-Options: nosniff)
+  const rAgentHdr = await rawReq({ port, reqPath: '/agent.json', headers: { Host: validHost } });
+  const rHtmlHdr = await rawReq({ port, reqPath: '/', headers: { Host: validHost } });
+  check('serve.mjs sends X-Frame-Options: DENY and X-Content-Type-Options: nosniff on HTML & API responses',
+    rAgentHdr.headers['x-frame-options'] === 'DENY' && rAgentHdr.headers['x-content-type-options'] === 'nosniff' &&
+    rHtmlHdr.headers['x-frame-options'] === 'DENY' && rHtmlHdr.headers['x-content-type-options'] === 'nosniff',
+    JSON.stringify({ agent: rAgentHdr.headers, html: rHtmlHdr.headers }));
 
   // 4. SPELL/1 Line-0 validation rejects empty #!, NUL, and > 4096 B headers -> 400
   for (const [label, badSrc] of [
@@ -430,6 +458,11 @@ try {
   check('GET /sea?latest=1 keeps only newest sprite-studio entry',
     rSeaLatest.status === 200 && spriteSea.length === 1 && spriteSea[0].sha256 === pubV2.sha256, rSeaLatest.body);
 
+  const rSeaLim = await rawReq({ port, reqPath: '/sea?limit=2', headers: { Host: validHost } });
+  const seaLim = JSON.parse(rSeaLim.body);
+  check('GET /sea?limit=2 honors ?limit=N (1..64) while preserving total count (AUD11-20)',
+    rSeaLim.status === 200 && seaLim.ok === true && seaLim.entries.length === 2 && seaLim.count >= 3, rSeaLim.body);
+
   const rAI = await rawReq({
     port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
     headers: { Host: validHost, 'Content-Type': 'application/json' },
@@ -546,8 +579,9 @@ try {
     body: JSON.stringify({ jsonrpc: '2.0', id: 121, method: 'tools/call', params: { name: 'list_tongues', arguments: {} } }),
   });
   const tonguesTxt = JSON.parse(JSON.parse(rTongues.body).result.content[0].text);
-  check('list_tongues includes "frame" in composable_layers',
-    Array.isArray(tonguesTxt.composable_layers) && tonguesTxt.composable_layers.includes('frame'), rTongues.body);
+  check('list_tongues includes frame, rio, wiretap, halftone, biti in composable_layers (AUD11-20)',
+    Array.isArray(tonguesTxt.composable_layers) &&
+    ['frame', 'rio', 'wiretap', 'halftone', 'biti'].every((l) => tonguesTxt.composable_layers.includes(l)), rTongues.body);
 
   const rLayers = await rawReq({
     port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
@@ -846,6 +880,42 @@ try {
     check('serve.mjs last-tab disconnect wakes pending RPC immediately (no 2000ms stall)',
       dropRpcMs < 800 && JSON.parse(rDropRpc.body).result.isError === true && rDropRpc.body.includes('E_DISCONNECTED'),
       JSON.stringify({ dropRpcMs, body: rDropRpc.body }));
+
+    // 15c. AUD11-16: >= 64 KiB inline cast stages cleanly via /stage/<sha> over WS (no wsEncodeFrame drop!) and clears stale machineAcks!
+    const MID_BIG = 'abababababababababababab';
+    const peerBig = await openWs(`ws://127.0.0.1:${port}/ws?m=${MID_BIG}`);
+    await waitForMsg(peerBig.msgs, (m) => m.type === 'welcome');
+    // Seed a prior cast + stale ack
+    const rSmall = await rawReq({
+      port, method: 'POST', reqPath: `/m/${MID_BIG}/cast`,
+      headers: { Host: validHost, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source: '#! md\n# Small 1\n', name: 'small.md.spell' }),
+    });
+    const smallJson = JSON.parse(rSmall.body);
+    peerBig.ws.send(JSON.stringify({ type: 'ack', seq: smallJson.seq, ok: true, name: 'small.md.spell', runtime: 'wasm32' }));
+    await new Promise((r) => setTimeout(r, 30));
+    const bigSrc = '#! md\n# Big 72 KiB World\n' + 'x'.repeat(72000) + '\n';
+    const rBig = await rawReq({
+      port, method: 'POST', reqPath: `/m/${MID_BIG}/cast`,
+      headers: { Host: validHost, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source: bigSrc, name: 'big72k.md.spell', title: 'Big 72K' }),
+    });
+    const bigJson = JSON.parse(rBig.body);
+    const bigWsMsg = await waitForMsg(peerBig.msgs, (m) => m.type === 'cast' && m.seq === bigJson.seq);
+    const rStaged = await rawReq({ port, reqPath: '/stage/' + bigJson.sha256, headers: { Host: validHost } });
+    const rPeekBig = await rawReq({
+      port, method: 'POST', reqPath: `/m/${MID_BIG}/mcp`,
+      headers: { Host: validHost, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 158, method: 'tools/call', params: { name: 'peek', arguments: {} } }),
+    });
+    const peekBig = JSON.parse(JSON.parse(rPeekBig.body).result.content[0].text);
+    check('serve.mjs >64 KiB inline cast stages cleanly to /stage/<sha>, delivers WS cast without inline source, and clears stale machineAcks (AUD11-16)',
+      rBig.status === 200 && bigJson.ok === true &&
+      Boolean(bigWsMsg && bigWsMsg.ref === '/stage/' + bigJson.sha256 && bigWsMsg.source === undefined) &&
+      rStaged.status === 200 && rStaged.body === bigSrc &&
+      peekBig.ok === true && peekBig.last_ack === undefined,
+      JSON.stringify({ bigJson, bigWsMsg, hasAck: Boolean(peekBig.last_ack) }));
+    peerBig.ws.close();
   }
 
   peerA.ws.close();
@@ -1385,16 +1455,21 @@ try {
       JSON.stringify({ keyCalls: run1.keyCalls, pasteCalls: run1.pasteCalls }));
 
     // (e) 3-Slot Atomic LKG Unbrickability: cast Root A -> cast Root B -> simulate frozen reload -> auto-recover to Root A -> second crash -> factory!
+    const actualMid = run1.win.__MAGIC__.machineId;
+    check('magic/app.js ignores ?m= query parameter on public remote origin ces.pubcom.org (AUD11-02)',
+      /^[a-f0-9]{16,32}$/.test(actualMid) && actualMid !== 'eeeeeeeeeeeeeeeeeeeeeeee',
+      actualMid);
+
     await run1.hostHooks.onRoomMessage({ type: 'cast', seq: 1, sha256: rootASha, name: 'root-a.md.spell', source: rootASpell });
     await run1.hostHooks.onRoomMessage({ type: 'cast', seq: 2, sha256: rootBSha, name: 'root-b.md.spell', source: rootBSpell });
     await new Promise((r) => setTimeout(r, 30));
     check('magic/app.js rotates healthy roots into current (B) + previous (A) slots and clears lkg_booting on ack(ok:true)',
-      sharedIdbTables.machine.get('current:eeeeeeeeeeeeeeeeeeeeeeee')?.sha256 === rootBSha &&
-      sharedIdbTables.machine.get('previous:eeeeeeeeeeeeeeeeeeeeeeee')?.sha256 === rootASha &&
-      !sharedLs.get('spell-lkg-booting-v1:eeeeeeeeeeeeeeeeeeeeeeee'));
+      sharedIdbTables.machine.get('current:' + actualMid)?.sha256 === rootBSha &&
+      sharedIdbTables.machine.get('previous:' + actualMid)?.sha256 === rootASha &&
+      !sharedLs.get('spell-lkg-booting-v1:' + actualMid));
 
     // Simulate reload where Root B previously froze before ack(ok:true) (`lkg_booting` still set to rootBSha!)
-    sharedLs.set('spell-lkg-booting-v1:eeeeeeeeeeeeeeeeeeeeeeee', rootBSha);
+    sharedLs.set('spell-lkg-booting-v1:' + actualMid, rootBSha);
     const run2 = await bootFakeApp({ withSendPaste: false });
     const cf2 = run2.win.__MAGIC__.getCaseFile();
     check('magic/app.js reload preserves exact Ed25519 __id_pub AND auto-recovers LKG from crashed Root B -> Root A with __last_err & Case File',
@@ -1416,7 +1491,7 @@ try {
       JSON.stringify(run2.keyCalls));
 
     // Simulate second crash on Root A (now no `previous` remains) -> must fall back all the way to factory `magic-home.spell`!
-    sharedLs.set('spell-lkg-booting-v1:eeeeeeeeeeeeeeeeeeeeeeee', rootASha);
+    sharedLs.set('spell-lkg-booting-v1:' + actualMid, rootASha);
     const run3 = await bootFakeApp();
     const cf3 = run3.win.__MAGIC__.getCaseFile();
     check('magic/app.js cascades second LKG crash (no previous) cleanly to factory magic-home.spell',
@@ -1449,6 +1524,356 @@ try {
     check('magic/app.js sendRpcRes guards 32 KiB WS frame limit cleanly on large export',
       overFrameRes?.ok === false && overFrameRes?.error?.includes('E_PAYLOAD_TOO_LARGE'),
       JSON.stringify(overFrameRes));
+  })();
+
+  // 18. Audit-11 Hardening Suite for `magic/app.js`:
+  //     AUD11-08 Reset with os_mat, AUD11-02 ?m= localhost vs remote + immutable machine_state/cast guards,
+  //     AUD11-03 ?pack= untrusted isolation, AUD11-04 sys_boot/sys_boot_src isolation + sys_back restore,
+  //     AUD11-13 store caps / Object.create(null) / reserved app:/pack: keys / __last_err guard,
+  //     AUD11-17 25s WS keepalive ping.
+  await (async () => {
+    const appSrc = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+    const sha256Str = (s) => crypto.createHash('sha256').update(String(s), 'utf8').digest('hex');
+    const homeSpell = '#! md\n# Factory Home\n';
+    const worldSpell = '#! md\n# Third Party World\n';
+    const worldSha = sha256Str(worldSpell);
+    const evilPackHash = '9'.repeat(64);
+    const defaultPackHash = '1'.repeat(64);
+
+    async function launchApp({
+      hostname = 'ces.pubcom.org',
+      protocol = 'https:',
+      search = '',
+      hash = '',
+      remote = { base: '/service/spell', pack: '/c/' + defaultPackHash },
+      payloadExtra = {},
+      initialKv = [['secret', 'top-secret'], ['os_mat', 'slate']],
+      initialMachine = [],
+    } = {}) {
+      const idbTables = {
+        blobs: new Map(),
+        machine: new Map(initialMachine),
+        kv: new Map(initialKv.map(([k, v]) => [k, { k, v, ts: 1 }])),
+        spell_id_v1: new Map(),
+      };
+      const ls = new Map();
+      const fakeIdb = {
+        open() {
+          const req = {};
+          const db = {
+            objectStoreNames: { contains: (n) => Object.prototype.hasOwnProperty.call(idbTables, n) },
+            transaction(name) {
+              const tbl = idbTables[name];
+              const tx = { oncomplete: null, onerror: null };
+              const finish = () => queueMicrotask(() => { if (tx.oncomplete) tx.oncomplete(); });
+              tx.objectStore = () => ({
+                get(k) {
+                  const r = {};
+                  queueMicrotask(() => { r.result = tbl.get(k); if (r.onsuccess) r.onsuccess(); finish(); });
+                  return r;
+                },
+                getAll() {
+                  const r = {};
+                  queueMicrotask(() => { r.result = Array.from(tbl.values()); if (r.onsuccess) r.onsuccess(); finish(); });
+                  return r;
+                },
+                put(row) {
+                  const key = name === 'blobs' ? row.sha : (name === 'kv' ? row.k : row.id);
+                  tbl.set(key, row);
+                  finish();
+                },
+                delete(k) { tbl.delete(k); finish(); },
+              });
+              return tx;
+            },
+          };
+          queueMicrotask(() => { req.result = db; if (req.onsuccess) req.onsuccess(); });
+          return req;
+        },
+      };
+
+      const elementsById = new Map();
+      const makeEl = (tag = 'div') => {
+        const listeners = new Map();
+        const el = {
+          _id: '',
+          get id() { return this._id; },
+          set id(v) { this._id = v; if (v) elementsById.set(v, el); },
+          tagName: tag.toUpperCase(),
+          width: 640,
+          height: 400,
+          value: '',
+          textContent: '',
+          style: { setProperty() {} },
+          classList: { toggle() {}, add() {}, remove() {} },
+          setAttribute() {},
+          addEventListener(ev, fn) {
+            if (!listeners.has(ev)) listeners.set(ev, []);
+            listeners.get(ev).push(fn);
+          },
+          async click() {
+            for (const fn of (listeners.get('click') || [])) await fn();
+          },
+          appendChild() {},
+          focus() {},
+          select() {},
+          setSelectionRange() {},
+          getContext: () => ({ imageSmoothingEnabled: false, drawImage() {} }),
+          toDataURL: () => 'data:image/jpeg;base64,LzlqLzRBQVFTS1pKUmdBQkFRQUFBUUFCQUFELzJnPT0=',
+        };
+        return el;
+      };
+
+      const canvasEl = makeEl('canvas');
+      canvasEl.id = 'crt-canvas';
+      const sentRoomMsgs = [];
+      const bootCalls = [];
+      const intervalCalls = [];
+      let hostHooks = null;
+      let hostStoreMirror = {};
+
+      const loc = {
+        protocol,
+        host: hostname === '127.0.0.1' ? '127.0.0.1:4319' : hostname,
+        hostname,
+        origin: `${protocol}//${hostname === '127.0.0.1' ? '127.0.0.1:4319' : hostname}`,
+        pathname: remote ? '/service/spell/' : '/',
+        search,
+        hash,
+        href: `${protocol}//${hostname}${remote ? '/service/spell/' : '/'}${search}${hash}`,
+      };
+      const fakeDoc = {
+        activeElement: canvasEl,
+        body: makeEl('body'),
+        documentElement: makeEl('html'),
+        getElementById: (id) => (id === 'crt-canvas' ? canvasEl : (id === 'magic-agent-manifest' ? null : (elementsById.get(id) || makeEl('div')))),
+        createElement: (tag) => makeEl(tag),
+      };
+      const fakeWin = {
+        location: loc,
+        document: fakeDoc,
+        innerWidth: 1280,
+        innerHeight: 800,
+        history: { state: null, pushState() {}, replaceState() {}, back() {} },
+        localStorage: {
+          getItem: (k) => (ls.has(k) ? ls.get(k) : null),
+          setItem: (k, v) => { ls.set(k, String(v)); },
+          removeItem: (k) => { ls.delete(k); },
+        },
+        indexedDB: fakeIdb,
+        crypto: crypto.webcrypto,
+        navigator: {},
+        performance: { now: () => Date.now() },
+        console: { warn() {}, error() {}, log() {} },
+        URL,
+        URLSearchParams,
+        TextEncoder,
+        TextDecoder,
+        Uint8Array,
+        Set,
+        Map,
+        WeakSet,
+        Promise,
+        Object,
+        Array,
+        Number,
+        String,
+        Boolean,
+        Math,
+        JSON,
+        RegExp,
+        Error,
+        setTimeout,
+        clearTimeout,
+        setInterval(fn, ms) {
+          const rec = { fn, ms, cleared: false };
+          intervalCalls.push(rec);
+          return rec;
+        },
+        clearInterval(rec) { if (rec) rec.cleared = true; },
+        decodeURIComponent,
+        encodeURIComponent,
+        addEventListener() {},
+        __SPELL_REMOTE__: remote,
+        __SPELL_WASM_B64__: '',
+        __SPELL_PAYLOAD__: Object.assign({
+          spells: {
+            'md.spell': '(fn (ctx) ctx)',
+            'magic-home.spell': homeSpell,
+            'world.spell': worldSpell,
+          },
+          hashes: {},
+        }, payloadExtra),
+        SpellHost: {
+          sha256Str,
+          sha256U8: (u8) => crypto.createHash('sha256').update(u8).digest('hex'),
+          isAllowedNetUrl: () => true,
+          extractShebangRef: (s) => {
+            if (!String(s).startsWith('#!')) return null;
+            const line = String(s).split('\n')[0].slice(2).trim();
+            return line ? line.split(/\s+/)[0] : null;
+          },
+          normKey: (e) => String(e.key || '').toLowerCase(),
+          keyText: (e) => (String(e.key || '').length === 1 ? e.key : ''),
+          createFixedLoop() {},
+          async createHost(opts) {
+            hostHooks = opts;
+            hostStoreMirror = Object.assign({}, opts.initialStore || {});
+            return {
+              runtime: 'wasm32',
+              isolatedWorker: true,
+              roomConnected: true,
+              cloudSurfaces: new Map(),
+              audio: { setEnabled() {} },
+              setDefaultChanTopic() {},
+              sendRoomJson(obj) { sentRoomMsgs.push(obj); return true; },
+              setStoreKey(k, v) { hostStoreMirror[k] = String(v); opts.onStorePut(k, String(v)); },
+              delStoreKey(k) { delete hostStoreMirror[k]; opts.onStoreDel(k); },
+              async syncStore() {},
+              async boot(src, name) {
+                bootCalls.push({ src, name, store: Object.assign({}, hostStoreMirror) });
+                return { meta: { tick: false, lineage: ['md.spell', name], pins: [] } };
+              },
+              async step() {},
+              async sendResize() {},
+              async sendKey() {},
+              async sendMouse() {},
+            };
+          },
+        },
+      };
+      fakeWin.window = fakeWin;
+      fakeWin.globalThis = fakeWin;
+      vm.runInNewContext(appSrc, fakeWin, { filename: 'magic/app.js' });
+      await new Promise((r) => setTimeout(r, 80));
+      return {
+        win: fakeWin, idbTables, elementsById, sentRoomMsgs, bootCalls, intervalCalls,
+        hostHooks, getStoreMirror: () => hostStoreMirror,
+      };
+    }
+
+    // 18a. AUD11-08: Reset button with `os_mat` present deletes `os_mat` cleanly via `delMachineKv` (zero ReferenceError!)
+    const rResetApp = await launchApp({
+      hostname: '127.0.0.1',
+      protocol: 'http:',
+      search: '?m=1234567890abcdef1234',
+      remote: null,
+    });
+    check('magic/app.js accepts ?m= on loopback 127.0.0.1 (AUD11-02)',
+      rResetApp.win.__MAGIC__.machineId === '1234567890abcdef1234',
+      rResetApp.win.__MAGIC__.machineId);
+    const resetBtn = rResetApp.elementsById.get('spell-nav-reset');
+    let resetThrew = null;
+    try {
+      await resetBtn.click();
+      await new Promise((r) => setTimeout(r, 40));
+    } catch (e) { resetThrew = e; }
+    check('AUD11-08: Emergency Reset button with os_mat present executes cleanly without ReferenceError and deletes os_mat',
+      !resetThrew && !rResetApp.idbTables.kv.has('os_mat') && rResetApp.bootCalls.length >= 2,
+      String(resetThrew || 'ok'));
+
+    // 18b. AUD11-02: Immutable `#c=` view rejects `machine_state` RPC AND refuses WS `cast` elevation!
+    const rImm = await launchApp({
+      hostname: 'ces.pubcom.org',
+      protocol: 'https:',
+      search: '?m=feedface001122334455',
+      hash: '#c=' + worldSha,
+    });
+    check('AUD11-02: ?m= ignored on remote origin ces.pubcom.org',
+      rImm.win.__MAGIC__.machineId !== 'feedface001122334455');
+    rImm.sentRoomMsgs.length = 0;
+    for (const op of ['list', 'get', 'put', 'del', 'export', 'import']) {
+      await rImm.hostHooks.onRoomMessage({ type: 'rpc_req', req_id: 900, op: 'state', args: { op, key: 'secret', value: 'x', bundle: {} } });
+    }
+    const stateReplies = rImm.sentRoomMsgs.filter((m) => m.type === 'rpc_res' && m.req_id === 900);
+    check('AUD11-02: machine_state rejects all ops in immutable view with E_FORBIDDEN',
+      stateReplies.length === 6 && stateReplies.every((m) => m.ok === false && String(m.error).includes('E_FORBIDDEN')),
+      JSON.stringify(stateReplies));
+    const bootsBeforeCast = rImm.bootCalls.length;
+    await rImm.hostHooks.onRoomMessage({ type: 'cast', seq: 9, name: 'hijack.md.spell', source: '#! md\n# Hijack\n' });
+    await new Promise((r) => setTimeout(r, 30));
+    check('AUD11-02: incoming WS cast cannot clear viewingImmutable or elevate openedImmutableUrl tab',
+      rImm.bootCalls.length === bootsBeforeCast && rImm.idbTables.machine.size === 0);
+
+    // 18c. AUD11-03: Untrusted `?pack=` isolates store under `pack:<pack_hash>:`, withholds `__id_pub`, disables persist, and ignores saved IDB_MACHINE!
+    const rPack = await launchApp({
+      hostname: 'ces.pubcom.org',
+      protocol: 'https:',
+      search: '?pack=/c/' + evilPackHash,
+      remote: { base: '/service/spell', pack: '/c/' + evilPackHash },
+      payloadExtra: { pack_hash: evilPackHash, default_pack_hash: defaultPackHash, pack_untrusted: true },
+      initialMachine: [['current:any', { name: 'personal.spell', source: '#! md\n# Personal\n', sha256: '2'.repeat(64) }]],
+    });
+    rPack.hostHooks.onStorePut('secret', 'pack-write');
+    await new Promise((r) => setTimeout(r, 20));
+    rPack.sentRoomMsgs.length = 0;
+    await rPack.hostHooks.onRoomMessage({ type: 'rpc_req', req_id: 901, op: 'state', args: { op: 'list' } });
+    const packRpcRes = rPack.sentRoomMsgs.find((m) => m.type === 'rpc_res' && m.req_id === 901);
+    check('AUD11-03: untrusted ?pack= namespaces store under pack:<hash>:, withholds __id_pub, preserves personal KV, and rejects machine_state',
+      rPack.bootCalls[0]?.store?.secret === undefined &&
+      rPack.bootCalls[0]?.store?.__id_pub === undefined &&
+      rPack.idbTables.kv.get('secret')?.v === 'top-secret' &&
+      rPack.idbTables.kv.get(`pack:${evilPackHash}:secret`)?.v === 'pack-write' &&
+      packRpcRes?.ok === false && String(packRpcRes?.error).includes('E_FORBIDDEN'),
+      JSON.stringify({ boot0: rPack.bootCalls[0]?.store, packRpcRes }));
+
+    // 18d. AUD11-04: `sys_boot` / `sys_boot_src` (`[FULL]`) isolates store under `app:<sha>:`, withholds `__id_pub`, keeps IDB_MACHINE untouched, and `sys_back()` restores personal store!
+    const rSys = await launchApp({
+      hostname: 'ces.pubcom.org',
+      protocol: 'https:',
+      hash: '',
+    });
+    const sysMid = rSys.win.__MAGIC__.machineId;
+    check('AUD11-04 baseline: personal magic-home.spell sees personal KV and __id_pub',
+      rSys.bootCalls[0]?.store?.secret === 'top-secret' && Boolean(rSys.bootCalls[0]?.store?.__id_pub));
+    await rSys.hostHooks.onBootRef('/c/' + worldSha);
+    await new Promise((r) => setTimeout(r, 30));
+    const childBoot = rSys.bootCalls[rSys.bootCalls.length - 1];
+    rSys.hostHooks.onStorePut('secret', 'child-val');
+    rSys.hostHooks.onStorePut('__last_err', 'spoof-err');
+    await new Promise((r) => setTimeout(r, 20));
+    check('AUD11-04: sys_boot isolates child under app:<sha>:, withholds __id_pub, leaves IDB_MACHINE untouched, and blocks guest __last_err mutation',
+      childBoot.src === worldSpell &&
+      childBoot.store.secret === undefined &&
+      childBoot.store.__id_pub === undefined &&
+      !rSys.idbTables.machine.has('current:' + sysMid) &&
+      rSys.idbTables.kv.get('secret')?.v === 'top-secret' &&
+      rSys.idbTables.kv.get(`app:${worldSha}:secret`)?.v === 'child-val' &&
+      rSys.win.__MAGIC__.getCaseFile().last_err === '',
+      JSON.stringify({ childBoot, cf: rSys.win.__MAGIC__.getCaseFile() }));
+
+    await rSys.win.__MAGIC__.bootBack();
+    await new Promise((r) => setTimeout(r, 30));
+    const backBoot = rSys.bootCalls[rSys.bootCalls.length - 1];
+    check('AUD11-04: sys_back() returning to magic-home.spell restores personal KV and __id_pub',
+      backBoot.name === 'magic-home.spell' &&
+      backBoot.store.secret === 'top-secret' &&
+      Boolean(backBoot.store.__id_pub),
+      JSON.stringify(backBoot.store));
+
+    // 18e. AUD11-13: onStorePut enforces 4095 B value cap, 64 KiB total cap, rejects app:/pack: keys in personal store, and prevents prototype pollution
+    rSys.hostHooks.onStorePut('__proto__', 'polluted');
+    rSys.hostHooks.onStorePut('app:evil:k', 'bad');
+    rSys.hostHooks.onStorePut('pack:evil:k', 'bad');
+    rSys.hostHooks.onStorePut('oversize', 'x'.repeat(4096));
+    await new Promise((r) => setTimeout(r, 20));
+    for (let i = 0; i < 18; i++) rSys.hostHooks.onStorePut('fill_' + i, 'a'.repeat(4000));
+    await new Promise((r) => setTimeout(r, 20));
+    check('AUD11-13: onStorePut prevents prototype pollution, blocks app:/pack: keys, enforces 4095 B & 64 KiB caps',
+      ({}).polluted === undefined &&
+      !rSys.idbTables.kv.has('app:evil:k') &&
+      !rSys.idbTables.kv.has('pack:evil:k') &&
+      !rSys.idbTables.kv.has('oversize') &&
+      !rSys.idbTables.kv.has('fill_17'),
+      JSON.stringify({ keys: Array.from(rSys.idbTables.kv.keys()) }));
+
+    // 18f. AUD11-17: 25s WS keepalive timer sends `{ type: 'ping' }` while WS is open
+    const ka = rSys.intervalCalls.find((c) => c.ms === 25000 && !c.cleared);
+    rSys.sentRoomMsgs.length = 0;
+    if (ka) ka.fn();
+    check('AUD11-17: magic/app.js registers 25s WS keepalive interval sending { type: "ping" }',
+      Boolean(ka) && rSys.sentRoomMsgs.some((m) => m.type === 'ping'),
+      JSON.stringify(rSys.sentRoomMsgs));
   })();
 
   console.log(`magic/test_serve.mjs: PASSED=${pass} FAILED=0 (Host/Origin/413/Line-0/CAS/Ack/Anti-Replay/Reset/WS-Machine/MCP-HTTP)`);
