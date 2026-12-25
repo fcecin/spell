@@ -133,8 +133,18 @@ const MCP_TOOLS = [
   },
   {
     name: 'look',
-    description: 'COMPUTER VISION: View the live rendered 320x200 JPEG screenshot + WASM32 telemetry captured directly from the connected browser CRT tab.',
-    inputSchema: { type: 'object', properties: { room: { type: 'string' }, refresh: { type: 'boolean' } } },
+    description: 'COMPUTER VISION: View the live rendered 320x200 JPEG screenshot + WASM32 telemetry captured directly from the connected browser CRT tab. Pass optional x,y,w,h (0..640, 0..400) with refresh=true for crisp 1:1 native-pixel zoom crops.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        room: { type: 'string' },
+        refresh: { type: 'boolean' },
+        x: { type: 'number' },
+        y: { type: 'number' },
+        w: { type: 'number' },
+        h: { type: 'number' },
+      },
+    },
   },
   {
     name: 'peek',
@@ -275,7 +285,7 @@ function handleMcpHttp(req, res, defaultRoom, port) {
       const args = (params.arguments && typeof params.arguments === 'object') ? params.arguments : {};
       if (tname === 'read_guide') {
         const txt = getGuideText(args.topic || 'overview');
-        if (!txt) { toolRes({ ok: false, err: `Unknown topic '${args.topic}'. Valid: overview, c-wasm, lua-wasm, coral-room, tracker, classic, all` }, true); return; }
+        if (!txt) { toolRes({ ok: false, err: `Unknown topic '${args.topic}'. Valid: overview, c-kit, c-wasm, lua-wasm, coral-room, tracker, classic, all` }, true); return; }
         toolRes(txt, false);
         return;
       }
@@ -283,15 +293,25 @@ function handleMcpHttp(req, res, defaultRoom, port) {
         const rm = (typeof args.room === 'string' && args.room.length > 0) ? args.room : defaultRoom;
         if (!ROOM_RE.test(rm)) { toolRes({ ok: false, err: 'E_BAD_ROOM: invalid room name' }, true); return; }
         const peers = totalRoomPeers(rm) + (rm === 'commons' ? clients.size : 0);
+        const cw = Math.floor(Number(args.w) || 0);
+        const ch = Math.floor(Number(args.h) || 0);
+        const hasCrop = cw > 0 && ch > 0;
+        const reqMsg = { type: 'snap_req', ts_ms: Date.now() };
+        if (hasCrop) {
+          reqMsg.x = Math.max(0, Math.min(624, Math.floor(Number(args.x) || 0)));
+          reqMsg.y = Math.max(0, Math.min(384, Math.floor(Number(args.y) || 0)));
+          reqMsg.w = Math.max(16, Math.min(640, cw));
+          reqMsg.h = Math.max(16, Math.min(400, ch));
+        }
         let refreshSent = false;
-        if (args.refresh === true && totalRoomPeers(rm) > 0) {
-          broadcastRoomWs(rm, { type: 'snap_req', ts_ms: Date.now() });
+        if ((args.refresh === true || hasCrop) && totalRoomPeers(rm) > 0) {
+          broadcastRoomWs(rm, reqMsg);
           refreshSent = true;
         }
         const ack = roomAcks.get(rm) || (rm === 'commons' ? readJsonFile(ACK_FILE) : null);
         const snap = roomSnaps.get(rm);
         if (!snap && totalRoomPeers(rm) > 0 && !refreshSent) {
-          broadcastRoomWs(rm, { type: 'snap_req', ts_ms: Date.now() });
+          broadcastRoomWs(rm, reqMsg);
           refreshSent = true;
         }
         if (!snap) {
@@ -300,6 +320,7 @@ function handleMcpHttp(req, res, defaultRoom, port) {
         }
         toolRes({
           ok: true, has_image: true, room: rm, peers, seq: snap.seq, w: snap.w, h: snap.h, mime: snap.mime,
+          crop: snap.crop || undefined,
           age_ms: Math.max(0, Date.now() - snap.ts_ms), refresh_requested: refreshSent, room_url: `${baseUrl}/r/${rm}`, last_ack: ack || undefined,
         }, false, snap);
         return;
@@ -339,8 +360,8 @@ function handleMcpHttp(req, res, defaultRoom, port) {
         const sha = String(args.sha256 || '').replace(/^\/c\//, '');
         if (!/^[0-9a-f]{64}$/.test(sha)) { toolRes({ ok: false, err: 'E_BAD_HEADER' }, true); return; }
         const fp = path.join(CAS_DIR, sha);
-        if (!fs.existsSync(fp)) { toolRes({ ok: false, err: 'E_NOT_FOUND' }, true); return; }
-        const src = fs.readFileSync(fp, 'utf8');
+        let src = fs.existsSync(fp) ? fs.readFileSync(fp, 'utf8') : getRepoAtlasBundle().sourceBySha.get(sha);
+        if (src === undefined) { toolRes({ ok: false, err: 'E_NOT_FOUND' }, true); return; }
         toolRes({ ok: true, sha256: sha, true_name: '/c/' + sha, bytes: Buffer.byteLength(src, 'utf8'), source: src }, false);
         return;
       }
@@ -1095,10 +1116,19 @@ server.on('upgrade', (req, socket) => {
             const curSeq = (cur && Number(cur.seq)) || 0;
             const seq = Math.max(0, Math.floor(Number(msg.seq) || 0));
             if (seq === curSeq || curSeq === 0) {
+              const scrop = (msg.crop && typeof msg.crop === 'object' && Number(msg.crop.w) > 0 && Number(msg.crop.h) > 0)
+                ? {
+                  x: Math.max(0, Math.min(640, Math.floor(Number(msg.crop.x) || 0))),
+                  y: Math.max(0, Math.min(400, Math.floor(Number(msg.crop.y) || 0))),
+                  w: Math.max(16, Math.min(640, Math.floor(Number(msg.crop.w)))),
+                  h: Math.max(16, Math.min(400, Math.floor(Number(msg.crop.h)))),
+                }
+                : null;
               storeRoomSnap(room, {
                 seq, mime,
                 w: Math.max(16, Math.min(640, Math.floor(Number(msg.w) || 320))),
                 h: Math.max(16, Math.min(400, Math.floor(Number(msg.h) || 200))),
+                crop: scrop,
                 data,
                 ts_ms: Date.now(),
               });

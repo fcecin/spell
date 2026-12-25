@@ -349,6 +349,28 @@ check("MCP look returns multimodal [text, image] block from live WS browser snap
   j_look.result.content[2] and j_look.result.content[2].type == "image" and
   j_look.result.content[2].mimeType == "image/jpeg" and j_look.result.content[2].data == fake_jpeg_b64, bd_look)
 
+-- Simulate 1:1 native-pixel crop request via `look({x,y,w,h})` + cropped WS `snap` reply
+local prev_frames = decode_ws_frames(wsA)
+local _, _, bd_lc = http_req("POST", "/r/arcade/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 45, method = "tools/call",
+    params = { name = "look", arguments = { x = 16, y = 24, w = 320, h = 200 } } }),
+  { ["Content-Type"] = "application/json" })
+local next_frames = decode_ws_frames(wsA)
+local last_req_json = next_frames[#next_frames] or {}
+check("MCP look({x,y,w,h}) sends cropped snap_req over WS",
+  #next_frames > #prev_frames and last_req_json.type == "snap_req" and last_req_json.x == 16 and last_req_json.w == 320, bd_lc)
+local crop_snap_wire = svc.json_encode({
+  type = "snap", seq = mcast_inner.seq, mime = "image/jpeg", w = 320, h = 200,
+  crop = { x = 16, y = 24, w = 320, h = 200 }, data = fake_jpeg_b64,
+})
+active_listener.on_data(wsA, svc.u32be(#crop_snap_wire) .. crop_snap_wire)
+local _, _, bd_lc2 = http_req("POST", "/r/arcade/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 46, method = "tools/call", params = { name = "look", arguments = {} } }),
+  { ["Content-Type"] = "application/json" })
+local lc2_meta = svc.json_decode(svc.json_decode(bd_lc2).result.content[1].text)
+check("MCP look preserves 1:1 native-pixel crop metadata on returned snap",
+  lc2_meta.ok == true and lc2_meta.crop and lc2_meta.crop.x == 16 and lc2_meta.crop.y == 24 and lc2_meta.crop.w == 320, bd_lc2)
+
 -- 9.6 Live `GET /atlas` + MCP `atlas_search`, `atlas_inspect`, `atlas_packs`
 local st_atl, _, bd_atl = http_req("GET", "/atlas")
 local atl = svc.json_decode(bd_atl)

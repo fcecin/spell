@@ -7386,7 +7386,7 @@ window.__SPELL_WASM_B64__ = "5L0NmGVXVSC6/87PvefeqlPVnaSqKz/7HqJWhvw0o1TzIpjeNdP
   let snapCanvas = null;
   let snapCtx = null;
 
-  function captureSnapData() {
+  function captureSnapData(crop) {
     if (!canvas || typeof document === 'undefined') return null;
     try {
       if (!snapCanvas) {
@@ -7394,41 +7394,54 @@ window.__SPELL_WASM_B64__ = "5L0NmGVXVSC6/87PvefeqlPVnaSqKz/7HqJWhvw0o1TzIpjeNdP
         snapCtx = snapCanvas.getContext('2d');
       }
       if (!snapCtx) return null;
-      const attempts = [
-        [320, 200, 0.76],
-        [320, 200, 0.50],
-        [240, 150, 0.55],
-      ];
+      const cw = canvas.width || 640;
+      const ch = canvas.height || 400;
+      let sx = 0, sy = 0, sw = cw, sh = ch, hasCrop = false;
+      if (crop && Number(crop.w) > 0 && Number(crop.h) > 0) {
+        sx = Math.max(0, Math.min(cw - 16, Math.floor(Number(crop.x) || 0)));
+        sy = Math.max(0, Math.min(ch - 16, Math.floor(Number(crop.y) || 0)));
+        sw = Math.max(16, Math.min(cw - sx, Math.floor(Number(crop.w))));
+        sh = Math.max(16, Math.min(ch - sy, Math.floor(Number(crop.h))));
+        hasCrop = true;
+      }
+      const scale = Math.min(1, 320 / sw, 200 / sh);
+      const baseW = Math.max(16, Math.round(sw * scale));
+      const baseH = Math.max(16, Math.round(sh * scale));
+      const attempts = hasCrop
+        ? [[baseW, baseH, 0.88], [baseW, baseH, 0.68], [Math.max(16, Math.round(baseW * 0.75)), Math.max(16, Math.round(baseH * 0.75)), 0.58]]
+        : [[320, 200, 0.76], [320, 200, 0.50], [240, 150, 0.55]];
       for (const [w, h, q] of attempts) {
         if (snapCanvas.width !== w || snapCanvas.height !== h) {
           snapCanvas.width = w;
           snapCanvas.height = h;
         }
-        snapCtx.imageSmoothingEnabled = true;
-        snapCtx.drawImage(canvas, 0, 0, w, h);
+        snapCtx.imageSmoothingEnabled = !(hasCrop && w === sw && h === sh);
+        snapCtx.drawImage(canvas, sx, sy, sw, sh, 0, 0, w, h);
         const url = snapCanvas.toDataURL('image/jpeg', q);
         const idx = url.indexOf(',');
         const b64 = idx >= 0 ? url.slice(idx + 1) : '';
         if (b64 && b64.length <= 25500) {
-          return { mime: 'image/jpeg', w, h, data: b64 };
+          return { mime: 'image/jpeg', w, h, data: b64, crop: hasCrop ? { x: sx, y: sy, w: sw, h: sh } : null };
         }
       }
       return null;
     } catch (_) { return null; }
   }
 
-  function sendLiveSnap(seq) {
+  function sendLiveSnap(seq, crop) {
     if (!roomWsUrl || !host || typeof host.sendRoomJson !== 'function') return false;
-    const snap = captureSnapData();
+    const snap = captureSnapData(crop);
     if (!snap) return false;
-    host.sendRoomJson({
+    const payload = {
       type: 'snap',
       seq: Number(seq) || 0,
       mime: snap.mime,
       w: snap.w,
       h: snap.h,
       data: snap.data,
-    });
+    };
+    if (snap.crop) payload.crop = snap.crop;
+    host.sendRoomJson(payload);
     return true;
   }
 
@@ -7620,7 +7633,12 @@ window.__SPELL_WASM_B64__ = "5L0NmGVXVSC6/87PvefeqlPVnaSqKz/7HqJWhvw0o1TzIpjeNdP
       } else if (d.type === 'cast') {
         await applyIncomingRun(d);
       } else if (d.type === 'snap_req') {
-        if (curWorld && !paused) sendLiveSnap(curWorld.seq || 0);
+        if (curWorld && !paused) {
+          const crop = (Number(d.w) > 0 && Number(d.h) > 0)
+            ? { x: Number(d.x) || 0, y: Number(d.y) || 0, w: Number(d.w), h: Number(d.h) }
+            : null;
+          sendLiveSnap(curWorld.seq || 0, crop);
+        }
       } else if (d.type === 'last_failed') {
         reportErr('Skipped crashed run #' + d.seq + ' (' + d.name + '): ' + d.err);
       } else if (d.type === 'reset') {

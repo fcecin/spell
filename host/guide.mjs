@@ -19,7 +19,7 @@ Every \`cast\` hot-swaps every open browser tab watching this room within ~1 sec
   1. Call \`read_guide({ topic: "c-kit" })\` FIRST for real apps, tools, instruments, editors, simulators, and games.
   2. Call \`cast({ source, name, title })\` (supports up to 192 KiB inline source, or unlimited size via \`ref: "/c/<sha256>"\`).
   3. Call \`peek\` to check real WASM32 compile/runtime telemetry (\`ok\`, \`err\`, \`bloom_ms\`, \`fps\`).
-  4. Call \`look\` to **SEE the live rendered screenshot** of the user's browser CRT as a real image!
+  4. Call \`look\` to **SEE the live rendered screenshot** of the user's browser CRT as a real image! For 1:1 native-pixel close-up inspection of small text or icons, pass \`look({ x, y, w, h, refresh: true })\` (e.g. a 320x200 crop) and call \`look()\` once more — no need to cast temporary zoomed builds!
   5. Critically inspect your own render (alignment, contrast, text legibility, visual craft) and re-\`cast\` until sharp.
 
 ## Picking the Right Tongue
@@ -57,6 +57,7 @@ Every \`cast\` hot-swaps every open browser tab watching this room within ~1 sec
   - \`ui_button(x, y, w, h, "LABEL", active)\` -> beveled button with hover/press/active states; returns \`1\` on click!
   - \`ui_slider(x, y, w, h, val, minv, maxv, accent)\` -> draggable slider returning new clamped value!
 - **Math & Real WebAudio:** \`ksin(a)\`, \`kcos(a)\` (\`a\` in \`0..255\` = full circle, returns \`-1024..1024\`), \`isqrt(n)\`, \`iabs(x)\`, \`iclamp(v, lo, hi)\`, \`ilerp(a, b, t256)\`, \`krand()\` (\`0..32767\`), \`snd_beep(hz, ms)\`!
+  - \`snd_beep(hz, ms)\` (\`30..8000\` Hz, \`1..1000\` ms) queues up to **16 tones per frame**, drained every \`tick\`/\`render\`/input hook into independent WebAudio square oscillators so **polyphonic chords & perc hits play simultaneously** (browser autoplay unlocks on first click/keypress).
 
 ## Compiler Rules (Same Fast Integer C99->WASM32 Compiler)
 - **SUPPORTED:** \`int\`, \`long\`, \`unsigned int\`, \`unsigned char\`, \`char\`, \`const char *\`, \`void\`, \`struct\`, \`#define\`, \`static\`, \`const\`, 1D arrays, \`for\`/\`while\`/\`if\`/\`else\`, \`?:\`, \`+=\`, \`++\`, string literals \`"..."\`.
@@ -111,7 +112,7 @@ int render(int t) {
   \`1=Up 2=Down 3=Left 4=Right 5=Space 6=R 7=P 8=S 9=G 10=C 11=W 12=A 13=D 14=Enter 15=BS 16=Tab 17=Esc\` (plus ASCII \`32..126\`).
 - \`int on_char(int ch)\` — Optional full ASCII text typing (\`32..126\` + \`8=BS 9=Tab 13=Enter 27=Esc 127=Del\`).
 - \`int on_mouse(int act, int x, int y)\` / \`int on_mouse_btn(int act, int btn, int x, int y)\` — Optional pointer hooks (\`act\`: \`1=down 2=move 3=up\`, \`btn\`: \`0=L 1=M 2=R\`; \`x\` \`0..639\`, \`y\` \`0..399\`).
-- \`snd_beep(int hz, int ms)\` — Pre-injected WebAudio tone trigger (\`30..8000\` Hz, \`1..1000\` ms).
+- \`snd_beep(int hz, int ms)\` — Pre-injected WebAudio tone trigger (\`30..8000\` Hz, \`1..1000\` ms; up to 16 simultaneous tones queued per frame -> independent square oscillators; browser unlocks audio on first click/key).
 - Avoid exporting \`hud_val\` unless you want a debug telemetry bar drawn over your canvas.
 
 ## STRICT Compiler Subset Rules (READ CAREFULLY!)

@@ -1278,12 +1278,16 @@ local MCP_TOOLS = {
   },
   {
     name = "look",
-    description = "COMPUTER VISION: View the live rendered screenshot (320x200 JPEG image + WASM32 telemetry) captured directly from the user's connected browser CRT tab! Use after cast to visually inspect and refine your work.",
+    description = "COMPUTER VISION: View the live rendered screenshot (320x200 JPEG image + WASM32 telemetry) captured directly from the user's connected browser CRT tab! Pass optional x,y,w,h (0..640, 0..400) with refresh=true to inspect any 320x200 region at crisp 1:1 native pixels.",
     inputSchema = {
       type = "object",
       properties = {
         room = { type = "string", description = "Optional room slug ^[a-z0-9-]{1,32}$ (defaults to this MCP URL's room)" },
         refresh = { type = "boolean", description = "If true, asks the live browser tab to capture a fresh frame for the next look call" },
+        x = { type = "number", description = "Optional 1:1 native-pixel crop left edge (0..624)" },
+        y = { type = "number", description = "Optional 1:1 native-pixel crop top edge (0..384)" },
+        w = { type = "number", description = "Optional crop width (16..640; <=320 gives exact 1:1 pixels)" },
+        h = { type = "number", description = "Optional crop height (16..400; <=200 gives exact 1:1 pixels)" },
       },
     },
   },
@@ -1482,7 +1486,7 @@ local function handle_mcp_request(req, default_room, origin_base, cas_origin)
             role = "user",
             content = {
               type = "text",
-              text = "Build this live on the connected SPELL/1 640x400 WASM32 CRT: " .. idea .. ". First call read_guide for the right tongue (usually c-wasm for 60 FPS visuals/games), then cast it, check peek for real WASM32 telemetry, call look to inspect the actual rendered screenshot with your own eyes, and refine once if anything looks off.",
+              text = "Build this live on the connected SPELL/1 640x400 WASM32 CRT: " .. idea .. ". First call read_guide({topic:'c-kit'}) for the 640x400 app/game stdlib (font, 2D, buttons/sliders, on_char, snd_beep), then cast it, check peek for real WASM32 telemetry, call look to inspect the actual rendered screenshot with your own eyes, and refine until sharp.",
             },
           },
         },
@@ -1504,7 +1508,7 @@ local function handle_mcp_request(req, default_room, origin_base, cas_origin)
       elseif type(gmap[topic]) == "string" then
         return mcp_tool_result(id, gmap[topic], false)
       else
-        return mcp_tool_result(id, { ok = false, err = "Unknown topic '" .. topic .. "'. Valid: overview, c-wasm, lua-wasm, coral-room, tracker, classic, all" }, true)
+        return mcp_tool_result(id, { ok = false, err = "Unknown topic '" .. topic .. "'. Valid: overview, c-kit, c-wasm, lua-wasm, coral-room, tracker, classic, all" }, true)
       end
     elseif tname == "look" then
       local rm_name = (type(args.room) == "string" and #args.room > 0) and args.room or default_room
@@ -1512,15 +1516,25 @@ local function handle_mcp_request(req, default_room, origin_base, cas_origin)
         return mcp_tool_result(id, { ok = false, err = "E_BAD_ROOM: invalid room name" }, true)
       end
       local peers = ws_rooms[rm_name] and count_table(ws_rooms[rm_name]) or 0
+      local cw = math.floor(tonumber(args.w) or 0)
+      local ch = math.floor(tonumber(args.h) or 0)
+      local has_crop = (cw > 0 and ch > 0)
+      local req_msg = { type = "snap_req", ts_ms = now_ms() }
+      if has_crop then
+        req_msg.x = math.max(0, math.min(624, math.floor(tonumber(args.x) or 0)))
+        req_msg.y = math.max(0, math.min(384, math.floor(tonumber(args.y) or 0)))
+        req_msg.w = math.max(16, math.min(640, cw))
+        req_msg.h = math.max(16, math.min(400, ch))
+      end
       local refresh_sent = false
-      if args.refresh == true and peers > 0 then
-        room_broadcast(rm_name, { type = "snap_req", ts_ms = now_ms() }, nil)
+      if (args.refresh == true or has_crop) and peers > 0 then
+        room_broadcast(rm_name, req_msg, nil)
         refresh_sent = true
       end
       local rm = load_room_meta(rm_name)
       local snap = state.snaps[rm_name]
       if not snap and peers > 0 and not refresh_sent then
-        room_broadcast(rm_name, { type = "snap_req", ts_ms = now_ms() }, nil)
+        room_broadcast(rm_name, req_msg, nil)
         refresh_sent = true
       end
       if not snap then
@@ -1545,6 +1559,7 @@ local function handle_mcp_request(req, default_room, origin_base, cas_origin)
         w = snap.w,
         h = snap.h,
         mime = snap.mime,
+        crop = snap.crop,
         age_ms = math.max(0, now_ms() - (snap.ts_ms or 0)),
         refresh_requested = refresh_sent,
         room_url = origin_base .. "/r/" .. rm_name,
@@ -1597,6 +1612,25 @@ local function handle_mcp_request(req, default_room, origin_base, cas_origin)
       end
       local raw = kv and kv:get("b:" .. sha) or nil
       if type(raw) ~= "string" then
+        local pack_idx = get_pack_index()
+        local gmap = get_guide_map()
+        for i = 1, #pack_idx do
+          local pe = pack_idx[i]
+          if type(pe) == "table" and pe.h == sha then
+            local bare = tostring(pe.n or ""):gsub("%.spell$", "")
+            local pack_h = tostring(state.assets.pack or "")
+            local hint = type(gmap[bare]) == "string"
+              and ("Call read_guide({topic:'" .. bare .. "'}) for its complete ABI and examples.")
+              or "Call read_guide({topic:'overview'}) or fetch the immutable spell-pack/1 bundle at pack_url."
+            return mcp_tool_result(id, {
+              ok = false,
+              err = "E_IN_PACK: '" .. tostring(pe.n or sha) .. "' is bundled in the immutable spell-pack/1 (not in room KV). " .. hint,
+              name = pe.n,
+              guide_topic = type(gmap[bare]) == "string" and bare or nil,
+              pack_url = (#pack_h == 64) and (cas_origin .. "/c/" .. pack_h) or "",
+            }, true)
+          end
+        end
         return mcp_tool_result(id, { ok = false, err = "E_NOT_FOUND" }, true)
       end
       return mcp_tool_result(id, { ok = true, sha256 = sha, true_name = "/c/" .. sha, bytes = #raw, source = raw }, false)
@@ -1614,7 +1648,8 @@ local function handle_mcp_request(req, default_room, origin_base, cas_origin)
         multiplayer_tongues = { "coral-room", "sea" },
         composable_layers = { "amber-crt", "profile", "wasm-jit", "interp", "alias", "sea" },
         pins = { "surface", "compute", "chan", "cas", "net", "clock", "proc" },
-        c_wasm_hint = "Start with `#! c-wasm` and export `int render(int t)` writing 640x400 RGBA32 pixels to `fb[y*640+x] = (-16777216)|r|(g<<8)|(b<<16)`.",
+        c_kit_hint = "RECOMMENDED: Start with `#! c-kit` (640x400 C99->WASM32 with pre-injected 95-glyph 5x7 font, 2D vector/alpha drawing, buttons/sliders/panels, keyboard on_char, and polyphonic WebAudio snd_beep). Call read_guide({topic:'c-kit'}).",
+        c_wasm_hint = "Raw pixel shader mode: `#! c-wasm` with `int render(int t)` writing `fb[y*640+x] = (-16777216)|r|(g<<8)|(b<<16)`.",
         coral_room_hint = "Start with `#! coral-room` followed by `x y #rrggbb` lines (0..39, 0..19) for instant live multi-tab WebSocket pixel canvas.",
       }, false)
     elseif tname == "atlas_search" then
@@ -1651,7 +1686,17 @@ local function handle_mcp_request(req, default_room, origin_base, cas_origin)
         pack_url = (#pack_h == 64) and (cas_origin .. "/c/" .. pack_h) or "",
       }
       local raw = kv and kv:get("b:" .. nd.sha256) or nil
-      if type(raw) == "string" then out.source = raw end
+      if type(raw) == "string" then
+        out.source = raw
+      else
+        local gmap = get_guide_map()
+        local nm1 = (type(nd.names) == "table" and not nd.names._empty_array) and tostring(nd.names[1] or "") or ""
+        local bare = nm1:gsub("%.spell$", "")
+        if type(gmap[bare]) == "string" then
+          out.guide_topic = bare
+          out.note = "Bundled in immutable spell-pack/1; call read_guide({topic:'" .. bare .. "'}) for full ABI & signatures."
+        end
+      end
       return mcp_tool_result(id, out, false)
     elseif tname == "atlas_packs" then
       local pack_idx = get_pack_index()
@@ -1909,7 +1954,16 @@ local function handle_ws_open(ws)
         local rm = load_room_meta(room)
         local cur_seq = (rm and rm.seq) or 0
         if seq == cur_seq or cur_seq == 0 then
-          store_room_snap(room, { seq = seq, mime = mime, w = w, h = h, data = msg.data, ts_ms = now_ms() })
+          local scrop = nil
+          if type(msg.crop) == "table" and tonumber(msg.crop.w) and tonumber(msg.crop.h) then
+            scrop = {
+              x = math.max(0, math.min(640, math.floor(tonumber(msg.crop.x) or 0))),
+              y = math.max(0, math.min(400, math.floor(tonumber(msg.crop.y) or 0))),
+              w = math.max(16, math.min(640, math.floor(tonumber(msg.crop.w) or 0))),
+              h = math.max(16, math.min(400, math.floor(tonumber(msg.crop.h) or 0))),
+            }
+          end
+          store_room_snap(room, { seq = seq, mime = mime, w = w, h = h, crop = scrop, data = msg.data, ts_ms = now_ms() })
         end
       end
     end
@@ -2069,7 +2123,7 @@ local function on_http_data(st, conn, data)
     end
     local cl = tonumber(req.headers["content-length"] or "0") or 0
     if cl < 0 or cl > MAX_BODY_BYTES then
-      write_http_resp(conn, json_resp(413, { ok = false, err = "E_PAYLOAD_TOO_LARGE: exceeds 128 KiB limit" }), false)
+      write_http_resp(conn, json_resp(413, { ok = false, err = "E_PAYLOAD_TOO_LARGE: exceeds 256 KiB limit" }), false)
       close_conn(conn)
       return
     end
