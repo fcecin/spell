@@ -534,6 +534,7 @@
     const onBootRef = opts.onBootRef || null;
     const onBootSrc = opts.onBootSrc || null;
     const onBootBack = opts.onBootBack || null;
+    const fetchBlob = typeof opts.fetchBlob === 'function' ? opts.fetchBlob : null;
     const getViewport = opts.getViewport || (() => ({
       w: (typeof window !== 'undefined' && window.innerWidth) ? window.innerWidth : 1280,
       h: (typeof window !== 'undefined' && window.innerHeight) ? window.innerHeight : 800,
@@ -918,9 +919,11 @@
       if (ev.type === 'net_req') {
         let status = 0, body = '', err = null;
         const method = String(ev.method || 'GET').toUpperCase();
-        const resolved = resolveNetRequestUrl(ev.url, method, { allowOrigins, serviceBase: serviceBaseOpt });
+        const rawUrl = String(ev.url || '');
+        const blobMatch = (method === 'GET' && fetchBlob) ? /^blob\/([0-9a-f]{64})$/.exec(rawUrl) : null;
+        const resolved = resolveNetRequestUrl(rawUrl, method, { allowOrigins, serviceBase: serviceBaseOpt });
         const nowMs = performance.now();
-        if (!resolved) {
+        if (!blobMatch && !resolved) {
           err = 'E_NET_DENIED: JS host blocked disallowed route, cross-origin POST, or private URL ' + ev.url;
         } else if (method === 'POST' && requirePostGesture && (nowMs - lastGestureMs) >= netPostGestureMs) {
           err = 'E_NET_DENIED: POST /publish requires a recent user gesture';
@@ -932,17 +935,42 @@
           if (method === 'POST') lastNetPostMs = nowMs;
           inflightNetCount++;
           try {
-            const init = { method };
-            const hdrs = filterSafeHeaders(ev.hdrs) || {};
-            if (method !== 'GET' && method !== 'HEAD') {
-              const hasCt = Object.keys(hdrs).some((k) => k.toLowerCase() === 'content-type');
-              if (!hasCt) hdrs['Content-Type'] = 'application/json';
-              if (ev.body !== undefined && ev.body !== null) init.body = String(ev.body);
+            let satisfied = false;
+            if (blobMatch) {
+              try {
+                const got = await fetchBlob(blobMatch[1]);
+                if (got !== null && got !== undefined) {
+                  const bytes = got instanceof Uint8Array ? got : enc.encode(String(got));
+                  if (bytes.byteLength > MAX_NET_RESP_BYTES) {
+                    throw new Error('E_FUEL: HTTP body exceeds ' + MAX_NET_RESP_BYTES + ' byte limit');
+                  }
+                  status = 200;
+                  body = got instanceof Uint8Array ? dec.decode(got) : String(got);
+                  satisfied = true;
+                }
+              } catch (be) {
+                const bmsg = String(be && be.message || be);
+                if (bmsg.includes('E_INTEGRITY') || bmsg.includes('E_FUEL') || !resolved) {
+                  throw be;
+                }
+              }
             }
-            if (Object.keys(hdrs).length > 0) init.headers = hdrs;
-            const r = await fetchCappedBytes(resolved.url, init, MAX_NET_RESP_BYTES, 10000);
-            status = r.status;
-            body = dec.decode(r.bytes);
+            if (!satisfied && resolved) {
+              const init = { method };
+              const hdrs = filterSafeHeaders(ev.hdrs) || {};
+              if (method !== 'GET' && method !== 'HEAD') {
+                const hasCt = Object.keys(hdrs).some((k) => k.toLowerCase() === 'content-type');
+                if (!hasCt) hdrs['Content-Type'] = 'application/json';
+                if (ev.body !== undefined && ev.body !== null) init.body = String(ev.body);
+              }
+              if (Object.keys(hdrs).length > 0) init.headers = hdrs;
+              const r = await fetchCappedBytes(resolved.url, init, MAX_NET_RESP_BYTES, 10000);
+              status = r.status;
+              body = dec.decode(r.bytes);
+            } else if (!satisfied) {
+              status = 404;
+              err = 'E_NOT_FOUND: blob/' + blobMatch[1];
+            }
           } catch (e) {
             err = String(e && e.message || e);
           } finally {

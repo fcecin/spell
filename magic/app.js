@@ -661,6 +661,7 @@
     onBootRef(ref) { if (bootRefHandler) bootRefHandler(ref); },
     onBootSrc(src, name) { if (bootSrcHandler) bootSrcHandler(src, name); },
     onBootBack() { if (bootBackHandler) bootBackHandler(); },
+    fetchBlob: async (sha) => (await fetchRef('/c/' + sha)).raw,
     onWasmMeta(meta) { lastWasmMeta = meta; },
     onDirty() { dirty = true; },
   });
@@ -1397,12 +1398,9 @@
     getStepMs: () => (curWorld && curWorld.meta && curWorld.meta.fps >= 60) ? (1000 / 60) : (1000 / 30),
     isDirty: () => dirty || Boolean(pendingMove),
     async onStep(doTick) {
-      if (pendingMove) {
-        const [mx, my] = pendingMove; pendingMove = null;
-        await host.sendMouse('move', 0, mx, my);
-      }
+      const mv = pendingMove; pendingMove = null;
       dirty = false;
-      await host.step(doTick);
+      await host.step(doTick, mv);
     },
     onFps(fps, avgMs) { lastFpsText = fps + ' FPS · ' + avgMs.toFixed(1) + ' ms'; },
     onIdleStep(dt) { if (curWorld) lastFpsText = (curWorld.meta.clocks || 'live') + ' · ' + dt.toFixed(1) + ' ms'; },

@@ -1879,4 +1879,750 @@ int render(int t) {
   }
 }
 
-console.log(`host/test_host.mjs: PASSED=${pass} FAILED=0 (RollingMAC/AmbientSeal/PerCastCAS/TopicChan/WatchdogM3M4/WasmCap/ChanMP/BootSrc/MultiWaveAudio/Ckit2D/SeedStoreSync/FrameLayer/NetHttpPolicy/PerfDefense)`);
+// ---- 20. Wave-2 §18: Alpha-Tag (1..7) Portal Compositor & `#! rio` OCap Layer ----
+{
+  const pxAt = (frame, x, y) => {
+    const u8 = new Uint8ClampedArray(frame.buf);
+    const o = (y * frame.w + x) * 4;
+    return [u8[o], u8[o + 1], u8[o + 2], u8[o + 3]];
+  };
+  const countStrayPortalAlpha = (frame) => {
+    const u8 = new Uint8ClampedArray(frame.buf);
+    let leaks = 0;
+    for (let i = 3; i < u8.length; i += 4) {
+      if (u8[i] >= 1 && u8[i] <= 7) leaks++;
+    }
+    return leaks;
+  };
+  const storeOpVal = (res, key) => {
+    const hits = (res.ops || []).filter((o) => o.kind === 'store_put' && o.key === key);
+    return hits.length > 0 ? hits[hits.length - 1].val : null;
+  };
+
+  // 20a + 20b + 20d: Multi-window WASM (mandelbrot_hd) + auto-viewport c-kit + 2D draw2d (md & coral-room),
+  //                  zero DOM tiles, Z-order occlusion, zero alpha 1..7 leak, untamperable Event Horizon
+  //                  pin badges as final s0 surface_draw op & badge disappearance under full/partial occlusion,
+  //                  plus headless draw2dSoftware (OffscreenCanvas undefined) vs OffscreenCanvas readback!
+  const origOffscreen = sandbox.OffscreenCanvas;
+  try {
+    sandbox.OffscreenCanvas = undefined; // exercise headless pure-JS draw2dSoftware fallback!
+    const rioCore = sandbox.__SPELL_CREATE_CORE__(() => {});
+    await rioCore.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+
+    const desktopMulti = `#! rio
+#! c-kit
+int occlude_mode = 0;
+int init(void) {
+  win_spawn(1, "mandelbrot_hd.c.spell", 260, 180, WIN_CAP_COMPUTE);
+  win_place(1, 10, 10, 260, 180, 1);
+  win_spawn(2, "#! c-kit\\nint frame_w(void){return 0;}\\nint render(int t){clear_fb(rgb(20, 220, 90)); return 0;}\\n", 220, 160, WIN_CAP_COMPUTE);
+  win_place(2, 160, 60, 220, 160, 1);
+  win_spawn(3, "#! md\\n# RIO PAPER\\nHello portal world\\n", 240, 180, 0);
+  win_place(3, 390, 200, 240, 180, 1);
+  return 0;
+}
+int on_key(int c) {
+  if (c == 6) occlude_mode = 1;       // 'r': fully occlude slot 1
+  else if (c == 7) occlude_mode = 2;  // 'p': occlude ONLY top-right of slot 1
+  else if (c == 8) occlude_mode = 3;  // 's': occlude ENTIRE top strip of slot 1 -> visMinX+4, visMinY+4 fallback!
+  else if (c == 9) { win_kill(3); }   // 'g': kill slot 3
+  return 0;
+}
+int render(int t) {
+  clear_fb(rgb(12, 14, 20));
+  if (occlude_mode == 0) {
+    fill_rect(10, 10, 260, 180, win_portal(1));
+    fill_rect(10, 0, 260, 10, rgb(32, 42, 60));
+  } else if (occlude_mode == 1) {
+    // Fully occlude slot 1 with opaque chrome!
+    fill_rect(10, 10, 260, 180, rgb(40, 40, 50));
+  } else if (occlude_mode == 2) {
+    // Occlude ONLY top-right corner of slot 1 so host pin badge must fall back to top-left!
+    fill_rect(10, 10, 260, 180, win_portal(1));
+    fill_rect(150, 10, 120, 40, rgb(40, 40, 50));
+  } else if (occlude_mode == 3) {
+    // Occlude ENTIRE top 30px of slot 1 so host badge falls back to (visMinX+4, visMinY+4) = (14, 44)!
+    fill_rect(10, 10, 260, 180, win_portal(1));
+    fill_rect(10, 10, 260, 30, rgb(40, 40, 50));
+  }
+  if (win_stat(1) == WIN_ALIVE) {
+    char b1[64];
+    if (win_badge(1, b1, 64) > 0) store_put("s1_badge", b1);
+  }
+  store_put("s3_stat", win_stat(3) == WIN_EMPTY ? "EMPTY" : "LIVE");
+  // Higher-Z slot 2 overlaps slot 1 at x=160..270, y=60..190!
+  fill_rect(160, 60, 220, 160, win_portal(2));
+  // Slot 3 (2D draw2d md paper)
+  fill_rect(390, 200, 240, 180, win_portal(3));
+  // Stray portal tag for empty slot 5 -> must sanitize to PORTAL_FALLBACK_U32 (16,18,22,255)!
+  fill_rect(10, 350, 20, 20, win_portal(5));
+  return 0;
+}
+`;
+    const r0 = await rioCore.handle({ cmd: 'boot', name: 'rio_multi.c.spell', source: desktopMulti });
+    const f0 = r0.frames.find((f) => f.sid === 's0');
+    check('Wave-2 §18.1: #! rio emits ZERO surface_open/title/badge/close DOM ops and only s0 frame',
+      Boolean(f0) && r0.frames.length === 1 &&
+      !r0.ops.some((o) => o.kind === 'surface_open' || o.kind === 'surface_title' || o.kind === 'surface_badge' || o.kind === 'surface_close'),
+      JSON.stringify({ frames: r0.frames.length, ops: r0.ops.map((o) => o.kind) }));
+
+    // Verify slot 1 Mandelbrot painted varied non-black pixels in non-occluded area (20..140, 40..170)
+    const mandelCols = new Set();
+    for (let y = 30; y < 170; y += 5) {
+      for (let x = 20; x < 145; x += 5) {
+        const [r, g, b] = pxAt(f0, x, y);
+        mandelCols.add(`${r},${g},${b}`);
+      }
+    }
+    const overlapPx = pxAt(f0, 180, 100); // slot 2 (green) overlapping slot 1
+    const mdBgPx = pxAt(f0, 410, 300);    // slot 3 md paper (#f5f1e6 = 245, 241, 230)
+    const strayPx = pxAt(f0, 15, 355);    // empty slot 5 portal -> PORTAL_FALLBACK_U32 (16, 18, 22, 255)
+    check('Wave-2 §18.1: simultaneous WASM (mandelbrot) + auto-vp c-kit + headless draw2d (md), Z-order occlusion & zero alpha 1..7 leak',
+      mandelCols.size >= 8 &&
+      overlapPx[0] === 20 && overlapPx[1] === 220 && overlapPx[2] === 90 && overlapPx[3] === 255 &&
+      mdBgPx[0] === 245 && mdBgPx[1] === 241 && mdBgPx[2] === 230 && mdBgPx[3] === 255 &&
+      strayPx[0] === 16 && strayPx[1] === 18 && strayPx[2] === 22 && strayPx[3] === 255 &&
+      countStrayPortalAlpha(f0) === 0,
+      JSON.stringify({ mandelUnique: mandelCols.size, overlapPx, mdBgPx, strayPx, strayLeaks: countStrayPortalAlpha(f0) }));
+
+    // Verify md text actually rendered dark ink pixels in software draw2dSoftware!
+    let mdDarkInk = 0;
+    for (let y = 215; y < 270; y++) {
+      for (let x = 395; x < 540; x++) {
+        const [r, g, b] = pxAt(f0, x, y);
+        if (r < 80 && g < 80 && b < 80) mdDarkInk++;
+      }
+    }
+    check('Wave-2 §18.4: headless draw2dSoftware renders visible text glyph pixels for #! md without OffscreenCanvas',
+      mdDarkInk > 20, `mdDarkInk=${mdDarkInk}`);
+
+    // 20b: Untamperable host Event Horizon pin badge is VERY LAST op in outOps for s0
+    const lastOp0 = r0.ops[r0.ops.length - 1];
+    const badgeTexts0 = (lastOp0 && lastOp0.kind === 'surface_draw' && lastOp0.sid === 's0')
+      ? lastOp0.cmds.filter((c) => c[0] === 'text')
+      : [];
+    check('Wave-2 §18.2: untamperable host Event Horizon pin badges emitted as VERY LAST s0 surface_draw op for all 3 visible slots',
+      badgeTexts0.length === 3 &&
+      badgeTexts0.some((c) => String(c[3]).includes('compute') && c[1] >= 10 && c[1] < 270) &&
+      badgeTexts0.some((c) => String(c[3]).includes('compute') && c[1] >= 160 && c[1] < 380) &&
+      badgeTexts0.some((c) => String(c[3]).includes('surface') && c[1] >= 390),
+      JSON.stringify(badgeTexts0));
+
+    // Full occlusion of slot 1 -> slot 1 badge disappears, slots 2 & 3 remain!
+    await rioCore.handle({ cmd: 'key', key: 'r', action: 'down', text: 'r' });
+    const rOccFull = await rioCore.handle({ cmd: 'step', doTick: false });
+    const lastOpFull = rOccFull.ops[rOccFull.ops.length - 1];
+    const badgeTextsFull = (lastOpFull && lastOpFull.kind === 'surface_draw')
+      ? lastOpFull.cmds.filter((c) => c[0] === 'text')
+      : [];
+    check('Wave-2 §18.2: fully occluded slot 1 host Event Horizon badge disappears while visible slots 2 & 3 remain',
+      badgeTextsFull.length === 2 && !badgeTextsFull.some((c) => c[1] < 160),
+      JSON.stringify(badgeTextsFull));
+
+    // Partial top-right occlusion of slot 1 -> slot 1 badge falls back to top-left (x = cx + 4 + 5 = 19, y = cy + 4 + 2 = 16)!
+    await rioCore.handle({ cmd: 'key', key: 'p', action: 'down', text: 'p' });
+    const rOccTr = await rioCore.handle({ cmd: 'step', doTick: false });
+    const lastOpTr = rOccTr.ops[rOccTr.ops.length - 1];
+    const badgeTextsTr = (lastOpTr && lastOpTr.kind === 'surface_draw')
+      ? lastOpTr.cmds.filter((c) => c[0] === 'text')
+      : [];
+    const slot1Fallback = badgeTextsTr.find((c) => c[1] < 120);
+    check('Wave-2 §18.2: top-right occluded slot 1 host badge falls back cleanly to top-left (cx+4, cy+4)',
+      Boolean(slot1Fallback) && slot1Fallback[1] === 19 && slot1Fallback[2] === 16,
+      JSON.stringify(badgeTextsTr));
+
+    // Entire top 30px occluded -> badge falls back to (visMinX+4, visMinY+4) = (14, 44) -> text at (19, 46)!
+    await rioCore.handle({ cmd: 'key', key: 's', action: 'down', text: 's' });
+    const rOccTop = await rioCore.handle({ cmd: 'step', doTick: false });
+    const lastOpTop = rOccTop.ops[rOccTop.ops.length - 1];
+    const badgeTextsTop = (lastOpTop && lastOpTop.kind === 'surface_draw')
+      ? lastOpTop.cmds.filter((c) => c[0] === 'text')
+      : [];
+    const slot1VisFb = badgeTextsTop.find((c) => c[1] < 120);
+    check('Wave-2 §18.2: top-edge occluded slot 1 host badge falls back to (visMinX+4, visMinY+4) & win_badge matches host badge',
+      Boolean(slot1VisFb) && slot1VisFb[1] === 19 && slot1VisFb[2] === 46 &&
+      storeOpVal(rOccTop, 's1_badge') === '[compute, surface]',
+      JSON.stringify({ badgeTextsTop, s1Badge: storeOpVal(rOccTop, 's1_badge') }));
+
+    // win_kill(3) -> slot 3 transitions to WIN_EMPTY and stray win_portal(3) sanitizes with zero alpha leak!
+    await rioCore.handle({ cmd: 'key', key: 'g', action: 'down', text: 'g' });
+    const rKill3 = await rioCore.handle({ cmd: 'step', doTick: false });
+    const fKill3 = rKill3.frames.find((f) => f.sid === 's0');
+    const killedPx = pxAt(fKill3, 410, 300);
+    check('Wave-2 §18.2: win_kill(3) frees slot cleanly (WIN_EMPTY) and portal rect sanitizes to fallback with 0 alpha leaks',
+      storeOpVal(rKill3, 's3_stat') === 'EMPTY' &&
+      killedPx[0] === 16 && killedPx[1] === 18 && killedPx[2] === 22 && killedPx[3] === 255 &&
+      countStrayPortalAlpha(fKill3) === 0,
+      JSON.stringify({ s3Stat: storeOpVal(rKill3, 's3_stat'), killedPx }));
+
+    // 20d (extra): coral-room + tracker in headless draw2dSoftware AND OffscreenCanvas readback path
+    const coralTrackerDesk = `#! rio
+#! c-kit
+int init(void) {
+  win_spawn(1, "#! coral-room\\n5 5 #ff6b9d\\n", 300, 200, 0);
+  win_place(1, 10, 10, 300, 200, 1);
+  win_spawn(2, "#! tracker\\nTITLE RIO BEAT\\nBPM 120\\nCH1 C4 . E4 .\\n", 300, 200, 0);
+  win_place(2, 330, 10, 300, 200, 1);
+  return 0;
+}
+int render(int t) {
+  clear_fb(rgb(0, 0, 0));
+  fill_rect(10, 10, 300, 200, win_portal(1));
+  fill_rect(330, 10, 300, 200, win_portal(2));
+  return 0;
+}
+`;
+    const rCT = await rioCore.handle({ cmd: 'boot', name: 'rio_2d_sw.c.spell', source: coralTrackerDesk });
+    const fCT = rCT.frames.find((f) => f.sid === 's0');
+    let foundCoralPink = false;
+    for (let y = 10; y < 210 && !foundCoralPink; y++) {
+      for (let x = 10; x < 310; x++) {
+        const [r, g, b] = pxAt(fCT, x, y);
+        if (r === 255 && g === 107 && b === 157) { foundCoralPink = true; break; }
+      }
+    }
+    let foundTrackerGold = false;
+    for (let y = 10; y < 60 && !foundTrackerGold; y++) {
+      for (let x = 330; x < 620; x++) {
+        const [r, g, b] = pxAt(fCT, x, y);
+        if (r === 255 && g === 224 && b === 102) { foundTrackerGold = true; break; }
+      }
+    }
+    check('Wave-2 §18.4: headless draw2dSoftware composites real #ff6b9d coral-room & #ffe066 tracker pixels',
+      foundCoralPink && foundTrackerGold,
+      JSON.stringify({ foundCoralPink, foundTrackerGold }));
+
+    // Verify OffscreenCanvas path when OffscreenCanvas IS available
+    sandbox.OffscreenCanvas = origOffscreen;
+    const rOff = await rioCore.handle({ cmd: 'boot', name: 'rio_2d_off.c.spell', source: coralTrackerDesk });
+    const fOff = rOff.frames.find((f) => f.sid === 's0');
+    const offPx0 = pxAt(fOff, 10, 10); // FakeOffscreenCanvas sets _buf[0]=77 on fillRect!
+    check('Wave-2 §18.4: OffscreenCanvas embedded 2D path flushes via getImageData once on present/s0 blit',
+      offPx0[0] === 77 && offPx0[3] === 255,
+      JSON.stringify(offPx0));
+  } finally {
+    sandbox.OffscreenCanvas = origOffscreen;
+  }
+
+  // 20c: Luminance ramp dedup (`WIN_CAP_AMBER` alone AND under `#! amber-crt\n#! rio\n#! c-kit` — zero double-ramping!)
+  {
+    const rampCore = sandbox.__SPELL_CREATE_CORE__(() => {});
+    await rampCore.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+
+    const whiteChild = '#! c-kit\\nint render(int t){clear_fb(rgb(255,255,255)); return 0;}\\n';
+    const deskAmberChild = `#! rio
+#! c-kit
+int init(void) {
+  win_spawn(1, "${whiteChild}", 200, 150, WIN_CAP_COMPUTE | WIN_CAP_AMBER);
+  win_place(1, 20, 20, 200, 150, 1);
+  win_spawn(2, "${whiteChild}", 200, 150, WIN_CAP_COMPUTE);
+  win_place(2, 260, 20, 200, 150, 1);
+  return 0;
+}
+int render(int t) {
+  clear_fb(rgb(0, 0, 0));
+  fill_rect(20, 20, 200, 150, win_portal(1));
+  fill_rect(260, 20, 200, 150, win_portal(2));
+  return 0;
+}
+`;
+    const rA1 = await rampCore.handle({ cmd: 'boot', name: 'amber_child.c.spell', source: deskAmberChild });
+    const fA1 = rA1.frames.find((f) => f.sid === 's0');
+    const pAmb1 = pxAt(fA1, 50, 50);   // WIN_CAP_AMBER -> exact P3 amber (12+243=255, 5+182=187, 0+32=32)
+    const pNorm2 = pxAt(fA1, 300, 50); // normal child -> white (255, 255, 255)
+    check('Wave-2 §18.3: WIN_CAP_AMBER applies single P3 amber ramp to child while sibling stays full color',
+      pAmb1[0] === 255 && pAmb1[1] === 187 && pAmb1[2] === 32 &&
+      pNorm2[0] === 255 && pNorm2[1] === 255 && pNorm2[2] === 255,
+      JSON.stringify({ pAmb1, pNorm2 }));
+
+    const rA2 = await rampCore.handle({ cmd: 'boot', name: 'amber_outer.c.spell', source: '#! amber-crt\n' + deskAmberChild });
+    const fA2 = rA2.frames.find((f) => f.sid === 's0');
+    const pOuter1 = pxAt(fA2, 50, 50);  // WIN_CAP_AMBER + outer amber-crt -> MUST stay exact (255, 187, 32), ZERO double-ramping!
+    const pOuter2 = pxAt(fA2, 300, 50); // no WIN_CAP_AMBER + outer amber-crt -> exact (255, 187, 32)
+    check('Wave-2 §18.3: #! amber-crt + #! rio + WIN_CAP_AMBER deduplicates luminance ramp (zero double-ramping!)',
+      pOuter1[0] === 255 && pOuter1[1] === 187 && pOuter1[2] === 32 &&
+      pOuter2[0] === 255 && pOuter2[1] === 187 && pOuter2[2] === 32,
+      JSON.stringify({ pOuter1, pOuter2 }));
+  }
+
+  // 20e: Live resize + per-surface `viewport` + bijective `win_mouse` coordinates (<=640x400 AND >640x400!)
+  {
+    const rsCore = sandbox.__SPELL_CREATE_CORE__(() => {});
+    await rsCore.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false, viewport: { w: 1280, h: 800 } });
+
+    const resizeChild = [
+      '#! c-kit',
+      'int frame_w(void) { return 0; }',
+      'int rs_cnt = 0; int last_cx = 0; int last_cy = 0; int clk = 0;',
+      'int on_resize(int w, int h) { rs_cnt = rs_cnt + 1; return 0; }',
+      'int render(int t) {',
+      '  if (mclicked) { last_cx = mx; last_cy = my; clk = clk + 1; }',
+      '  clear_fb(rgb(10, 20, 30));',
+      '  px_set(0, 0, rgb(CK_W >> 2, CK_H >> 2, rs_cnt));',
+      '  px_set(1, 0, rgb(last_cx & 255, last_cy & 255, ((last_cx >> 8) & 15) | (((last_cy >> 8) & 15) << 4)));',
+      '  px_set(2, 0, rgb(clk, 0, 0));',
+      '  return 0;',
+      '}',
+    ].join('\\n') + '\\n';
+
+    const resizeDesk = `#! rio
+#! c-kit
+int frame_w(void) { return 800; }
+int frame_h(void) { return 600; }
+int w_cw = 320; int w_ch = 200;
+int init(void) {
+  win_spawn(1, "${resizeChild}", 320, 200, WIN_CAP_COMPUTE);
+  win_place(1, 20, 20, 320, 200, 1);
+  return 0;
+}
+int on_key(int c) {
+  if (c == 6) { w_cw = 480; w_ch = 300; win_place(1, 20, 20, 480, 300, 1); }
+  else if (c == 7) { w_cw = 720; w_ch = 440; win_place(1, 20, 20, 720, 440, 1); }
+  else if (c == 8) { win_mouse(1, 1, 0, 0, 0); }
+  else if (c == 9) { win_mouse(1, 1, 0, 123, 77); }
+  else if (c == 10) { win_mouse(1, 1, 0, 479, 299); }
+  else if (c == 11) { win_mouse(1, 1, 0, 701, 419); }
+  return 0;
+}
+int render(int t) {
+  clear_fb(rgb(0, 0, 0));
+  fill_rect(20, 20, w_cw, w_ch, win_portal(1));
+  return 0;
+}
+`;
+    const rInit = await rsCore.handle({ cmd: 'boot', name: 'rio_resize.c.spell', source: resizeDesk });
+    const fInit = rInit.frames.find((f) => f.sid === 's0');
+    const dim0 = pxAt(fInit, 20, 20); // (320>>2=80, 200>>2=50, rs_cnt=0)
+    check('Wave-2 §18.5: per-surface viewport initializes auto-vp child to exact 320x200 (not s0 1280x800)',
+      dim0[0] === 80 && dim0[1] === 50 && dim0[2] === 0, JSON.stringify(dim0));
+
+    // Live resize to 480x300
+    await rsCore.handle({ cmd: 'key', key: 'r', action: 'down', text: 'r' });
+    const rRes1 = await rsCore.handle({ cmd: 'step', doTick: false });
+    const fRes1 = rRes1.frames.find((f) => f.sid === 's0');
+    const dim1 = pxAt(fRes1, 20, 20); // (480>>2=120, 300>>2=75, rs_cnt=1)
+    check('Wave-2 §18.5: win_place resize delivers on_resize and updates child CK_W/CK_H to 480x300',
+      dim1[0] === 120 && dim1[1] === 75 && dim1[2] === 1, JSON.stringify(dim1));
+
+    // Bijective win_mouse clicks at (0,0), (123,77), (479,299) on 480x300 portal!
+    const decodeClick = (fr) => {
+      const p = pxAt(fr, 21, 20);
+      return [p[0] | ((p[2] & 15) << 8), p[1] | (((p[2] >> 4) & 15) << 8), pxAt(fr, 22, 20)[0]];
+    };
+    await rsCore.handle({ cmd: 'key', key: 's', action: 'down', text: 's' });
+    const c0 = decodeClick((await rsCore.handle({ cmd: 'step', doTick: false })).frames.find((f) => f.sid === 's0'));
+    await rsCore.handle({ cmd: 'key', key: 'g', action: 'down', text: 'g' });
+    const c1 = decodeClick((await rsCore.handle({ cmd: 'step', doTick: false })).frames.find((f) => f.sid === 's0'));
+    await rsCore.handle({ cmd: 'key', key: 'c', action: 'down', text: 'c' });
+    const c2 = decodeClick((await rsCore.handle({ cmd: 'step', doTick: false })).frames.find((f) => f.sid === 's0'));
+    check('Wave-2 §18.5: bijective win_mouse maps (0,0), (123,77), (479,299) to exact child mx/my on 480x300 portal',
+      c0[0] === 0 && c0[1] === 0 && c1[0] === 123 && c1[1] === 77 && c2[0] === 479 && c2[1] === 299 && c2[2] === 3,
+      JSON.stringify({ c0, c1, c2 }));
+
+    // HD resize (>640x400: 720x440) + exact 1:1 mouse click at (701, 419)!
+    await rsCore.handle({ cmd: 'key', key: 'p', action: 'down', text: 'p' });
+    const rRes2 = await rsCore.handle({ cmd: 'step', doTick: false });
+    const dim2 = pxAt(rRes2.frames.find((f) => f.sid === 's0'), 20, 20);
+    await rsCore.handle({ cmd: 'key', key: 'w', action: 'down', text: 'w' });
+    const c3 = decodeClick((await rsCore.handle({ cmd: 'step', doTick: false })).frames.find((f) => f.sid === 's0'));
+    check('Wave-2 §18.5: HD resize (720x440 > 640x400) + exact 1:1 win_mouse at (701, 419)',
+      dim2[0] === 180 && dim2[1] === 110 && dim2[2] === 2 && c3[0] === 701 && c3[1] === 419,
+      JSON.stringify({ dim2, c3 }));
+  }
+
+  // 20f: Child audio + `win_mute` + child `surf "mute"/"place"/"close"/"poll"/"sub"` rejected with `E_NO_PIN`
+  {
+    const audCore = sandbox.__SPELL_CREATE_CORE__(() => {});
+    await audCore.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+
+    const noisyChild = '#! c-kit\\nint tick(void){ snd_play(660, 80, 1, 70); return 0; }\\nint render(int t){ clear_fb(rgb(30,30,30)); return 0; }\\n';
+    const hostileChildTongue = `(fn (ctx)
+      (let ((surf (get (get ctx "pins") "surface"))
+            (results (list)))
+        (for (op (list (list "mute" (list false))
+                       (list "place" (list 0 0 100 100 true))
+                       (list "close" (list))
+                       (list "poll" (list))
+                       (list "sub" (list (map)))))
+          (let ((r (try (do (surf (nth op 0) (nth op 1)) "ALLOWED") (catch e (to-str e)))))
+            (set! results (push results (str (nth op 0) ":" (if (str/contains? r "E_NO_PIN") "DENIED" r))))))
+        (surf "title" (list (str/join results ",")))
+        (map "has-hook?" (fn (_) false) "hook!" (fn (_ _) nil)
+             "lineage" (fn () (list "hc")) "pins" (fn () (list "surface"))
+             "readers" (fn () (list)) "user_ops" (fn () (list)))))`;
+
+    const audioDesk = `#! rio
+#! c-kit
+int init(void) {
+  win_spawn(1, "${noisyChild}", 200, 150, WIN_CAP_COMPUTE);
+  win_place(1, 10, 10, 200, 150, 1);
+  win_spawn(2, "hostile_child.spell", 200, 150, 0);
+  win_place(2, 230, 10, 200, 150, 1);
+  return 0;
+}
+int on_key(int c) {
+  if (c == 6) win_mute(1, 1);
+  else if (c == 7) win_mute(1, 0);
+  return 0;
+}
+int render(int t) {
+  char tb[128];
+  if (win_title(2, tb, 128) > 0) store_put("hostile_res", tb);
+  clear_fb(rgb(0, 0, 0));
+  fill_rect(10, 10, 200, 150, win_portal(1));
+  fill_rect(230, 10, 200, 150, win_portal(2));
+  return 0;
+}
+`;
+    const rBootA = await audCore.handle({
+      cmd: 'boot', name: 'rio_audio.c.spell', source: audioDesk,
+      extraSpells: { 'hostile_child.spell': '#! hc_m\n', 'hc_m.spell': hostileChildTongue },
+    });
+    const rUnmuted = await audCore.handle({ cmd: 'step', doTick: true });
+    await audCore.handle({ cmd: 'key', key: 'r', action: 'down', text: 'r' });
+    const rMuted = await audCore.handle({ cmd: 'step', doTick: true });
+    await audCore.handle({ cmd: 'key', key: 'p', action: 'down', text: 'p' });
+    const rUnmuted2 = await audCore.handle({ cmd: 'step', doTick: true });
+
+    const hRes = storeOpVal(rUnmuted, 'hostile_res') || storeOpVal(rBootA, 'hostile_res') || '';
+    check('Wave-2 §18.6: child audio emits beeps when unmuted, silences under win_mute(1,1), resumes under win_mute(1,0)',
+      rUnmuted.beeps.some((b) => b[0] === 660 && b[1] === 80 && b[2] === 1 && b[3] === 70) &&
+      rMuted.beeps.length === 0 &&
+      rUnmuted2.beeps.some((b) => b[0] === 660),
+      JSON.stringify({ unmuted: rUnmuted.beeps, muted: rMuted.beeps, resumed: rUnmuted2.beeps }));
+    check('Wave-2 §18.6: child surface strictly attenuates mute/place/close/poll/sub with E_NO_PIN',
+      hRes === 'mute:DENIED,place:DENIED,close:DENIED,poll:DENIED,sub:DENIED',
+      JSON.stringify(hRes));
+  }
+
+  // 20g: Child `boot` / `boot_src` / `back` / `title` containment -> `win_poll_event` (zero hijack of `s0`!)
+  {
+    const evCore = sandbox.__SPELL_CREATE_CORE__(() => {});
+    await evCore.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+
+    const targetRef = '/c/' + 'a'.repeat(64);
+    const childSealedSrc = '#! md\n# Sealed From Child\n';
+    const childSealedSha = WU.sha256Str(childSealedSrc);
+    const childEvC = [
+      '#! c-kit',
+      'int step_n = 0;',
+      'int tick(void) {',
+      '  step_n = step_n + 1;',
+      `  if (step_n == 1) sys_boot("${targetRef}");`,
+      '  else if (step_n == 2) sys_boot_src("#! md\\n# Sealed From Child\\n", "child_note.spell");',
+      '  else if (step_n == 3) sys_back();',
+      '  return 0;',
+      '}',
+      'int render(int t) { clear_fb(rgb(15, 25, 35)); return 0; }',
+    ].join('\n') + '\n';
+
+    const evDesk = `#! rio
+#! c-kit
+int init(void) {
+  win_spawn(1, ${JSON.stringify(childEvC)}, 240, 160, WIN_CAP_COMPUTE);
+  win_place(1, 20, 20, 240, 160, 1);
+  return 0;
+}
+int render(int t) {
+  char buf[256];
+  int k = win_poll_event(1, buf, 256);
+  if (k == WIN_EV_BOOT) {
+    if (buf[3] == 'a') store_put("ev_boot", buf);
+    else {
+      store_put("ev_boot_src", buf);
+      win_spawn(2, buf, 240, 160, 0);
+      win_place(2, 280, 20, 240, 160, 1);
+    }
+  } else if (k == WIN_EV_BACK) {
+    store_put("ev_back", "BACK_OK");
+  }
+  if (win_stat(2) == WIN_ALIVE) {
+    char t2[128];
+    win_title(2, t2, 128);
+    store_put("slot2_title", t2);
+  }
+  clear_fb(rgb(0, 0, 0));
+  fill_rect(20, 20, 240, 160, win_portal(1));
+  if (win_stat(2) == WIN_ALIVE) fill_rect(280, 20, 240, 160, win_portal(2));
+  return 0;
+}
+`;
+    const rEv0 = await evCore.handle({ cmd: 'boot', name: 'rio_ev.c.spell', source: evDesk });
+    const rEv1 = await evCore.handle({ cmd: 'step', doTick: true });
+    const rEv2 = await evCore.handle({ cmd: 'step', doTick: true });
+    const rEv3 = await evCore.handle({ cmd: 'step', doTick: true });
+    const rEv4 = await evCore.handle({ cmd: 'step', doTick: true });
+    const allEvOps = [...rEv0.ops, ...rEv1.ops, ...rEv2.ops, ...rEv3.ops, ...rEv4.ops];
+    const noHijack = !allEvOps.some((o) => o.kind === 'surface_boot' || o.kind === 'surface_boot_src' || o.kind === 'surface_back' || o.kind === 'surface_title');
+    const gotBoot = storeOpVal(rEv1, 'ev_boot') || storeOpVal(rEv2, 'ev_boot');
+    const gotBootSrc = storeOpVal(rEv2, 'ev_boot_src') || storeOpVal(rEv3, 'ev_boot_src');
+    const gotBack = storeOpVal(rEv3, 'ev_back') || storeOpVal(rEv4, 'ev_back');
+    const gotSlot2Title = storeOpVal(rEv3, 'slot2_title') || storeOpVal(rEv4, 'slot2_title') || '';
+    check('Wave-2 §18.7: child boot/boot_src/back/title contained from s0 (zero hijack) & surfaced via win_poll_event (boot_src sealed in CAS!)',
+      noHijack &&
+      gotBoot === targetRef &&
+      gotBootSrc === '/c/' + childSealedSha &&
+      gotBack === 'BACK_OK' &&
+      gotSlot2Title.includes('Markdown Paper'),
+      JSON.stringify({ noHijack, gotBoot, gotBootSrc, expectedSha: '/c/' + childSealedSha, gotBack, gotSlot2Title }));
+  }
+
+  // 20h: Inline `#!` source + async `blob/<sha>` fetch + transitive `#! /c/<parent>` + SHA-256 `E_INTEGRITY` tamper rejection
+  //      + `runtime_src.js` `createHost({ fetchBlob })` canonical `blob/<64-hex>` routing & 256 KiB cap!
+  {
+    const asyncNetReqs = [];
+    const netCore = sandbox.__SPELL_CREATE_CORE__((ev) => {
+      if (ev && ev.type === 'net_req') asyncNetReqs.push(ev);
+    });
+    await netCore.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+
+    // Transitive 2-hop remote spell: remoteChild -> `#! /c/<remoteLayerSha>` -> `#! c-kit`!
+    const remoteLayerSrc = `(fn (ctx)
+      (let ((sub (get ctx "boot")) (pins (get ctx "pins")) (body (get ctx "body")) (nm (get ctx "name")))
+        (sub (str "#! c-kit\\n" body) nm pins)))`;
+    const remoteLayerSha = WU.sha256Str(remoteLayerSrc);
+    const remoteChildSrc = `#! /c/${remoteLayerSha}\nint render(int t){ clear_fb(rgb(180, 90, 240)); return 0; }\n`;
+    const remoteChildSha = WU.sha256Str(remoteChildSrc);
+
+    const tamperTargetSrc = '#! md\n# Authentic Content\n';
+    const tamperTargetSha = WU.sha256Str(tamperTargetSrc);
+
+    const asyncDesk = `#! rio
+#! c-kit
+int init(void) {
+  win_spawn(1, "/c/${remoteChildSha}", 200, 150, WIN_CAP_COMPUTE);
+  win_place(1, 20, 20, 200, 150, 1);
+  win_spawn(2, "/c/${tamperTargetSha}", 200, 150, 0);
+  win_place(2, 260, 20, 200, 150, 1);
+  return 0;
+}
+int render(int t) {
+  if (win_stat(1) == WIN_LOADING) store_put("s1_loading", "1");
+  if (win_stat(1) == WIN_ALIVE) store_put("s1_alive", "1");
+  if (win_stat(2) == WIN_CRASHED) {
+    char eb[256];
+    win_err(2, eb, 256);
+    store_put("s2_err", eb);
+  }
+  clear_fb(rgb(0, 0, 0));
+  fill_rect(20, 20, 200, 150, win_portal(1));
+  fill_rect(260, 20, 200, 150, win_portal(2));
+  return 0;
+}
+`;
+    const rN0 = await netCore.handle({ cmd: 'boot', name: 'rio_async.c.spell', source: asyncDesk });
+    const fN0 = rN0.frames.find((f) => f.sid === 's0');
+    const reqChild = asyncNetReqs.find((r) => r.url === 'blob/' + remoteChildSha);
+    const reqTamper = asyncNetReqs.find((r) => r.url === 'blob/' + tamperTargetSha);
+    check('Wave-2 §18.8: CAS miss emits async GET blob/<sha>, stays WIN_LOADING & sanitizes portal alpha to fallback',
+      Boolean(reqChild) && Boolean(reqTamper) &&
+      storeOpVal(rN0, 's1_loading') === '1' &&
+      countStrayPortalAlpha(fN0) === 0,
+      JSON.stringify({ reqs: asyncNetReqs.map((r) => r.url), loading: storeOpVal(rN0, 's1_loading') }));
+
+    // Deliver authentic child (which triggers transitive hop 2 for remoteLayerSha) + TAMPERED bytes for slot 2!
+    await netCore.handle({
+      cmd: 'deliver_net', epoch: reqChild.epoch, replyCh: reqChild.replyCh, rid: reqChild.rid,
+      url: reqChild.url, status: 200, body: remoteChildSrc, err: null,
+    });
+    await netCore.handle({
+      cmd: 'deliver_net', epoch: reqTamper.epoch, replyCh: reqTamper.replyCh, rid: reqTamper.rid,
+      url: reqTamper.url, status: 200, body: '#! md\n# EVIL TAMPERED PAYLOAD\n', err: null,
+    });
+    const rN1 = await netCore.handle({ cmd: 'step', doTick: true });
+    const reqLayer = asyncNetReqs.find((r) => r.url === 'blob/' + remoteLayerSha);
+    const s2Err = storeOpVal(rN1, 's2_err') || '';
+    check('Wave-2 §18.8: tampered blob/<sha> fails closed with WIN_CRASHED + E_INTEGRITY, while valid child follows transitive #! /c/<parent>',
+      Boolean(reqLayer) && s2Err.includes('E_INTEGRITY'),
+      JSON.stringify({ reqLayer: reqLayer?.url, s2Err }));
+
+    // Deliver hop 2 (remoteLayerSrc) -> slot 1 completes spawn and composites exact rgb(180, 90, 240)!
+    await netCore.handle({
+      cmd: 'deliver_net', epoch: reqLayer.epoch, replyCh: reqLayer.replyCh, rid: reqLayer.rid,
+      url: reqLayer.url, status: 200, body: remoteLayerSrc, err: null,
+    });
+    const rN2 = await netCore.handle({ cmd: 'step', doTick: true });
+    const rN3 = await netCore.handle({ cmd: 'step', doTick: false });
+    const fN3 = rN3.frames.find((f) => f.sid === 's0');
+    const pTrans = pxAt(fN3, 60, 60);
+    check('Wave-2 §18.8: transitive 2-hop #! /c/<parent> fetch finishes spawning slot 1 with live composited pixels',
+      (storeOpVal(rN2, 's1_alive') === '1' || storeOpVal(rN3, 's1_alive') === '1') &&
+      pTrans[0] === 180 && pTrans[1] === 90 && pTrans[2] === 240 && pTrans[3] === 255,
+      JSON.stringify({ alive: storeOpVal(rN3, 's1_alive'), pTrans }));
+
+    // Verify runtime_src.js `createHost({ fetchBlob })` canonical blob/<64-hex> interception, 256 KiB cap, and SSRF guard!
+    const origWorker = sandbox.Worker;
+    const origDoc = sandbox.document;
+    const origUrlCreate = URL.createObjectURL;
+    const origUrlRevoke = URL.revokeObjectURL;
+    try {
+      let mockW = null;
+      const delivered = [];
+      class BlobMockWorker {
+        constructor() { this.onmessage = null; mockW = this; }
+        postMessage(msg) {
+          if (msg.cmd === 'deliver_net') delivered.push(msg);
+          setTimeout(() => this.onmessage?.({ data: { id: msg.id, ok: true, result: { runtime: 'wasm32', ops: [], frames: [], beeps: [] } } }), 1);
+        }
+        terminate() {}
+      }
+      sandbox.Worker = BlobMockWorker;
+      sandbox.document = { getElementById: () => ({ textContent: '' }), createElement: () => new sandbox.OffscreenCanvas(640, 400) };
+      URL.createObjectURL = () => 'blob:mock';
+      URL.revokeObjectURL = () => {};
+
+      const okSha = '1'.repeat(64);
+      const bigSha = '2'.repeat(64);
+      const blobHits = [];
+      await H.createHost({
+        payload,
+        canvas: new sandbox.OffscreenCanvas(640, 400),
+        async fetchBlob(sha) {
+          blobHits.push(sha);
+          if (sha === okSha) return '#! md\n# From fetchBlob\n';
+          if (sha === bigSha) return 'X'.repeat(300000);
+          return null;
+        },
+      });
+      await new Promise((r) => setTimeout(r, 10));
+
+      mockW.onmessage({ data: { type: 'net_req', epoch: 1, rid: 'b1', method: 'GET', url: 'blob/' + okSha, replyCh: 'c1' } });
+      mockW.onmessage({ data: { type: 'net_req', epoch: 1, rid: 'b2', method: 'GET', url: 'blob/' + bigSha, replyCh: 'c1' } });
+      mockW.onmessage({ data: { type: 'net_req', epoch: 1, rid: 'b3', method: 'GET', url: 'blob/../secret', replyCh: 'c1' } });
+      await new Promise((r) => setTimeout(r, 30));
+
+      const d1 = delivered.find((m) => m.rid === 'b1');
+      const d2 = delivered.find((m) => m.rid === 'b2');
+      const d3 = delivered.find((m) => m.rid === 'b3');
+      check('Wave-2 §18.8: createHost({ fetchBlob }) serves canonical blob/<64-hex>, enforces 256 KiB cap & blocks traversal',
+        blobHits.length === 2 &&
+        d1?.status === 200 && d1?.body === '#! md\n# From fetchBlob\n' &&
+        d2?.status === 0 && String(d2?.err || '').includes('E_FUEL') &&
+        d3?.status === 0 && String(d3?.err || '').includes('E_NET_DENIED'),
+        JSON.stringify({ blobHits, d1, d2, d3 }));
+    } finally {
+      sandbox.Worker = origWorker;
+      sandbox.document = origDoc;
+      URL.createObjectURL = origUrlCreate;
+      URL.revokeObjectURL = origUrlRevoke;
+    }
+  }
+
+  // 20i: Fault isolation (`WIN_CRASHED` without killing `s0` or siblings) + 10x slot respawn without `max_surfaces = 8`!
+  {
+    const fiCore = sandbox.__SPELL_CREATE_CORE__(() => {});
+    await fiCore.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+
+    const crashTongue = `(fn (ctx)
+      (let ((n 0))
+        (map "has-hook?" (fn (h) (or (= h "tick") (= h "draw")))
+             "hook!" (fn (h _a)
+                       (when (= h "tick")
+                         (set! n (+ n 1))
+                         (when (>= n 2) (error "E_BOOM: child fault"))))
+             "lineage" (fn () (list "boom")) "pins" (fn () (list "surface"))
+             "readers" (fn () (list)) "user_ops" (fn () (list)))))`;
+
+    const faultDesk = `#! rio
+#! c-kit
+int cycle = 0;
+int init(void) {
+  win_spawn(1, "#! c-kit\\nint render(int t){ clear_fb(rgb(40, 180, 220)); return 0; }\\n", 200, 150, WIN_CAP_COMPUTE);
+  win_place(1, 10, 10, 200, 150, 1);
+  win_spawn(2, "boom.spell", 200, 150, 0);
+  win_place(2, 240, 10, 200, 150, 1);
+  return 0;
+}
+int on_key(int c) {
+  if (c == 6) {
+    cycle = cycle + 1;
+    // Direct slot replacement (no prior win_kill!) to prove rio kills old pid + closes old surface BEFORE surface "sub"!
+    if ((cycle & 1) == 1) {
+      win_spawn(2, "#! c-kit\\nint render(int t){ clear_fb(rgb(220, 60, 40)); return 0; }\\n", 200, 150, WIN_CAP_COMPUTE);
+    } else {
+      win_spawn(2, "#! c-kit\\nint render(int t){ clear_fb(rgb(60, 220, 120)); return 0; }\\n", 200, 150, WIN_CAP_COMPUTE);
+    }
+    win_place(2, 240, 10, 200, 150, 1);
+  }
+  return 0;
+}
+int render(int t) {
+  if (win_stat(2) == WIN_CRASHED) {
+    char eb[256];
+    win_err(2, eb, 256);
+    store_put("s2_crash", eb);
+  }
+  if (win_stat(2) == WIN_ALIVE && cycle > 0) {
+    store_put("s2_respawn_ok", cycle == 10 ? "10" : "ok");
+  }
+  if (win_stat(1) == WIN_ALIVE && win_frames(1) >= 4) {
+    store_put("s1_survived", "1");
+  }
+  clear_fb(rgb(0, 0, 0));
+  fill_rect(10, 10, 200, 150, win_portal(1));
+  fill_rect(240, 10, 200, 150, win_portal(2));
+  return 0;
+}
+`;
+    await fiCore.handle({
+      cmd: 'boot', name: 'rio_fault.c.spell', source: faultDesk,
+      extraSpells: { 'boom.spell': '#! boom_m\n', 'boom_m.spell': crashTongue },
+    });
+    await fiCore.handle({ cmd: 'step', doTick: true });
+    await fiCore.handle({ cmd: 'step', doTick: true }); // triggers E_BOOM on slot 2!
+    const rCrash = await fiCore.handle({ cmd: 'step', doTick: true });
+    const rSurv = await fiCore.handle({ cmd: 'step', doTick: true });
+    const crashMsg = storeOpVal(rCrash, 's2_crash') || storeOpVal(rSurv, 's2_crash') || '';
+    const s1Survived = storeOpVal(rSurv, 's1_survived');
+    check('Wave-2 §18.9: crashing child isolates to WIN_CRASHED + win_err while s0 and sibling slot 1 keep running',
+      crashMsg.includes('E_BOOM') && s1Survived === '1',
+      JSON.stringify({ crashMsg, s1Survived }));
+
+    // 10 consecutive slot-2 respawns -> must NEVER hit max_surfaces = 8!
+    let respawnRes = null;
+    for (let i = 1; i <= 10; i++) {
+      await fiCore.handle({ cmd: 'key', key: 'r', action: 'down', text: 'r' });
+      respawnRes = await fiCore.handle({ cmd: 'step', doTick: true });
+    }
+    const fResp = respawnRes.frames.find((f) => f.sid === 's0');
+    const pSlot2 = pxAt(fResp, 280, 50); // cycle 10 is even -> rgb(60, 220, 120)
+    check('Wave-2 §18.9: 10x slot respawn cycles succeed cleanly without tripping max_surfaces = 8',
+      storeOpVal(respawnRes, 's2_respawn_ok') === '10' &&
+      pSlot2[0] === 60 && pSlot2[1] === 220 && pSlot2[2] === 120,
+      JSON.stringify({ ok: storeOpVal(respawnRes, 's2_respawn_ok'), pSlot2 }));
+
+    // Also verify win_key paired on_char + on_key deduplication (single keypress -> 1 on_char + 1 on_key, zero double-fire!)
+    const keyChild = [
+      '#! c-kit',
+      'int frame_w(void) { return 0; }',
+      'int kc = 0; int cc = 0; int last_ch = 0; int last_k = 0;',
+      'int on_key(int c) { kc = kc + 1; last_k = c; return 0; }',
+      'int on_char(int ch) { cc = cc + 1; last_ch = ch; return 0; }',
+      'int render(int t) { clear_fb(rgb(kc, cc, last_ch)); px_set(0, 0, rgb(kc, cc, last_k)); px_set(1, 0, rgb(last_ch, 0, 0)); return 0; }',
+    ].join('\n') + '\n';
+    const keyDesk = `#! rio
+#! c-kit
+int init(void) {
+  win_spawn(1, ${JSON.stringify(keyChild)}, 120, 80, WIN_CAP_COMPUTE);
+  win_place(1, 10, 10, 120, 80, 1);
+  win_focus(1);
+  return 0;
+}
+int on_char(int ch) { win_key(1, 0, 1, ch); return 0; }
+int on_key(int c) { win_key(1, c, 1, 0); return 0; }
+int render(int t) { clear_fb(rgb(0,0,0)); fill_rect(10, 10, 120, 80, win_portal(1)); return 0; }
+`;
+    await fiCore.handle({ cmd: 'boot', name: 'rio_key.c.spell', source: keyDesk });
+    await fiCore.handle({ cmd: 'key', key: 'r', action: 'down', text: 'R' });
+    await fiCore.handle({ cmd: 'key', key: 'enter', action: 'down', text: '' });
+    const rKey = await fiCore.handle({ cmd: 'step', doTick: false });
+    const fKey = rKey.frames.find((f) => f.sid === 's0');
+    const kp0 = pxAt(fKey, 10, 10); // (kc=2, cc=2, last_k=14)
+    const kp1 = pxAt(fKey, 11, 10); // (last_ch=13)
+    check('Wave-2 §18.9: win_key merges paired on_char + on_key forwarding without double-firing child hooks',
+      kp0[0] === 2 && kp0[1] === 2 && kp0[2] === 14 && kp1[0] === 13,
+      JSON.stringify({ kp0, kp1 }));
+  }
+}
+
+console.log(`host/test_host.mjs: PASSED=${pass} FAILED=0 (RollingMAC/AmbientSeal/PerCastCAS/TopicChan/WatchdogM3M4/WasmCap/ChanMP/BootSrc/MultiWaveAudio/Ckit2D/SeedStoreSync/FrameLayer/NetHttpPolicy/PerfDefense/RioPortal)`);

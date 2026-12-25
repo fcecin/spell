@@ -26,6 +26,7 @@ You are connected to the user's personal phantom-localhost WASM32 machine runnin
 
 ## Picking the Right Tongue
 - \`#! c-kit\` — **#1 RECOMMENDED for apps, tools, editors, OSes, IDEs, synths, and games!** C99->WASM32 supporting up to **1,048,576 pixels** (\`640x400\` default, \`1280x720\`/\`1280x800\`, or exact **dynamic native viewport** via \`frame_w() == 0\`), pre-loaded with 95-glyph 5x7 font (with descenders), 2D/gradient/rounded-rect/alpha primitives, buttons/sliders/panels, full keyboard typing (\`on_char\`), multi-wave polyphonic WebAudio (\`snd_play\`/\`snd_beep\`), **zero-room 60 FPS multiplayer** (\`chan_send\`/\`chan_recv\`), **non-blocking HTTP** (\`net_get\`/\`net_post\`/\`net_poll\`), **persistent browser disk** (\`store_get\`/\`store_put\`/\`store_del\`), and self-bootstrapping \`sys_boot("/c/<sha256>")\` + \`sys_boot_src(src, name)\`.
+- \`#! rio\` — **Composable Plan-9 Portal Windowing Layer** (stack \`#! rio\\n#! c-kit\`): run up to 7 isolated child worlds (\`mandelbrot_hd.c.spell\`, \`coral-room\`, \`tracker\`, \`md\`, inline \`#!\` source, or SHA-256 verified \`/c/<sha256>\`) inside alpha-tagged (\`win_portal(1..7)\`) rectangles with automatic painter's Z-order occlusion, untamperable host Event Horizon pin badges, live resize, audio mute, and zero DOM tiles.
 - \`#! c-wasm\` — Raw bare-metal C99->WASM32 (\`fb[1048576]\` + \`snd_play\`/\`snd_beep\` + \`chan_send\`/\`chan_recv\` + \`net_get\`/\`net_post\`/\`net_poll\` + \`store_*\` + \`sys_boot\`/\`sys_boot_src\` + \`on_char\`/\`on_key\`/\`on_mouse\`).
 - \`#! lua-wasm\` — Integer Lua->WASM32 (\`fb[256000]\`, default 160x100 upscaled, up to 640x400) for grid/cellular simulations.
 - \`#! coral-room\` — Instant 40x20 multiplayer collaborative pixel canvas automatically synced across all peers running the same program hash.
@@ -290,7 +291,9 @@ CH3 .  . G4 . | .  . B4 . | .  . E5 . | .  . D5 .
   classic: `# Classic Tongues & Composable \`#!\` Layers
 
 ## Composable Layers (Stack on Line 1 Above Any Tongue)
+- \`#! rio\` — Plan-9 alpha-tag (\`1..7\`) portal compositor layer for \`#! c-kit\`/\`#! c-wasm\` desktops (\`win_portal\`, \`win_spawn\`, \`win_place\`, \`win_mouse\`, \`win_key\`, \`win_focus\`, \`win_kill\`, \`win_mute\`, \`win_stat\`, \`win_frames\`, \`win_title\`, \`win_badge\`, \`win_err\`, \`win_poll_event\`; capability bitmask \`WIN_CAP_COMPUTE=1, CAS=2, CHAN=4, CLOCK=8, NET=16, STORE=32, PROC_RO=64, AMBER=128\`).
 - \`#! amber-crt\` — Remaps any tongue's framebuffer onto 1982 IBM P3 amber phosphor.
+- \`#! frame\` — Pure-canvas \`<- BACK\` return-frame overlay with zero host HTML chrome.
 - \`#! profile\` — Overlays a live microsecond frame-time sparkline.
 - \`#! wasm-jit\` — Fail-closed capability guard requiring \`pin "compute"\`.
 

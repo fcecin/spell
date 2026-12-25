@@ -230,6 +230,258 @@
     return out;
   }
 
+  function mapRgbWithRamp(r, g, b, ramp) {
+    if (!ramp || ramp.length !== 6) return [r, g, b];
+    const lum = (r * 30 + g * 59 + b * 11) / 25500;
+    return [
+      Math.max(0, Math.min(255, (Number(ramp[0]) + lum * Number(ramp[1])) | 0)),
+      Math.max(0, Math.min(255, (Number(ramp[2]) + lum * Number(ramp[3])) | 0)),
+      Math.max(0, Math.min(255, (Number(ramp[4]) + lum * Number(ramp[5])) | 0)),
+    ];
+  }
+
+  function applyCssRamp(col, ramp) {
+    if (!ramp || ramp.length !== 6 || typeof col !== 'string') return col;
+    if (col[0] === '#' && col.length === 7) {
+      const [ar, ag, ab] = mapRgbWithRamp(parseInt(col.slice(1, 3), 16) || 0, parseInt(col.slice(3, 5), 16) || 0, parseInt(col.slice(5, 7), 16) || 0, ramp);
+      return 'rgb(' + ar + ',' + ag + ',' + ab + ')';
+    }
+    if (col[0] === '#' && col.length === 4) {
+      const [ar, ag, ab] = mapRgbWithRamp((parseInt(col[1], 16) || 0) * 17, (parseInt(col[2], 16) || 0) * 17, (parseInt(col[3], 16) || 0) * 17, ramp);
+      return 'rgb(' + ar + ',' + ag + ',' + ab + ')';
+    }
+    const m = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9.]+))?\s*\)$/i.exec(col);
+    if (m) {
+      const [ar, ag, ab] = mapRgbWithRamp(Number(m[1]) || 0, Number(m[2]) || 0, Number(m[3]) || 0, ramp);
+      return m[4] !== undefined ? ('rgba(' + ar + ',' + ag + ',' + ab + ',' + m[4] + ')') : ('rgb(' + ar + ',' + ag + ',' + ab + ')');
+    }
+    return col;
+  }
+
+  function parseCssColorRgba(col, ramp) {
+    let r = 255, g = 255, b = 255, a = 255;
+    const s = String(col || '#fff').trim();
+    if (s[0] === '#' && s.length === 7) {
+      r = parseInt(s.slice(1, 3), 16) || 0;
+      g = parseInt(s.slice(3, 5), 16) || 0;
+      b = parseInt(s.slice(5, 7), 16) || 0;
+    } else if (s[0] === '#' && s.length === 4) {
+      r = (parseInt(s[1], 16) || 0) * 17;
+      g = (parseInt(s[2], 16) || 0) * 17;
+      b = (parseInt(s[3], 16) || 0) * 17;
+    } else {
+      const m = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9.]+))?\s*\)$/i.exec(s);
+      if (m) {
+        r = Math.max(0, Math.min(255, Number(m[1]) | 0));
+        g = Math.max(0, Math.min(255, Number(m[2]) | 0));
+        b = Math.max(0, Math.min(255, Number(m[3]) | 0));
+        if (m[4] !== undefined) a = Math.max(0, Math.min(255, Math.round(Number(m[4]) * 255)));
+      }
+    }
+    if (ramp && ramp.length === 6) {
+      [r, g, b] = mapRgbWithRamp(r, g, b, ramp);
+    }
+    return [r, g, b, a];
+  }
+
+  function draw2dCommands(ctx, w, h, cmds, ramp) {
+    if (!Array.isArray(cmds) || cmds.length === 0) return;
+    const lim = Math.min(cmds.length, 2048);
+    ctx.save();
+    ctx.textBaseline = 'top';
+    for (let i = 0; i < lim; i++) {
+      const it = cmds[i];
+      if (!Array.isArray(it) || it.length < 2) continue;
+      const op = it[0];
+      if (op === 'clear') {
+        ctx.fillStyle = applyCssRamp(String(it[1] || '#000'), ramp);
+        ctx.fillRect(0, 0, w, h);
+      } else if (op === 'rect' && it.length >= 6) {
+        const x = Number(it[1]) || 0, y = Number(it[2]) || 0, rw = Number(it[3]) || 0, rh = Number(it[4]) || 0;
+        const col = applyCssRamp(String(it[5] || '#fff'), ramp);
+        if (it.length >= 7 ? Boolean(it[6]) : true) { ctx.fillStyle = col; ctx.fillRect(x, y, rw, rh); }
+        else { ctx.strokeStyle = col; ctx.lineWidth = 1; ctx.strokeRect(x + 0.5, y + 0.5, Math.max(0, rw - 1), Math.max(0, rh - 1)); }
+      } else if (op === 'line' && it.length >= 6) {
+        ctx.strokeStyle = applyCssRamp(String(it[5] || '#fff'), ramp); ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(Number(it[1]) + 0.5, Number(it[2]) + 0.5); ctx.lineTo(Number(it[3]) + 0.5, Number(it[4]) + 0.5); ctx.stroke();
+      } else if (op === 'circle' && it.length >= 5) {
+        const col = applyCssRamp(String(it[4] || '#fff'), ramp);
+        const rad = Math.max(0, Math.min(2048, Number(it[3]) || 0));
+        ctx.beginPath(); ctx.arc(Number(it[1]) || 0, Number(it[2]) || 0, rad, 0, Math.PI * 2);
+        if (it.length >= 6 ? Boolean(it[5]) : true) { ctx.fillStyle = col; ctx.fill(); } else { ctx.strokeStyle = col; ctx.stroke(); }
+      } else if (op === 'pixel' && it.length >= 4) {
+        ctx.fillStyle = applyCssRamp(String(it[3] || '#fff'), ramp);
+        ctx.fillRect(Number(it[1]) | 0, Number(it[2]) | 0, 1, 1);
+      } else if (op === 'text' && it.length >= 4) {
+        const sc = Math.max(1, Math.min(16, Number(it[5]) || 1)), fnt = String(it[6] || '8x8');
+        const px = (fnt === '5x7' ? 10 : (fnt === '8x16' ? 14 : 11)) * sc;
+        ctx.font = 'bold ' + px + 'px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.fillStyle = applyCssRamp(String(it[4] || '#fff'), ramp);
+        ctx.fillText(String(it[3] || '').slice(0, 256), Number(it[1]) || 0, Number(it[2]) || 0);
+      }
+    }
+    ctx.restore();
+  }
+
+  // Compact 3x5 bitmap font (ASCII 32..95, 15 bits/glyph, row-major MSB->LSB) for headless software fallback
+  const SW_FONT_3X5 = [
+    0x0000,0x2492,0x5500,0x5F5F,0x3E7B,0x494A,0x252B,0x2400,0x1491,0x4494,0x05FA,0x04E4,0x0002,0x00E0,0x0002,0x1248,
+    0x7B6F,0x2692,0x73E7,0x739F,0x5BC9,0x79CF,0x79EF,0x7248,0x7BEF,0x7BC9,0x0404,0x0402,0x1489,0x038E,0x4891,0x73A2,
+    0x7B5F,0x2BFA,0x6BEB,0x7927,0x6B6E,0x79E7,0x79E4,0x79AF,0x5BFA,0x7497,0x325E,0x5BCA,0x4927,0x5F6D,0x7B6D,0x7B6F,
+    0x6BE4,0x7B7B,0x6BEA,0x79CF,0x7492,0x5B6F,0x5B6A,0x5B7D,0x5ACA,0x5AA2,0x72A7,0x3493,0x4889,0x6496,0x2A00,0x0007,
+  ];
+
+  function draw2dSoftware(emb, cmds, ramp) {
+    if (!Array.isArray(cmds) || cmds.length === 0) return;
+    const w = Math.max(1, emb.w | 0);
+    const h = Math.max(1, emb.h | 0);
+    const byteLen = w * h * 4;
+    if (!emb.rgba || emb.rgba.byteLength !== byteLen || emb.bufW !== w || emb.bufH !== h) {
+      const nextBytes = new Uint8ClampedArray(byteLen);
+      const next32 = new Uint32Array(nextBytes.buffer);
+      if (emb.hadBlitSinceDraw && emb.rgba32 && emb.bufW > 0 && emb.bufH > 0) {
+        const ow = emb.bufW, oh = emb.bufH, src32 = emb.rgba32;
+        for (let py = 0; py < h; py++) {
+          const sy = Math.min(oh - 1, ((py * oh) / h) | 0);
+          const sRow = sy * ow, dRow = py * w;
+          for (let px = 0; px < w; px++) {
+            const sx = Math.min(ow - 1, ((px * ow) / w) | 0);
+            next32[dRow + px] = src32[sRow + sx];
+          }
+        }
+      }
+      emb.rgba = nextBytes;
+      emb.rgba32 = next32;
+      emb.bufW = w;
+      emb.bufH = h;
+    }
+    emb.hadBlitSinceDraw = false;
+    const buf32 = emb.rgba32;
+    const plot = (x, y, r, g, b, a, u32) => {
+      if (x < 0 || x >= w || y < 0 || y >= h || a <= 0) return;
+      const idx = y * w + x;
+      if (a >= 255) {
+        buf32[idx] = u32;
+      } else {
+        const dst = buf32[idx];
+        const inv = 255 - a;
+        const nr = (((dst & 255) * inv + r * a) >> 8) & 255;
+        const ng = ((((dst >>> 8) & 255) * inv + g * a) >> 8) & 255;
+        const nb = ((((dst >>> 16) & 255) * inv + b * a) >> 8) & 255;
+        buf32[idx] = ((0xFF000000 | (nb << 16) | (ng << 8) | nr) >>> 0);
+      }
+    };
+    const fillRectSw = (rx, ry, rw, rh, r, g, b, a, u32) => {
+      const x0 = Math.max(0, rx | 0);
+      const y0 = Math.max(0, ry | 0);
+      const x1 = Math.min(w, (rx + rw) | 0);
+      const y1 = Math.min(h, (ry + rh) | 0);
+      if (x0 >= x1 || y0 >= y1 || a <= 0) return;
+      if (a >= 255) {
+        for (let py = y0; py < y1; py++) buf32.fill(u32, py * w + x0, py * w + x1);
+      } else {
+        for (let py = y0; py < y1; py++) {
+          for (let px = x0; px < x1; px++) plot(px, py, r, g, b, a, u32);
+        }
+      }
+    };
+    const lim = Math.min(cmds.length, 2048);
+    for (let i = 0; i < lim; i++) {
+      const it = cmds[i];
+      if (!Array.isArray(it) || it.length < 2) continue;
+      const op = it[0];
+      if (op === 'clear') {
+        const [r, g, b] = parseCssColorRgba(it[1] || '#000', ramp);
+        const u32 = ((0xFF000000 | (b << 16) | (g << 8) | r) >>> 0);
+        buf32.fill(u32);
+      } else if (op === 'rect' && it.length >= 6) {
+        const x = Number(it[1]) | 0, y = Number(it[2]) | 0, rw = Number(it[3]) | 0, rh = Number(it[4]) | 0;
+        const [r, g, b, a] = parseCssColorRgba(it[5] || '#fff', ramp);
+        const u32 = ((0xFF000000 | (b << 16) | (g << 8) | r) >>> 0);
+        const filled = it.length >= 7 ? Boolean(it[6]) : true;
+        if (filled) {
+          fillRectSw(x, y, rw, rh, r, g, b, a, u32);
+        } else if (rw > 0 && rh > 0) {
+          fillRectSw(x, y, rw, 1, r, g, b, a, u32);
+          fillRectSw(x, y + rh - 1, rw, 1, r, g, b, a, u32);
+          fillRectSw(x, y, 1, rh, r, g, b, a, u32);
+          fillRectSw(x + rw - 1, y, 1, rh, r, g, b, a, u32);
+        }
+      } else if (op === 'pixel' && it.length >= 4) {
+        const [r, g, b, a] = parseCssColorRgba(it[3] || '#fff', ramp);
+        const u32 = ((0xFF000000 | (b << 16) | (g << 8) | r) >>> 0);
+        plot(Number(it[1]) | 0, Number(it[2]) | 0, r, g, b, a, u32);
+      } else if (op === 'line' && it.length >= 6) {
+        let x0 = Number(it[1]) | 0, y0 = Number(it[2]) | 0;
+        const x1 = Number(it[3]) | 0, y1 = Number(it[4]) | 0;
+        const [r, g, b, a] = parseCssColorRgba(it[5] || '#fff', ramp);
+        const u32 = ((0xFF000000 | (b << 16) | (g << 8) | r) >>> 0);
+        const dx = Math.abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+        const dy = -Math.abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+        let err = dx + dy;
+        for (let step = 0; step < 4096; step++) {
+          plot(x0, y0, r, g, b, a, u32);
+          if (x0 === x1 && y0 === y1) break;
+          const e2 = err << 1;
+          if (e2 >= dy) { err += dy; x0 += sx; }
+          if (e2 <= dx) { err += dx; y0 += sy; }
+        }
+      } else if (op === 'circle' && it.length >= 5) {
+        const cx = Number(it[1]) | 0, cy = Number(it[2]) | 0;
+        const rad = Math.max(0, Math.min(2048, Number(it[3]) | 0));
+        const [r, g, b, a] = parseCssColorRgba(it[4] || '#fff', ramp);
+        const u32 = ((0xFF000000 | (b << 16) | (g << 8) | r) >>> 0);
+        const filled = it.length >= 6 ? Boolean(it[5]) : true;
+        if (filled) {
+          const r2 = rad * rad;
+          const y0 = Math.max(0, cy - rad), y1 = Math.min(h - 1, cy + rad);
+          for (let py = y0; py <= y1; py++) {
+            const dy = py - cy;
+            const span = Math.floor(Math.sqrt(Math.max(0, r2 - dy * dy)));
+            fillRectSw(cx - span, py, span * 2 + 1, 1, r, g, b, a, u32);
+          }
+        } else {
+          let x = rad, y = 0, err = 1 - x;
+          while (x >= y) {
+            plot(cx + x, cy + y, r, g, b, a, u32); plot(cx + y, cy + x, r, g, b, a, u32);
+            plot(cx - y, cy + x, r, g, b, a, u32); plot(cx - x, cy + y, r, g, b, a, u32);
+            plot(cx - x, cy - y, r, g, b, a, u32); plot(cx - y, cy - x, r, g, b, a, u32);
+            plot(cx + y, cy - x, r, g, b, a, u32); plot(cx + x, cy - y, r, g, b, a, u32);
+            y++;
+            if (err < 0) err += 2 * y + 1;
+            else { x--; err += 2 * (y - x + 1); }
+          }
+        }
+      } else if (op === 'text' && it.length >= 4) {
+        const tx = Number(it[1]) | 0, ty = Number(it[2]) | 0;
+        const str = String(it[3] || '').slice(0, 256);
+        const [r, g, b, a] = parseCssColorRgba(it[4] || '#fff', ramp);
+        const u32 = ((0xFF000000 | (b << 16) | (g << 8) | r) >>> 0);
+        const sc = Math.max(1, Math.min(16, Number(it[5]) || 1));
+        const stepX = 4 * sc;
+        let cx = tx;
+        for (let k = 0; k < str.length; k++) {
+          let code = str.charCodeAt(k);
+          if (code >= 97 && code <= 122) code -= 32;
+          if (code >= 32 && code <= 95) {
+            const bits = SW_FONT_3X5[code - 32];
+            for (let gy = 0; gy < 5; gy++) {
+              for (let gx = 0; gx < 3; gx++) {
+                if ((bits >>> (14 - (gy * 3 + gx))) & 1) {
+                  fillRectSw(cx + gx * sc, ty + gy * sc, sc, sc, r, g, b, a, u32);
+                }
+              }
+            }
+          }
+          cx += stepX;
+        }
+      }
+    }
+    emb.hasFrame = true;
+    emb.ramped = Boolean(ramp);
+    emb.dirty2d = false;
+  }
+
   function createCore(emitAsync) {
     let payload = null;
     let wasmBytesCache = null;
@@ -282,6 +534,11 @@
     let lastWasmMeta = null;
     let surfaceRamps = new Map();
     let surfaceEvents = new Map();
+    let surfaceDims = new Map();
+    let embedSurfaces = new Map();
+    let embedBySlot = new Array(8).fill(null);
+    let pendingHostBadges = [];
+    let everHadEmbed = false;
     let roomInboxes = new Map(); // topic -> string[] (capped at MAX_ROOM_INBOX per topic)
     const MAX_ROOM_INBOX = 256;
 
@@ -338,6 +595,87 @@
       return { dst: new Uint8ClampedArray(byteLen), prevIdx };
     }
 
+    const PORTAL_FALLBACK_U32 = 0xFF161210;
+
+    function pushSurfaceEvent(sid, ev) {
+      let q = surfaceEvents.get(sid);
+      if (!q) {
+        q = [];
+        surfaceEvents.set(sid, q);
+      }
+      if (q.length < 64) q.push(ev);
+    }
+
+    function flushEmbed2d(emb) {
+      if (!emb || !emb.dirty2d) return;
+      emb.dirty2d = false;
+      if (!emb.offCtx || !emb.offCanvas || typeof emb.offCtx.getImageData !== 'function') return;
+      const w = emb.offCanvas.width | 0;
+      const h = emb.offCanvas.height | 0;
+      if (w <= 0 || h <= 0) return;
+      try {
+        const img = emb.offCtx.getImageData(0, 0, w, h);
+        const bytes = w * h * 4;
+        if (!emb.rgba || emb.rgba.byteLength !== bytes) {
+          emb.rgba = new Uint8ClampedArray(bytes);
+          emb.rgba32 = new Uint32Array(emb.rgba.buffer);
+        }
+        emb.rgba.set(img.data.subarray(0, bytes));
+        emb.bufW = w;
+        emb.bufH = h;
+        emb.hasFrame = true;
+        emb.ramped = Boolean(emb.ramp);
+      } catch (_) {}
+    }
+
+    function renderEmbed2d(emb, cmds) {
+      if (!emb || !Array.isArray(cmds) || cmds.length === 0) return;
+      if (typeof OffscreenCanvas !== 'undefined') {
+        if (!emb.offCanvas) {
+          emb.offCanvas = new OffscreenCanvas(emb.w, emb.h);
+          emb.offCtx = emb.offCanvas.getContext('2d');
+        } else if (emb.offCanvas.width !== emb.w || emb.offCanvas.height !== emb.h) {
+          emb.offCanvas.width = emb.w;
+          emb.offCanvas.height = emb.h;
+          if (!emb.offCtx) emb.offCtx = emb.offCanvas.getContext('2d');
+        }
+        if (emb.offCtx) {
+          if (emb.hadBlitSinceDraw && emb.rgba && emb.bufW > 0 && emb.bufH > 0) {
+            emb.hadBlitSinceDraw = false;
+            try {
+              const mkImg = () => {
+                if (typeof ImageData !== 'undefined') {
+                  return new ImageData(new Uint8ClampedArray(emb.rgba), emb.bufW, emb.bufH);
+                }
+                if (typeof emb.offCtx.createImageData === 'function') {
+                  const id = emb.offCtx.createImageData(emb.bufW, emb.bufH);
+                  id.data.set(emb.rgba.subarray(0, id.data.length));
+                  return id;
+                }
+                return { width: emb.bufW, height: emb.bufH, data: new Uint8ClampedArray(emb.rgba) };
+              };
+              if (emb.bufW === emb.w && emb.bufH === emb.h) {
+                if (typeof emb.offCtx.putImageData === 'function') emb.offCtx.putImageData(mkImg(), 0, 0);
+              } else if (typeof emb.offCtx.drawImage === 'function') {
+                const tmp = new OffscreenCanvas(emb.bufW, emb.bufH);
+                const tctx = tmp.getContext('2d');
+                if (tctx && typeof tctx.putImageData === 'function') {
+                  tctx.putImageData(mkImg(), 0, 0);
+                  emb.offCtx.imageSmoothingEnabled = false;
+                  emb.offCtx.drawImage(tmp, 0, 0, emb.w, emb.h);
+                }
+              }
+            } catch (_) {}
+          }
+          draw2dCommands(emb.offCtx, emb.w, emb.h, cmds, emb.ramp);
+          emb.dirty2d = true;
+          emb.ramped = Boolean(emb.ramp);
+          return;
+        }
+      }
+      draw2dSoftware(emb, cmds, emb.ramp);
+    }
+
     function copyBlitFrame(sid, rec, ptr, w, h, rampArg) {
       if (!rec || !rec.inst.exports.memory) throw new Error('E_WASM_MEM: missing memory');
       if (w <= 0 || h <= 0 || w > 2048 || h > 1600 || (w * h) > 1048576) {
@@ -352,6 +690,179 @@
       const ramp = (Array.isArray(rampArg) && rampArg.length === 6)
         ? rampArg
         : (surfaceRamps.get(sid) || null);
+
+      const embTarget = embedSurfaces.get(sid);
+      if (embTarget) {
+        if (!embTarget.rgba || embTarget.rgba.byteLength !== byteLen) {
+          embTarget.rgba = new Uint8ClampedArray(byteLen);
+          embTarget.rgba32 = new Uint32Array(embTarget.rgba.buffer);
+        }
+        if (ramp) applyLuminanceRamp(srcView, byteLen, ramp, embTarget.rgba);
+        else embTarget.rgba.set(srcView);
+        embTarget.bufW = w;
+        embTarget.bufH = h;
+        embTarget.hasFrame = true;
+        embTarget.ramped = Boolean(ramp);
+        embTarget.dirty2d = false;
+        embTarget.hadBlitSinceDraw = true;
+        return;
+      }
+
+      if (sid === 's0' && (embedSurfaces.size > 0 || everHadEmbed)) {
+        for (const emb of embedSurfaces.values()) {
+          if (emb.dirty2d) flushEmbed2d(emb);
+        }
+        const { dst: outBytes, prevIdx } = takeBlitDst('s0', byteLen);
+        if (ramp) applyLuminanceRamp(srcView, byteLen, ramp, outBytes);
+        else outBytes.set(srcView);
+        const totalPx = w * h;
+        const out32 = new Uint32Array(outBytes.buffer, outBytes.byteOffset, totalPx);
+        const src32 = (ptr & 3) === 0 ? new Uint32Array(memBuf, ptr, totalPx) : null;
+        pendingHostBadges = [];
+
+        const hasRamp = Boolean(ramp);
+        const rr0 = hasRamp ? Number(ramp[0]) : 0;
+        const rr1 = hasRamp ? Number(ramp[1]) : 0;
+        const rg0 = hasRamp ? Number(ramp[2]) : 0;
+        const rg1 = hasRamp ? Number(ramp[3]) : 0;
+        const rb0 = hasRamp ? Number(ramp[4]) : 0;
+        const rb1 = hasRamp ? Number(ramp[5]) : 0;
+
+        for (let s = 1; s <= 7; s++) {
+          const emb = embedBySlot[s];
+          if (!emb || !emb.visible || emb.cw <= 0 || emb.ch <= 0) continue;
+          const ecx = emb.cx | 0;
+          const ecy = emb.cy | 0;
+          const ecw = emb.cw | 0;
+          const ech = emb.ch | 0;
+          const x0 = Math.max(0, ecx);
+          const y0 = Math.max(0, ecy);
+          const x1 = Math.min(w, ecx + ecw);
+          const y1 = Math.min(h, ecy + ech);
+          if (x0 >= x1 || y0 >= y1) continue;
+
+          const hasChildPx = Boolean(emb.hasFrame && emb.rgba32 && emb.bufW > 0 && emb.bufH > 0);
+          const needRampChild = hasRamp && !emb.ramped;
+          const childBufW = emb.bufW;
+          const childBufH = emb.bufH;
+          const child32 = emb.rgba32;
+
+          let xMap = null;
+          if (hasChildPx) {
+            const spanW = x1 - x0;
+            xMap = new Int32Array(spanW);
+            for (let i = 0; i < spanW; i++) {
+              let sx = ((((x0 + i) - ecx) * childBufW) / ecw) | 0;
+              if (sx < 0) sx = 0;
+              else if (sx >= childBufW) sx = childBufW - 1;
+              xMap[i] = sx;
+            }
+          }
+
+          let visPx = 0;
+          let visMinX = w, visMinY = h, visMaxX = -1, visMaxY = -1;
+
+          for (let py = y0; py < y1; py++) {
+            const rowOff = py * w;
+            let childRowOff = 0;
+            if (hasChildPx) {
+              let sy = (((py - ecy) * childBufH) / ech) | 0;
+              if (sy < 0) sy = 0;
+              else if (sy >= childBufH) sy = childBufH - 1;
+              childRowOff = sy * childBufW;
+            }
+            for (let px = x0; px < x1; px++) {
+              const idx = rowOff + px;
+              const tag = src32 ? (src32[idx] >>> 24) : srcView[(idx << 2) + 3];
+              if (tag !== s) continue;
+              visPx++;
+              if (px < visMinX) visMinX = px;
+              if (px > visMaxX) visMaxX = px;
+              if (py < visMinY) visMinY = py;
+              if (py > visMaxY) visMaxY = py;
+              if (hasChildPx) {
+                let cpx = (child32[childRowOff + xMap[px - x0]] | 0xFF000000) >>> 0;
+                if (needRampChild) {
+                  const cr = cpx & 255;
+                  const cg = (cpx >>> 8) & 255;
+                  const cb = (cpx >>> 16) & 255;
+                  const lum = (cr * 30 + cg * 59 + cb * 11) / 25500;
+                  const nr = Math.max(0, Math.min(255, (rr0 + lum * rr1) | 0));
+                  const ng = Math.max(0, Math.min(255, (rg0 + lum * rg1) | 0));
+                  const nb = Math.max(0, Math.min(255, (rb0 + lum * rb1) | 0));
+                  cpx = ((0xFF000000 | (nb << 16) | (ng << 8) | nr) >>> 0);
+                }
+                out32[idx] = cpx;
+              } else {
+                out32[idx] = PORTAL_FALLBACK_U32;
+              }
+            }
+          }
+
+          if (visPx > 0 && emb.badge && (emb.badgeLocked || emb.hasFrame)) {
+            const rawLbl = String(emb.badge).slice(0, 48);
+            const maxBw = Math.max(40, ecw - 8);
+            const bw = Math.min(Math.max(40, rawLbl.length * 6 + 10), maxBw);
+            const bh = 14;
+            const label = rawLbl.slice(0, Math.max(4, Math.floor((bw - 10) / 6)));
+            const rectOwned = (bx, by) => {
+              if (bx < 0 || by < 0 || bx + bw > w || by + bh > h) return false;
+              const mx = bx + (bw >> 1), my = by + (bh >> 1);
+              const pts = [
+                bx, by,
+                bx + bw - 1, by,
+                bx, by + bh - 1,
+                bx + bw - 1, by + bh - 1,
+                mx, my,
+                mx, by,
+                mx, by + bh - 1,
+              ];
+              for (let k = 0; k < pts.length; k += 2) {
+                const tidx = pts[k + 1] * w + pts[k];
+                const t = src32 ? (src32[tidx] >>> 24) : srcView[(tidx << 2) + 3];
+                if (t !== s) return false;
+              }
+              return true;
+            };
+            let bx = -1, by = -1;
+            const trX = ecx + ecw - bw - 4, trY = ecy + 4;
+            const tlX = ecx + 4, tlY = ecy + 4;
+            if (rectOwned(trX, trY)) {
+              bx = trX; by = trY;
+            } else if (rectOwned(tlX, tlY)) {
+              bx = tlX; by = tlY;
+            } else if ((visMaxX - visMinX + 1) >= bw + 6 && (visMaxY - visMinY + 1) >= bh + 6) {
+              const fbX = visMinX + 4, fbY = visMinY + 4;
+              if (rectOwned(fbX, fbY)) {
+                bx = fbX; by = fbY;
+              }
+            }
+            if (bx >= 0 && by >= 0) {
+              const bdCol = hasRamp ? applyCssRamp('#4a6080', ramp) : '#4a6080';
+              const fgCol = hasRamp ? applyCssRamp('#9ec5e8', ramp) : '#9ec5e8';
+              pendingHostBadges.push(
+                ['rect', bx, by, bw, bh, 'rgba(10,14,22,0.82)', true],
+                ['rect', bx, by, bw, bh, bdCol, false],
+                ['text', bx + 5, by + 2, label, fgCol, 1, '5x7'],
+              );
+            }
+          }
+        }
+
+        if (!hasRamp) {
+          for (let i = 0; i < totalPx; i++) {
+            const a = out32[i] >>> 24;
+            if (a >= 1 && a <= 7) out32[i] = PORTAL_FALLBACK_U32;
+          }
+        }
+
+        const frame = { sid: 's0', w, h, buf: outBytes.buffer };
+        if (prevIdx >= 0) outFrames[prevIdx] = frame;
+        else outFrames.push(frame);
+        rootBlittedThisStep = true;
+        return;
+      }
+
       const { dst, prevIdx } = takeBlitDst(sid, byteLen);
       if (ramp) applyLuminanceRamp(srcView, byteLen, ramp, dst);
       else dst.set(srcView);
@@ -456,21 +967,103 @@
         const args = Array.isArray(arg) ? arg : [];
         if (cmd === 'open' && args.length >= 4) {
           const sid = String(args[0]);
-          const w = Number(args[1]) || 640;
-          const h = Number(args[2]) || 400;
+          const w = Math.max(1, Math.min(2048, Number(args[1]) || 640));
+          const h = Math.max(1, Math.min(1600, Number(args[2]) || 400));
           const title = String(args[3] || sid);
           const badge = String(args[4] || '[surface]');
+          const embed = Boolean(args[5]);
+          let slot = args.length >= 7 ? (Number(args[6]) | 0) : 0;
           surfaceRamps.delete(sid);
           surfaceEvents.set(sid, []);
+          surfaceDims.set(sid, { w, h });
+          if (embed && sid !== 's0') {
+            if (slot === 0) {
+              for (let s = 1; s <= 7; s++) {
+                if (!embedBySlot[s]) { slot = s; break; }
+              }
+            }
+            if (slot < 1 || slot > 7 || embedBySlot[slot] !== null || embedSurfaces.has(sid)) {
+              throw new Error('E_FUEL: invalid or duplicate embedded portal slot ' + slot);
+            }
+            const emb = {
+              sid,
+              slot,
+              w,
+              h,
+              cx: 0,
+              cy: 0,
+              cw: w,
+              ch: h,
+              visible: false,
+              title,
+              badge,
+              badgeLocked: false,
+              ramp: null,
+              rgba: null,
+              rgba32: null,
+              bufW: 0,
+              bufH: 0,
+              hasFrame: false,
+              ramped: false,
+              dirty2d: false,
+              hadBlitSinceDraw: false,
+              offCanvas: null,
+              offCtx: null,
+            };
+            embedSurfaces.set(sid, emb);
+            embedBySlot[slot] = emb;
+            everHadEmbed = true;
+            return true;
+          }
           pushOp({ kind: 'surface_open', sid, w, h, title, badge });
           return true;
         }
+        if (cmd === 'place' && args.length >= 5) {
+          const sid = String(args[0]);
+          const cx = Number(args[1]) | 0;
+          const cy = Number(args[2]) | 0;
+          const cw = Math.max(0, Math.min(2048, Number(args[3]) | 0));
+          const ch = Math.max(0, Math.min(1600, Number(args[4]) | 0));
+          const visible = args.length >= 6 ? Boolean(args[5]) : true;
+          if (cw > 0 && ch > 0) surfaceDims.set(sid, { w: cw, h: ch });
+          const emb = embedSurfaces.get(sid);
+          if (emb) {
+            emb.cx = cx;
+            emb.cy = cy;
+            emb.cw = cw;
+            emb.ch = ch;
+            if (cw > 0 && ch > 0) {
+              emb.w = cw;
+              emb.h = ch;
+            }
+            emb.visible = visible;
+          }
+          return true;
+        }
         if (cmd === 'title' && args.length >= 2) {
-          pushOp({ kind: 'surface_title', sid: String(args[0]), title: String(args[1]) });
+          const sid = String(args[0]);
+          const title = String(args[1]);
+          const emb = embedSurfaces.get(sid);
+          if (emb) {
+            emb.title = title;
+            pushSurfaceEvent(sid, { type: 'title', title });
+            return true;
+          }
+          pushOp({ kind: 'surface_title', sid, title });
           return true;
         }
         if (cmd === 'badge' && args.length >= 2) {
-          pushOp({ kind: 'surface_badge', sid: String(args[0]), badge: String(args[1]) });
+          const sid = String(args[0]);
+          const badge = String(args[1]);
+          const emb = embedSurfaces.get(sid);
+          if (emb) {
+            if (!emb.badgeLocked) {
+              emb.badge = badge;
+              emb.badgeLocked = true;
+            }
+            return true;
+          }
+          pushOp({ kind: 'surface_badge', sid, badge });
           return true;
         }
         if (cmd === 'filter' && args.length >= 2) {
@@ -478,12 +1071,22 @@
           const ramp = (Array.isArray(args[1]) && args[1].length === 6) ? args[1].map(Number) : null;
           if (ramp) surfaceRamps.set(sid, ramp);
           else surfaceRamps.delete(sid);
+          const emb = embedSurfaces.get(sid);
+          if (emb) {
+            emb.ramp = ramp;
+            return true;
+          }
           pushOp({ kind: 'surface_filter', sid, ramp });
           return true;
         }
         if (cmd === 'draw' && args.length >= 2) {
           const sid = String(args[0]);
           if (Array.isArray(args[1]) && args[1].length > 0) {
+            const emb = embedSurfaces.get(sid);
+            if (emb) {
+              renderEmbed2d(emb, args[1]);
+              return true;
+            }
             pushOp({ kind: 'surface_draw', sid, cmds: args[1] });
           }
           return true;
@@ -500,27 +1103,46 @@
           return true;
         }
         if (cmd === 'viewport') {
+          const sid = (args.length >= 1 && args[0]) ? String(args[0]) : 's0';
+          if (sid !== 's0') {
+            const dim = surfaceDims.get(sid);
+            return dim ? [dim.w, dim.h] : [640, 400];
+          }
           return [viewport.w, viewport.h];
         }
         if (cmd === 'boot' && args.length >= 2) {
+          const sid = String(args[0] || 's0');
           const ref = String(args[1] || '').replace(/[\r\n\x00-\x1f\x7f]/g, '').trim().slice(0, 256);
-          if (ref) pushOp({ kind: 'surface_boot', sid: String(args[0]), ref });
+          if (ref) {
+            if (sid !== 's0') pushSurfaceEvent(sid, { type: 'boot', ref });
+            else pushOp({ kind: 'surface_boot', sid, ref });
+          }
           return true;
         }
         if (cmd === 'boot_src' && args.length >= 2) {
+          const sid = String(args[0] || 's0');
           const source = String(args[1] || '').slice(0, 65536);
           const rawName = String(args[2] || '').replace(/[\r\n\x00-\x1f\x7f/\\]/g, '').replace(/\.\./g, '').trim().slice(0, 63);
           const name = rawName || 'sketch.spell';
           if (source.startsWith('#!')) {
-            pushOp({ kind: 'surface_boot_src', sid: String(args[0]), source, name });
+            if (sid !== 's0') pushSurfaceEvent(sid, { type: 'boot_src', source, name });
+            else pushOp({ kind: 'surface_boot_src', sid, source, name });
           }
           return true;
         }
         if (cmd === 'back') {
-          pushOp({ kind: 'surface_back', sid: String(args[0] || 's0') });
+          const sid = String(args[0] || 's0');
+          if (sid !== 's0') pushSurfaceEvent(sid, { type: 'back' });
+          else pushOp({ kind: 'surface_back', sid });
           return true;
         }
-        if (cmd === 'present') return true;
+        if (cmd === 'present') {
+          if (args.length >= 1) {
+            const emb = embedSurfaces.get(String(args[0]));
+            if (emb && emb.dirty2d) flushEmbed2d(emb);
+          }
+          return true;
+        }
         if (cmd === 'poll' && args.length >= 1) {
           const q = surfaceEvents.get(String(args[0]));
           return q ? q.splice(0, q.length) : [];
@@ -529,6 +1151,15 @@
           const sid = String(args[0]);
           surfaceRamps.delete(sid);
           surfaceEvents.delete(sid);
+          surfaceDims.delete(sid);
+          const emb = embedSurfaces.get(sid);
+          if (emb) {
+            if (emb.slot >= 1 && emb.slot <= 7 && embedBySlot[emb.slot] === emb) {
+              embedBySlot[emb.slot] = null;
+            }
+            embedSurfaces.delete(sid);
+            return true;
+          }
           pushOp({ kind: 'surface_close', sid });
           return true;
         }
@@ -774,6 +1405,11 @@
       wasmInstances = new Map();
       surfaceRamps = new Map();
       surfaceEvents = new Map();
+      surfaceDims = new Map();
+      embedSurfaces = new Map();
+      embedBySlot = new Array(8).fill(null);
+      pendingHostBadges = [];
+      everHadEmbed = false;
       roomInboxes = new Map();
       lastWasmMeta = null;
       const vfs = buildVfsMap(castExtras);
@@ -851,6 +1487,10 @@
     }
 
     function drainOutput() {
+      if (pendingHostBadges.length > 0) {
+        outOps.push({ kind: 'surface_draw', sid: 's0', cmds: pendingHostBadges });
+        pendingHostBadges = [];
+      }
       const ops = outOps; outOps = [];
       outDrawCmds = 0;
       outBootOps = 0;
@@ -875,6 +1515,7 @@
       outBootOps = 0;
       outFrames = [];
       outBeeps = [];
+      pendingHostBadges = [];
       rootBlittedThisStep = false;
       if (msg && msg.recycleBuf instanceof ArrayBuffer && msg.recycleBuf.byteLength > 0) {
         freeBlitBuf = msg.recycleBuf;
@@ -973,6 +1614,11 @@
           vmVirgin = false;
           vmEpoch += 1;
           surfaceEvents = new Map();
+          surfaceDims = new Map();
+          embedSurfaces = new Map();
+          embedBySlot = new Array(8).fill(null);
+          pendingHostBadges = [];
+          everHadEmbed = false;
           roomInboxes = new Map();
           for (const [k, v] of Object.entries(castExtras)) {
             if (typeof v !== 'string') continue;

@@ -49,6 +49,7 @@ export const MAGIC_PACK_ALLOWLIST = new Set([
   'mini-lua.spell',
   'multi-board.spell',
   'profile.spell',
+  'rio.spell',
   'scheme-aot.spell',
   'scheme.spell',
   'scheme-spell0.spell',
@@ -67,6 +68,7 @@ const LAYER_NAMES = new Set([
   'frame.spell',
   'interp.spell',
   'profile.spell',
+  'rio.spell',
   'sea.spell',
   'wasm-jit.spell',
 ]);
@@ -171,6 +173,11 @@ export function parseSpellMeta(source, opts = {}) {
   if (stack.includes('c-kit') || stack.includes('c-wasm') || stack.includes('lua-wasm') || stack.includes('bf-wasm')) {
     pinSet.add('compute');
     pinSet.add('surface');
+  }
+  if (stack.includes('rio') || /\bwin_(?:spawn|portal|place)\b/.test(src)) {
+    pinSet.add('proc');
+    pinSet.add('surface');
+    pinSet.add('compute');
   }
   if (stack.includes('coral-room')) {
     pinSet.add('surface');
@@ -724,20 +731,21 @@ export function verifyAtlas(atlas, casLookup = null) {
   return { ok: errors.length === 0, errors, node_count: Object.keys(nodes).length };
 }
 
-// Export compact (~3.5 KiB) pack index array for micro-tier `ces/spell_service.lua`.
+// Export compact (< 8 KiB) pack index array for micro-tier `ces/spell_service.lua`.
 export function exportCompactIndex(atlas) {
   const out = [];
   for (const nd of Object.values((atlas && atlas.nodes) || {})) {
-    out.push({
+    const row = {
       h: nd.sha256,
       n: (nd.names && nd.names[0]) || ('c-' + nd.sha256.slice(0, 10) + '.spell'),
       k: nd.kind || 'program',
       b: Number(nd.bytes) || 0,
-      st: nd.stack || [],
-      p: nd.parents || [],
-      pins: nd.pins || [],
-      s: String(nd.summary || '').slice(0, 96),
-    });
+      s: String(nd.summary || '').slice(0, 64),
+    };
+    if (Array.isArray(nd.stack) && nd.stack.length > 0) row.st = nd.stack;
+    if (Array.isArray(nd.parents) && nd.parents.length > 0) row.p = nd.parents;
+    if (Array.isArray(nd.pins) && nd.pins.length > 0) row.pins = nd.pins;
+    out.push(row);
   }
   out.sort((a, b) => a.n.localeCompare(b.n));
   return out;
