@@ -1,0 +1,20 @@
+#! logo
+; spiro.logo.spell — Neon Mandala in Pure Logo Turtle Graphics!
+; Press Left/Right on the CRT to twist the geometry live, Up/Down to zoom!
+; Change any number below and hit Ctrl+Enter!
+
+TO PETAL :LEN
+  REPEAT 4 [ FD :LEN RT 90 ]
+END
+
+HOME
+COLOR #5ce1e6
+REPEAT 24 [ PETAL 95 RT 15 ]
+
+HOME
+COLOR #ff6b9d
+REPEAT 18 [ REPEAT 3 [ FD 125 RT 120 ] RT 20 ]
+
+HOME
+COLOR #ffe066
+REPEAT 36 [ FD 135 BK 135 RT 10 ]

@@ -1,0 +1,10 @@
+#! bf
+; sierpinski.bf.spell — Pure Brainfuck Sierpinski Triangle (16 rows)!
+; Zero Lisp, zero Shimu, zero JS — pure `><+-.,[]` running on SPELL/1!
+; Press 'S' on the CRT to watch the memory tape step 200 ops at a time, 'R' to finish!
+
+++++++++[>+>++++<<-]>++>>+<[-[>>+<<-]+>>]>+[
+    -<<<[
+        ->[+[-]+>++>>>-<<]<[<]>>++++++[<<+++++>>-]+<<++.[-]<<
+    ]>.>+[>>]>+
+]

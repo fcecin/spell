@@ -1,0 +1,183 @@
+; ============================================================================
+; spells/halftone.spell — Serigraph print-plate ramp & register marks
+;
+; Pure-spell Brazilian Serigraph Print-Plate OCap wrapper (zero host JS):
+; applies an O(1) warm cobalt-to-cotton-rag luminance plate ramp via
+; `surface "filter"` and stamps crisp silkscreen corner registration crosshairs
+; plus a tiny edition stamp via `surface "draw"` onto any wrapped 60 FPS spell.
+; ============================================================================
+
+(fn (ctx)
+  (let ((pins (get ctx "pins"))
+        (orig-surf (get pins "surface" nil))
+        (orig-crt  (get pins "crt" nil))
+        (body (get ctx "body"))
+        (name (get ctx "name"))
+        (sub-boot (get ctx "boot" nil))
+        ; Prussian cobalt ink (#142648) -> warm cotton-rag paper (#f6f1e6)
+        (plate-ramp (list 20 226 38 203 72 158))
+        (col-cache (map))
+        (blit-w 640)
+        (blit-h 400)
+        (frame-n 0))
+    (when (not (fn? sub-boot))
+      (error "E_FLOOR: halftone.spell requires sub-boot capability"))
+    (when (and (nil? orig-surf) (nil? orig-crt))
+      (error "E_NO_PIN: halftone.spell requires pin 'surface' or 'crt'"))
+
+    (defn hex-nib (b)
+      (cond
+        ((and (>= b 48) (<= b 57)) (- b 48))
+        ((and (>= b 97) (<= b 102)) (+ 10 (- b 97)))
+        ((and (>= b 65) (<= b 70)) (+ 10 (- b 65)))
+        (else 0)))
+
+    (defn byte-hex (n)
+      (let ((digits "0123456789abcdef")
+            (v (max 0 (min 255 (to-int n)))))
+        (str (str/slice digits (/ v 16) (+ (/ v 16) 1))
+             (str/slice digits (% v 16) (+ (% v 16) 1)))))
+
+    (defn rgb->plate-vals (r g b)
+      (let ((lum (/ (+ (* r 30) (* g 59) (* b 11)) 100)))
+        (list (min 255 (+ 20 (/ (* lum 226) 255)))
+              (min 255 (+ 38 (/ (* lum 203) 255)))
+              (min 255 (+ 72 (/ (* lum 158) 255))))))
+
+    (defn to-plate (col)
+      (if (not (str? col))
+        col
+        (if (has? col-cache col)
+          (get col-cache col)
+          (let ((mapped
+                  (cond
+                    ((and (str/starts-with? col "#") (= (str/len col) 7))
+                     (let ((bs (str/to-bytes col)))
+                       (let ((av (rgb->plate-vals
+                                   (+ (* (hex-nib (nth bs 1)) 16) (hex-nib (nth bs 2)))
+                                   (+ (* (hex-nib (nth bs 3)) 16) (hex-nib (nth bs 4)))
+                                   (+ (* (hex-nib (nth bs 5)) 16) (hex-nib (nth bs 6))))))
+                         (str "#" (byte-hex (nth av 0)) (byte-hex (nth av 1)) (byte-hex (nth av 2))))))
+                    ((and (str/starts-with? col "#") (= (str/len col) 4))
+                     (let ((bs (str/to-bytes col)))
+                       (let ((av (rgb->plate-vals
+                                   (* (hex-nib (nth bs 1)) 17)
+                                   (* (hex-nib (nth bs 2)) 17)
+                                   (* (hex-nib (nth bs 3)) 17))))
+                         (str "#" (byte-hex (nth av 0)) (byte-hex (nth av 1)) (byte-hex (nth av 2))))))
+                    (else col))))
+            (when (< (len (keys col-cache)) 256)
+              (set! col-cache (assoc col-cache col mapped)))
+            mapped))))
+
+    (defn map-crt-args (cmd args)
+      (cond
+        ((= cmd "clear")     (if (> (len args) 0) (list/set args 0 (to-plate (nth args 0))) args))
+        ((= cmd "pixel")     (if (> (len args) 2) (list/set args 2 (to-plate (nth args 2))) args))
+        ((= cmd "rect")      (if (> (len args) 4) (list/set args 4 (to-plate (nth args 4))) args))
+        ((= cmd "line")      (if (> (len args) 4) (list/set args 4 (to-plate (nth args 4))) args))
+        ((= cmd "circle")    (if (> (len args) 3) (list/set args 3 (to-plate (nth args 3))) args))
+        ((= cmd "text")      (if (> (len args) 3) (list/set args 3 (to-plate (nth args 3))) args))
+        ((= cmd "sprite_px") (if (> (len args) 3) (list/set args 3 (to-plate (nth args 3))) args))
+        ((= cmd "blit")
+         (if (>= (len args) 4)
+           (list (nth args 0) (nth args 1) (nth args 2) (nth args 3) plate-ramp)
+           args))
+        (else args)))
+
+    (defn get-draw-dims ()
+      (let ((inf (if (fn? orig-surf) (try (orig-surf "info" (list)) (catch _ nil)) nil)))
+        (if (and (map? inf) (get inf "embed" false))
+          (list (max 64 (to-int (get inf "w" 640)))
+                (max 64 (to-int (get inf "h" 400))))
+          (if (or (> blit-w 640) (> blit-h 400))
+            (list blit-w blit-h)
+            (list 640 400)))))
+
+    (defn stamp-register-marks! ()
+      (when (fn? orig-surf)
+        (let ((dd (get-draw-dims)))
+          (let ((dw (nth dd 0)) (dh (nth dd 1)))
+            (let ((x1 (- dw 9)) (y1 (- dh 9))
+                  (ex (max 20 (/ (- dw 76) 2)))
+                  (ey (max 4 (- dh 16)))
+                  (cobalt "#1d4e89")
+                  (saffron "#df9a1e")
+                  (cinnabar "#c93a27")
+                  (ink "#142648")
+                  (rag "#f6f1e6"))
+              (let ((cmds (list
+                      ; Subtle serigraph archival plate hairline border
+                      (list "rect" 2 2 (- dw 4) (- dh 4) "rgba(29,78,137,0.45)" false)
+                      ; Top-left corner crosshair + saffron offset tick
+                      (list "circle" 8 8 4 cobalt false)
+                      (list "line" 2 8 14 8 cobalt)
+                      (list "line" 8 2 8 14 cobalt)
+                      (list "pixel" 9 9 saffron)
+                      ; Top-right corner crosshair
+                      (list "circle" x1 8 4 cobalt false)
+                      (list "line" (- x1 6) 8 (+ x1 6) 8 cobalt)
+                      (list "line" x1 2 x1 14 cobalt)
+                      (list "pixel" (- x1 1) 9 cinnabar)
+                      ; Bottom-left corner crosshair
+                      (list "circle" 8 y1 4 cobalt false)
+                      (list "line" 2 y1 14 y1 cobalt)
+                      (list "line" 8 (- y1 6) 8 (+ y1 6) cobalt)
+                      (list "pixel" 9 (- y1 1) cinnabar)
+                      ; Bottom-right corner crosshair + 3-ink registration swatches (clear of bottom HUD controls)
+                      (list "circle" x1 y1 4 cobalt false)
+                      (list "line" (- x1 6) y1 (+ x1 6) y1 cobalt)
+                      (list "line" x1 (- y1 6) x1 (+ y1 6) cobalt)
+                      (list "pixel" (- x1 1) (- y1 1) saffron)
+                      (list "rect" (- x1 24) (- y1 1) 3 3 cobalt true)
+                      (list "rect" (- x1 19) (- y1 1) 3 3 saffron true)
+                      (list "rect" (- x1 14) (- y1 1) 3 3 cinnabar true))))
+                ; Temporarily lift plate filter so spot-ink registration marks print true
+                (try (orig-surf "filter" (list nil)) (catch _ nil))
+                (orig-surf "draw" (list cmds))
+                (try (orig-surf "filter" (list (map "ramp" plate-ramp))) (catch _ nil))))))))
+
+    (defn wrap-surface (s)
+      (try (s "filter" (list (map "ramp" plate-ramp))) (catch _ nil))
+      (fn (cmd args)
+        (cond
+          ((and (= cmd "blit") (>= (len args) 4))
+           (set! blit-w (to-int (nth args 2)))
+           (set! blit-h (to-int (nth args 3)))
+           (s "blit" (list (nth args 0) (nth args 1) (nth args 2) (nth args 3) plate-ramp)))
+          ((= cmd "filter") true) ; outer halftone plate stays authoritative
+          ((= cmd "sub")
+           (wrap-surface (s "sub" args)))
+          (else (s cmd args)))))
+
+    (let ((next-pins pins))
+      (when (fn? orig-surf)
+        (set! next-pins (assoc next-pins "surface" (wrap-surface orig-surf))))
+      (when (fn? orig-crt)
+        (set! next-pins (assoc next-pins "crt" (fn (cmd args) (orig-crt cmd (map-crt-args cmd args))))))
+      (let ((inst (sub-boot body name next-pins)))
+        (if (not (map? inst))
+          inst
+          (let ((orig-hook (get inst "hook!" (fn (h a) nil)))
+                (orig-has? (get inst "has-hook?" (fn (h) false)))
+                (orig-lin  (get inst "lineage" (fn () (list name))))
+                (orig-reg  (get inst "reg" (fn (k) nil)))
+                (orig-rl   (get inst "reg_list" (fn () (list)))))
+            (assoc inst
+              "clocks"    (str (get inst "clocks" "event-driven") " [SERI]")
+              "lineage"   (fn () (concat (list "halftone.spell") (orig-lin)))
+              "has-hook?" (fn (h) (if (= h "draw") true (orig-has? h)))
+              "hook!"     (fn (h args)
+                            (if (= h "draw")
+                              (do
+                                (set! frame-n (+ frame-n 1))
+                                (orig-hook h args)
+                                (stamp-register-marks!))
+                              (orig-hook h args)))
+              "reg_list"  (fn ()
+                            (concat (list (list "ht_frames" frame-n "halftone.spell"))
+                                    (orig-rl)))
+              "reg"       (fn (k)
+                            (cond ((= k "ht_frames") frame-n)
+                                  ((= k "ht_ramp") plate-ramp)
+                                  (else (orig-reg k)))))))))))

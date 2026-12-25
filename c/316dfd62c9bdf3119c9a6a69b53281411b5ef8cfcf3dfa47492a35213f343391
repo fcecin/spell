@@ -1,0 +1,15 @@
+#! spell0
+; spells/crt.spell — Zero-Overhead Userland CRT/VGA/Audio Device Driver!
+; Pure UTF-8 `.spell`: compiles `hw.<cmd> args...` directly into
+; `pin "crt" "<cmd>" args...` at READ TIME via a single `reader hw.` macro.
+; Zero `hw.*` knowledge in `machine.shimu`, and ZERO runtime wrapper frames!
+
+reader hw. {
+  local s (strim (tape.stmt))
+  local sp (sidx s " ")
+  if (< sp 0) {
+    tape.emit (str "pin \"crt\" \"" s "\"")
+  } else {
+    tape.emit (str "pin \"crt\" \"" (sslice s 0 sp) "\" " (sslice s (+ sp 1) (slen s)))
+  }
+}

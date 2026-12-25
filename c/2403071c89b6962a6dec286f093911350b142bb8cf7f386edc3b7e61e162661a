@@ -1,0 +1,86 @@
+#! crt
+; spells/forms.spell — Tongue 2: 640x400 Motif / Win95 Forms Windowing Toolkit
+; Rewrites the exact same UTF-8 machine from an arcade console into a classic
+; desktop Forms UI system — 3D beveled panels, clickable buttons, hit testing,
+; and a `form_button` reader macro — painted directly onto the VM-SDK framebuffer.
+
+hw.mode "video" 640 400
+hw.title "spell — Forms & Spreadsheet Mode (640x400 VGA)"
+
+reg _btns (list)
+reg _hover_id ""
+
+opcode panel_raised (x y w h bg) {
+  hw.rect x y w h bg true
+  hw.line x y (+ x (- w 1)) y "#ffffff"
+  hw.line x y x (+ y (- h 1)) "#ffffff"
+  hw.line x (+ y (- h 1)) (+ x (- w 1)) (+ y (- h 1)) "#5a5d66"
+  hw.line (+ x (- w 1)) y (+ x (- w 1)) (+ y (- h 1)) "#5a5d66"
+}
+
+opcode panel_sunken (x y w h bg) {
+  hw.rect x y w h bg true
+  hw.line x y (+ x (- w 1)) y "#5a5d66"
+  hw.line x y x (+ y (- h 1)) "#5a5d66"
+  hw.line x (+ y (- h 1)) (+ x (- w 1)) (+ y (- h 1)) "#ffffff"
+  hw.line (+ x (- w 1)) y (+ x (- w 1)) (+ y (- h 1)) "#ffffff"
+}
+
+opcode btn_clear () {
+  set _btns (list)
+}
+
+opcode btn_add (id x y w h label) {
+  set _btns (push _btns (map "id" id "x" x "y" y "w" w "h" h "label" label))
+}
+
+; CHARACTER-LEVEL READER MACRO: declarative one-line form button syntax!
+; Syntax:
+;   button <id> <x> <y> <w> <h> <label...>
+reader button {
+  local ln (strim (tape.line))
+  local ps (sws ln)
+  local bid (lget ps 0 "btn")
+  local bx (to_int (lget ps 1 "0"))
+  local by (to_int (lget ps 2 "0"))
+  local bw (to_int (lget ps 3 "80"))
+  local bh (to_int (lget ps 4 "24"))
+  local lbl (sjoin (lslice ps 5 (llen ps)) " ")
+  tape.emit (str "btn_add \"" bid "\" " bx " " by " " bw " " bh " \"" lbl "\"\n")
+}
+
+opcode btn_hit (mx my) {
+  local n (llen _btns)
+  local i 0
+  while (< i n) {
+    local b (lget _btns i (map))
+    local bx (mget b "x" 0)
+    local by (mget b "y" 0)
+    local bw (mget b "w" 0)
+    local bh (mget b "h" 0)
+    if (and (>= mx bx) (< mx (+ bx bw)) (>= my by) (< my (+ by bh))) {
+      return (mget b "id" "")
+    }
+    set i (+ i 1)
+  }
+  return ""
+}
+
+opcode btn_draw_all () {
+  local n (llen _btns)
+  local i 0
+  while (< i n) {
+    local b (lget _btns i (map))
+    local id (mget b "id" "")
+    local bx (mget b "x" 0)
+    local by (mget b "y" 0)
+    local bw (mget b "w" 0)
+    local bh (mget b "h" 0)
+    local lbl (mget b "label" "")
+    local bg "#d6d4cc"
+    if (= id _hover_id) { set bg "#ebe8dd" }
+    panel_raised bx by bw bh bg
+    hw.text (+ bx 8) (+ by 7) lbl "#16181d" 1 "8x8"
+    set i (+ i 1)
+  }
+}

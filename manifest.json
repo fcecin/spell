@@ -1,0 +1,329 @@
+{
+  "spec": "SPELL/1",
+  "generated_at": "2026-12-25T20:58:06.789Z",
+  "spells": {
+    "alias.spell": {
+      "true_name": "/c/4f8f6f5f4cb6ad4fef26aa9d4c3448a775c282e5808475ccfcc5893dee0a6e08",
+      "bytes": 1667,
+      "url": "spells/alias.spell"
+    },
+    "amber-budget.csv.spell": {
+      "true_name": "/c/9f3670714ffdc5496d4bec8804312fefbd3c72579de21ce13c26980941db8871",
+      "bytes": 172,
+      "url": "spells/amber-budget.csv.spell"
+    },
+    "amber-crt.spell": {
+      "true_name": "/c/87307fd57185249efeedbe6ffa2dc42480938c330d2ddc789bfc6f394c088839",
+      "bytes": 6839,
+      "url": "spells/amber-crt.spell"
+    },
+    "amber-jit-mandelbrot.c.spell": {
+      "true_name": "/c/202be68f41c5e3057354b72446a9750ef9a006fde2f0b5598c85348fc83853ff",
+      "bytes": 2180,
+      "url": "spells/amber-jit-mandelbrot.c.spell"
+    },
+    "arcade.spell": {
+      "true_name": "/c/b809bfb56d0d370fc8909dde77adaf8b7b94834e5bd5b016acd773dbb4e33f2a",
+      "bytes": 1916,
+      "url": "spells/arcade.spell"
+    },
+    "basic.spell": {
+      "true_name": "/c/b05f75b4259d487d08a21c97ac92006a78f3666319b7d28e3e7d9a18eb2404b6",
+      "bytes": 11395,
+      "url": "spells/basic.spell"
+    },
+    "bf-wasm.spell": {
+      "true_name": "/c/6e348ea666b2e35eabff97159531d31bdb10579e6a9c785da621aa8773e866e4",
+      "bytes": 10159,
+      "url": "spells/bf-wasm.spell"
+    },
+    "bf.spell": {
+      "true_name": "/c/766f05900677345f24d0c0fbb935a64b209f7e5627a242960fd54449b211c1ca",
+      "bytes": 6105,
+      "url": "spells/bf.spell"
+    },
+    "biti.spell": {
+      "true_name": "/c/56dbd9b825853f46c89b7adde60fd1417c8790b0b8924131d8e825846e842216",
+      "bytes": 10926,
+      "url": "spells/biti.spell"
+    },
+    "bounce.bas.spell": {
+      "true_name": "/c/2e4dd00d67122b887d1f2892d7b1db8143244d776464f4be90ee373b52d36e3d",
+      "bytes": 625,
+      "url": "spells/bounce.bas.spell"
+    },
+    "budget.csv.spell": {
+      "true_name": "/c/a7bf76396be516045e514cd9bd28f0d525bb53d685ba1314fb50900a8ac81db3",
+      "bytes": 153,
+      "url": "spells/budget.csv.spell"
+    },
+    "c-kit.spell": {
+      "true_name": "/c/917fe6ce49946fddf2c93680e86d94dbf2692610a0002c729108fc94697b038b",
+      "bytes": 27210,
+      "url": "spells/c-kit.spell"
+    },
+    "c-wasm.spell": {
+      "true_name": "/c/c852e80f0d2cd1f87061588089c2ae7524fa5c98b1a83834362fd3859da0015b",
+      "bytes": 36339,
+      "url": "spells/c-wasm.spell"
+    },
+    "catalog.spell": {
+      "true_name": "/c/9f412cb07b1619bb8b34ceaa206c29e7f065e64d79fa694bd6e148d0c920857d",
+      "bytes": 1003,
+      "url": "spells/catalog.spell"
+    },
+    "cloud-demo.spell": {
+      "true_name": "/c/4a158ee00bdb0f01ca1aac3099b56054ab70c66b9eaf88bc3559547256213f15",
+      "bytes": 740,
+      "url": "spells/cloud-demo.spell"
+    },
+    "cloud-monitor.spell": {
+      "true_name": "/c/d0e3dc9ebdb6052348422fadb6810dc9929f8a00e2ea3075addd793c59c6b395",
+      "bytes": 4200,
+      "url": "spells/cloud-monitor.spell"
+    },
+    "coral-room.spell": {
+      "true_name": "/c/b5d1bb450eddd4a53aab2c70f0b3cbdb4494a78f1c4e4fc794b1f2294b460194",
+      "bytes": 9186,
+      "url": "spells/coral-room.spell"
+    },
+    "crt-rt.spell": {
+      "true_name": "/c/58191acf020ccccabc120d92a48d8f40e2fe4e9b7da27513c44f48497e9ba7f6",
+      "bytes": 11969,
+      "url": "spells/crt-rt.spell"
+    },
+    "crt.spell": {
+      "true_name": "/c/316dfd62c9bdf3119c9a6a69b53281411b5ef8cfcf3dfa47492a35213f343391",
+      "bytes": 536,
+      "url": "spells/crt.spell"
+    },
+    "csv-sheet.spell": {
+      "true_name": "/c/c01c24e2722376fd9bc812ca7785485ce3ba03a0faa060a5c98c3094fa50f1a7",
+      "bytes": 11915,
+      "url": "spells/csv-sheet.spell"
+    },
+    "forms.spell": {
+      "true_name": "/c/2403071c89b6962a6dec286f093911350b142bb8cf7f386edc3b7e61e162661a",
+      "bytes": 2489,
+      "url": "spells/forms.spell"
+    },
+    "forth.spell": {
+      "true_name": "/c/d5c364bbb07f3341806e770d0570854285a833330fd6e3e3be9cbf7db93d14c6",
+      "bytes": 12083,
+      "url": "spells/forth.spell"
+    },
+    "fractal.scm.spell": {
+      "true_name": "/c/79c70ce51441d1c26af9e8c236524a481fae26b0bfa06fc3a390906e435162e6",
+      "bytes": 1372,
+      "url": "spells/fractal.scm.spell"
+    },
+    "frame.spell": {
+      "true_name": "/c/ad1ca52a5d6f434520a4ff3a7d117d0fbc2c68e4b07e6810434557f747733dfb",
+      "bytes": 4840,
+      "url": "spells/frame.spell"
+    },
+    "halftone.spell": {
+      "true_name": "/c/626a5cb0efb0bbc43a3c3487c9af7a68170b7bf38b204c0495587a380b72849f",
+      "bytes": 9162,
+      "url": "spells/halftone.spell"
+    },
+    "heist.tracker.spell": {
+      "true_name": "/c/25a60854682a58c5e587538f957f5950148177cda9cc0bb2fdb3dec54d8528a3",
+      "bytes": 374,
+      "url": "spells/heist.tracker.spell"
+    },
+    "interp.spell": {
+      "true_name": "/c/07fabe6faaac15cfc36dbd2253d6d5bdf1abdd561e50a52a1a28f54f0a6bf18a",
+      "bytes": 747,
+      "url": "spells/interp.spell"
+    },
+    "invaders.spell": {
+      "true_name": "/c/3b9cb78cc5f21d9f4e86097f686f963dcee3a1143bacad902733f4089211879e",
+      "bytes": 6942,
+      "url": "spells/invaders.spell"
+    },
+    "jit-fractal.scm.spell": {
+      "true_name": "/c/cd1c2deb9b503bae84d89ef5ece15c7e14d172b3f6a59157f151543e8b63f89a",
+      "bytes": 1503,
+      "url": "spells/jit-fractal.scm.spell"
+    },
+    "life.lua.spell": {
+      "true_name": "/c/e4334a4132a5972a41702efeaaaf39f24f8f15e09a30355950067004fc1e2ee1",
+      "bytes": 3232,
+      "url": "spells/life.lua.spell"
+    },
+    "life_hd.lua.spell": {
+      "true_name": "/c/22ba9f56018f3888142ca1755dd489ccd21f5493f683fde259c197ab12f55233",
+      "bytes": 4335,
+      "url": "spells/life_hd.lua.spell"
+    },
+    "logo.spell": {
+      "true_name": "/c/805c0966e852411c7c7e33161526ac450a573df4d3bd7d5766ff37a7f3389444",
+      "bytes": 9948,
+      "url": "spells/logo.spell"
+    },
+    "lua-wasm.spell": {
+      "true_name": "/c/f37abeccc1ffc3f33cab2e8ae9cf5fb7e563930fc0dd524c3cc83ec0d562106d",
+      "bytes": 16163,
+      "url": "spells/lua-wasm.spell"
+    },
+    "magic-home.spell": {
+      "true_name": "/c/8dcdc41bbbaadef55d50d0fe87f39f8807fd19cdf32d6183bffaeb4c2e79cd62",
+      "bytes": 124309,
+      "url": "spells/magic-home.spell"
+    },
+    "magic-room.spell": {
+      "true_name": "/c/cc7fa9d03690b5a11d67f810de152a9de8bf92e24249fb067102c3e80cbf9353",
+      "bytes": 20849,
+      "url": "spells/magic-room.spell"
+    },
+    "mandelbrot.c.spell": {
+      "true_name": "/c/5807cecda2399ecd7d6da6d41d941af452a5d837fa8b2b8d177ec314db91726e",
+      "bytes": 1860,
+      "url": "spells/mandelbrot.c.spell"
+    },
+    "mandelbrot_hd.c.spell": {
+      "true_name": "/c/f3499153f304414878467f94dfd27308fc8d7ff0a74b74f956a9c9ab6ccbfc50",
+      "bytes": 4386,
+      "url": "spells/mandelbrot_hd.c.spell"
+    },
+    "manifesto.md.spell": {
+      "true_name": "/c/a8b77b7ebdfc8c81c9d8060b3509d775736b654d8296005c34a434a9b29aa840",
+      "bytes": 1343,
+      "url": "spells/manifesto.md.spell"
+    },
+    "md.spell": {
+      "true_name": "/c/1674d94cfdb72400ad6795a1eb76a7ac40c10c28008cba38bb0eac3f5e2c676f",
+      "bytes": 5538,
+      "url": "spells/md.spell"
+    },
+    "mini-lua-aot.spell": {
+      "true_name": "/c/cdd881b5659b301ed308f7c0902e27ae1b0ee351b74f4cf0546fcbd14fe61d80",
+      "bytes": 11901,
+      "url": "spells/mini-lua-aot.spell"
+    },
+    "mini-lua.spell": {
+      "true_name": "/c/591ef28d8454a5d83790a1dae2030e2c7ad1fb54a96a0bc7b27b459a6d4c73b5",
+      "bytes": 21765,
+      "url": "spells/mini-lua.spell"
+    },
+    "mode40.spell": {
+      "true_name": "/c/d2f1c01440b1b06f105277f3921f69ef582180088feb1d6e5947dd28398de5ec",
+      "bytes": 2266,
+      "url": "spells/mode40.spell"
+    },
+    "multi-board.spell": {
+      "true_name": "/c/49378ec008dee7e93ef6c6bec16096bc1cd7872732a0e509fbbcf07298b81d8a",
+      "bytes": 709,
+      "url": "spells/multi-board.spell"
+    },
+    "profile.spell": {
+      "true_name": "/c/7fdc0e78a636a7ef27bd06f0393dfc83bcc3a92b7e11c2c8ea3a1c086c59ffae",
+      "bytes": 11020,
+      "url": "spells/profile.spell"
+    },
+    "rio.spell": {
+      "true_name": "/c/bb2629e33d15f8be5b43167509557f09b2731a2fcfbaaa27400925653d6f1d7a",
+      "bytes": 77954,
+      "url": "spells/rio.spell"
+    },
+    "scheme-aot.spell": {
+      "true_name": "/c/8c5d8ca91cf30d6ad4d6cd286dfd0258ce12923d97b911656a12be35f64ab529",
+      "bytes": 12974,
+      "url": "spells/scheme-aot.spell"
+    },
+    "scheme-spell0.spell": {
+      "true_name": "/c/38070c5bacb4ce35b945480fcbf7f0cc62e946664c11d9a299d82e779727cce9",
+      "bytes": 10078,
+      "url": "spells/scheme-spell0.spell"
+    },
+    "scheme.spell": {
+      "true_name": "/c/be3bd3eca6bf831c80dc5c6279f825e6d76b65dcb3339d92559b77a44133f249",
+      "bytes": 813,
+      "url": "spells/scheme.spell"
+    },
+    "sea.spell": {
+      "true_name": "/c/455ed137d4850d377847c195ae50822c632af3ff7e047205e5ad7c3af4a57bd8",
+      "bytes": 20790,
+      "url": "spells/sea.spell"
+    },
+    "sheet.spell": {
+      "true_name": "/c/21f0dc1007aca77ec8a511ce7750c74b8bc1c7c7791cc9aedaa8e41dd73b4343",
+      "bytes": 8829,
+      "url": "spells/sheet.spell"
+    },
+    "sierpinski.bf.spell": {
+      "true_name": "/c/df7e4e7c5f366d89273fa933e2964b594dc574140d8b6b98b2c63c3c080c8763",
+      "bytes": 374,
+      "url": "spells/sierpinski.bf.spell"
+    },
+    "sierpinski_jit.bf.spell": {
+      "true_name": "/c/3d10d24402b729742ed5fc3685fb05f72c6ed5bbf856e8883858359c1650cd44",
+      "bytes": 419,
+      "url": "spells/sierpinski_jit.bf.spell"
+    },
+    "spell0.spell": {
+      "true_name": "/c/41a184f10ff9739a87380fc684350562843ec1be2ac457f233a6d2f2067fc9fb",
+      "bytes": 1452,
+      "url": "spells/spell0.spell"
+    },
+    "spiro.logo.spell": {
+      "true_name": "/c/f63edb05c1875a9bf255ed0d6ab358abad2a71b187d5e70ff2e2d0dfaa226e91",
+      "bytes": 413,
+      "url": "spells/spiro.logo.spell"
+    },
+    "stars.forth.spell": {
+      "true_name": "/c/ca3c561bf1b8668a2876506ba5b6992b5e13bd9d3b44dc03d025687fda5c8c24",
+      "bytes": 1175,
+      "url": "spells/stars.forth.spell"
+    },
+    "tiny-c.spell": {
+      "true_name": "/c/df6089f37da76e662a27273619f42092424e4dda42f937c12d1d326cd3306df0",
+      "bytes": 16455,
+      "url": "spells/tiny-c.spell"
+    },
+    "tiny_1kb.spell": {
+      "true_name": "/c/557600d608e4aa44ab93db6d99e00ccb9434b0c5bb78c10453df99b8e2cdf835",
+      "bytes": 1070,
+      "url": "spells/tiny_1kb.spell"
+    },
+    "tracker.spell": {
+      "true_name": "/c/4695718474be91830ad6f876f76b71dca7f53afd57cfb5270dc759b358775e54",
+      "bytes": 8104,
+      "url": "spells/tracker.spell"
+    },
+    "wasm-jit.spell": {
+      "true_name": "/c/f4884a9df5a3b8523ee6141b5559f015e041bd0f63fe102e69ada43874f481f1",
+      "bytes": 1005,
+      "url": "spells/wasm-jit.spell"
+    },
+    "wiretap.spell": {
+      "true_name": "/c/164e3f1b37c51e119ff8d47373812a3003bbdd3f0781151e46f91e348932f029",
+      "bytes": 13613,
+      "url": "spells/wiretap.spell"
+    },
+    "xray.spell": {
+      "true_name": "/c/b99f87fe2d348ad451df6ab919da5c6914dba54e4094d450b3f3ef00a27cb62e",
+      "bytes": 3028,
+      "url": "spells/xray.spell"
+    }
+  },
+  "cas_chains": {
+    "crt_cas": "/c/aea3b2943e028dbebf6227fcef55adc5c44995b5fa592e7196015a2cb1ae3a02",
+    "scheme_cas": "/c/f200d0033e067949408b6e3431f77e19327701c3be800f815b81153e930af9db",
+    "budget_cas": "/c/553625a7cddb064625c4d3603d375130830dfcd6b5b2a62c5d062c9d75774463",
+    "amber_budget_cas": "/c/e1a1301ba7e708a3cb7636da26ffe8f5ce7198bdf1e7c728ab469060e9d5a656",
+    "fractal_scm_cas": "/c/11f99fd78147e1539bf658de215f8d7a15dc807a84fc4531ac8045217cbd112d",
+    "mandelbrot_c_cas": "/c/ec80cb01d2120915763eb1f7ebd318ab330f60c4814b8c656ed39e233fa3304f",
+    "mandelbrot_hd_cas": "/c/d247a94005ca2fa54b8be3a6118cbe8fbadea16c0973167a5c054b04806a150a",
+    "life_hd_cas": "/c/2dc0df9bff6a38e21ff4cb67c68a8251e6bce6f9cdb2df3251da3149cd6d66ed",
+    "sierpinski_jit_cas": "/c/15d41fd40ff9e5d90d1045fe603f97a859a4a52f0e9a20601671591864a7fc9b",
+    "jit_fractal_cas": "/c/7d691702eddf4ae601b49d8bb109ab5fb6674cce9368af1d1742c7e068d59bbd",
+    "amber_jit_mandel_cas": "/c/5c70d98db35e8c769751094ee379de956491eaca7e0782ecee28a4426ba1e628"
+  },
+  "packs": {
+    "magic": "/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00",
+    "all": "/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0"
+  },
+  "atlas": "atlas.json"
+}

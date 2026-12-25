@@ -1,0 +1,80 @@
+#! crt
+; spells/arcade.spell — Tongue 1: 320x200 Retro Sprite Arcade Console
+; Rewrites the Byte-0 UTF-8 machine with a `sprite` character-level reader
+; macro, pre-rendered hardware sprites, AABB collision, and synth SFX.
+
+hw.mode "video" 320 200
+hw.title "spell — Arcade Console (320x200 Mode 13h)"
+
+reg _sprite_w (map)
+reg _sprite_h (map)
+
+opcode compile_sprite (name color art) {
+  local rows (ssplit art "\n")
+  local h (llen rows)
+  local w 0
+  local r 0
+  while (< r h) {
+    local ln (lget rows r "")
+    if (> (slen ln) w) { set w (slen ln) }
+    set r (+ r 1)
+  }
+  if (= w 0) { set w 1 }
+  if (= h 0) { set h 1 }
+  hw.sprite_new name w h
+  set _sprite_w (mset _sprite_w name w)
+  set _sprite_h (mset _sprite_h name h)
+  set r 0
+  while (< r h) {
+    local ln (lget rows r "")
+    local c 0
+    local n (slen ln)
+    while (< c n) {
+      local ch (sslice ln c (+ c 1))
+      if (and (!= ch ".") (!= ch " ")) {
+        hw.sprite_px name c r color
+      }
+      set c (+ c 1)
+    }
+    set r (+ r 1)
+  }
+}
+
+; CHARACTER-LEVEL READER MACRO: eats raw multi-line ASCII art off the UTF-8 tape!
+; Syntax:
+;   sprite <name> <#color>
+;   ..####..
+;   ########
+;   end
+reader sprite {
+  local hdr (strim (tape.line))
+  local parts (ssplit hdr " ")
+  local sname (lget parts 0 "sp")
+  local scol (lget parts 1 "#ffffff")
+  local art (tape.until "end")
+  compile_sprite sname scol art
+}
+
+opcode draw_sprite (name x y sc) {
+  hw.sprite_draw name x y sc
+}
+
+opcode sprite_w (name) {
+  return (mget _sprite_w name 8)
+}
+
+opcode sprite_h (name) {
+  return (mget _sprite_h name 8)
+}
+
+opcode hit_box (ax ay aw ah bx by bw bh) {
+  if (>= ax (+ bx bw)) { return false }
+  if (<= (+ ax aw) bx) { return false }
+  if (>= ay (+ by bh)) { return false }
+  if (<= (+ ay ah) by) { return false }
+  return true
+}
+
+opcode sfx_laser () { hw.beep 920 22 }
+opcode sfx_boom ()  { hw.beep 180 45 }
+opcode sfx_win ()   { hw.beep 660 40 }

@@ -1,0 +1,1440 @@
+; ============================================================================
+; spells/rio.spell — Plan-9 Portal Compositor OCap Wrapper Layer (`#! rio`)
+;
+; Stack `#! rio` above `#! c-kit` or `#! c-wasm` to run up to 7 embedded
+; SPELL/1 child worlds (WASM32 or 2D) inside alpha-tagged (`1..7`) portal
+; rectangles with painter's Z-order occlusion, untamperable host Event Horizon
+; pin badges, zero-frame-lag compositing, and strict OCap attenuation.
+; ============================================================================
+
+(fn (ctx)
+  (let ((_neq !=)
+        (_add +)
+        (_sub -)
+        (_lt <)
+        (_lte <=)
+        (_eq =)
+        (_gt >)
+        (_gte >=)
+        (_assoc assoc)
+        (_dissoc dissoc)
+        (_get get)
+        (_has? has?)
+        (_keys keys)
+        (_map map)
+        (_map? map?)
+        (_bit-and bit/and)
+        (_cas-hex boot/cas-hex)
+        (_true-name boot/true-name)
+        (_concat concat)
+        (_len len)
+        (_list list)
+        (_list-contains? list/contains?)
+        (_list-slice list/slice)
+        (_list? list?)
+        (_nth nth)
+        (_push push)
+        (_error error)
+        (_fn? fn?)
+        (_int? int?)
+        (_max max)
+        (_min min)
+        (_nil? nil?)
+        (_not not)
+        (_str str)
+        (_str-contains? str/contains?)
+        (_str-ends? str/ends-with?)
+        (_str-from-bytes str/from-bytes)
+        (_str-index-of str/index-of)
+        (_str-join str/join)
+        (_str-len str/len)
+        (_str-lower str/lower)
+        (_str-slice str/slice)
+        (_str-split-ws str/split-ws)
+        (_str-starts? str/starts-with?)
+        (_str-to-bytes str/to-bytes)
+        (_str-trim str/trim)
+        (_str? str?)
+        (_to-int to-int)
+        (_to-str to-str)
+        (pins       (_get ctx "pins"))
+        (orig-surf  (_get pins "surface" nil))
+        (orig-comp  (_get pins "compute" nil))
+        (orig-proc  (_get pins "proc" nil))
+        (orig-cas   (_get pins "cas" nil))
+        (orig-chan  (_get pins "chan" nil))
+        (orig-clock (_get pins "clock" nil))
+        (orig-net   (_get pins "net" nil))
+        (orig-store (_get pins "store" nil))
+        (body       (_get ctx "body"))
+        (name       (_get ctx "name"))
+        (sub-boot   (_get ctx "boot" nil))
+        (ctx-resolve (_get ctx "resolve" nil))
+        (parent-wid nil)
+        (comp-wrapped false)
+        (focused-slot 0)
+        (last-key-mods 0)
+        (src-ver-seq 0)
+        (full-src-slot 0)
+        (full-src-loaded-slot 0)
+        (full-src-loaded-ver -1)
+        (slots      (_map))
+        (slot-gen   (_map))
+        (slot-sync  (_map))
+        (stepped    (_map))
+        (topic-subs (_map))
+        (chan-sub-seq 0)
+        (rio-net-ch nil)
+        (rio-net-owned false)
+        (pending-fetches (_map)))
+
+    (when (_not (_fn? sub-boot))
+      (_error "E_FLOOR: rio.spell requires sub-boot capability"))
+    (when (_not (_fn? orig-surf))
+      (_error "E_NO_PIN: rio.spell requires pin 'surface'"))
+    (when (_not (_fn? orig-comp))
+      (_error "E_NO_PIN: rio.spell requires pin 'compute'"))
+    (when (_not (_fn? orig-proc))
+      (_error "E_NO_PIN: rio.spell requires pin 'proc'"))
+
+    ; ---- Pinned C99 ABI Preamble (Shimu Stage-0 C99: <=6 params, no switch/float/2D arrays) ----
+    (let ((rio-c-preamble (_str
+      "#define WIN_CAP_COMPUTE  1\n"
+      "#define WIN_CAP_CAS      2\n"
+      "#define WIN_CAP_CHAN     4\n"
+      "#define WIN_CAP_CLOCK    8\n"
+      "#define WIN_CAP_NET     16\n"
+      "#define WIN_CAP_STORE   32\n"
+      "#define WIN_CAP_PROC_RO 64\n"
+      "#define WIN_CAP_AMBER  128\n"
+      "#define WIN_EMPTY    0\n"
+      "#define WIN_LOADING  1\n"
+      "#define WIN_ALIVE    2\n"
+      "#define WIN_CRASHED  3\n"
+      "#define WIN_EV_NONE  0\n"
+      "#define WIN_EV_BOOT  1\n"
+      "#define WIN_EV_BACK  2\n"
+      "#define WIN_EV_TITLE 3\n"
+      "int _rio_cq[448]; int _rio_cn = 0;\n"
+      "char _rio_sp_buf[65536]; int _rio_sp_off = 0;\n"
+      "int _rio_stat[8]; int _rio_frames[8];\n"
+      "char _rio_title[1024]; char _rio_badge[512]; char _rio_err[2048];\n"
+      "char _rio_lin[2048]; char _rio_keys[1024];\n"
+      "char _rio_full[65536]; int _rio_full_slot = 0; int _rio_full_len = 0;\n"
+      "int _rio_ev_kind[64]; char _rio_ev_data[16384];\n"
+      "int _rio_ev_head[8]; int _rio_ev_tail[8]; int _rio_ev_cnt[8];\n"
+      "int _rio_out(char *out, int cap, const char *src) {\n"
+      "  if (!out || cap <= 0) return 0;\n"
+      "  int i = 0; int lim = cap - 1;\n"
+      "  if (src) { while (src[i] && i < lim) { out[i] = src[i]; i = i + 1; } }\n"
+      "  out[i] = 0;\n"
+      "  return i;\n"
+      "}\n"
+      "int _rio_push(int op, int slot, int a0, int a1, int a2, int a3) {\n"
+      "  if (_rio_cn >= 64) return -1;\n"
+      "  int b = _rio_cn * 7; _rio_cn = _rio_cn + 1;\n"
+      "  _rio_cq[b] = op; _rio_cq[b + 1] = slot; _rio_cq[b + 2] = a0;\n"
+      "  _rio_cq[b + 3] = a1; _rio_cq[b + 4] = a2; _rio_cq[b + 5] = a3;\n"
+      "  _rio_cq[b + 6] = 0;\n"
+      "  return b;\n"
+      "}\n"
+      "int win_portal(int slot) {\n"
+      "  if (slot >= 1 && slot <= 7) return slot << 24;\n"
+      "  return (-16777216) | 16 | (18 << 8) | (22 << 16);\n"
+      "}\n"
+      "int win_spawn(int slot, const char *ref_or_src, int w, int h, int caps) {\n"
+      "  if (slot < 1 || slot > 7 || !ref_or_src || _rio_cn >= 64) return -1;\n"
+      "  int n = 0;\n"
+      "  while (ref_or_src[n] && n < 65535) n = n + 1;\n"
+      "  if (_rio_sp_off + n + 1 > 65536) return -1;\n"
+      "  int off = _rio_sp_off;\n"
+      "  char *d = _rio_sp_buf + off;\n"
+      "  int i = 0;\n"
+      "  while (i < n) { d[i] = ref_or_src[i]; i = i + 1; }\n"
+      "  d[n] = 0;\n"
+      "  _rio_sp_off = off + n + 1;\n"
+      "  int b = _rio_push(1, slot, w, h, caps, off);\n"
+      "  if (b < 0) return -1;\n"
+      "  _rio_cq[b + 6] = n;\n"
+      "  _rio_stat[slot] = WIN_LOADING;\n"
+      "  _rio_frames[slot] = 0;\n"
+      "  _rio_title[slot << 7] = 0;\n"
+      "  _rio_badge[slot << 6] = 0;\n"
+      "  _rio_err[slot << 8] = 0;\n"
+      "  _rio_lin[slot << 8] = 0;\n"
+      "  _rio_keys[slot << 7] = 0;\n"
+      "  if (_rio_full_slot == slot) { _rio_full_slot = 0; _rio_full_len = 0; _rio_full[0] = 0; }\n"
+      "  _rio_ev_head[slot] = 0; _rio_ev_tail[slot] = 0; _rio_ev_cnt[slot] = 0;\n"
+      "  return 0;\n"
+      "}\n"
+      "int win_place(int slot, int cx, int cy, int cw, int ch, int vis) {\n"
+      "  if (slot < 1 || slot > 7) return -1;\n"
+      "  int b = _rio_push(2, slot, cx, cy, cw, ch);\n"
+      "  if (b < 0) return -1;\n"
+      "  _rio_cq[b + 6] = vis ? 1 : 0;\n"
+      "  return 0;\n"
+      "}\n"
+      "int win_mouse(int slot, int act, int btn, int lx, int ly) {\n"
+      "  if (slot < 1 || slot > 7) return -1;\n"
+      "  return _rio_push(3, slot, act, btn, lx, ly) < 0 ? -1 : 0;\n"
+      "}\n"
+      "int win_key(int slot, int code, int act, int ch) {\n"
+      "  if (slot < 1 || slot > 7) return -1;\n"
+      "  return _rio_push(4, slot, code, act, ch, 0) < 0 ? -1 : 0;\n"
+      "}\n"
+      "int win_focus(int slot) {\n"
+      "  if (slot < 0 || slot > 7) return -1;\n"
+      "  return _rio_push(5, slot, 0, 0, 0, 0) < 0 ? -1 : 0;\n"
+      "}\n"
+      "int win_kill(int slot) {\n"
+      "  if (slot < 1 || slot > 7) return -1;\n"
+      "  if (_rio_push(6, slot, 0, 0, 0, 0) < 0) return -1;\n"
+      "  _rio_stat[slot] = WIN_EMPTY;\n"
+      "  _rio_frames[slot] = 0;\n"
+      "  _rio_title[slot << 7] = 0;\n"
+      "  _rio_badge[slot << 6] = 0;\n"
+      "  _rio_err[slot << 8] = 0;\n"
+      "  _rio_lin[slot << 8] = 0;\n"
+      "  _rio_keys[slot << 7] = 0;\n"
+      "  if (_rio_full_slot == slot) { _rio_full_slot = 0; _rio_full_len = 0; _rio_full[0] = 0; }\n"
+      "  _rio_ev_head[slot] = 0; _rio_ev_tail[slot] = 0; _rio_ev_cnt[slot] = 0;\n"
+      "  return 0;\n"
+      "}\n"
+      "int win_mute(int slot, int muted) {\n"
+      "  if (slot < 1 || slot > 7) return -1;\n"
+      "  return _rio_push(7, slot, muted ? 1 : 0, 0, 0, 0) < 0 ? -1 : 0;\n"
+      "}\n"
+      "int win_wrap(int slot, const char *layer_ref) {\n"
+      "  if (slot < 1 || slot > 7 || _rio_cn >= 64) return -1;\n"
+      "  int n = 0;\n"
+      "  if (layer_ref) { while (layer_ref[n] && n < 255) n = n + 1; }\n"
+      "  if (_rio_sp_off + n + 1 > 65536) return -1;\n"
+      "  int off = _rio_sp_off;\n"
+      "  char *d = _rio_sp_buf + off;\n"
+      "  int i = 0;\n"
+      "  while (i < n) { d[i] = layer_ref[i]; i = i + 1; }\n"
+      "  d[n] = 0;\n"
+      "  _rio_sp_off = off + n + 1;\n"
+      "  return _rio_push(8, slot, off, n, 0, 0) < 0 ? -1 : 0;\n"
+      "}\n"
+      "int win_set_caps(int slot, int new_caps) {\n"
+      "  if (slot < 1 || slot > 7) return -1;\n"
+      "  return _rio_push(9, slot, new_caps, 0, 0, 0) < 0 ? -1 : 0;\n"
+      "}\n"
+      "int win_stat(int slot) { return (slot >= 1 && slot <= 7) ? _rio_stat[slot] : WIN_EMPTY; }\n"
+      "int win_frames(int slot) { return (slot >= 1 && slot <= 7) ? _rio_frames[slot] : 0; }\n"
+      "int win_title(int slot, char *out, int cap) {\n"
+      "  return (slot >= 1 && slot <= 7) ? _rio_out(out, cap, _rio_title + (slot << 7)) : _rio_out(out, cap, \"\");\n"
+      "}\n"
+      "int win_badge(int slot, char *out, int cap) {\n"
+      "  return (slot >= 1 && slot <= 7) ? _rio_out(out, cap, _rio_badge + (slot << 6)) : _rio_out(out, cap, \"\");\n"
+      "}\n"
+      "int win_err(int slot, char *out, int cap) {\n"
+      "  return (slot >= 1 && slot <= 7) ? _rio_out(out, cap, _rio_err + (slot << 8)) : _rio_out(out, cap, \"\");\n"
+      "}\n"
+      "int win_lineage(int slot, char *out, int cap) {\n"
+      "  return (slot >= 1 && slot <= 7) ? _rio_out(out, cap, _rio_lin + (slot << 8)) : _rio_out(out, cap, \"\");\n"
+      "}\n"
+      "int win_src_len(int slot) {\n"
+      "  return (slot >= 1 && slot <= 7 && _rio_full_slot == slot) ? _rio_full_len : 0;\n"
+      "}\n"
+      "int win_src_req(int slot) {\n"
+      "  if (slot < 1 || slot > 7) return -1;\n"
+      "  return _rio_push(10, slot, 0, 0, 0, 0) < 0 ? -1 : 0;\n"
+      "}\n"
+      "int win_read_src_at(int slot, int off, char *out, int cap) {\n"
+      "  if (!out || cap <= 0) return 0;\n"
+      "  if (slot < 1 || slot > 7 || _rio_full_slot != slot || off < 0 || off >= _rio_full_len) {\n"
+      "    out[0] = 0;\n"
+      "    return 0;\n"
+      "  }\n"
+      "  int avail = _rio_full_len - off;\n"
+      "  int lim = cap - 1;\n"
+      "  if (avail < lim) lim = avail;\n"
+      "  int i = 0;\n"
+      "  while (i < lim) { out[i] = _rio_full[off + i]; i = i + 1; }\n"
+      "  out[i] = 0;\n"
+      "  return i;\n"
+      "}\n"
+      "int win_read_src(int slot, char *out, int cap) {\n"
+      "  return win_read_src_at(slot, 0, out, cap);\n"
+      "}\n"
+      "int win_keys(int slot, char *out, int cap) {\n"
+      "  return (slot >= 1 && slot <= 7) ? _rio_out(out, cap, _rio_keys + (slot << 7)) : _rio_out(out, cap, \"\");\n"
+      "}\n"
+      "int win_poll_event(int slot, char *out, int cap) {\n"
+      "  if (slot < 1 || slot > 7 || _rio_ev_cnt[slot] <= 0) {\n"
+      "    if (out && cap > 0) out[0] = 0;\n"
+      "    return WIN_EV_NONE;\n"
+      "  }\n"
+      "  int h = _rio_ev_head[slot];\n"
+      "  int idx = (slot << 3) + h;\n"
+      "  int kind = _rio_ev_kind[idx];\n"
+      "  _rio_ev_head[slot] = (h + 1) & 7;\n"
+      "  _rio_ev_cnt[slot] = _rio_ev_cnt[slot] - 1;\n"
+      "  _rio_out(out, cap, _rio_ev_data + (idx << 8));\n"
+      "  return kind;\n"
+      "}\n"
+      "int rio_cmd_count(void) { return _rio_cn; }\n"
+      "int rio_cmd_val(int i, int f) { return _rio_cq[i * 7 + f]; }\n"
+      "int rio_sp_ptr(void) { return (int)_rio_sp_buf; }\n"
+      "int rio_cmd_clear(void) { _rio_cn = 0; _rio_sp_off = 0; return 0; }\n"
+      "int rio_set_meta(int slot, int st, int frames) {\n"
+      "  if (slot >= 1 && slot <= 7) { _rio_stat[slot] = st; _rio_frames[slot] = frames; }\n"
+      "  return 0;\n"
+      "}\n"
+      "int rio_title_ptr(int slot) { return (int)(_rio_title + ((slot & 7) << 7)); }\n"
+      "int rio_badge_ptr(int slot) { return (int)(_rio_badge + ((slot & 7) << 6)); }\n"
+      "int rio_err_ptr(int slot) { return (int)(_rio_err + ((slot & 7) << 8)); }\n"
+      "int rio_lin_ptr(int slot) { return (int)(_rio_lin + ((slot & 7) << 8)); }\n"
+      "int rio_keys_ptr(int slot) { return (int)(_rio_keys + ((slot & 7) << 7)); }\n"
+      "int rio_full_ptr(void) { return (int)_rio_full; }\n"
+      "int rio_full_term(int slot, int n) {\n"
+      "  if (slot < 1 || slot > 7) {\n"
+      "    _rio_full_slot = 0; _rio_full_len = 0; _rio_full[0] = 0;\n"
+      "    return 0;\n"
+      "  }\n"
+      "  if (n < 0) n = 0; else if (n > 65535) n = 65535;\n"
+      "  if (n == 65535) {\n"
+      "    while (n > 0 && ((unsigned char)_rio_full[n - 1] & 192) == 128) n = n - 1;\n"
+      "    if (n > 0 && ((unsigned char)_rio_full[n - 1] & 128) != 0) n = n - 1;\n"
+      "  }\n"
+      "  _rio_full[n] = 0;\n"
+      "  _rio_full_slot = slot;\n"
+      "  _rio_full_len = n;\n"
+      "  return n;\n"
+      "}\n"
+      "int rio_ev_free(int slot) { return (slot >= 1 && slot <= 7) ? (8 - _rio_ev_cnt[slot]) : 0; }\n"
+      "int rio_ev_ptr(int slot) {\n"
+      "  int s = slot & 7;\n"
+      "  return (int)(_rio_ev_data + (((s << 3) + _rio_ev_tail[s]) << 8));\n"
+      "}\n"
+      "int rio_ev_push(int slot, int kind, int len) {\n"
+      "  if (slot < 1 || slot > 7 || _rio_ev_cnt[slot] >= 8) return -1;\n"
+      "  if (len < 0) len = 0; else if (len > 255) len = 255;\n"
+      "  int t = _rio_ev_tail[slot];\n"
+      "  int idx = (slot << 3) + t;\n"
+      "  _rio_ev_data[(idx << 8) + len] = 0;\n"
+      "  _rio_ev_kind[idx] = kind;\n"
+      "  _rio_ev_tail[slot] = (t + 1) & 7;\n"
+      "  _rio_ev_cnt[slot] = _rio_ev_cnt[slot] + 1;\n"
+      "  return 0;\n"
+      "}\n")))
+
+      ; ---- Slot & Net Helpers ----
+      (defn sk (slot) (_to-str slot))
+
+      (defn get-slot (slot) (_get slots (sk slot) nil))
+
+      (defn set-slot! (slot rec)
+        (set! slots (_assoc slots (sk slot) rec))
+        rec)
+
+      (defn bump-gen! (slot)
+        (let ((g (_add (_get slot-gen (sk slot) 0) 1)))
+          (set! slot-gen (_assoc slot-gen (sk slot) g))
+          g))
+
+      (defn cur-gen (slot) (_get slot-gen (sk slot) 0))
+
+      (defn reset-sync! (slot)
+        (set! slot-sync (_dissoc slot-sync (sk slot))))
+
+      (defn next-src-ver! ()
+        (set! src-ver-seq (_add src-ver-seq 1))
+        src-ver-seq)
+
+      (defn non-empty-err (emsg fallback)
+        (let ((s (_str-trim (_to-str (if (_nil? emsg) "" emsg)))))
+          (if (_gt (_str-len s) 0) s fallback)))
+
+      (defn write-cstr! (ptr txt max-bytes)
+        (when (_not (_nil? parent-wid))
+          (let ((bs (_str-to-bytes (_to-str txt)))
+                (lim (_sub max-bytes 1)))
+            (let ((slice (if (_gt (_len bs) lim) (_list-slice bs 0 lim) bs)))
+              (try (orig-comp "write-bytes" (_list parent-wid ptr (_push slice 0))) (catch _ nil))))))
+
+      (defn write-full-src! (slot txt)
+        (when (_not (_nil? parent-wid))
+          (let ((s (if (_str? txt) txt ""))
+                (ptr (try (orig-comp "call" (_list parent-wid "rio_full_ptr")) (catch _ 0))))
+            (if (or (_lt slot 1) (_gt slot 7) (_eq (_str-len s) 0))
+              (try (orig-comp "call" (_list parent-wid "rio_full_term" slot 0)) (catch _ nil))
+              (let ((wb (try (orig-comp "write-bytes" (_list parent-wid ptr s 65535)) (catch _ -1))))
+                (let ((n (if (_int? wb) wb 0)))
+                  (try (orig-comp "call" (_list parent-wid "rio_full_term" slot n)) (catch _ nil))))))))
+
+      (defn norm-layer-name (s)
+        (let ((t (_str-trim (_to-str s))))
+          (if (and (_not (_str-starts? t "/c/")) (_str-ends? t ".spell"))
+            (_str-slice t 0 (_sub (_str-len t) 6))
+            t)))
+
+      (defn strip-spell-ext (s)
+        (let ((t (_str-trim (_to-str s))))
+          (cond
+            ((and (_not (_str-starts? t "/c/")) (_str-ends? t ".spell"))
+             (_str-slice t 0 (_sub (_str-len t) 6)))
+            ((and (_str-starts? t "/c/") (_gt (_str-len t) 15))
+             (_str-slice t 0 15))
+            (else t))))
+
+      (defn extract-shebang-names (src)
+        (let ((out (_list)) (cur (_to-str src)) (done false) (n 0))
+          (while (and (_not done) (_lt n 12) (_str-starts? cur "#!"))
+            (let ((nl (_str-index-of cur "\n")))
+              (let ((ln (_str-trim (_str-slice cur 2 (if (_lt nl 0) (_str-len cur) nl)))))
+                (let ((toks (_str-split-ws ln)))
+                  (when (_gt (_len toks) 0)
+                    (let ((tok (_nth toks 0)))
+                      (when (_not (_eq (_str-lower tok) "keys:"))
+                        (set! out (_push out (strip-spell-ext tok)))))))
+                (if (_lt nl 0)
+                  (set! done true)
+                  (set! cur (_str-slice cur (_add nl 1))))))
+            (set! n (_add n 1)))
+          out))
+
+      (defn format-lineage (raw-lin spawn-name base-name layers eff-src)
+        (let ((items (_list)))
+          (if (and (_list? raw-lin) (_gt (_len raw-lin) 0))
+            (let ((n (_len raw-lin)) (i 0))
+              (while (_lt i n)
+                (let ((el (_to-str (_nth raw-lin i)))
+                      (is-last (_eq i (_sub n 1))))
+                  (when (or (_not is-last)
+                            (_eq n 1)
+                            (and (_neq el spawn-name) (_neq el base-name)
+                                 (_not (_str-starts? el "win"))
+                                 (_not (_str-starts? el "/c/"))))
+                    (set! items (_push items (strip-spell-ext el)))))
+                (set! i (_add i 1))))
+            (set! items (extract-shebang-names eff-src)))
+          (let ((norm (_list)) (i 0) (m (_len items)))
+            (while (_lt i m)
+              (if (and (_lt (_add i 1) m) (_eq (_nth items i) "c-wasm") (_eq (_nth items (_add i 1)) "c-kit"))
+                (do (set! norm (_push norm "c-kit"))
+                    (set! norm (_push norm "c-wasm"))
+                    (set! i (_add i 2)))
+                (do (set! norm (_push norm (_nth items i)))
+                    (set! i (_add i 1)))))
+            (let ((prefix (_list)))
+              (for (ly layers)
+                (let ((sl (strip-spell-ext ly)))
+                  (when (_not (_list-contains? norm sl))
+                    (set! prefix (_push prefix sl)))))
+              (let ((full (_concat prefix norm)))
+                (if (_gt (_len full) 0)
+                  (_str-join full " -> ")
+                  (strip-spell-ext (or spawn-name ""))))))))
+
+      (defn strip-keys-prefix (line)
+        (let ((t (_str-trim line))
+              (rest nil))
+          (cond
+            ((_str-starts? t "#!") (set! rest (_str-trim (_str-slice t 2))))
+            ((_str-starts? t "/*")
+             (let ((inner (_str-slice t 2)))
+               (let ((ce (_str-index-of inner "*/")))
+                 (set! rest (_str-trim (if (_gte ce 0) (_str-slice inner 0 ce) inner))))))
+            ((_str-starts? t "//") (set! rest (_str-trim (_str-slice t 2))))
+            ((_str-starts? t "--") (set! rest (_str-trim (_str-slice t 2))))
+            ((_str-starts? t ";")  (set! rest (_str-trim (_str-slice t 1))))
+            ((_str-starts? t "#")  (set! rest (_str-trim (_str-slice t 1))))
+            (else nil))
+          (if (and (_str? rest) (_str-starts? (_str-lower rest) "keys:"))
+            (_str-trim (_str-slice rest 5))
+            nil)))
+
+      (defn extract-keys-hint (src)
+        (if (_not (_str? src))
+          ""
+          (let ((cur src) (n 0) (found "") (done false))
+            (while (and (_not done) (_lt n 12) (_eq (_str-len found) 0))
+              (let ((nl (_str-index-of cur "\n")))
+                (let ((ln (if (_lt nl 0) cur (_str-slice cur 0 nl))))
+                  (let ((got (strip-keys-prefix ln)))
+                    (when (and (_str? got) (_gt (_str-len got) 0))
+                      (set! found (if (_gt (_str-len got) 127) (_str-slice got 0 127) got)))))
+                (if (_lt nl 0)
+                  (set! done true)
+                  (set! cur (_str-slice cur (_add nl 1)))))
+              (set! n (_add n 1)))
+            found)))
+
+      (defn build-layered-src (layers base-src)
+        (let ((pfx ""))
+          (for (ly layers)
+            (set! pfx (_str pfx "#! " ly "\n")))
+          (_str pfx base-src)))
+
+      (defn push-wasm-ev! (slot kind payload)
+        (when (_not (_nil? parent-wid))
+          (when (_gt (try (orig-comp "call" (_list parent-wid "rio_ev_free" slot)) (catch _ 0)) 0)
+            (let ((bs (_str-to-bytes (_to-str payload))))
+              (let ((n (_min 255 (_len bs)))
+                    (ptr (orig-comp "call" (_list parent-wid "rio_ev_ptr" slot))))
+                (when (_gt n 0)
+                  (let ((slice (if (_gt (_len bs) n) (_list-slice bs 0 n) bs)))
+                    (try (orig-comp "write-bytes" (_list parent-wid ptr slice)) (catch _ nil))))
+                (try (orig-comp "call" (_list parent-wid "rio_ev_push" slot kind n)) (catch _ nil)))))))
+
+      (defn ensure-net-ch! ()
+        (when (and (_nil? rio-net-ch) (_fn? orig-net))
+          (let ((ich (try (orig-net "new-inbox" (_list)) (catch _ nil))))
+            (if (_not (_nil? ich))
+              (do (set! rio-net-ch ich) (set! rio-net-owned true))
+              (when (_fn? orig-chan)
+                (let ((fch (try (orig-chan "new" (_list (_map "cap" 64))) (catch _ nil))))
+                  (when (_not (_nil? fch)) (set! rio-net-ch fch)))))))
+        rio-net-ch)
+
+      (defn close-slot-resources! (slot)
+        (let ((s (get-slot slot)))
+          (when (_map? s)
+            (let ((pid  (_get s "pid" nil))
+                  (surf (_get s "surf" nil))
+                  (clean (_get s "cleanup" nil)))
+              (when (_not (_nil? pid))
+                (try (orig-proc "kill" (_list pid)) (catch _ nil)))
+              (when (_fn? surf)
+                (try (surf "close" (_list)) (catch _ nil)))
+              (when (_fn? clean)
+                (try (clean) (catch _ nil)))))))
+
+      (defn kill-slot! (slot)
+        (bump-gen! slot)
+        (close-slot-resources! slot)
+        (set! slots (_dissoc slots (sk slot)))
+        (set! stepped (_dissoc stepped (sk slot)))
+        (reset-sync! slot)
+        (when (_eq focused-slot slot) (set! focused-slot 0))
+        (when (_eq full-src-slot slot) (set! full-src-slot 0))
+        (when (_eq full-src-loaded-slot slot)
+          (set! full-src-loaded-slot 0)
+          (set! full-src-loaded-ver -1))
+        true)
+
+      (defn fail-slot! (slot emsg)
+        (close-slot-resources! slot)
+        (reset-sync! slot)
+        (let ((prev (or (get-slot slot) (_map))))
+          (set-slot! slot (_assoc prev
+            "pid" nil "surf" nil "stat" 3 "err" (non-empty-err emsg "spawn failed") "frames" (_get prev "frames" 0)))
+          (set! stepped (_dissoc stepped (sk slot)))
+          (set! full-src-slot slot)))
+
+      (defn compute-child-topic (slot base-ref base-src)
+        (let ((bh (if (_str? base-ref) (_cas-hex base-ref) nil)))
+          (cond
+            ((_not (_nil? bh)) (_str "app:" bh))
+            ((_str? base-src) (_str "app:" (_true-name base-src)))
+            (else (_str "portal:" slot)))))
+
+      (defn join-topic-sub! (topic sub-id)
+        (let ((tm (_get topic-subs topic nil)))
+          (if (_not (_map? tm))
+            (do
+              (set! topic-subs (_assoc topic-subs topic (_map sub-id (_list))))
+              (when (_fn? orig-chan)
+                (try (orig-chan "topic-join" (_list topic)) (catch _ nil))))
+            (when (_not (_has? tm sub-id))
+              (set! topic-subs (_assoc topic-subs topic (_assoc tm sub-id (_list)))))))
+        true)
+
+      (defn leave-topic-sub! (topic sub-id)
+        (let ((tm (_get topic-subs topic nil)))
+          (when (and (_map? tm) (_has? tm sub-id))
+            (let ((tm2 (_dissoc tm sub-id)))
+              (if (_eq (_len (_keys tm2)) 0)
+                (do
+                  (set! topic-subs (_dissoc topic-subs topic))
+                  (when (_fn? orig-chan)
+                    (try (orig-chan "topic-leave" (_list topic)) (catch _ nil))))
+                (set! topic-subs (_assoc topic-subs topic tm2))))))
+        true)
+
+      (defn fanout-topic! (topic msgs skip-sub-id)
+        (when (and (_list? msgs) (_gt (_len msgs) 0))
+          (let ((tm (_get topic-subs topic nil)))
+            (when (_map? tm)
+              (for (k (_keys tm))
+                (when (or (_nil? skip-sub-id) (_neq k skip-sub-id))
+                  (let ((q (_get tm k (_list))))
+                    (for (m msgs)
+                      (when (_lt (_len q) 256)
+                        (set! q (_push q m))))
+                    (set! tm (_assoc tm k q)))))
+              (set! topic-subs (_assoc topic-subs topic tm))))))
+
+      (defn send-topic-sub! (topic sub-id msg)
+        (join-topic-sub! topic sub-id)
+        (let ((s (_to-str msg)))
+          (fanout-topic! topic (_list s) sub-id)
+          (if (_fn? orig-chan)
+            (try (orig-chan "topic-send" (_list topic s)) (catch _ true))
+            true)))
+
+      (defn poll-topic-sub! (topic sub-id)
+        (join-topic-sub! topic sub-id)
+        (when (_fn? orig-chan)
+          (let ((ext (try (orig-chan "topic-poll" (_list topic)) (catch _ (_list)))))
+            (fanout-topic! topic ext nil)))
+        (let ((tm (_get topic-subs topic nil)))
+          (if (and (_map? tm) (_has? tm sub-id))
+            (let ((q (_get tm sub-id (_list))))
+              (when (_gt (_len q) 0)
+                (set! topic-subs (_assoc topic-subs topic (_assoc tm sub-id (_list)))))
+              q)
+            (_list))))
+
+      (defn build-child-bundle (caps child-topic)
+        (set! chan-sub-seq (_add chan-sub-seq 1))
+        (let ((cp (_map))
+              (owned-wids (_map))
+              (owned-chans (_map))
+              (owned-inboxes (_map))
+              (chan-sub-id (_str "sub" chan-sub-seq))
+              (chan-joined false))
+          (when (and (_neq (_bit-and caps 1) 0) (_fn? orig-comp))
+            (let ((child-comp
+                    (fn (cmd av)
+                      (cond
+                        ((or (_eq cmd "has-exec?") (_eq cmd "compile-c"))
+                         (orig-comp cmd av))
+                        ((_eq cmd "compile")
+                         (when (_gte (_len (_keys owned-wids)) 4)
+                           (_error "E_FUEL: portal max live WASM instances (4) reached"))
+                         (let ((res (orig-comp cmd av)))
+                           (when (and (_map? res) (_not (_nil? (_get res "id" nil))))
+                             (set! owned-wids (_assoc owned-wids (_to-str (_get res "id")) true)))
+                           res))
+                        ((or (_eq cmd "call") (_eq cmd "read") (_eq cmd "write-i32") (_eq cmd "write-bytes") (_eq cmd "drop"))
+                         (let ((wid (if (_gt (_len av) 0) (_to-str (_nth av 0)) "")))
+                           (when (_not (_has? owned-wids wid))
+                             (_error (_str "E_NO_PIN: compute denies foreign handle '" wid "'")))
+                           (when (_eq cmd "drop")
+                             (set! owned-wids (_dissoc owned-wids wid)))
+                           (orig-comp cmd av)))
+                        (else (_error (_str "E_NO_PIN: compute denies '" cmd "'")))))))
+              (set! cp (_assoc cp "compute" child-comp))))
+          (when (and (_neq (_bit-and caps 2) 0) (_fn? orig-cas))
+            (set! cp (_assoc cp "cas" orig-cas)))
+          (when (and (_neq (_bit-and caps 4) 0) (_fn? orig-chan))
+            (let ((child-chan
+                    (fn (cmd av)
+                      (cond
+                        ((_eq cmd "new")
+                         (let ((co (if (and (_gt (_len av) 0) (_map? (_nth av 0))) (_nth av 0) (_map))))
+                           ; Strip any "topic" so a child portal CANNOT subscribe to foreign pub/sub topics!
+                           (let ((safe-co (_dissoc co "topic")))
+                             (let ((cid (orig-chan "new" (_list safe-co))))
+                               (when (_not (_nil? cid))
+                                 (set! owned-chans (_assoc owned-chans (_to-str cid) true)))
+                               cid))))
+                        ((and (_eq cmd "join") (_eq (_len av) 0))
+                         (set! chan-joined true)
+                         (join-topic-sub! child-topic chan-sub-id))
+                        ((and (_eq cmd "send") (_eq (_len av) 1))
+                         (set! chan-joined true)
+                         (send-topic-sub! child-topic chan-sub-id (_nth av 0)))
+                        ((and (_eq cmd "poll") (_eq (_len av) 0))
+                         (set! chan-joined true)
+                         (poll-topic-sub! child-topic chan-sub-id))
+                        ((or (and (_eq cmd "send") (_gte (_len av) 2))
+                             (_eq cmd "recv") (_eq cmd "sub") (_eq cmd "size") (_eq cmd "close"))
+                         (let ((cid (if (_gt (_len av) 0) (_to-str (_nth av 0)) "")))
+                           (when (_not (_has? owned-chans cid))
+                             (_error (_str "E_NO_PIN: chan denies foreign channel '" cid "'")))
+                           (when (_eq cmd "close")
+                             (set! owned-chans (_dissoc owned-chans cid)))
+                           (orig-chan cmd av)))
+                        (else (_error (_str "E_NO_PIN: chan denies '" cmd "'")))))))
+              (set! cp (_assoc cp "chan" child-chan))))
+          (when (and (_neq (_bit-and caps 8) 0) (_fn? orig-clock))
+            (set! cp (_assoc cp "clock" orig-clock)))
+          (when (and (_neq (_bit-and caps 16) 0) (_fn? orig-net))
+            (let ((child-net
+                    (fn (cmd av)
+                      (cond
+                        ((_eq cmd "new-inbox")
+                         (let ((cid (orig-net cmd av)))
+                           (when (_not (_nil? cid))
+                             (set! owned-inboxes (_assoc owned-inboxes (_to-str cid) true)))
+                           cid))
+                        ((or (_eq cmd "poll") (_eq cmd "close-inbox"))
+                         (let ((cid (if (_gt (_len av) 0) (_to-str (_nth av 0)) "")))
+                           (when (_not (_has? owned-inboxes cid))
+                             (_error (_str "E_NO_PIN: net denies foreign inbox '" cid "'")))
+                           (when (_eq cmd "close-inbox")
+                             (set! owned-inboxes (_dissoc owned-inboxes cid)))
+                           (orig-net cmd av)))
+                        ((and (_eq cmd "req") (_gt (_len av) 0) (_map? (_nth av 0)))
+                         (let ((rc (_get (_nth av 0) "reply" nil)))
+                           (let ((rcs (if (_nil? rc) "" (_to-str rc))))
+                             (when (and (_not (_has? owned-inboxes rcs)) (_not (_has? owned-chans rcs)))
+                               (_error (_str "E_NO_PIN: net req denies foreign reply channel '" rcs "'")))
+                             (orig-net cmd av))))
+                        (else (_error (_str "E_NO_PIN: net denies '" cmd "'")))))))
+              (set! cp (_assoc cp "net" child-net))))
+          (when (and (_neq (_bit-and caps 32) 0) (_fn? orig-store))
+            (set! cp (_assoc cp "store" orig-store)))
+          (when (and (_neq (_bit-and caps 64) 0) (_fn? orig-proc))
+            (let ((ro-proc (fn (cmd av)
+                             (if (_eq cmd "stat")
+                               (orig-proc "stat" av)
+                               (_error (_str "E_NO_PIN: proc:ro denies '" cmd "'"))))))
+              (set! cp (_assoc cp "proc" ro-proc))))
+          (let ((guard-surf
+                  (fn (raw-surf)
+                    (fn (cmd av)
+                      (cond
+                        ((_eq cmd "blit")
+                         (let ((wid (if (_gt (_len av) 0) (_to-str (_nth av 0)) "")))
+                           (when (_not (_has? owned-wids wid))
+                             (_error (_str "E_NO_PIN: surface blit denies foreign wasm handle '" wid "'")))
+                           (raw-surf cmd av)))
+                        ((_eq cmd "copy")
+                         (_error "E_NO_PIN: child surface denies 'copy'"))
+                        (else (raw-surf cmd av))))))
+                (cleanup!
+                  (fn ()
+                    (when chan-joined
+                      (set! chan-joined false)
+                      (leave-topic-sub! child-topic chan-sub-id))
+                    (when (_fn? orig-comp)
+                      (for (w (_keys owned-wids))
+                        (try (orig-comp "drop" (_list w)) (catch _ nil))))
+                    (set! owned-wids (_map))
+                    (when (_fn? orig-net)
+                      (for (ic (_keys owned-inboxes))
+                        (try (orig-net "close-inbox" (_list ic)) (catch _ nil))))
+                    (set! owned-inboxes (_map))
+                    (when (_fn? orig-chan)
+                      (for (cc (_keys owned-chans))
+                        (try (orig-chan "close" (_list cc)) (catch _ nil))))
+                    (set! owned-chans (_map)))))
+            (_map "pins" cp "guard-surf" guard-surf "cleanup" cleanup!))))
+
+      (defn poll-slot-events! (slot)
+        (let ((s (get-slot slot)))
+          (when (and (_map? s) (_fn? (_get s "surf" nil)))
+            (let ((surf (_get s "surf"))
+                  (evs (try ((_get s "surf") "poll" (_list)) (catch _ (_list)))))
+              (when (and (_list? evs) (_gt (_len evs) 0))
+                (let ((cur s))
+                  (for (ev evs)
+                    (when (_map? ev)
+                      (let ((et (_get ev "type" "")))
+                        (cond
+                          ((_eq et "title")
+                           (let ((t (_to-str (_get ev "title" ""))))
+                             (set! cur (_assoc cur "title" t))
+                             (push-wasm-ev! slot 3 t)))
+                          ((_eq et "boot")
+                           (let ((ref (_to-str (_get ev "ref" ""))))
+                             (when (_gt (_str-len ref) 0)
+                               (push-wasm-ev! slot 1 ref))))
+                          ((_eq et "boot_src")
+                           (let ((src (_to-str (_get ev "source" ""))))
+                             (when (and (_gt (_str-len src) 0)
+                                        (_neq (_bit-and (_get s "caps" 0) 2) 0)
+                                        (_fn? orig-cas))
+                               (let ((cref (try (orig-cas "put" (_list src)) (catch _ nil))))
+                                 (when (_not (_nil? cref))
+                                   (push-wasm-ev! slot 1 cref))))))
+                          ((_eq et "back")
+                           (push-wasm-ev! slot 2 ""))
+                          (else nil)))))
+                  (set-slot! slot cur)))))))
+
+      (defn finish-spawn! (slot ref raw-override spawn-name w h caps)
+        (let ((s (or (get-slot slot) (_map))))
+          (let ((surf      (_get s "surf" nil))
+                (placed    (_get s "placed" nil))
+                (muted     (_get s "muted" false))
+                (layers    (_get s "layers" (_list)))
+                (base-ref  (_get s "base_ref" ref))
+                (base-src  (_get s "base_src" nil))
+                (base-name (_get s "base_name" spawn-name)))
+            (let ((child-topic (compute-child-topic slot base-ref base-src)))
+              (let ((bundle (build-child-bundle caps child-topic)))
+                (let ((cpins      (_get bundle "pins"))
+                  (guard-surf (_get bundle "guard-surf"))
+                  (cleanup!   (_get bundle "cleanup"))
+                  (init-w (if (and (_map? placed) (_gt (_get placed "cw" 0) 0)) (_get placed "cw") w))
+                  (init-h (if (and (_map? placed) (_gt (_get placed "ch" 0) 0)) (_get placed "ch") h)))
+              (when (_not (_fn? surf))
+                (set! surf (try
+                             (orig-surf "sub" (_list (_map "w" init-w "h" init-h "title" spawn-name "embed" true "slot" slot)))
+                             (catch e
+                               (fail-slot! slot (non-empty-err e "surface sub failed"))
+                               nil))))
+              (when (_fn? surf)
+                (when (_map? placed)
+                  (try (surf "place" (_list (_get placed "cx") (_get placed "cy") (_get placed "cw") (_get placed "ch") (_get placed "vis"))) (catch _ nil)))
+                (when muted
+                  (try (surf "mute" (_list true)) (catch _ nil)))
+                (let ((gsurf (guard-surf surf)))
+                  (let ((spawn-spec (if (_str? raw-override)
+                                      (_map "raw" raw-override "name" spawn-name "pins" cpins "surface" gsurf)
+                                      (_map "ref" ref "name" spawn-name "pins" cpins "surface" gsurf))))
+                    (let ((pid (try
+                                 (orig-proc "spawn" (_list spawn-spec))
+                                 (catch e
+                                   (try (surf "close" (_list)) (catch _ nil))
+                                   (try (cleanup!) (catch _ nil))
+                                   (fail-slot! slot (non-empty-err e "spawn failed"))
+                                   nil))))
+                      (when (_not (_nil? pid))
+                        (let ((pstat (try (orig-proc "stat" (_list pid)) (catch _ nil))))
+                          (if (and (_map? pstat) (_not (_get pstat "alive" true)))
+                            (do
+                              (try (orig-proc "kill" (_list pid)) (catch _ nil))
+                              (try (cleanup!) (catch _ nil))
+                              (fail-slot! slot (non-empty-err (_get pstat "last_err" "") "spawn failed")))
+                            (let ((sinfo (try (surf "info" (_list)) (catch _ (_map)))))
+                              (let ((title (_to-str (_get sinfo "title" spawn-name)))
+                                    (badge (_to-str (_get sinfo "pins_badge" "[surface]")))
+                                    (eff-src (cond
+                                               ((_str? raw-override) raw-override)
+                                               ((and (_str? base-src) (_gt (_len layers) 0)) (build-layered-src layers base-src))
+                                               ((_str? base-src) base-src)
+                                               (else ""))))
+                                (let ((lin (format-lineage (if (_map? pstat) (_get pstat "lineage" nil) nil)
+                                                           spawn-name base-name layers eff-src))
+                                      (kstr (extract-keys-hint base-src)))
+                                  (set-slot! slot (_assoc s
+                                    "pid" pid "surf" surf "cleanup" cleanup! "stat" 2 "frames" 0
+                                    "title" title "badge" badge "err" ""
+                                    "lineage" lin "keys" kstr "topic" child-topic
+                                    "caps" caps "ref" ref))
+                                  (set! stepped (_dissoc stepped (sk slot)))
+                                  (set! full-src-slot slot)
+                                  (poll-slot-events! slot)))))))))))))))))
+
+      ; Extract /c/<64-hex> refs from top consecutive #! lines
+      (defn extract-cas-shebangs (src)
+        (let ((out (_list)) (cur (_to-str src)) (done false) (n 0))
+          (while (and (_not done) (_lt n 16) (_str-starts? cur "#!"))
+            (let ((nl (_str-index-of cur "\n")))
+              (let ((ln (_str-trim (_str-slice cur 2 (if (_lt nl 0) (_str-len cur) nl)))))
+                (let ((toks (_str-split-ws ln)))
+                  (when (_gt (_len toks) 0)
+                    (let ((h (_cas-hex (_nth toks 0))))
+                      (when (_not (_nil? h)) (set! out (_push out h))))))
+                (if (_lt nl 0)
+                  (set! done true)
+                  (set! cur (_str-slice cur (_add nl 1))))))
+            (set! n (_add n 1)))
+          out))
+
+      (defn find-missing-cas-hex (root-ref)
+        (let ((q (_list root-ref)) (seen (_map)) (missing nil))
+          (while (and (_gt (_len q) 0) (_nil? missing))
+            (let ((cur-ref (_nth q 0)))
+              (set! q (_list-slice q 1 (_len q)))
+              (when (_not (_has? seen cur-ref))
+                (set! seen (_assoc seen cur-ref true))
+                (let ((got (if (_fn? orig-cas) (try (orig-cas "get" (_list cur-ref)) (catch _ nil)) nil)))
+                  (if (_nil? got)
+                    (set! missing (_cas-hex cur-ref))
+                    (for (ph (extract-cas-shebangs got))
+                      (let ((pref (_str "/c/" ph)))
+                        (when (_not (_has? seen pref))
+                          (set! q (_push q pref))))))))))
+          missing))
+
+      (defn queue-cas-fetch! (slot gen root-ref need-hex hops w h caps)
+        (if (_gte hops 8)
+          (fail-slot! slot "E_DEPTH: transitive /c/ fetch exceeded 8 hops")
+          (let ((rch (ensure-net-ch!)))
+            (if (or (_not (_fn? orig-net)) (_nil? rch))
+              (fail-slot! slot "E_NO_PIN: async /c/ fetch requires pin 'net'")
+              (let ((rid (try
+                           (orig-net "req" (_list (_map "method" "GET" "url" (_str "blob/" need-hex) "reply" rch)))
+                           (catch e
+                             (fail-slot! slot (non-empty-err e "net req failed"))
+                             nil))))
+                (when (_not (_nil? rid))
+                  (set! pending-fetches (_assoc pending-fetches (_to-str rid)
+                    (_map "slot" slot "gen" gen "root_ref" root-ref "expect_sha" need-hex
+                         "hops" hops "w" w "h" h "caps" caps)))))))))
+
+      (defn continue-cas-spawn! (slot gen root-ref hops w h caps)
+        (when (_eq gen (cur-gen slot))
+          (let ((s (get-slot slot))
+                (eff-ref root-ref))
+            (when (and (_map? s) (_nil? (_get s "base_src" nil)) (_str? (_get s "base_ref" nil)) (_fn? orig-cas))
+              (let ((bsrc (try (orig-cas "get" (_list (_get s "base_ref"))) (catch _ nil))))
+                (when (_str? bsrc)
+                  (let ((ns (_assoc s "base_src" bsrc "keys" (extract-keys-hint bsrc) "src_ver" (next-src-ver!))))
+                    (set-slot! slot ns)
+                    (set! s ns)))))
+            (when (and (_map? s) (_gt (_len (_get s "layers" (_list))) 0)
+                       (_str? (_get s "base_src" nil)) (_eq eff-ref (_get s "base_ref" "")) (_fn? orig-cas))
+              (let ((wrapped (build-layered-src (_get s "layers") (_get s "base_src"))))
+                (let ((wref (try (orig-cas "put" (_list wrapped))
+                              (catch e (fail-slot! slot (non-empty-err e "cas put failed")) nil))))
+                  (when (_not (_nil? wref))
+                    (set! eff-ref wref)))))
+            (let ((s-now (get-slot slot)))
+              (when (and (_map? s-now) (_neq (_get s-now "stat" 0) 3))
+                (let ((need-hex (find-missing-cas-hex eff-ref))
+                      (eff-caps (_get s-now "caps" caps)))
+                  (if (_nil? need-hex)
+                    (let ((bname (let ((bn (_to-str (_get s-now "base_name" ""))))
+                                   (if (_gt (_str-len bn) 0) bn (_str "win" slot ":" (_str-slice eff-ref 0 (_min 15 (_str-len eff-ref))))))))
+                      (finish-spawn! slot eff-ref nil bname w h eff-caps))
+                    (queue-cas-fetch! slot gen eff-ref need-hex hops w h eff-caps))))))))
+
+      (defn spawn-composed! (slot)
+        (let ((s (get-slot slot)))
+          (when (and (_map? s) (_str? (_get s "base_ref" nil)) (_gt (_str-len (_get s "base_ref")) 0))
+            (let ((gen       (bump-gen! slot))
+                  (base-ref  (_get s "base_ref"))
+                  (base-src  (_get s "base_src" nil))
+                  (base-name (_get s "base_name" base-ref))
+                  (layers    (_get s "layers" (_list)))
+                  (cw        (_get s "w" 640))
+                  (ch        (_get s "h" 400))
+                  (caps      (_get s "caps" 0))
+                  (placed    (_get s "placed" nil))
+                  (muted     (_get s "muted" false))
+                  (src-ver   (_get s "src_ver" 0))
+                  (kstr      (_get s "keys" "")))
+              (close-slot-resources! slot)
+              (reset-sync! slot)
+              (set! stepped (_dissoc stepped (sk slot)))
+              (set-slot! slot (_map "slot" slot "gen" gen "pid" nil "surf" nil "stat" 1 "frames" 0
+                                   "title" "" "badge" "" "err" "" "lineage" "" "keys" kstr
+                                   "caps" caps "muted" muted "placed" placed "w" cw "h" ch
+                                   "base_ref" base-ref "base_src" base-src "base_name" base-name
+                                   "layers" layers "src_ver" src-ver "ref" base-ref))
+              (if (and (_gt (_len layers) 0) (_str? base-src))
+                (let ((wrapped-src (build-layered-src layers base-src)))
+                  (if (_fn? orig-cas)
+                    (let ((cref (try (orig-cas "put" (_list wrapped-src))
+                                  (catch e (fail-slot! slot (non-empty-err e "cas put failed")) nil))))
+                      (when (_not (_nil? cref))
+                        (continue-cas-spawn! slot gen cref 0 cw ch caps)))
+                    (finish-spawn! slot base-ref wrapped-src base-name cw ch caps)))
+                (if (_str-starts? base-ref "/c/")
+                  (let ((hex (_cas-hex base-ref)))
+                    (if (_nil? hex)
+                      (fail-slot! slot (_str "E_BAD_HEADER: malformed /c/ ref '" base-ref "'"))
+                      (let ((hit (if (_fn? orig-cas) (try (orig-cas "get" (_list base-ref)) (catch _ nil)) nil)))
+                        (if (_not (_nil? hit))
+                          (continue-cas-spawn! slot gen base-ref 0 cw ch caps)
+                          (do
+                            ; Open placeholder embedded surface during WIN_LOADING so portal pixels stay sanitized
+                            (let ((ph-surf (try
+                                             (orig-surf "sub" (_list (_map "w" cw "h" ch "title" (_str "win" slot) "embed" true "slot" slot)))
+                                             (catch _ nil))))
+                              (when (_fn? ph-surf)
+                                (set-slot! slot (_assoc (get-slot slot) "surf" ph-surf))
+                                (when (_map? placed)
+                                  (try (ph-surf "place" (_list (_get placed "cx") (_get placed "cy")
+                                                              (_get placed "cw") (_get placed "ch") (_get placed "vis"))) (catch _ nil)))))
+                            (queue-cas-fetch! slot gen base-ref hex 0 cw ch caps))))))
+                  (finish-spawn! slot base-ref nil base-name cw ch caps)))))))
+
+      (defn handle-spawn! (slot target w h caps)
+        ; Preserve any prior placement geometry for this slot if already placed before spawn;
+        ; on explicit respawn of a slot, kill old pid + close old surface BEFORE opening new surface!
+        (when (_eq full-src-loaded-slot slot)
+          (set! full-src-loaded-slot 0)
+          (set! full-src-loaded-ver -1))
+        (let ((prev (get-slot slot))
+              (prev-placed (if (_map? (get-slot slot)) (_get (get-slot slot) "placed" nil) nil))
+              (cw (_max 64 (_min 1280 (if (_gt w 0) w 640))))
+              (ch (_max 64 (_min 800  (if (_gt h 0) h 400))))
+              (init-layers (if (_neq (_bit-and caps 128) 0) (_list "amber-crt") (_list))))
+          (cond
+            ; 1. Inline `#!` source -> seal immediately in CAS & spawn!
+            ((_str-starts? target "#!")
+             (if (_not (_fn? orig-cas))
+               (do
+                 (bump-gen! slot)
+                 (close-slot-resources! slot)
+                 (set-slot! slot (_map "slot" slot "stat" 1 "frames" 0 "title" "" "badge" "" "err" ""
+                                      "lineage" "" "keys" (extract-keys-hint target) "caps" caps "muted" false
+                                      "placed" prev-placed "w" cw "h" ch "base_src" target "src_ver" (next-src-ver!)
+                                      "layers" init-layers))
+                 (fail-slot! slot "E_NO_PIN: inline win_spawn requires pin 'cas'"))
+               (let ((cref (try (orig-cas "put" (_list target))
+                             (catch e
+                               (bump-gen! slot)
+                               (close-slot-resources! slot)
+                               (set-slot! slot (_map "slot" slot "stat" 1 "frames" 0 "placed" prev-placed "w" cw "h" ch
+                                                    "base_src" target "src_ver" (next-src-ver!) "keys" (extract-keys-hint target)))
+                               (fail-slot! slot (non-empty-err e "cas put failed"))
+                               nil))))
+                 (when (_not (_nil? cref))
+                   (let ((bname (_str "win" slot ":" (_str-slice cref 0 (_min 15 (_str-len cref))))))
+                     (set-slot! slot (_assoc (or (get-slot slot) (_map))
+                       "slot" slot "w" cw "h" ch "caps" caps "muted" false "placed" prev-placed
+                       "base_ref" cref "base_src" target "base_name" bname
+                       "layers" init-layers "keys" (extract-keys-hint target) "src_ver" (next-src-ver!)))
+                     (spawn-composed! slot))))))
+            ; 2. Content-addressed `/c/<sha256>` -> CAS hit or async `blob/<sha>` fetch + SHA-256 verify
+            ((_str-starts? target "/c/")
+             (let ((hex (_cas-hex target)))
+               (if (_nil? hex)
+                 (do
+                   (bump-gen! slot)
+                   (close-slot-resources! slot)
+                   (set-slot! slot (_map "slot" slot "stat" 1 "frames" 0 "placed" prev-placed "w" cw "h" ch))
+                   (fail-slot! slot (_str "E_BAD_HEADER: malformed /c/ ref '" target "'")))
+                 (let ((hit (if (_fn? orig-cas) (try (orig-cas "get" (_list target)) (catch _ nil)) nil))
+                       (bname (_str "win" slot ":" (_str-slice target 0 (_min 15 (_str-len target))))))
+                   (let ((bsrc (if (_str? hit) hit nil)))
+                     (set-slot! slot (_assoc (or (get-slot slot) (_map))
+                       "slot" slot "w" cw "h" ch "caps" caps "muted" false "placed" prev-placed
+                       "base_ref" target "base_src" bsrc "base_name" bname
+                       "layers" init-layers "keys" (extract-keys-hint bsrc) "src_ver" (next-src-ver!)))
+                     (spawn-composed! slot))))))
+            ; 3. Symbolic spell name (e.g. "mandelbrot_hd.c.spell", "coral-room", "tracker", "md")
+            (else
+             (let ((pr (if (_fn? ctx-resolve) (try (ctx-resolve target) (catch _ nil)) nil)))
+               (let ((bsrc (if (and (_list? pr) (_gte (_len pr) 2) (_str? (_nth pr 1))) (_nth pr 1) nil)))
+                 (set-slot! slot (_assoc (or (get-slot slot) (_map))
+                   "slot" slot "w" cw "h" ch "caps" caps "muted" false "placed" prev-placed
+                   "base_ref" target "base_src" bsrc "base_name" target
+                   "layers" init-layers "keys" (extract-keys-hint bsrc) "src_ver" (next-src-ver!)))
+                 (spawn-composed! slot)))))))
+
+      (defn filter-out-layer (layers target)
+        (let ((out (_list)))
+          (for (ly layers)
+            (when (_neq ly target) (set! out (_push out ly))))
+          out))
+
+      (defn clear-amber-bit (caps)
+        (if (_neq (_bit-and caps 128) 0) (_sub caps 128) caps))
+
+      (defn handle-wrap! (slot raw-layer)
+        (let ((s (get-slot slot)))
+          (when (and (_map? s) (_str? (_get s "base_ref" nil)) (_gt (_str-len (_get s "base_ref")) 0))
+            (let ((ly (norm-layer-name raw-layer))
+                  (cur-layers (_get s "layers" (_list)))
+                  (cur-caps   (_get s "caps" 0)))
+              (when (and (_not (_str-contains? ly "\n"))
+                         (_not (_str-contains? ly "\r"))
+                         (_not (_str-contains? ly " "))
+                         (_not (_str-contains? ly "\t")))
+                (let ((next-layers cur-layers)
+                      (next-caps   cur-caps)
+                      (changed     true))
+                  (cond
+                    ((_eq (_str-len ly) 0)
+                     (set! next-layers (_list))
+                     (set! next-caps (clear-amber-bit cur-caps)))
+                    ((_list-contains? cur-layers ly)
+                     (set! next-layers (filter-out-layer cur-layers ly))
+                     (when (_eq ly "amber-crt") (set! next-caps (clear-amber-bit cur-caps))))
+                    ((_lt (_len cur-layers) 4)
+                     (set! next-layers (_concat (_list ly) cur-layers)))
+                    (else (set! changed false)))
+                  (when changed
+                    (set-slot! slot (_assoc s "layers" next-layers "caps" next-caps))
+                    (when (_not (and (_eq (_get s "stat" 0) 1) (_nil? (_get s "base_src" nil))))
+                      (spawn-composed! slot)))))))))
+
+      (defn handle-set-caps! (slot new-caps)
+        (let ((s (get-slot slot)))
+          (when (and (_map? s) (_str? (_get s "base_ref" nil)) (_gt (_str-len (_get s "base_ref")) 0))
+            (let ((old-caps   (_get s "caps" 0))
+                  (cur-layers (_get s "layers" (_list)))
+                  (old-amb    (_neq (_bit-and (_get s "caps" 0) 128) 0))
+                  (new-amb    (_neq (_bit-and new-caps 128) 0)))
+              (let ((next-layers
+                      (cond
+                        ((and (_not old-amb) new-amb)
+                         (if (and (_not (_list-contains? cur-layers "amber-crt")) (_lt (_len cur-layers) 4))
+                           (_concat (_list "amber-crt") cur-layers)
+                           cur-layers))
+                        ((and old-amb (_not new-amb))
+                         (filter-out-layer cur-layers "amber-crt"))
+                        (else cur-layers))))
+                (set-slot! slot (_assoc s "caps" new-caps "layers" next-layers))
+                (when (_not (and (_eq (_get s "stat" 0) 1) (_nil? (_get s "base_src" nil))))
+                  (spawn-composed! slot)))))))
+
+      (defn drain-rio-net! ()
+        (when (and (_not (_nil? rio-net-ch)) (_gt (_len (_keys pending-fetches)) 0))
+          (let ((msgs (if rio-net-owned
+                        (try (orig-net "poll" (_list rio-net-ch 32)) (catch _ (_list)))
+                        (if (_fn? orig-chan) (try (orig-chan "recv" (_list rio-net-ch 32)) (catch _ (_list))) (_list)))))
+            (when (and (_list? msgs) (_gt (_len msgs) 0))
+              (for (m msgs)
+                (when (_map? m)
+                  (let ((rid (_to-str (_get m "id" ""))))
+                    (when (_has? pending-fetches rid)
+                      (let ((pf (_get pending-fetches rid)))
+                        (set! pending-fetches (_dissoc pending-fetches rid))
+                        (let ((slot (_get pf "slot"))
+                              (gen  (_get pf "gen")))
+                          ; Drop stale in-flight fetches if slot was killed or respawned
+                          (when (_eq gen (cur-gen slot))
+                            (let ((err (_get m "err" nil))
+                                  (st  (_to-int (_get m "status" 0)))
+                                  (body (_to-str (_get m "body" "")))
+                                  (expect-sha (_get pf "expect_sha")))
+                              (if (or (_not (_nil? err)) (_lt st 200) (_gte st 300))
+                                (fail-slot! slot (if (_not (_nil? err)) (_to-str err) (_str "HTTP " st)))
+                                (let ((actual (_true-name body)))
+                                  (if (_not (_eq actual expect-sha))
+                                    (fail-slot! slot (_str "E_INTEGRITY: digest mismatch for /c/" expect-sha))
+                                    (do
+                                      (when (_fn? orig-cas)
+                                        (try (orig-cas "put" (_list body)) (catch _ nil)))
+                                      (continue-cas-spawn! slot gen (_get pf "root_ref") (_add (_get pf "hops" 0) 1)
+                                                           (_get pf "w") (_get pf "h") (_get pf "caps"))))))))))))))))))
+
+      ; ---- Key & Mouse Translation ----
+      (defn code->key (code)
+        (cond
+          ((_eq code 1) "up") ((_eq code 2) "down") ((_eq code 3) "left") ((_eq code 4) "right")
+          ((_eq code 5) "space") ((_eq code 6) "r") ((_eq code 7) "p") ((_eq code 8) "s")
+          ((_eq code 9) "g") ((_eq code 10) "c") ((_eq code 11) "w") ((_eq code 12) "a") ((_eq code 13) "d")
+          ((_eq code 14) "enter") ((_eq code 15) "backspace") ((_eq code 16) "tab") ((_eq code 17) "escape")
+          ((_eq code 18) "home") ((_eq code 19) "end") ((_eq code 20) "pageup") ((_eq code 21) "pagedown") ((_eq code 22) "delete")
+          ((and (_gte code 32) (_lte code 126)) (_str-from-bytes (_list code)))
+          (else "")))
+
+      (defn special-ch->key (ch)
+        (cond
+          ((_eq ch 13) "enter") ((_eq ch 8) "backspace") ((_eq ch 9) "tab")
+          ((_eq ch 27) "escape") ((_eq ch 127) "delete") ((_eq ch 32) "space")
+          (else "")))
+
+      (defn ch-matches-code? (ch code)
+        (cond
+          ((_eq ch 13) (_eq code 14))
+          ((_eq ch 8)  (_eq code 15))
+          ((_eq ch 9)  (_eq code 16))
+          ((_eq ch 27) (_eq code 17))
+          ((_eq ch 127) (_eq code 22))
+          ((_eq ch 32) (_eq code 5))
+          ((and (_gte ch 33) (_lte ch 126))
+           (let ((lo (if (and (_gte ch 65) (_lte ch 90)) (_add ch 32) ch)))
+             (or (_eq code lo) (_eq code ch)
+                 (and (_eq lo 114) (_eq code 6))  (and (_eq lo 112) (_eq code 7))
+                 (and (_eq lo 115) (_eq code 8))  (and (_eq lo 103) (_eq code 9))
+                 (and (_eq lo 99)  (_eq code 10)) (and (_eq lo 119) (_eq code 11))
+                 (and (_eq lo 97)  (_eq code 12)) (and (_eq lo 100) (_eq code 13)))))
+          (else false)))
+
+      (defn deliver-key! (slot code act ch)
+        (let ((s (get-slot slot)))
+          (when (and (_map? s) (_eq (_get s "stat" 0) 2) (_not (_nil? (_get s "pid" nil))))
+            (let ((act-s (if (_eq act 1) "down" "up"))
+                  (k (if (_gt code 0) (code->key code) (special-ch->key ch)))
+                  (txt (if (and (_gte ch 32) (_lte ch 126)) (_str-from-bytes (_list ch)) "")))
+              (let ((ok (orig-proc "event" (_list (_get s "pid") (_map "type" "key" "key" k "action" act-s "text" txt "mods" last-key-mods)))))
+                (if ok
+                  (poll-slot-events! slot)
+                  (let ((st (try (orig-proc "stat" (_list (_get s "pid"))) (catch _ nil))))
+                    (set-slot! slot (_assoc s "stat" 3 "err" (non-empty-err (if (_map? st) (_get st "last_err" "") "") "key error"))))))))))
+
+      (defn drain-rio-cmds! ()
+        (when (_not (_nil? parent-wid))
+          (let ((cnt (try (orig-comp "call" (_list parent-wid "rio_cmd_count")) (catch _ 0))))
+            (when (_gt cnt 0)
+              (let ((cmds (_list))
+                    (sp-base (orig-comp "call" (_list parent-wid "rio_sp_ptr")))
+                    (i 0))
+                (while (_lt i cnt)
+                  (let ((op   (orig-comp "call" (_list parent-wid "rio_cmd_val" i 0)))
+                        (slot (orig-comp "call" (_list parent-wid "rio_cmd_val" i 1)))
+                        (a0   (orig-comp "call" (_list parent-wid "rio_cmd_val" i 2)))
+                        (a1   (orig-comp "call" (_list parent-wid "rio_cmd_val" i 3)))
+                        (a2   (orig-comp "call" (_list parent-wid "rio_cmd_val" i 4)))
+                        (a3   (orig-comp "call" (_list parent-wid "rio_cmd_val" i 5)))
+                        (a4   (orig-comp "call" (_list parent-wid "rio_cmd_val" i 6))))
+                    (cond
+                      ((_eq op 1)
+                       (let ((str-val (if (_gt a4 0)
+                                        (orig-comp "read" (_list parent-wid (_add sp-base a3) a4 "utf8"))
+                                        "")))
+                         (set! cmds (_push cmds (_list 1 slot a0 a1 a2 str-val)))))
+                      ((_eq op 8)
+                       (let ((str-val (if (_gt a1 0)
+                                        (orig-comp "read" (_list parent-wid (_add sp-base a0) a1 "utf8"))
+                                        "")))
+                         (set! cmds (_push cmds (_list 8 slot str-val)))))
+                      (else
+                       (set! cmds (_push cmds (_list op slot a0 a1 a2 a3 a4))))))
+                  (set! i (_add i 1)))
+                (orig-comp "call" (_list parent-wid "rio_cmd_clear"))
+
+                ; Execute queued commands (merging paired on_char + on_key into one child event)
+                (let ((ci 0) (cn (_len cmds)))
+                  (while (_lt ci cn)
+                    (let ((c (_nth cmds ci)))
+                      (let ((op (_nth c 0)) (slot (_nth c 1)))
+                        (cond
+                          ; 1: SPAWN (w, h, caps, ref_or_src)
+                          ((_eq op 1)
+                           (handle-spawn! slot (_nth c 5) (_nth c 2) (_nth c 3) (_nth c 4)))
+                          ; 2: PLACE (cx, cy, cw, ch, vis)
+                          ((_eq op 2)
+                           (let ((cx (_nth c 2)) (cy (_nth c 3)) (cw (_nth c 4)) (ch (_nth c 5)) (vis (_neq (_nth c 6) 0)))
+                             (let ((s (or (get-slot slot) (_map "slot" slot "stat" 0 "frames" 0 "title" "" "badge" "" "err" "")))
+                                   (pl (_map "cx" cx "cy" cy "cw" cw "ch" ch "vis" vis)))
+                               (set-slot! slot (_assoc s "placed" pl))
+                               (let ((surf (_get s "surf" nil))
+                                     (pid  (_get s "pid" nil)))
+                                 (when (_fn? surf)
+                                   (let ((resized (try (surf "place" (_list cx cy cw ch vis)) (catch _ false))))
+                                     (when (and resized (_not (_nil? pid)) (_eq (_get s "stat" 0) 2))
+                                       (let ((sinfo (try (surf "info" (_list)) (catch _ (_map)))))
+                                         (let ((nw (_get sinfo "w" cw)) (nh (_get sinfo "h" ch)))
+                                           (if (orig-proc "event" (_list pid (_map "type" "resize" "w" nw "h" nh)))
+                                             (poll-slot-events! slot)
+                                             (let ((st (try (orig-proc "stat" (_list pid)) (catch _ nil))))
+                                               (set-slot! slot (_assoc (get-slot slot) "stat" 3 "err" (non-empty-err (if (_map? st) (_get st "last_err" "") "") "resize error"))))))))))))))
+                          ; 3: MOUSE (act, btn, lx, ly)
+                          ((_eq op 3)
+                           (let ((s (get-slot slot)))
+                             (when (and (_map? s) (_eq (_get s "stat" 0) 2) (_not (_nil? (_get s "pid" nil))))
+                               (let ((act (_nth c 2)) (btn (_nth c 3)) (lx (_nth c 4)) (ly (_nth c 5))
+                                     (pl  (_get s "placed" nil)))
+                                 (let ((full-cw (if (and (_map? pl) (_gt (_get pl "cw" 0) 0)) (_get pl "cw") (_get s "w" 640)))
+                                       (full-ch (if (and (_map? pl) (_gt (_get pl "ch" 0) 0)) (_get pl "ch") (_get s "h" 400))))
+                                   (let ((rail-h (if (_gt full-ch 18) 14 0)))
+                                     (when (or (_gte ly rail-h) (_eq act 3))
+                                       (let ((cly (_max 0 (_sub ly rail-h)))
+                                             (ch-child (_max 16 (_sub full-ch rail-h)))
+                                             (act-s (cond ((_eq act 1) "down") ((_eq act 2) "move") ((_eq act 3) "up") (else "")))
+                                             (raw-btn (if (_eq act 2) (if (_gt btn 0) (_add btn 1) 0) (_add (_max 0 btn) 1))))
+                                         (when (_gt (_str-len act-s) 0)
+                                           (let ((ok (orig-proc "event" (_list (_get s "pid")
+                                                       (_map "type" "mouse" "action" act-s "button" raw-btn
+                                                            "x" lx "y" cly "cw" full-cw "ch" ch-child "local" true)))))
+                                             (if ok
+                                               (poll-slot-events! slot)
+                                               (let ((st (try (orig-proc "stat" (_list (_get s "pid"))) (catch _ nil))))
+                                                 (set-slot! slot (_assoc s "stat" 3 "err" (non-empty-err (if (_map? st) (_get st "last_err" "") "") "mouse error")))
+                                                 (set! full-src-slot slot)))))))))))))
+                          ; 4: KEY (code, act, ch)
+                          ((_eq op 4)
+                           (let ((code (_nth c 2)) (act (_nth c 3)) (ch (_nth c 4)))
+                             (if (and (_eq code 0) (_gt ch 0) (_lt (_add ci 1) cn))
+                               (let ((nx (_nth cmds (_add ci 1))))
+                                 (if (and (_eq (_nth nx 0) 4) (_eq (_nth nx 1) slot) (_eq (_nth nx 3) act)
+                                          (_eq (_nth nx 4) 0) (ch-matches-code? ch (_nth nx 2)))
+                                   (do
+                                     (deliver-key! slot (_nth nx 2) act ch)
+                                     (set! ci (_add ci 1)))
+                                   (deliver-key! slot code act ch)))
+                               (deliver-key! slot code act ch))))
+                          ; 5: FOCUS
+                          ((_eq op 5)
+                           (set! focused-slot slot)
+                           (when (and (_gte slot 1) (_lte slot 7))
+                             (set! full-src-slot slot)))
+                          ; 6: KILL
+                          ((_eq op 6)
+                           (kill-slot! slot))
+                          ; 7: MUTE (flag)
+                          ((_eq op 7)
+                           (let ((fl (_neq (_nth c 2) 0))
+                                 (s (get-slot slot)))
+                             (when (_map? s)
+                               (set-slot! slot (_assoc s "muted" fl))
+                               (when (_fn? (_get s "surf" nil))
+                                 (try ((_get s "surf") "mute" (_list fl)) (catch _ nil))))))
+                          ; 8: WRAP (layer_ref)
+                          ((_eq op 8)
+                           (handle-wrap! slot (_nth c 2)))
+                          ; 9: SET_CAPS (new_caps)
+                          ((_eq op 9)
+                           (handle-set-caps! slot (_nth c 2)))
+                          ; 10: SRC_REQ (load full 64 KiB source for slot)
+                          ((_eq op 10)
+                           (when (and (_gte slot 1) (_lte slot 7))
+                             (set! full-src-slot slot)))
+                          (else nil))))
+                    (set! ci (_add ci 1)))))))))
+
+      (defn step-slot! (slot do-tick)
+        (let ((s (get-slot slot)))
+          (when (and (_map? s) (_eq (_get s "stat" 0) 2) (_not (_nil? (_get s "pid" nil))))
+            (let ((pid (_get s "pid")))
+              (let ((ok (try (orig-proc "step" (_list pid do-tick))
+                          (catch e
+                            (set-slot! slot (_assoc s "stat" 3 "err" (non-empty-err e "child step failed")))
+                            (reset-sync! slot)
+                            nil))))
+                (set! stepped (_assoc stepped (sk slot) true))
+                (cond
+                  ((_eq ok true)
+                   (let ((st (try (orig-proc "stat" (_list pid)) (catch _ nil))))
+                     (let ((fr (if (_map? st) (_get st "frames" (_add (_get s "frames" 0) 1)) (_add (_get s "frames" 0) 1))))
+                       (set-slot! slot (_assoc s "frames" fr))
+                       (poll-slot-events! slot))))
+                  ((_eq ok false)
+                   (let ((st (try (orig-proc "stat" (_list pid)) (catch _ nil))))
+                     (let ((emsg (non-empty-err (if (_map? st) (_get st "last_err" "") "") "child crashed")))
+                       (set-slot! slot (_assoc s "stat" 3 "err" emsg))
+                       (set! full-src-slot slot)
+                       (reset-sync! slot))))
+                  (else nil)))))))
+
+      (defn step-all-children! (do-tick only-unstepped)
+        (let ((slot 1))
+          (while (_lte slot 7)
+            (let ((s (get-slot slot)))
+              (when (and (_map? s) (_eq (_get s "stat" 0) 2))
+                (when (or (_not only-unstepped) (_not (_get stepped (sk slot) false)))
+                  (step-slot! slot do-tick))))
+            (set! slot (_add slot 1)))))
+
+      (defn sync-rio-state! ()
+        (when (_not (_nil? parent-wid))
+          (let ((slot 1))
+            (while (_lte slot 7)
+              (let ((s (get-slot slot))
+                    (prev (_get slot-sync (sk slot) nil)))
+                (let ((st      (if (_map? s) (_get s "stat" 0) 0))
+                      (frames  (if (_map? s) (_get s "frames" 0) 0))
+                      (title   (if (_map? s) (_to-str (_get s "title" "")) ""))
+                      (badge   (if (_map? s) (_to-str (_get s "badge" "")) ""))
+                      (err     (if (_map? s) (_to-str (_get s "err" "")) ""))
+                      (lin     (if (_map? s) (_to-str (_get s "lineage" "")) ""))
+                      (kstr    (if (_map? s) (_to-str (_get s "keys" "")) ""))
+                      (src-ver (if (_map? s) (_get s "src_ver" 0) 0)))
+                  (let ((p-st    (if (_map? prev) (_get prev "stat" -1) -1))
+                        (p-fr    (if (_map? prev) (_get prev "frames" -1) -1))
+                        (p-title (if (_map? prev) (_get prev "title" nil) nil))
+                        (p-badge (if (_map? prev) (_get prev "badge" nil) nil))
+                        (p-err   (if (_map? prev) (_get prev "err" nil) nil))
+                        (p-lin   (if (_map? prev) (_get prev "lineage" nil) nil))
+                        (p-keys  (if (_map? prev) (_get prev "keys" nil) nil))
+                        (p-sver  (if (_map? prev) (_get prev "src_ver" -1) -1)))
+                    (when (or (_neq st p-st) (_neq frames p-fr))
+                      (try (orig-comp "call" (_list parent-wid "rio_set_meta" slot st frames)) (catch _ nil)))
+                    (when (_neq title p-title)
+                      (write-cstr! (orig-comp "call" (_list parent-wid "rio_title_ptr" slot)) title 128))
+                    (when (_neq badge p-badge)
+                      (write-cstr! (orig-comp "call" (_list parent-wid "rio_badge_ptr" slot)) badge 64))
+                    (when (_neq err p-err)
+                      (write-cstr! (orig-comp "call" (_list parent-wid "rio_err_ptr" slot)) err 256))
+                    (when (_neq lin p-lin)
+                      (write-cstr! (orig-comp "call" (_list parent-wid "rio_lin_ptr" slot)) lin 256))
+                    (when (_neq kstr p-keys)
+                      (write-cstr! (orig-comp "call" (_list parent-wid "rio_keys_ptr" slot)) kstr 128))
+                    (when (or (_neq st p-st) (_neq frames p-fr) (_neq title p-title) (_neq badge p-badge)
+                              (_neq err p-err) (_neq lin p-lin) (_neq kstr p-keys) (_neq src-ver p-sver))
+                      (set! slot-sync (_assoc slot-sync (sk slot)
+                        (_map "stat" st "frames" frames "title" title "badge" badge
+                             "err" err "lineage" lin "keys" kstr "src_ver" src-ver)))))))
+              (set! slot (_add slot 1))))
+          (if (and (_gte full-src-slot 1) (_lte full-src-slot 7))
+            (let ((fs (get-slot full-src-slot)))
+              (if (_map? fs)
+                (let ((sv (_get fs "src_ver" 0))
+                      (bsrc (_get fs "base_src" "")))
+                  (when (or (_neq full-src-slot full-src-loaded-slot) (_neq sv full-src-loaded-ver))
+                    (write-full-src! full-src-slot bsrc)
+                    (set! full-src-loaded-slot full-src-slot)
+                    (set! full-src-loaded-ver sv)))
+                (when (_neq full-src-loaded-slot 0)
+                  (write-full-src! 0 "")
+                  (set! full-src-loaded-slot 0)
+                  (set! full-src-loaded-ver -1))))
+            (when (_neq full-src-loaded-slot 0)
+              (write-full-src! 0 "")
+              (set! full-src-loaded-slot 0)
+              (set! full-src-loaded-ver -1)))))
+
+      ; ---- Wrapped OCap Pins for Desktop Parent ONLY ----
+      (let ((rio-comp
+              (fn (cmd av)
+                (cond
+                  ((and (_eq cmd "compile-c") (_gt (_len av) 0) (_not comp-wrapped))
+                   (set! comp-wrapped true)
+                   (orig-comp "compile-c" (_list (_str rio-c-preamble (_to-str (_nth av 0))))))
+                  ((_eq cmd "compile")
+                   (let ((m (orig-comp "compile" av)))
+                     (when (and (_nil? parent-wid) (_map? m))
+                       (set! parent-wid (_get m "id" nil)))
+                     m))
+                  (else (orig-comp cmd av)))))
+            (rio-surf
+              (fn (cmd av)
+                (if (_eq cmd "blit")
+                  (do
+                    (drain-rio-cmds!)
+                    (drain-rio-net!)
+                    (step-all-children! false true)
+                    (let ((res (orig-surf "blit" av)))
+                      (sync-rio-state!)
+                      (set! stepped (_map))
+                      res))
+                  (orig-surf cmd av)))))
+
+        (let ((next-pins (_assoc (_assoc pins "compute" rio-comp) "surface" rio-surf)))
+          (let ((inst (sub-boot body name next-pins)))
+            (if (_not (_map? inst))
+              inst
+              (let ((orig-hook    (_get inst "hook!" (fn (h a) nil)))
+                    (orig-has?    (_get inst "has-hook?" (fn (h) false)))
+                    (orig-lin     (_get inst "lineage" (fn () (_list name))))
+                    (orig-dispose (_get inst "dispose!" nil)))
+                (defn dispose-rio! ()
+                  (let ((slot 1))
+                    (while (_lte slot 7)
+                      (kill-slot! slot)
+                      (set! slot (_add slot 1))))
+                  (when (_not (_nil? rio-net-ch))
+                    (if rio-net-owned
+                      (try (orig-net "close-inbox" (_list rio-net-ch)) (catch _ nil))
+                      (when (_fn? orig-chan) (try (orig-chan "close" (_list rio-net-ch)) (catch _ nil))))
+                    (set! rio-net-ch nil))
+                  (when (_fn? orig-dispose) (try (orig-dispose) (catch _ nil)))
+                  true)
+
+                (_assoc inst
+                  "clocks"    (_str (_get inst "clocks" "event-driven") " [rio]")
+                  "lineage"   (fn () (_concat (_list "rio.spell") (orig-lin)))
+                  "dispose!"  dispose-rio!
+                  "has-hook?" (fn (h) (if (or (_eq h "draw") (_eq h "sync_store")) true (orig-has? h)))
+                  "hook!"     (fn (h args)
+                                (cond
+                                  ((_eq h "tick")
+                                   (drain-rio-cmds!)
+                                   (drain-rio-net!)
+                                   (step-all-children! true false)
+                                   (sync-rio-state!)
+                                   (orig-hook h args)
+                                   (drain-rio-cmds!)
+                                   (sync-rio-state!))
+                                  ((_eq h "draw")
+                                   (drain-rio-cmds!)
+                                   (drain-rio-net!)
+                                   (sync-rio-state!)
+                                   (orig-hook h args))
+                                  ((_eq h "key")
+                                   (set! last-key-mods (if (_gte (_len args) 4) (_to-int (_nth args 3)) 0))
+                                   (orig-hook h args)
+                                   (drain-rio-cmds!)
+                                   (set! last-key-mods 0)
+                                   (sync-rio-state!))
+                                  ((or (_eq h "mouse") (_eq h "resize"))
+                                   (orig-hook h args)
+                                   (drain-rio-cmds!)
+                                   (sync-rio-state!))
+                                  ((_eq h "sync_store")
+                                   (let ((slot 1))
+                                     (while (_lte slot 7)
+                                       (let ((s (get-slot slot)))
+                                         (when (and (_map? s) (_eq (_get s "stat" 0) 2) (_not (_nil? (_get s "pid" nil)))
+                                                    (_neq (_bit-and (_get s "caps" 0) 32) 0))
+                                           (try (orig-proc "event" (_list (_get s "pid") (_map "type" "sync_store"))) (catch _ nil))))
+                                       (set! slot (_add slot 1))))
+                                   (orig-hook h args))
+                                  (else (orig-hook h args)))))))))))))

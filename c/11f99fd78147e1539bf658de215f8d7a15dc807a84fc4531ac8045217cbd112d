@@ -1,0 +1,37 @@
+#! /c/f200d0033e067949408b6e3431f77e19327701c3be800f815b81153e930af9db
+; fractal.scm.spell — Pure Scheme running on a Scheme interpreter written inside `spell0`!
+; Tower: [wasm32] -> spell0.spell -> crt.spell -> scheme.spell -> fractal.scm.spell
+; Press Up/Down on the CRT to change recursion depth (0..5) live!
+
+(define depth 3)
+
+; Higher-order closure factory (proves real lexical closures inside bootstrapped Scheme!)
+(define (make-palette a b c)
+  (lambda (i)
+    (if (= (% i 3) 0) a
+      (if (= (% i 3) 1) b c))))
+
+(define pick-color (make-palette "#5ce1e6" "#ff6b9d" "#ffe066"))
+
+(define (sierpinski x y size d idx)
+  (if (= d 0)
+    (crt-rect x y (max 2 (- size 1)) (max 2 (- size 1)) (pick-color idx) 1)
+    (let ((h (/ size 2)))
+      (sierpinski (+ x (/ h 2)) y h (- d 1) (+ idx 0))
+      (sierpinski x (+ y h) h (- d 1) (+ idx 1))
+      (sierpinski (+ x h) (+ y h) h (- d 1) (+ idx 2)))))
+
+(define (draw)
+  (crt-clear "#090c16")
+  (crt-text 18 12 "BOOTSTRAPPED SCHEME ON SPELL0" "#ffe066" 1 "8x8")
+  (crt-text 420 12 (str "DEPTH: " depth " (Up/Down)") "#7bf1a8" 1 "8x8")
+  (sierpinski 160 44 320 depth 0)
+  (crt-text 18 378 "Pure Scheme closures inside spell0! Click #! scheme on the left to inspect." "#9fb3c8" 1 "5x7"))
+
+(define (on-key k)
+  (if (= k "up")
+    (begin (set! depth (min 4 (+ depth 1))) (crt-beep 740 16))
+    0)
+  (if (= k "down")
+    (begin (set! depth (max 0 (- depth 1))) (crt-beep 420 16))
+    0))

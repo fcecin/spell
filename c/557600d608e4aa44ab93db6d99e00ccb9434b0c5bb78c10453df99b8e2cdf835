@@ -1,0 +1,59 @@
+#! arcade
+; Fits in < 750 bytes compressed in a URL! Click '#! arcade' above to walk the stack!
+
+sprite hero #5ce1e6
+...##...
+..####..
+.######.
+##.##.##
+########
+.#....#.
+end
+
+sprite star #ffe066
+..#..
+.###.
+#####
+.###.
+..#..
+end
+
+reg px 148
+reg py 150
+reg vx 0
+reg sx 120
+reg sy 30
+reg caught 0
+
+on key (k act txt) {
+  if (= act "down") {
+    if (or (= k "left") (= k "a"))  { set vx -5 }
+    if (or (= k "right") (= k "d")) { set vx 5 }
+  } else if (= act "up") {
+    if (or (= k "left") (= k "a") (= k "right") (= k "d")) { set vx 0 }
+  }
+}
+
+on tick () {
+  set px (clamp (+ px vx) 6 296)
+  set sy (+ sy 3)
+  if (hit_box px py 16 12 sx sy 10 10) {
+    set caught (+ caught 1)
+    set sx (+ 16 (rand 280))
+    set sy 18
+    sfx_win
+  }
+  if (> sy 196) {
+    set sx (+ 16 (rand 280))
+    set sy 18
+    sfx_boom
+  }
+}
+
+on draw () {
+  hw.clear "#0b0e1a"
+  hw.text 8 6 (str "TINY 1KB URL SPELL   STARS: " caught) "#f7f3e3" 1 "8x8"
+  draw_sprite "star" sx sy 2
+  draw_sprite "hero" px py 2
+  hw.text 28 184 "LEFT/RIGHT TO CATCH - CTRL+CLICK ANY SYMBOL!" "#7bf1a8" 1 "5x7"
+}

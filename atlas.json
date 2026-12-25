@@ -1,0 +1,1823 @@
+{
+  "format": "spell-atlas/1",
+  "generated_at": "2026-12-25T20:58:06.877Z",
+  "packs": [
+    {
+      "ref": "/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+      "sha256": "2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+      "name": "all",
+      "bytes": 159369,
+      "count": 61,
+      "sources": [
+        "gh-pages:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0"
+      ]
+    },
+    {
+      "ref": "/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00",
+      "sha256": "cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00",
+      "name": "magic",
+      "bytes": 142050,
+      "count": 39,
+      "sources": [
+        "ces:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00",
+        "gh-pages:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    }
+  ],
+  "mirrors": [
+    {
+      "kind": "ces",
+      "base": "https://ces.pubcom.org"
+    },
+    {
+      "kind": "gh-pages",
+      "base": "https://fcecin.github.io/spell"
+    }
+  ],
+  "nodes": {
+    "07fabe6faaac15cfc36dbd2253d6d5bdf1abdd561e50a52a1a28f54f0a6bf18a": {
+      "sha256": "07fabe6faaac15cfc36dbd2253d6d5bdf1abdd561e50a52a1a28f54f0a6bf18a",
+      "names": [
+        "interp.spell"
+      ],
+      "kind": "layer",
+      "bytes": 747,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [],
+      "pins": [
+        "compute"
+      ],
+      "summary": "Pure OCap AOT Revocation Layer (SPELL/1 §7.2)",
+      "sources": [
+        "gh-pages:/c/07fabe6faaac15cfc36dbd2253d6d5bdf1abdd561e50a52a1a28f54f0a6bf18a",
+        "gh:fcecin/spell@main/ext/spell/spells/interp.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "11f99fd78147e1539bf658de215f8d7a15dc807a84fc4531ac8045217cbd112d": {
+      "sha256": "11f99fd78147e1539bf658de215f8d7a15dc807a84fc4531ac8045217cbd112d",
+      "names": [
+        "fractal_scm_cas.spell"
+      ],
+      "kind": "program",
+      "bytes": 1433,
+      "stack": [
+        "/c/f200d0033e067949408b6e3431f77e19327701c3be800f815b81153e930af9db"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "f200d0033e067949408b6e3431f77e19327701c3be800f815b81153e930af9db"
+      ],
+      "used_by": [],
+      "pins": [],
+      "summary": "Pure Scheme running on a Scheme interpreter written inside `spell0`!",
+      "sources": [
+        "gh-pages:/c/11f99fd78147e1539bf658de215f8d7a15dc807a84fc4531ac8045217cbd112d"
+      ]
+    },
+    "15d41fd40ff9e5d90d1045fe603f97a859a4a52f0e9a20601671591864a7fc9b": {
+      "sha256": "15d41fd40ff9e5d90d1045fe603f97a859a4a52f0e9a20601671591864a7fc9b",
+      "names": [
+        "sierpinski_jit_cas.spell"
+      ],
+      "kind": "program",
+      "bytes": 479,
+      "stack": [
+        "/c/6e348ea666b2e35eabff97159531d31bdb10579e6a9c785da621aa8773e866e4"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "6e348ea666b2e35eabff97159531d31bdb10579e6a9c785da621aa8773e866e4"
+      ],
+      "used_by": [],
+      "pins": [],
+      "summary": "Same 127-op Brainfuck Sierpinski, Compiled Live to \\x00asm!",
+      "sources": [
+        "gh-pages:/c/15d41fd40ff9e5d90d1045fe603f97a859a4a52f0e9a20601671591864a7fc9b"
+      ]
+    },
+    "164e3f1b37c51e119ff8d47373812a3003bbdd3f0781151e46f91e348932f029": {
+      "sha256": "164e3f1b37c51e119ff8d47373812a3003bbdd3f0781151e46f91e348932f029",
+      "names": [
+        "wiretap.spell"
+      ],
+      "kind": "layer",
+      "bytes": 13613,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [],
+      "pins": [
+        "chan",
+        "clock",
+        "crt",
+        "net",
+        "surface"
+      ],
+      "summary": "Live OCap Wiretap Strip: FPS, chan TX/RX & net",
+      "sources": [
+        "gh-pages:/c/164e3f1b37c51e119ff8d47373812a3003bbdd3f0781151e46f91e348932f029",
+        "gh:fcecin/spell@main/ext/spell/spells/wiretap.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "1674d94cfdb72400ad6795a1eb76a7ac40c10c28008cba38bb0eac3f5e2c676f": {
+      "sha256": "1674d94cfdb72400ad6795a1eb76a7ac40c10c28008cba38bb0eac3f5e2c676f",
+      "names": [
+        "md.spell"
+      ],
+      "kind": "tongue",
+      "bytes": 5538,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [
+        "a8b77b7ebdfc8c81c9d8060b3509d775736b654d8296005c34a434a9b29aa840"
+      ],
+      "pins": [
+        "crt"
+      ],
+      "summary": "0-Clock Static Markdown Paper Machine (1x Ribosome Speed!)",
+      "sources": [
+        "gh-pages:/c/1674d94cfdb72400ad6795a1eb76a7ac40c10c28008cba38bb0eac3f5e2c676f",
+        "gh:fcecin/spell@main/ext/spell/spells/md.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "202be68f41c5e3057354b72446a9750ef9a006fde2f0b5598c85348fc83853ff": {
+      "sha256": "202be68f41c5e3057354b72446a9750ef9a006fde2f0b5598c85348fc83853ff",
+      "names": [
+        "amber-jit-mandelbrot.c.spell"
+      ],
+      "kind": "program",
+      "bytes": 2180,
+      "stack": [
+        "profile",
+        "amber-crt",
+        "wasm-jit",
+        "tiny-c"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "7fdc0e78a636a7ef27bd06f0393dfc83bcc3a92b7e11c2c8ea3a1c086c59ffae",
+        "87307fd57185249efeedbe6ffa2dc42480938c330d2ddc789bfc6f394c088839",
+        "f4884a9df5a3b8523ee6141b5559f015e041bd0f63fe102e69ada43874f481f1",
+        "df6089f37da76e662a27273619f42092424e4dda42f937c12d1d326cd3306df0"
+      ],
+      "used_by": [],
+      "pins": [],
+      "summary": "4-Layer Tooling Cascade over Unmodified Mandelbrot C!",
+      "sources": [
+        "gh-pages:/c/202be68f41c5e3057354b72446a9750ef9a006fde2f0b5598c85348fc83853ff",
+        "gh:fcecin/spell@main/ext/spell/spells/amber-jit-mandelbrot.c.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0"
+      ]
+    },
+    "21f0dc1007aca77ec8a511ce7750c74b8bc1c7c7791cc9aedaa8e41dd73b4343": {
+      "sha256": "21f0dc1007aca77ec8a511ce7750c74b8bc1c7c7791cc9aedaa8e41dd73b4343",
+      "names": [
+        "sheet.spell"
+      ],
+      "kind": "program",
+      "bytes": 8829,
+      "stack": [
+        "forms"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "2403071c89b6962a6dec286f093911350b142bb8cf7f386edc3b7e61e162661a"
+      ],
+      "used_by": [],
+      "pins": [],
+      "summary": "Interactive Forms Spreadsheet written 100% in UTF-8 `.spell`!",
+      "sources": [
+        "gh-pages:/c/21f0dc1007aca77ec8a511ce7750c74b8bc1c7c7791cc9aedaa8e41dd73b4343",
+        "gh:fcecin/spell@main/ext/spell/spells/sheet.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0"
+      ]
+    },
+    "22ba9f56018f3888142ca1755dd489ccd21f5493f683fde259c197ab12f55233": {
+      "sha256": "22ba9f56018f3888142ca1755dd489ccd21f5493f683fde259c197ab12f55233",
+      "names": [
+        "life_hd.lua.spell"
+      ],
+      "kind": "program",
+      "bytes": 4335,
+      "stack": [
+        "lua-wasm"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "f37abeccc1ffc3f33cab2e8ae9cf5fb7e563930fc0dd524c3cc83ec0d562106d"
+      ],
+      "used_by": [],
+      "pins": [
+        "compute",
+        "surface"
+      ],
+      "summary": "#! lua-wasm",
+      "sources": [
+        "gh-pages:/c/22ba9f56018f3888142ca1755dd489ccd21f5493f683fde259c197ab12f55233",
+        "gh:fcecin/spell@main/ext/spell/spells/life_hd.lua.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0"
+      ]
+    },
+    "2403071c89b6962a6dec286f093911350b142bb8cf7f386edc3b7e61e162661a": {
+      "sha256": "2403071c89b6962a6dec286f093911350b142bb8cf7f386edc3b7e61e162661a",
+      "names": [
+        "forms.spell"
+      ],
+      "kind": "tongue",
+      "bytes": 2489,
+      "stack": [
+        "crt"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "316dfd62c9bdf3119c9a6a69b53281411b5ef8cfcf3dfa47492a35213f343391"
+      ],
+      "used_by": [
+        "21f0dc1007aca77ec8a511ce7750c74b8bc1c7c7791cc9aedaa8e41dd73b4343"
+      ],
+      "pins": [],
+      "summary": "Tongue 2: 640x400 Motif / Win95 Forms Windowing Toolkit",
+      "sources": [
+        "gh-pages:/c/2403071c89b6962a6dec286f093911350b142bb8cf7f386edc3b7e61e162661a",
+        "gh:fcecin/spell@main/ext/spell/spells/forms.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "25a60854682a58c5e587538f957f5950148177cda9cc0bb2fdb3dec54d8528a3": {
+      "sha256": "25a60854682a58c5e587538f957f5950148177cda9cc0bb2fdb3dec54d8528a3",
+      "names": [
+        "heist.tracker.spell"
+      ],
+      "kind": "program",
+      "bytes": 374,
+      "stack": [
+        "tracker"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "4695718474be91830ad6f876f76b71dca7f53afd57cfb5270dc759b358775e54"
+      ],
+      "used_by": [],
+      "pins": [],
+      "summary": "Plain-Text Chiptune Song on SPELL/1!",
+      "sources": [
+        "gh-pages:/c/25a60854682a58c5e587538f957f5950148177cda9cc0bb2fdb3dec54d8528a3",
+        "gh:fcecin/spell@main/ext/spell/spells/heist.tracker.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0"
+      ]
+    },
+    "2dc0df9bff6a38e21ff4cb67c68a8251e6bce6f9cdb2df3251da3149cd6d66ed": {
+      "sha256": "2dc0df9bff6a38e21ff4cb67c68a8251e6bce6f9cdb2df3251da3149cd6d66ed",
+      "names": [
+        "life_hd_cas.spell"
+      ],
+      "kind": "program",
+      "bytes": 4394,
+      "stack": [
+        "/c/f37abeccc1ffc3f33cab2e8ae9cf5fb7e563930fc0dd524c3cc83ec0d562106d"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "f37abeccc1ffc3f33cab2e8ae9cf5fb7e563930fc0dd524c3cc83ec0d562106d"
+      ],
+      "used_by": [],
+      "pins": [],
+      "summary": "#! /c/f37abeccc1ffc3f33cab2e8ae9cf5fb7e563930fc0dd524c3cc83ec0d562106d",
+      "sources": [
+        "gh-pages:/c/2dc0df9bff6a38e21ff4cb67c68a8251e6bce6f9cdb2df3251da3149cd6d66ed"
+      ]
+    },
+    "2e4dd00d67122b887d1f2892d7b1db8143244d776464f4be90ee373b52d36e3d": {
+      "sha256": "2e4dd00d67122b887d1f2892d7b1db8143244d776464f4be90ee373b52d36e3d",
+      "names": [
+        "bounce.bas.spell"
+      ],
+      "kind": "program",
+      "bytes": 625,
+      "stack": [
+        "basic"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "b05f75b4259d487d08a21c97ac92006a78f3666319b7d28e3e7d9a18eb2404b6"
+      ],
+      "used_by": [],
+      "pins": [],
+      "summary": "#! basic",
+      "sources": [
+        "gh-pages:/c/2e4dd00d67122b887d1f2892d7b1db8143244d776464f4be90ee373b52d36e3d",
+        "gh:fcecin/spell@main/ext/spell/spells/bounce.bas.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0"
+      ]
+    },
+    "316dfd62c9bdf3119c9a6a69b53281411b5ef8cfcf3dfa47492a35213f343391": {
+      "sha256": "316dfd62c9bdf3119c9a6a69b53281411b5ef8cfcf3dfa47492a35213f343391",
+      "names": [
+        "crt.spell"
+      ],
+      "kind": "tongue",
+      "bytes": 536,
+      "stack": [
+        "spell0"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "41a184f10ff9739a87380fc684350562843ec1be2ac457f233a6d2f2067fc9fb"
+      ],
+      "used_by": [
+        "2403071c89b6962a6dec286f093911350b142bb8cf7f386edc3b7e61e162661a",
+        "38070c5bacb4ce35b945480fcbf7f0cc62e946664c11d9a299d82e779727cce9",
+        "b809bfb56d0d370fc8909dde77adaf8b7b94834e5bd5b016acd773dbb4e33f2a",
+        "b99f87fe2d348ad451df6ab919da5c6914dba54e4094d450b3f3ef00a27cb62e",
+        "d2f1c01440b1b06f105277f3921f69ef582180088feb1d6e5947dd28398de5ec"
+      ],
+      "pins": [
+        "crt"
+      ],
+      "summary": "Zero-Overhead Userland CRT/VGA/Audio Device Driver!",
+      "sources": [
+        "gh-pages:/c/316dfd62c9bdf3119c9a6a69b53281411b5ef8cfcf3dfa47492a35213f343391",
+        "gh:fcecin/spell@main/ext/spell/spells/crt.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "38070c5bacb4ce35b945480fcbf7f0cc62e946664c11d9a299d82e779727cce9": {
+      "sha256": "38070c5bacb4ce35b945480fcbf7f0cc62e946664c11d9a299d82e779727cce9",
+      "names": [
+        "scheme-spell0.spell"
+      ],
+      "kind": "tongue",
+      "bytes": 10078,
+      "stack": [
+        "crt"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "316dfd62c9bdf3119c9a6a69b53281411b5ef8cfcf3dfa47492a35213f343391"
+      ],
+      "used_by": [],
+      "pins": [],
+      "summary": "A REAL Scheme Interpreter Bootstrapped INSIDE `spell0`!",
+      "sources": [
+        "gh-pages:/c/38070c5bacb4ce35b945480fcbf7f0cc62e946664c11d9a299d82e779727cce9",
+        "gh:fcecin/spell@main/ext/spell/spells/scheme-spell0.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "3b9cb78cc5f21d9f4e86097f686f963dcee3a1143bacad902733f4089211879e": {
+      "sha256": "3b9cb78cc5f21d9f4e86097f686f963dcee3a1143bacad902733f4089211879e",
+      "names": [
+        "invaders.spell"
+      ],
+      "kind": "program",
+      "bytes": 6942,
+      "stack": [
+        "arcade"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "b809bfb56d0d370fc8909dde77adaf8b7b94834e5bd5b016acd773dbb4e33f2a"
+      ],
+      "used_by": [],
+      "pins": [],
+      "summary": "Playable Space Invaders written 100% in UTF-8 `.spell`!",
+      "sources": [
+        "gh-pages:/c/3b9cb78cc5f21d9f4e86097f686f963dcee3a1143bacad902733f4089211879e",
+        "gh:fcecin/spell@main/ext/spell/spells/invaders.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0"
+      ]
+    },
+    "3d10d24402b729742ed5fc3685fb05f72c6ed5bbf856e8883858359c1650cd44": {
+      "sha256": "3d10d24402b729742ed5fc3685fb05f72c6ed5bbf856e8883858359c1650cd44",
+      "names": [
+        "sierpinski_jit.bf.spell"
+      ],
+      "kind": "program",
+      "bytes": 419,
+      "stack": [
+        "bf-wasm"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "6e348ea666b2e35eabff97159531d31bdb10579e6a9c785da621aa8773e866e4"
+      ],
+      "used_by": [],
+      "pins": [
+        "compute",
+        "surface"
+      ],
+      "summary": "Same 127-op Brainfuck Sierpinski, Compiled Live to \\x00asm!",
+      "sources": [
+        "gh-pages:/c/3d10d24402b729742ed5fc3685fb05f72c6ed5bbf856e8883858359c1650cd44",
+        "gh:fcecin/spell@main/ext/spell/spells/sierpinski_jit.bf.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0"
+      ]
+    },
+    "41a184f10ff9739a87380fc684350562843ec1be2ac457f233a6d2f2067fc9fb": {
+      "sha256": "41a184f10ff9739a87380fc684350562843ec1be2ac457f233a6d2f2067fc9fb",
+      "names": [
+        "spell0.spell"
+      ],
+      "kind": "tongue",
+      "bytes": 1452,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [
+        "316dfd62c9bdf3119c9a6a69b53281411b5ef8cfcf3dfa47492a35213f343391",
+        "aea3b2943e028dbebf6227fcef55adc5c44995b5fa592e7196015a2cb1ae3a02"
+      ],
+      "pins": [],
+      "summary": "Root Ribosome Machine for the `spell0` Brace/Macro Family",
+      "sources": [
+        "gh-pages:/c/41a184f10ff9739a87380fc684350562843ec1be2ac457f233a6d2f2067fc9fb",
+        "gh:fcecin/spell@main/ext/spell/spells/spell0.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "455ed137d4850d377847c195ae50822c632af3ff7e047205e5ad7c3af4a57bd8": {
+      "sha256": "455ed137d4850d377847c195ae50822c632af3ff7e047205e5ad7c3af4a57bd8",
+      "names": [
+        "sea.spell"
+      ],
+      "kind": "layer",
+      "bytes": 20790,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [
+        "4a158ee00bdb0f01ca1aac3099b56054ab70c66b9eaf88bc3559547256213f15"
+      ],
+      "pins": [
+        "cas",
+        "chan",
+        "compute",
+        "crt",
+        "net",
+        "proc",
+        "surface"
+      ],
+      "summary": "Declarative Multi-Window 7-Pin Local Cloud Grammar",
+      "sources": [
+        "gh-pages:/c/455ed137d4850d377847c195ae50822c632af3ff7e047205e5ad7c3af4a57bd8",
+        "gh:fcecin/spell@main/ext/spell/spells/sea.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "4695718474be91830ad6f876f76b71dca7f53afd57cfb5270dc759b358775e54": {
+      "sha256": "4695718474be91830ad6f876f76b71dca7f53afd57cfb5270dc759b358775e54",
+      "names": [
+        "tracker.spell"
+      ],
+      "kind": "tongue",
+      "bytes": 8104,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [
+        "25a60854682a58c5e587538f957f5950148177cda9cc0bb2fdb3dec54d8528a3"
+      ],
+      "pins": [
+        "crt"
+      ],
+      "summary": "Plain-Text 4-Channel Chiptune Step Sequencer!",
+      "sources": [
+        "gh-pages:/c/4695718474be91830ad6f876f76b71dca7f53afd57cfb5270dc759b358775e54",
+        "gh:fcecin/spell@main/ext/spell/spells/tracker.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "49378ec008dee7e93ef6c6bec16096bc1cd7872732a0e509fbbcf07298b81d8a": {
+      "sha256": "49378ec008dee7e93ef6c6bec16096bc1cd7872732a0e509fbbcf07298b81d8a",
+      "names": [
+        "multi-board.spell"
+      ],
+      "kind": "program",
+      "bytes": 709,
+      "stack": [
+        "coral-room"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "b5d1bb450eddd4a53aab2c70f0b3cbdb4494a78f1c4e4fc794b1f2294b460194"
+      ],
+      "used_by": [
+        "4a158ee00bdb0f01ca1aac3099b56054ab70c66b9eaf88bc3559547256213f15"
+      ],
+      "pins": [
+        "chan",
+        "surface"
+      ],
+      "summary": "Collaborative Pixel Coral Board — open 2 browser tabs to paint live together!",
+      "sources": [
+        "gh-pages:/c/49378ec008dee7e93ef6c6bec16096bc1cd7872732a0e509fbbcf07298b81d8a",
+        "gh:fcecin/spell@main/ext/spell/spells/multi-board.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "4a158ee00bdb0f01ca1aac3099b56054ab70c66b9eaf88bc3559547256213f15": {
+      "sha256": "4a158ee00bdb0f01ca1aac3099b56054ab70c66b9eaf88bc3559547256213f15",
+      "names": [
+        "cloud-demo.spell"
+      ],
+      "kind": "program",
+      "bytes": 740,
+      "stack": [
+        "sea"
+      ],
+      "sea_refs": [
+        "monitor",
+        "multi-board.spell",
+        "peer"
+      ],
+      "parents": [
+        "455ed137d4850d377847c195ae50822c632af3ff7e047205e5ad7c3af4a57bd8",
+        "monitor",
+        "49378ec008dee7e93ef6c6bec16096bc1cd7872732a0e509fbbcf07298b81d8a",
+        "peer"
+      ],
+      "used_by": [],
+      "pins": [
+        "cas"
+      ],
+      "summary": "The Black Hole in 16 lines of plain text!",
+      "sources": [
+        "gh-pages:/c/4a158ee00bdb0f01ca1aac3099b56054ab70c66b9eaf88bc3559547256213f15",
+        "gh:fcecin/spell@main/ext/spell/spells/cloud-demo.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0"
+      ]
+    },
+    "4f8f6f5f4cb6ad4fef26aa9d4c3448a775c282e5808475ccfcc5893dee0a6e08": {
+      "sha256": "4f8f6f5f4cb6ad4fef26aa9d4c3448a775c282e5808475ccfcc5893dee0a6e08",
+      "names": [
+        "alias.spell"
+      ],
+      "kind": "layer",
+      "bytes": 1667,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [],
+      "pins": [],
+      "summary": "Scoped `#include <hash>` Alias Driver Language Extension!",
+      "sources": [
+        "gh-pages:/c/4f8f6f5f4cb6ad4fef26aa9d4c3448a775c282e5808475ccfcc5893dee0a6e08",
+        "gh:fcecin/spell@main/ext/spell/spells/alias.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "553625a7cddb064625c4d3603d375130830dfcd6b5b2a62c5d062c9d75774463": {
+      "sha256": "553625a7cddb064625c4d3603d375130830dfcd6b5b2a62c5d062c9d75774463",
+      "names": [
+        "budget_cas.spell"
+      ],
+      "kind": "program",
+      "bytes": 211,
+      "stack": [
+        "/c/c01c24e2722376fd9bc812ca7785485ce3ba03a0faa060a5c98c3094fa50f1a7"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "c01c24e2722376fd9bc812ca7785485ce3ba03a0faa060a5c98c3094fa50f1a7"
+      ],
+      "used_by": [],
+      "pins": [],
+      "summary": "#! /c/c01c24e2722376fd9bc812ca7785485ce3ba03a0faa060a5c98c3094fa50f1a7",
+      "sources": [
+        "gh-pages:/c/553625a7cddb064625c4d3603d375130830dfcd6b5b2a62c5d062c9d75774463"
+      ]
+    },
+    "557600d608e4aa44ab93db6d99e00ccb9434b0c5bb78c10453df99b8e2cdf835": {
+      "sha256": "557600d608e4aa44ab93db6d99e00ccb9434b0c5bb78c10453df99b8e2cdf835",
+      "names": [
+        "tiny_1kb.spell"
+      ],
+      "kind": "program",
+      "bytes": 1070,
+      "stack": [
+        "arcade"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "b809bfb56d0d370fc8909dde77adaf8b7b94834e5bd5b016acd773dbb4e33f2a"
+      ],
+      "used_by": [],
+      "pins": [],
+      "summary": "Fits in < 750 bytes compressed in a URL! Click '#! arcade' above to walk the stack!",
+      "sources": [
+        "gh-pages:/c/557600d608e4aa44ab93db6d99e00ccb9434b0c5bb78c10453df99b8e2cdf835",
+        "gh:fcecin/spell@main/ext/spell/spells/tiny_1kb.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0"
+      ]
+    },
+    "56dbd9b825853f46c89b7adde60fd1417c8790b0b8924131d8e825846e842216": {
+      "sha256": "56dbd9b825853f46c89b7adde60fd1417c8790b0b8924131d8e825846e842216",
+      "names": [
+        "biti.spell"
+      ],
+      "kind": "layer",
+      "bytes": 10926,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [],
+      "pins": [
+        "chan",
+        "clock",
+        "crt",
+        "surface"
+      ],
+      "summary": "Serigraph pixel familiar OCap overlay",
+      "sources": [
+        "gh-pages:/c/56dbd9b825853f46c89b7adde60fd1417c8790b0b8924131d8e825846e842216",
+        "gh:fcecin/spell@main/ext/spell/spells/biti.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "5807cecda2399ecd7d6da6d41d941af452a5d837fa8b2b8d177ec314db91726e": {
+      "sha256": "5807cecda2399ecd7d6da6d41d941af452a5d837fa8b2b8d177ec314db91726e",
+      "names": [
+        "mandelbrot.c.spell"
+      ],
+      "kind": "program",
+      "bytes": 1860,
+      "stack": [
+        "tiny-c"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "df6089f37da76e662a27273619f42092424e4dda42f937c12d1d326cd3306df0"
+      ],
+      "used_by": [],
+      "pins": [],
+      "summary": "Fixed-Point Mandelbrot Set in Pure C Syntax on SPELL/1!",
+      "sources": [
+        "gh-pages:/c/5807cecda2399ecd7d6da6d41d941af452a5d837fa8b2b8d177ec314db91726e",
+        "gh:fcecin/spell@main/ext/spell/spells/mandelbrot.c.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0"
+      ]
+    },
+    "58191acf020ccccabc120d92a48d8f40e2fe4e9b7da27513c44f48497e9ba7f6": {
+      "sha256": "58191acf020ccccabc120d92a48d8f40e2fe4e9b7da27513c44f48497e9ba7f6",
+      "names": [
+        "crt-rt.spell"
+      ],
+      "kind": "tongue",
+      "bytes": 11969,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [],
+      "pins": [
+        "clock",
+        "compute",
+        "crt",
+        "surface"
+      ],
+      "summary": "Shared C99 Software-CRT Runtime & Generic AOT Runner (DNA)",
+      "sources": [
+        "gh-pages:/c/58191acf020ccccabc120d92a48d8f40e2fe4e9b7da27513c44f48497e9ba7f6",
+        "gh:fcecin/spell@main/ext/spell/spells/crt-rt.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "591ef28d8454a5d83790a1dae2030e2c7ad1fb54a96a0bc7b27b459a6d4c73b5": {
+      "sha256": "591ef28d8454a5d83790a1dae2030e2c7ad1fb54a96a0bc7b27b459a6d4c73b5",
+      "names": [
+        "mini-lua.spell"
+      ],
+      "kind": "tongue",
+      "bytes": 21765,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [
+        "e4334a4132a5972a41702efeaaaf39f24f8f15e09a30355950067004fc1e2ee1"
+      ],
+      "pins": [
+        "compute",
+        "crt"
+      ],
+      "summary": "1x Ribosome Mini-Lua Interpreter on SPELL/1!",
+      "sources": [
+        "gh-pages:/c/591ef28d8454a5d83790a1dae2030e2c7ad1fb54a96a0bc7b27b459a6d4c73b5",
+        "gh:fcecin/spell@main/ext/spell/spells/mini-lua.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "5c70d98db35e8c769751094ee379de956491eaca7e0782ecee28a4426ba1e628": {
+      "sha256": "5c70d98db35e8c769751094ee379de956491eaca7e0782ecee28a4426ba1e628",
+      "names": [
+        "amber_jit_mandel_cas.spell"
+      ],
+      "kind": "program",
+      "bytes": 2134,
+      "stack": [
+        "/c/7fdc0e78a636a7ef27bd06f0393dfc83bcc3a92b7e11c2c8ea3a1c086c59ffae",
+        "/c/87307fd57185249efeedbe6ffa2dc42480938c330d2ddc789bfc6f394c088839",
+        "/c/f4884a9df5a3b8523ee6141b5559f015e041bd0f63fe102e69ada43874f481f1",
+        "/c/df6089f37da76e662a27273619f42092424e4dda42f937c12d1d326cd3306df0"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "7fdc0e78a636a7ef27bd06f0393dfc83bcc3a92b7e11c2c8ea3a1c086c59ffae",
+        "87307fd57185249efeedbe6ffa2dc42480938c330d2ddc789bfc6f394c088839",
+        "f4884a9df5a3b8523ee6141b5559f015e041bd0f63fe102e69ada43874f481f1",
+        "df6089f37da76e662a27273619f42092424e4dda42f937c12d1d326cd3306df0"
+      ],
+      "used_by": [],
+      "pins": [],
+      "summary": "Fixed-Point Mandelbrot Set in Pure C Syntax on SPELL/1!",
+      "sources": [
+        "gh-pages:/c/5c70d98db35e8c769751094ee379de956491eaca7e0782ecee28a4426ba1e628"
+      ]
+    },
+    "626a5cb0efb0bbc43a3c3487c9af7a68170b7bf38b204c0495587a380b72849f": {
+      "sha256": "626a5cb0efb0bbc43a3c3487c9af7a68170b7bf38b204c0495587a380b72849f",
+      "names": [
+        "halftone.spell"
+      ],
+      "kind": "layer",
+      "bytes": 9162,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [],
+      "pins": [
+        "crt",
+        "surface"
+      ],
+      "summary": "Serigraph print-plate ramp & register marks",
+      "sources": [
+        "gh-pages:/c/626a5cb0efb0bbc43a3c3487c9af7a68170b7bf38b204c0495587a380b72849f",
+        "gh:fcecin/spell@main/ext/spell/spells/halftone.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "6e348ea666b2e35eabff97159531d31bdb10579e6a9c785da621aa8773e866e4": {
+      "sha256": "6e348ea666b2e35eabff97159531d31bdb10579e6a9c785da621aa8773e866e4",
+      "names": [
+        "bf-wasm.spell"
+      ],
+      "kind": "tongue",
+      "bytes": 10159,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [
+        "15d41fd40ff9e5d90d1045fe603f97a859a4a52f0e9a20601671591864a7fc9b",
+        "3d10d24402b729742ed5fc3685fb05f72c6ed5bbf856e8883858359c1650cd44"
+      ],
+      "pins": [
+        "clock",
+        "compute",
+        "crt",
+        "surface"
+      ],
+      "summary": "3-Stage Optimizing Brainfuck -> C99 -> WASM32 AOT Compiler",
+      "sources": [
+        "gh-pages:/c/6e348ea666b2e35eabff97159531d31bdb10579e6a9c785da621aa8773e866e4",
+        "gh:fcecin/spell@main/ext/spell/spells/bf-wasm.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "766f05900677345f24d0c0fbb935a64b209f7e5627a242960fd54449b211c1ca": {
+      "sha256": "766f05900677345f24d0c0fbb935a64b209f7e5627a242960fd54449b211c1ca",
+      "names": [
+        "bf.spell"
+      ],
+      "kind": "tongue",
+      "bytes": 6105,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [
+        "df7e4e7c5f366d89273fa933e2964b594dc574140d8b6b98b2c63c3c080c8763"
+      ],
+      "pins": [
+        "compute",
+        "crt"
+      ],
+      "summary": "1x Ribosome Visual Brainfuck Machine (`><+-.,[]`)!",
+      "sources": [
+        "gh-pages:/c/766f05900677345f24d0c0fbb935a64b209f7e5627a242960fd54449b211c1ca",
+        "gh:fcecin/spell@main/ext/spell/spells/bf.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "79c70ce51441d1c26af9e8c236524a481fae26b0bfa06fc3a390906e435162e6": {
+      "sha256": "79c70ce51441d1c26af9e8c236524a481fae26b0bfa06fc3a390906e435162e6",
+      "names": [
+        "fractal.scm.spell"
+      ],
+      "kind": "program",
+      "bytes": 1372,
+      "stack": [
+        "scheme"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "be3bd3eca6bf831c80dc5c6279f825e6d76b65dcb3339d92559b77a44133f249"
+      ],
+      "used_by": [],
+      "pins": [],
+      "summary": "Pure Scheme running on a Scheme interpreter written inside `spell0`!",
+      "sources": [
+        "gh-pages:/c/79c70ce51441d1c26af9e8c236524a481fae26b0bfa06fc3a390906e435162e6",
+        "gh:fcecin/spell@main/ext/spell/spells/fractal.scm.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0"
+      ]
+    },
+    "7d691702eddf4ae601b49d8bb109ab5fb6674cce9368af1d1742c7e068d59bbd": {
+      "sha256": "7d691702eddf4ae601b49d8bb109ab5fb6674cce9368af1d1742c7e068d59bbd",
+      "names": [
+        "jit_fractal_cas.spell"
+      ],
+      "kind": "program",
+      "bytes": 1575,
+      "stack": [
+        "/c/7fdc0e78a636a7ef27bd06f0393dfc83bcc3a92b7e11c2c8ea3a1c086c59ffae",
+        "/c/f4884a9df5a3b8523ee6141b5559f015e041bd0f63fe102e69ada43874f481f1",
+        "/c/be3bd3eca6bf831c80dc5c6279f825e6d76b65dcb3339d92559b77a44133f249"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "7fdc0e78a636a7ef27bd06f0393dfc83bcc3a92b7e11c2c8ea3a1c086c59ffae",
+        "f4884a9df5a3b8523ee6141b5559f015e041bd0f63fe102e69ada43874f481f1",
+        "be3bd3eca6bf831c80dc5c6279f825e6d76b65dcb3339d92559b77a44133f249"
+      ],
+      "used_by": [],
+      "pins": [],
+      "summary": "Pure Scheme running on a Scheme interpreter written inside `spell0`!",
+      "sources": [
+        "gh-pages:/c/7d691702eddf4ae601b49d8bb109ab5fb6674cce9368af1d1742c7e068d59bbd"
+      ]
+    },
+    "7fdc0e78a636a7ef27bd06f0393dfc83bcc3a92b7e11c2c8ea3a1c086c59ffae": {
+      "sha256": "7fdc0e78a636a7ef27bd06f0393dfc83bcc3a92b7e11c2c8ea3a1c086c59ffae",
+      "names": [
+        "profile.spell"
+      ],
+      "kind": "layer",
+      "bytes": 11020,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [
+        "202be68f41c5e3057354b72446a9750ef9a006fde2f0b5598c85348fc83853ff",
+        "5c70d98db35e8c769751094ee379de956491eaca7e0782ecee28a4426ba1e628",
+        "7d691702eddf4ae601b49d8bb109ab5fb6674cce9368af1d1742c7e068d59bbd",
+        "cd1c2deb9b503bae84d89ef5ece15c7e14d172b3f6a59157f151543e8b63f89a"
+      ],
+      "pins": [
+        "clock",
+        "compute",
+        "crt",
+        "surface"
+      ],
+      "summary": "Injectable Curried `#! profile` Live Profiler Layer",
+      "sources": [
+        "gh-pages:/c/7fdc0e78a636a7ef27bd06f0393dfc83bcc3a92b7e11c2c8ea3a1c086c59ffae",
+        "gh:fcecin/spell@main/ext/spell/spells/profile.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "805c0966e852411c7c7e33161526ac450a573df4d3bd7d5766ff37a7f3389444": {
+      "sha256": "805c0966e852411c7c7e33161526ac450a573df4d3bd7d5766ff37a7f3389444",
+      "names": [
+        "logo.spell"
+      ],
+      "kind": "tongue",
+      "bytes": 9948,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [
+        "f63edb05c1875a9bf255ed0d6ab358abad2a71b187d5e70ff2e2d0dfaa226e91"
+      ],
+      "pins": [
+        "crt"
+      ],
+      "summary": "1x Ribosome Interactive Turtle Graphics Language!",
+      "sources": [
+        "gh-pages:/c/805c0966e852411c7c7e33161526ac450a573df4d3bd7d5766ff37a7f3389444",
+        "gh:fcecin/spell@main/ext/spell/spells/logo.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "87307fd57185249efeedbe6ffa2dc42480938c330d2ddc789bfc6f394c088839": {
+      "sha256": "87307fd57185249efeedbe6ffa2dc42480938c330d2ddc789bfc6f394c088839",
+      "names": [
+        "amber-crt.spell"
+      ],
+      "kind": "layer",
+      "bytes": 6839,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [
+        "202be68f41c5e3057354b72446a9750ef9a006fde2f0b5598c85348fc83853ff",
+        "5c70d98db35e8c769751094ee379de956491eaca7e0782ecee28a4426ba1e628",
+        "9f3670714ffdc5496d4bec8804312fefbd3c72579de21ce13c26980941db8871",
+        "e1a1301ba7e708a3cb7636da26ffe8f5ce7198bdf1e7c728ab469060e9d5a656"
+      ],
+      "pins": [
+        "crt",
+        "surface"
+      ],
+      "summary": "Curried OCap P3 Amber Phosphor Attenuator!",
+      "sources": [
+        "gh-pages:/c/87307fd57185249efeedbe6ffa2dc42480938c330d2ddc789bfc6f394c088839",
+        "gh:fcecin/spell@main/ext/spell/spells/amber-crt.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "8c5d8ca91cf30d6ad4d6cd286dfd0258ce12923d97b911656a12be35f64ab529": {
+      "sha256": "8c5d8ca91cf30d6ad4d6cd286dfd0258ce12923d97b911656a12be35f64ab529",
+      "names": [
+        "scheme-aot.spell"
+      ],
+      "kind": "tongue",
+      "bytes": 12974,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [],
+      "pins": [],
+      "summary": "First-Futamura-Projection Scheme -> C99 -> WASM32 Compiler",
+      "sources": [
+        "gh-pages:/c/8c5d8ca91cf30d6ad4d6cd286dfd0258ce12923d97b911656a12be35f64ab529",
+        "gh:fcecin/spell@main/ext/spell/spells/scheme-aot.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "8dcdc41bbbaadef55d50d0fe87f39f8807fd19cdf32d6183bffaeb4c2e79cd62": {
+      "sha256": "8dcdc41bbbaadef55d50d0fe87f39f8807fd19cdf32d6183bffaeb4c2e79cd62",
+      "names": [
+        "magic-home.spell"
+      ],
+      "kind": "program",
+      "bytes": 124309,
+      "stack": [
+        "rio",
+        "c-kit"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "bb2629e33d15f8be5b43167509557f09b2731a2fcfbaaa27400925653d6f1d7a",
+        "917fe6ce49946fddf2c93680e86d94dbf2692610a0002c729108fc94697b038b"
+      ],
+      "used_by": [],
+      "pins": [
+        "cas",
+        "chan",
+        "compute",
+        "net",
+        "proc",
+        "store",
+        "surface"
+      ],
+      "summary": "define TOPBAR_H 26",
+      "sources": [
+        "gh-pages:/c/8dcdc41bbbaadef55d50d0fe87f39f8807fd19cdf32d6183bffaeb4c2e79cd62",
+        "gh:fcecin/spell@main/ext/spell/spells/magic-home.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "917fe6ce49946fddf2c93680e86d94dbf2692610a0002c729108fc94697b038b": {
+      "sha256": "917fe6ce49946fddf2c93680e86d94dbf2692610a0002c729108fc94697b038b",
+      "names": [
+        "c-kit.spell"
+      ],
+      "kind": "tongue",
+      "bytes": 27210,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [
+        "8dcdc41bbbaadef55d50d0fe87f39f8807fd19cdf32d6183bffaeb4c2e79cd62"
+      ],
+      "pins": [],
+      "summary": "Production 60 FPS WASM32 Application & Game Stdlib (`#! c-kit`)",
+      "sources": [
+        "gh-pages:/c/917fe6ce49946fddf2c93680e86d94dbf2692610a0002c729108fc94697b038b",
+        "gh:fcecin/spell@main/ext/spell/spells/c-kit.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "9f3670714ffdc5496d4bec8804312fefbd3c72579de21ce13c26980941db8871": {
+      "sha256": "9f3670714ffdc5496d4bec8804312fefbd3c72579de21ce13c26980941db8871",
+      "names": [
+        "amber-budget.csv.spell"
+      ],
+      "kind": "program",
+      "bytes": 172,
+      "stack": [
+        "amber-crt",
+        "csv-sheet"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "87307fd57185249efeedbe6ffa2dc42480938c330d2ddc789bfc6f394c088839",
+        "c01c24e2722376fd9bc812ca7785485ce3ba03a0faa060a5c98c3094fa50f1a7"
+      ],
+      "used_by": [],
+      "pins": [],
+      "summary": "#! amber-crt -> csv-sheet",
+      "sources": [
+        "gh-pages:/c/9f3670714ffdc5496d4bec8804312fefbd3c72579de21ce13c26980941db8871",
+        "gh:fcecin/spell@main/ext/spell/spells/amber-budget.csv.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0"
+      ]
+    },
+    "9f412cb07b1619bb8b34ceaa206c29e7f065e64d79fa694bd6e148d0c920857d": {
+      "sha256": "9f412cb07b1619bb8b34ceaa206c29e7f065e64d79fa694bd6e148d0c920857d",
+      "names": [
+        "catalog.spell"
+      ],
+      "kind": "catalog",
+      "bytes": 1003,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [],
+      "pins": [],
+      "summary": "Plain-Text Sea Atlas (Pure DNA — Zero Hardcoding in Ribosome!)",
+      "sources": [
+        "gh-pages:/c/9f412cb07b1619bb8b34ceaa206c29e7f065e64d79fa694bd6e148d0c920857d",
+        "gh:fcecin/spell@main/ext/spell/spells/catalog.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0"
+      ]
+    },
+    "a7bf76396be516045e514cd9bd28f0d525bb53d685ba1314fb50900a8ac81db3": {
+      "sha256": "a7bf76396be516045e514cd9bd28f0d525bb53d685ba1314fb50900a8ac81db3",
+      "names": [
+        "budget.csv.spell"
+      ],
+      "kind": "program",
+      "bytes": 153,
+      "stack": [
+        "csv-sheet"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "c01c24e2722376fd9bc812ca7785485ce3ba03a0faa060a5c98c3094fa50f1a7"
+      ],
+      "used_by": [],
+      "pins": [],
+      "summary": "#! csv-sheet",
+      "sources": [
+        "gh-pages:/c/a7bf76396be516045e514cd9bd28f0d525bb53d685ba1314fb50900a8ac81db3",
+        "gh:fcecin/spell@main/ext/spell/spells/budget.csv.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0"
+      ]
+    },
+    "a8b77b7ebdfc8c81c9d8060b3509d775736b654d8296005c34a434a9b29aa840": {
+      "sha256": "a8b77b7ebdfc8c81c9d8060b3509d775736b654d8296005c34a434a9b29aa840",
+      "names": [
+        "manifesto.md.spell"
+      ],
+      "kind": "program",
+      "bytes": 1343,
+      "stack": [
+        "md"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "1674d94cfdb72400ad6795a1eb76a7ac40c10c28008cba38bb0eac3f5e2c676f"
+      ],
+      "used_by": [],
+      "pins": [],
+      "summary": "A Machine Is a Language",
+      "sources": [
+        "gh-pages:/c/a8b77b7ebdfc8c81c9d8060b3509d775736b654d8296005c34a434a9b29aa840",
+        "gh:fcecin/spell@main/ext/spell/spells/manifesto.md.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0"
+      ]
+    },
+    "ad1ca52a5d6f434520a4ff3a7d117d0fbc2c68e4b07e6810434557f747733dfb": {
+      "sha256": "ad1ca52a5d6f434520a4ff3a7d117d0fbc2c68e4b07e6810434557f747733dfb",
+      "names": [
+        "frame.spell"
+      ],
+      "kind": "layer",
+      "bytes": 4840,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [],
+      "pins": [
+        "cas",
+        "crt",
+        "surface"
+      ],
+      "summary": "Composable Pure-Spell Return Frame Layer (`#! frame`)",
+      "sources": [
+        "gh-pages:/c/ad1ca52a5d6f434520a4ff3a7d117d0fbc2c68e4b07e6810434557f747733dfb",
+        "gh:fcecin/spell@main/ext/spell/spells/frame.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "aea3b2943e028dbebf6227fcef55adc5c44995b5fa592e7196015a2cb1ae3a02": {
+      "sha256": "aea3b2943e028dbebf6227fcef55adc5c44995b5fa592e7196015a2cb1ae3a02",
+      "names": [
+        "crt_cas.spell"
+      ],
+      "kind": "program",
+      "bytes": 597,
+      "stack": [
+        "/c/41a184f10ff9739a87380fc684350562843ec1be2ac457f233a6d2f2067fc9fb"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "41a184f10ff9739a87380fc684350562843ec1be2ac457f233a6d2f2067fc9fb"
+      ],
+      "used_by": [
+        "f200d0033e067949408b6e3431f77e19327701c3be800f815b81153e930af9db"
+      ],
+      "pins": [
+        "crt"
+      ],
+      "summary": "Zero-Overhead Userland CRT/VGA/Audio Device Driver!",
+      "sources": [
+        "gh-pages:/c/aea3b2943e028dbebf6227fcef55adc5c44995b5fa592e7196015a2cb1ae3a02"
+      ]
+    },
+    "b05f75b4259d487d08a21c97ac92006a78f3666319b7d28e3e7d9a18eb2404b6": {
+      "sha256": "b05f75b4259d487d08a21c97ac92006a78f3666319b7d28e3e7d9a18eb2404b6",
+      "names": [
+        "basic.spell"
+      ],
+      "kind": "tongue",
+      "bytes": 11395,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [
+        "2e4dd00d67122b887d1f2892d7b1db8143244d776464f4be90ee373b52d36e3d"
+      ],
+      "pins": [
+        "crt"
+      ],
+      "summary": "1981 Line-Numbered Microcomputer BASIC on SPELL/1!",
+      "sources": [
+        "gh-pages:/c/b05f75b4259d487d08a21c97ac92006a78f3666319b7d28e3e7d9a18eb2404b6",
+        "gh:fcecin/spell@main/ext/spell/spells/basic.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "b5d1bb450eddd4a53aab2c70f0b3cbdb4494a78f1c4e4fc794b1f2294b460194": {
+      "sha256": "b5d1bb450eddd4a53aab2c70f0b3cbdb4494a78f1c4e4fc794b1f2294b460194",
+      "names": [
+        "coral-room.spell"
+      ],
+      "kind": "tongue",
+      "bytes": 9186,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [
+        "49378ec008dee7e93ef6c6bec16096bc1cd7872732a0e509fbbcf07298b81d8a"
+      ],
+      "pins": [
+        "cas",
+        "chan",
+        "crt",
+        "surface"
+      ],
+      "summary": "1x Ribosome Multiplayer Shared-Board + CAS Snapshot Machine!",
+      "sources": [
+        "gh-pages:/c/b5d1bb450eddd4a53aab2c70f0b3cbdb4494a78f1c4e4fc794b1f2294b460194",
+        "gh:fcecin/spell@main/ext/spell/spells/coral-room.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "b809bfb56d0d370fc8909dde77adaf8b7b94834e5bd5b016acd773dbb4e33f2a": {
+      "sha256": "b809bfb56d0d370fc8909dde77adaf8b7b94834e5bd5b016acd773dbb4e33f2a",
+      "names": [
+        "arcade.spell"
+      ],
+      "kind": "tongue",
+      "bytes": 1916,
+      "stack": [
+        "crt"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "316dfd62c9bdf3119c9a6a69b53281411b5ef8cfcf3dfa47492a35213f343391"
+      ],
+      "used_by": [
+        "3b9cb78cc5f21d9f4e86097f686f963dcee3a1143bacad902733f4089211879e",
+        "557600d608e4aa44ab93db6d99e00ccb9434b0c5bb78c10453df99b8e2cdf835"
+      ],
+      "pins": [],
+      "summary": "Tongue 1: 320x200 Retro Sprite Arcade Console",
+      "sources": [
+        "gh-pages:/c/b809bfb56d0d370fc8909dde77adaf8b7b94834e5bd5b016acd773dbb4e33f2a",
+        "gh:fcecin/spell@main/ext/spell/spells/arcade.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "b99f87fe2d348ad451df6ab919da5c6914dba54e4094d450b3f3ef00a27cb62e": {
+      "sha256": "b99f87fe2d348ad451df6ab919da5c6914dba54e4094d450b3f3ef00a27cb62e",
+      "names": [
+        "xray.spell"
+      ],
+      "kind": "tongue",
+      "bytes": 3028,
+      "stack": [
+        "crt"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "316dfd62c9bdf3119c9a6a69b53281411b5ef8cfcf3dfa47492a35213f343391"
+      ],
+      "used_by": [],
+      "pins": [],
+      "summary": "80x25 IBM VGA Text Mode Live Machine X-Ray!",
+      "sources": [
+        "gh-pages:/c/b99f87fe2d348ad451df6ab919da5c6914dba54e4094d450b3f3ef00a27cb62e",
+        "gh:fcecin/spell@main/ext/spell/spells/xray.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "bb2629e33d15f8be5b43167509557f09b2731a2fcfbaaa27400925653d6f1d7a": {
+      "sha256": "bb2629e33d15f8be5b43167509557f09b2731a2fcfbaaa27400925653d6f1d7a",
+      "names": [
+        "rio.spell"
+      ],
+      "kind": "layer",
+      "bytes": 77954,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [
+        "8dcdc41bbbaadef55d50d0fe87f39f8807fd19cdf32d6183bffaeb4c2e79cd62"
+      ],
+      "pins": [
+        "cas",
+        "chan",
+        "clock",
+        "compute",
+        "net",
+        "proc",
+        "store",
+        "surface"
+      ],
+      "summary": "Plan-9 Portal Compositor OCap Wrapper Layer (`#! rio`)",
+      "sources": [
+        "gh-pages:/c/bb2629e33d15f8be5b43167509557f09b2731a2fcfbaaa27400925653d6f1d7a",
+        "gh:fcecin/spell@main/ext/spell/spells/rio.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "be3bd3eca6bf831c80dc5c6279f825e6d76b65dcb3339d92559b77a44133f249": {
+      "sha256": "be3bd3eca6bf831c80dc5c6279f825e6d76b65dcb3339d92559b77a44133f249",
+      "names": [
+        "scheme.spell"
+      ],
+      "kind": "tongue",
+      "bytes": 813,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [
+        "79c70ce51441d1c26af9e8c236524a481fae26b0bfa06fc3a390906e435162e6",
+        "7d691702eddf4ae601b49d8bb109ab5fb6674cce9368af1d1742c7e068d59bbd",
+        "cd1c2deb9b503bae84d89ef5ece15c7e14d172b3f6a59157f151543e8b63f89a"
+      ],
+      "pins": [
+        "compute"
+      ],
+      "summary": "Self-Optimizing Scheme on SPELL/1",
+      "sources": [
+        "gh-pages:/c/be3bd3eca6bf831c80dc5c6279f825e6d76b65dcb3339d92559b77a44133f249",
+        "gh:fcecin/spell@main/ext/spell/spells/scheme.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "c01c24e2722376fd9bc812ca7785485ce3ba03a0faa060a5c98c3094fa50f1a7": {
+      "sha256": "c01c24e2722376fd9bc812ca7785485ce3ba03a0faa060a5c98c3094fa50f1a7",
+      "names": [
+        "csv-sheet.spell"
+      ],
+      "kind": "tongue",
+      "bytes": 11915,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [
+        "553625a7cddb064625c4d3603d375130830dfcd6b5b2a62c5d062c9d75774463",
+        "9f3670714ffdc5496d4bec8804312fefbd3c72579de21ce13c26980941db8871",
+        "a7bf76396be516045e514cd9bd28f0d525bb53d685ba1314fb50900a8ac81db3",
+        "e1a1301ba7e708a3cb7636da26ffe8f5ce7198bdf1e7c728ab469060e9d5a656"
+      ],
+      "pins": [
+        "crt"
+      ],
+      "summary": "1x Ribosome CSV Spreadsheet Machine!",
+      "sources": [
+        "gh-pages:/c/c01c24e2722376fd9bc812ca7785485ce3ba03a0faa060a5c98c3094fa50f1a7",
+        "gh:fcecin/spell@main/ext/spell/spells/csv-sheet.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "c852e80f0d2cd1f87061588089c2ae7524fa5c98b1a83834362fd3859da0015b": {
+      "sha256": "c852e80f0d2cd1f87061588089c2ae7524fa5c98b1a83834362fd3859da0015b",
+      "names": [
+        "c-wasm.spell"
+      ],
+      "kind": "tongue",
+      "bytes": 36339,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [
+        "d247a94005ca2fa54b8be3a6118cbe8fbadea16c0973167a5c054b04806a150a",
+        "f3499153f304414878467f94dfd27308fc8d7ff0a74b74f956a9c9ab6ccbfc50"
+      ],
+      "pins": [
+        "cas",
+        "chan",
+        "clock",
+        "compute",
+        "crt",
+        "net",
+        "store",
+        "surface"
+      ],
+      "summary": "Live C99 -> WASM32 (\\x00asm) AOT Tongue on 7-Pin SPELL/1",
+      "sources": [
+        "gh-pages:/c/c852e80f0d2cd1f87061588089c2ae7524fa5c98b1a83834362fd3859da0015b",
+        "gh:fcecin/spell@main/ext/spell/spells/c-wasm.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "ca3c561bf1b8668a2876506ba5b6992b5e13bd9d3b44dc03d025687fda5c8c24": {
+      "sha256": "ca3c561bf1b8668a2876506ba5b6992b5e13bd9d3b44dc03d025687fda5c8c24",
+      "names": [
+        "stars.forth.spell"
+      ],
+      "kind": "program",
+      "bytes": 1175,
+      "stack": [
+        "forth"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "d5c364bbb07f3341806e770d0570854285a833330fd6e3e3be9cbf7db93d14c6"
+      ],
+      "used_by": [],
+      "pins": [],
+      "summary": "Zero-Grammar Quantum Floor Stack Machine Demo!",
+      "sources": [
+        "gh-pages:/c/ca3c561bf1b8668a2876506ba5b6992b5e13bd9d3b44dc03d025687fda5c8c24",
+        "gh:fcecin/spell@main/ext/spell/spells/stars.forth.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0"
+      ]
+    },
+    "cc7fa9d03690b5a11d67f810de152a9de8bf92e24249fb067102c3e80cbf9353": {
+      "sha256": "cc7fa9d03690b5a11d67f810de152a9de8bf92e24249fb067102c3e80cbf9353",
+      "names": [
+        "magic-room.spell"
+      ],
+      "kind": "tongue",
+      "bytes": 20849,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [],
+      "pins": [
+        "compute",
+        "crt",
+        "surface"
+      ],
+      "summary": "Living Cathode-Ray Instrument (`#! magic-room`)",
+      "sources": [
+        "gh-pages:/c/cc7fa9d03690b5a11d67f810de152a9de8bf92e24249fb067102c3e80cbf9353",
+        "gh:fcecin/spell@main/ext/spell/spells/magic-room.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "cd1c2deb9b503bae84d89ef5ece15c7e14d172b3f6a59157f151543e8b63f89a": {
+      "sha256": "cd1c2deb9b503bae84d89ef5ece15c7e14d172b3f6a59157f151543e8b63f89a",
+      "names": [
+        "jit-fractal.scm.spell"
+      ],
+      "kind": "program",
+      "bytes": 1503,
+      "stack": [
+        "profile",
+        "wasm-jit",
+        "scheme"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "7fdc0e78a636a7ef27bd06f0393dfc83bcc3a92b7e11c2c8ea3a1c086c59ffae",
+        "f4884a9df5a3b8523ee6141b5559f015e041bd0f63fe102e69ada43874f481f1",
+        "be3bd3eca6bf831c80dc5c6279f825e6d76b65dcb3339d92559b77a44133f249"
+      ],
+      "used_by": [],
+      "pins": [],
+      "summary": "3-Layer Tooling Cascade over Unmodified Scheme Sierpinski!",
+      "sources": [
+        "gh-pages:/c/cd1c2deb9b503bae84d89ef5ece15c7e14d172b3f6a59157f151543e8b63f89a",
+        "gh:fcecin/spell@main/ext/spell/spells/jit-fractal.scm.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0"
+      ]
+    },
+    "cdd881b5659b301ed308f7c0902e27ae1b0ee351b74f4cf0546fcbd14fe61d80": {
+      "sha256": "cdd881b5659b301ed308f7c0902e27ae1b0ee351b74f4cf0546fcbd14fe61d80",
+      "names": [
+        "mini-lua-aot.spell"
+      ],
+      "kind": "tongue",
+      "bytes": 11901,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [],
+      "pins": [],
+      "summary": "Mini-Lua -> C99 -> WASM32 AOT Compiler (via crt-rt.spell)",
+      "sources": [
+        "gh-pages:/c/cdd881b5659b301ed308f7c0902e27ae1b0ee351b74f4cf0546fcbd14fe61d80",
+        "gh:fcecin/spell@main/ext/spell/spells/mini-lua-aot.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "d0e3dc9ebdb6052348422fadb6810dc9929f8a00e2ea3075addd793c59c6b395": {
+      "sha256": "d0e3dc9ebdb6052348422fadb6810dc9929f8a00e2ea3075addd793c59c6b395",
+      "names": [
+        "cloud-monitor.spell"
+      ],
+      "kind": "tongue",
+      "bytes": 4200,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [],
+      "pins": [
+        "crt",
+        "proc"
+      ],
+      "summary": "Unprivileged Live Local Cloud Monitor (`proc:ro`)",
+      "sources": [
+        "gh-pages:/c/d0e3dc9ebdb6052348422fadb6810dc9929f8a00e2ea3075addd793c59c6b395",
+        "gh:fcecin/spell@main/ext/spell/spells/cloud-monitor.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "d247a94005ca2fa54b8be3a6118cbe8fbadea16c0973167a5c054b04806a150a": {
+      "sha256": "d247a94005ca2fa54b8be3a6118cbe8fbadea16c0973167a5c054b04806a150a",
+      "names": [
+        "mandelbrot_hd_cas.spell"
+      ],
+      "kind": "program",
+      "bytes": 4447,
+      "stack": [
+        "/c/c852e80f0d2cd1f87061588089c2ae7524fa5c98b1a83834362fd3859da0015b"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "c852e80f0d2cd1f87061588089c2ae7524fa5c98b1a83834362fd3859da0015b"
+      ],
+      "used_by": [],
+      "pins": [],
+      "summary": "320x200 (64,000 px) Real-Time Mandelbrot Compiled Live to \\x00asm!",
+      "sources": [
+        "gh-pages:/c/d247a94005ca2fa54b8be3a6118cbe8fbadea16c0973167a5c054b04806a150a"
+      ]
+    },
+    "d2f1c01440b1b06f105277f3921f69ef582180088feb1d6e5947dd28398de5ec": {
+      "sha256": "d2f1c01440b1b06f105277f3921f69ef582180088feb1d6e5947dd28398de5ec",
+      "names": [
+        "mode40.spell"
+      ],
+      "kind": "program",
+      "bytes": 2266,
+      "stack": [
+        "crt"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "316dfd62c9bdf3119c9a6a69b53281411b5ef8cfcf3dfa47492a35213f343391"
+      ],
+      "used_by": [],
+      "pins": [],
+      "summary": "40x25 Chunky Retro Mode + Single-Glyph `@` Reader Macro!",
+      "sources": [
+        "gh-pages:/c/d2f1c01440b1b06f105277f3921f69ef582180088feb1d6e5947dd28398de5ec",
+        "gh:fcecin/spell@main/ext/spell/spells/mode40.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0"
+      ]
+    },
+    "d5c364bbb07f3341806e770d0570854285a833330fd6e3e3be9cbf7db93d14c6": {
+      "sha256": "d5c364bbb07f3341806e770d0570854285a833330fd6e3e3be9cbf7db93d14c6",
+      "names": [
+        "forth.spell"
+      ],
+      "kind": "tongue",
+      "bytes": 12083,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [
+        "ca3c561bf1b8668a2876506ba5b6992b5e13bd9d3b44dc03d025687fda5c8c24"
+      ],
+      "pins": [],
+      "summary": "Zero-Grammar Stack Machine on the 8-Line Ouroboros!",
+      "sources": [
+        "gh-pages:/c/d5c364bbb07f3341806e770d0570854285a833330fd6e3e3be9cbf7db93d14c6",
+        "gh:fcecin/spell@main/ext/spell/spells/forth.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "df6089f37da76e662a27273619f42092424e4dda42f937c12d1d326cd3306df0": {
+      "sha256": "df6089f37da76e662a27273619f42092424e4dda42f937c12d1d326cd3306df0",
+      "names": [
+        "tiny-c.spell"
+      ],
+      "kind": "tongue",
+      "bytes": 16455,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [
+        "202be68f41c5e3057354b72446a9750ef9a006fde2f0b5598c85348fc83853ff",
+        "5807cecda2399ecd7d6da6d41d941af452a5d837fa8b2b8d177ec314db91726e",
+        "5c70d98db35e8c769751094ee379de956491eaca7e0782ecee28a4426ba1e628",
+        "ec80cb01d2120915763eb1f7ebd318ab330f60c4814b8c656ed39e233fa3304f"
+      ],
+      "pins": [
+        "compute",
+        "crt"
+      ],
+      "summary": "1x Ribosome Tiny-C Interpreter on SPELL/1!",
+      "sources": [
+        "gh-pages:/c/df6089f37da76e662a27273619f42092424e4dda42f937c12d1d326cd3306df0",
+        "gh:fcecin/spell@main/ext/spell/spells/tiny-c.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "df7e4e7c5f366d89273fa933e2964b594dc574140d8b6b98b2c63c3c080c8763": {
+      "sha256": "df7e4e7c5f366d89273fa933e2964b594dc574140d8b6b98b2c63c3c080c8763",
+      "names": [
+        "sierpinski.bf.spell"
+      ],
+      "kind": "program",
+      "bytes": 374,
+      "stack": [
+        "bf"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "766f05900677345f24d0c0fbb935a64b209f7e5627a242960fd54449b211c1ca"
+      ],
+      "used_by": [],
+      "pins": [],
+      "summary": "Pure Brainfuck Sierpinski Triangle (16 rows)!",
+      "sources": [
+        "gh-pages:/c/df7e4e7c5f366d89273fa933e2964b594dc574140d8b6b98b2c63c3c080c8763",
+        "gh:fcecin/spell@main/ext/spell/spells/sierpinski.bf.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0"
+      ]
+    },
+    "e1a1301ba7e708a3cb7636da26ffe8f5ce7198bdf1e7c728ab469060e9d5a656": {
+      "sha256": "e1a1301ba7e708a3cb7636da26ffe8f5ce7198bdf1e7c728ab469060e9d5a656",
+      "names": [
+        "amber_budget_cas.spell"
+      ],
+      "kind": "program",
+      "bytes": 282,
+      "stack": [
+        "/c/87307fd57185249efeedbe6ffa2dc42480938c330d2ddc789bfc6f394c088839",
+        "/c/c01c24e2722376fd9bc812ca7785485ce3ba03a0faa060a5c98c3094fa50f1a7"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "87307fd57185249efeedbe6ffa2dc42480938c330d2ddc789bfc6f394c088839",
+        "c01c24e2722376fd9bc812ca7785485ce3ba03a0faa060a5c98c3094fa50f1a7"
+      ],
+      "used_by": [],
+      "pins": [],
+      "summary": "#! /c/87307fd57185249efeedbe6ffa2dc42480938c330d2ddc789bfc6f394c088839 -> /c/c01c24e2722376fd9bc812ca7785485ce3ba03a0faa060a5c98c3094fa50f1a7",
+      "sources": [
+        "gh-pages:/c/e1a1301ba7e708a3cb7636da26ffe8f5ce7198bdf1e7c728ab469060e9d5a656"
+      ]
+    },
+    "e4334a4132a5972a41702efeaaaf39f24f8f15e09a30355950067004fc1e2ee1": {
+      "sha256": "e4334a4132a5972a41702efeaaaf39f24f8f15e09a30355950067004fc1e2ee1",
+      "names": [
+        "life.lua.spell"
+      ],
+      "kind": "program",
+      "bytes": 3232,
+      "stack": [
+        "mini-lua"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "591ef28d8454a5d83790a1dae2030e2c7ad1fb54a96a0bc7b27b459a6d4c73b5"
+      ],
+      "used_by": [],
+      "pins": [],
+      "summary": "#! mini-lua",
+      "sources": [
+        "gh-pages:/c/e4334a4132a5972a41702efeaaaf39f24f8f15e09a30355950067004fc1e2ee1",
+        "gh:fcecin/spell@main/ext/spell/spells/life.lua.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0"
+      ]
+    },
+    "ec80cb01d2120915763eb1f7ebd318ab330f60c4814b8c656ed39e233fa3304f": {
+      "sha256": "ec80cb01d2120915763eb1f7ebd318ab330f60c4814b8c656ed39e233fa3304f",
+      "names": [
+        "mandelbrot_c_cas.spell"
+      ],
+      "kind": "program",
+      "bytes": 1921,
+      "stack": [
+        "/c/df6089f37da76e662a27273619f42092424e4dda42f937c12d1d326cd3306df0"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "df6089f37da76e662a27273619f42092424e4dda42f937c12d1d326cd3306df0"
+      ],
+      "used_by": [],
+      "pins": [],
+      "summary": "Fixed-Point Mandelbrot Set in Pure C Syntax on SPELL/1!",
+      "sources": [
+        "gh-pages:/c/ec80cb01d2120915763eb1f7ebd318ab330f60c4814b8c656ed39e233fa3304f"
+      ]
+    },
+    "f200d0033e067949408b6e3431f77e19327701c3be800f815b81153e930af9db": {
+      "sha256": "f200d0033e067949408b6e3431f77e19327701c3be800f815b81153e930af9db",
+      "names": [
+        "scheme_cas.spell"
+      ],
+      "kind": "program",
+      "bytes": 10142,
+      "stack": [
+        "/c/aea3b2943e028dbebf6227fcef55adc5c44995b5fa592e7196015a2cb1ae3a02"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "aea3b2943e028dbebf6227fcef55adc5c44995b5fa592e7196015a2cb1ae3a02"
+      ],
+      "used_by": [
+        "11f99fd78147e1539bf658de215f8d7a15dc807a84fc4531ac8045217cbd112d"
+      ],
+      "pins": [],
+      "summary": "A REAL Scheme Interpreter Bootstrapped INSIDE `spell0`!",
+      "sources": [
+        "gh-pages:/c/f200d0033e067949408b6e3431f77e19327701c3be800f815b81153e930af9db"
+      ]
+    },
+    "f3499153f304414878467f94dfd27308fc8d7ff0a74b74f956a9c9ab6ccbfc50": {
+      "sha256": "f3499153f304414878467f94dfd27308fc8d7ff0a74b74f956a9c9ab6ccbfc50",
+      "names": [
+        "mandelbrot_hd.c.spell"
+      ],
+      "kind": "program",
+      "bytes": 4386,
+      "stack": [
+        "c-wasm"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "c852e80f0d2cd1f87061588089c2ae7524fa5c98b1a83834362fd3859da0015b"
+      ],
+      "used_by": [],
+      "pins": [
+        "compute",
+        "surface"
+      ],
+      "summary": "320x200 (64,000 px) Real-Time Mandelbrot Compiled Live to \\x00asm!",
+      "sources": [
+        "gh-pages:/c/f3499153f304414878467f94dfd27308fc8d7ff0a74b74f956a9c9ab6ccbfc50",
+        "gh:fcecin/spell@main/ext/spell/spells/mandelbrot_hd.c.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0"
+      ]
+    },
+    "f37abeccc1ffc3f33cab2e8ae9cf5fb7e563930fc0dd524c3cc83ec0d562106d": {
+      "sha256": "f37abeccc1ffc3f33cab2e8ae9cf5fb7e563930fc0dd524c3cc83ec0d562106d",
+      "names": [
+        "lua-wasm.spell"
+      ],
+      "kind": "tongue",
+      "bytes": 16163,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [
+        "22ba9f56018f3888142ca1755dd489ccd21f5493f683fde259c197ab12f55233",
+        "2dc0df9bff6a38e21ff4cb67c68a8251e6bce6f9cdb2df3251da3149cd6d66ed"
+      ],
+      "pins": [
+        "clock",
+        "compute",
+        "crt",
+        "surface"
+      ],
+      "summary": "3-Stage Lua -> C99 -> WASM32 (\\x00asm) AOT Compiler",
+      "sources": [
+        "gh-pages:/c/f37abeccc1ffc3f33cab2e8ae9cf5fb7e563930fc0dd524c3cc83ec0d562106d",
+        "gh:fcecin/spell@main/ext/spell/spells/lua-wasm.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "f4884a9df5a3b8523ee6141b5559f015e041bd0f63fe102e69ada43874f481f1": {
+      "sha256": "f4884a9df5a3b8523ee6141b5559f015e041bd0f63fe102e69ada43874f481f1",
+      "names": [
+        "wasm-jit.spell"
+      ],
+      "kind": "layer",
+      "bytes": 1005,
+      "stack": [],
+      "sea_refs": [],
+      "parents": [],
+      "used_by": [
+        "202be68f41c5e3057354b72446a9750ef9a006fde2f0b5598c85348fc83853ff",
+        "5c70d98db35e8c769751094ee379de956491eaca7e0782ecee28a4426ba1e628",
+        "7d691702eddf4ae601b49d8bb109ab5fb6674cce9368af1d1742c7e068d59bbd",
+        "cd1c2deb9b503bae84d89ef5ece15c7e14d172b3f6a59157f151543e8b63f89a"
+      ],
+      "pins": [
+        "compute"
+      ],
+      "summary": "Fail-Closed AOT Capability Guard (SPELL/1 §7.2)",
+      "sources": [
+        "gh-pages:/c/f4884a9df5a3b8523ee6141b5559f015e041bd0f63fe102e69ada43874f481f1",
+        "gh:fcecin/spell@main/ext/spell/spells/wasm-jit.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0",
+        "pack:/c/cc787e807e8114534463accb030841776330bc853ec29e783603a09f2df04a00"
+      ]
+    },
+    "f63edb05c1875a9bf255ed0d6ab358abad2a71b187d5e70ff2e2d0dfaa226e91": {
+      "sha256": "f63edb05c1875a9bf255ed0d6ab358abad2a71b187d5e70ff2e2d0dfaa226e91",
+      "names": [
+        "spiro.logo.spell"
+      ],
+      "kind": "program",
+      "bytes": 413,
+      "stack": [
+        "logo"
+      ],
+      "sea_refs": [],
+      "parents": [
+        "805c0966e852411c7c7e33161526ac450a573df4d3bd7d5766ff37a7f3389444"
+      ],
+      "used_by": [],
+      "pins": [],
+      "summary": "Neon Mandala in Pure Logo Turtle Graphics!",
+      "sources": [
+        "gh-pages:/c/f63edb05c1875a9bf255ed0d6ab358abad2a71b187d5e70ff2e2d0dfaa226e91",
+        "gh:fcecin/spell@main/ext/spell/spells/spiro.logo.spell",
+        "pack:/c/2611cc00cc751a32bcfd22e584dbb6af4a5400a8606dc8a12ae0a866656b93c0"
+      ]
+    }
+  }
+}

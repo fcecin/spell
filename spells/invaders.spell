@@ -1,0 +1,323 @@
+#! arcade
+; spells/invaders.spell — Playable Space Invaders written 100% in UTF-8 `.spell`!
+; Zero Space Invaders code exists in machine.shimu or vmsdk.shimu.
+
+sprite squid #ff6b9d
+...##...
+..####..
+.######.
+##.##.##
+########
+..#..#..
+.#.##.#.
+#.#..#.#
+end
+
+sprite crab #5ce1e6
+..#...#..
+...#.#...
+..#####..
+.##.#.##.
+#########
+#.#####.#
+#.#...#.#
+...#.#...
+end
+
+sprite octo #ffe066
+...####...
+.########.
+##########
+###.##.###
+##########
+..##..##..
+.##.##.##.
+##......##
+end
+
+sprite ship #7bf1a8
+.....#.....
+....###....
+....###....
+.#########.
+###########
+###########
+###########
+end
+
+reg ship_x 148
+reg ship_dx 0
+reg lives 3
+reg score 0
+reg wave 1
+reg game_over false
+reg tick_n 0
+
+; Player laser (bx < 0 means inactive)
+reg bx -1
+reg by -1
+
+; Alien bomb (ex < 0 means inactive)
+reg ex -1
+reg ey -1
+
+; Invader swarm state: parallel lists of x, y, alive, kind
+reg inv_x (list)
+reg inv_y (list)
+reg inv_alive (list)
+reg inv_kind (list)
+reg inv_dir 1
+reg inv_cd 0
+reg inv_left 0
+
+; 3 destructible shields (hp 0..4)
+reg sh_x (list 54 146 238)
+reg sh_hp (list 4 4 4)
+
+; Starfield background (static deterministic coordinates)
+reg stars_x (list 18 47 93 131 174 212 260 295 36 112 198 278 68 156 244)
+reg stars_y (list 24 62 31 85 44 72 28 55 120 142 110 135 164 152 170)
+
+opcode spawn_wave () {
+  set inv_x (list)
+  set inv_y (list)
+  set inv_alive (list)
+  set inv_kind (list)
+  local r 0
+  while (< r 3) {
+    local c 0
+    while (< c 8) {
+      set inv_x (push inv_x (+ 34 (* c 32)))
+      set inv_y (push inv_y (+ 28 (* r 22)))
+      set inv_alive (push inv_alive 1)
+      if (= r 0) {
+        set inv_kind (push inv_kind "squid")
+      } else if (= r 1) {
+        set inv_kind (push inv_kind "crab")
+      } else {
+        set inv_kind (push inv_kind "octo")
+      }
+      set c (+ c 1)
+    }
+    set r (+ r 1)
+  }
+  set inv_dir 1
+  set inv_cd 0
+  set inv_left 24
+  set bx -1
+  set ex -1
+}
+
+opcode reset_game () {
+  set ship_x 148
+  set ship_dx 0
+  set lives 3
+  set score 0
+  set wave 1
+  set game_over false
+  set sh_hp (list 4 4 4)
+  spawn_wave
+}
+
+opcode fire_laser () {
+  if (and (not game_over) (< bx 0)) {
+    set bx (+ ship_x 10)
+    set by 174
+    sfx_laser
+  }
+}
+
+opcode step_invaders () {
+  local n (llen inv_x)
+  local hit_edge false
+  local i 0
+  local step_px (* inv_dir (+ 3 (min 4 wave)))
+  while (< i n) {
+    if (= (lget inv_alive i 0) 1) {
+      local nx (+ (lget inv_x i 0) step_px)
+      if (or (< nx 10) (> nx 290)) { set hit_edge true }
+    }
+    set i (+ i 1)
+  }
+  set i 0
+  while (< i n) {
+    if (= (lget inv_alive i 0) 1) {
+      if hit_edge {
+        local ny (+ (lget inv_y i 0) 9)
+        set inv_y (lset inv_y i ny)
+        if (>= ny 158) { set game_over true }
+      } else {
+        set inv_x (lset inv_x i (+ (lget inv_x i 0) step_px))
+      }
+    }
+    set i (+ i 1)
+  }
+  if hit_edge { set inv_dir (- 0 inv_dir) }
+}
+
+opcode maybe_drop_bomb () {
+  if (< ex 0) {
+    local tries 0
+    local n (llen inv_x)
+    while (and (< tries 6) (< ex 0)) {
+      local idx (rand n)
+      if (= (lget inv_alive idx 0) 1) {
+        set ex (+ (lget inv_x idx 0) 8)
+        set ey (+ (lget inv_y idx 0) 12)
+      }
+      set tries (+ tries 1)
+    }
+  }
+}
+
+reset_game
+
+on key (k act txt) {
+  if (= act "down") {
+    if (or (= k "left") (= k "a"))  { set ship_dx -4 }
+    if (or (= k "right") (= k "d")) { set ship_dx 4 }
+    if (or (= k "space") (= k "up") (= k "w")) { fire_laser }
+    if (= k "r") { reset_game }
+  } else if (= act "up") {
+    if (and (or (= k "left") (= k "a")) (< ship_dx 0))  { set ship_dx 0 }
+    if (and (or (= k "right") (= k "d")) (> ship_dx 0)) { set ship_dx 0 }
+  }
+}
+
+on tick () {
+  set tick_n (+ tick_n 1)
+  if game_over { return nil }
+
+  ; Move player cannon
+  set ship_x (clamp (+ ship_x ship_dx) 8 290)
+
+  ; Move player laser & check shield/invader hits
+  if (>= bx 0) {
+    set by (- by 7)
+    if (< by 14) {
+      set bx -1
+    } else {
+      local n (llen inv_x)
+      local i 0
+      while (and (< i n) (>= bx 0)) {
+        if (= (lget inv_alive i 0) 1) {
+          local ix (lget inv_x i 0)
+          local iy (lget inv_y i 0)
+          if (hit_box bx by 3 7 ix iy 18 14) {
+            set inv_alive (lset inv_alive i 0)
+            set inv_left (- inv_left 1)
+            set bx -1
+            local kd (lget inv_kind i "octo")
+            if (= kd "squid") { set score (+ score 30) }
+            else if (= kd "crab") { set score (+ score 20) }
+            else { set score (+ score 10) }
+            sfx_boom
+          }
+        }
+        set i (+ i 1)
+      }
+    }
+  }
+
+  ; Next wave when cleared
+  if (<= inv_left 0) {
+    set wave (+ wave 1)
+    sfx_win
+    spawn_wave
+    return nil
+  }
+
+  ; Step invaders on cadence (faster as fewer remain!)
+  set inv_cd (+ inv_cd 1)
+  local cadence (max 3 (- 14 (/ (- 24 inv_left) 2)))
+  if (>= inv_cd cadence) {
+    set inv_cd 0
+    step_invaders
+    maybe_drop_bomb
+  }
+
+  ; Step alien bomb
+  if (>= ex 0) {
+    set ey (+ ey 3)
+    ; Check shield hits
+    local s 0
+    while (and (< s 3) (>= ex 0)) {
+      local hp (lget sh_hp s 0)
+      local sx (lget sh_x s 0)
+      if (and (> hp 0) (hit_box ex ey 3 6 sx 154 28 10)) {
+        set sh_hp (lset sh_hp s (- hp 1))
+        set ex -1
+        sfx_boom
+      }
+      set s (+ s 1)
+    }
+    ; Check player hit
+    if (and (>= ex 0) (hit_box ex ey 3 6 ship_x 178 22 14)) {
+      set ex -1
+      set lives (- lives 1)
+      sfx_boom
+      if (<= lives 0) { set game_over true }
+    }
+    if (> ey 196) { set ex -1 }
+  }
+}
+
+on draw () {
+  hw.clear "#070a12"
+
+  ; Subtle stars
+  local si 0
+  local sn (llen stars_x)
+  while (< si sn) {
+    hw.pixel (lget stars_x si 0) (lget stars_y si 0) "#354059"
+    set si (+ si 1)
+  }
+
+  ; HUD bar
+  hw.rect 0 0 320 14 "#101624" true
+  hw.text 6 3 (str "SCORE " score) "#f7f3e3" 1 "8x8"
+  hw.text 128 3 (str "WAVE " wave) "#5ce1e6" 1 "8x8"
+  hw.text 242 3 (str "LIVES " lives) "#7bf1a8" 1 "8x8"
+
+  ; Shields
+  local s 0
+  while (< s 3) {
+    local hp (lget sh_hp s 0)
+    if (> hp 0) {
+      local sx (lget sh_x s 0)
+      local col "#38b000"
+      if (= hp 2) { set col "#ffd166" }
+      if (= hp 1) { set col "#ef476f" }
+      hw.rect sx 154 28 (+ 4 (* hp 2)) col true
+    }
+    set s (+ s 1)
+  }
+
+  ; Invaders (pre-rendered sprite blits!)
+  local n (llen inv_x)
+  local i 0
+  while (< i n) {
+    if (= (lget inv_alive i 0) 1) {
+      draw_sprite (lget inv_kind i "crab") (lget inv_x i 0) (lget inv_y i 0) 2
+    }
+    set i (+ i 1)
+  }
+
+  ; Player cannon
+  draw_sprite "ship" ship_x 178 2
+
+  ; Laser & bomb
+  if (>= bx 0) { hw.rect bx by 2 7 "#9ef01a" true }
+  if (>= ex 0) { hw.rect ex ey 3 6 "#ff4d6d" true }
+
+  ; Ground line & controls hint
+  hw.line 4 194 316 194 "#2b3854"
+
+  if game_over {
+    hw.rect 62 72 196 52 "#141826" true
+    hw.rect 62 72 196 52 "#ff4d6d" false
+    hw.text 118 82 "GAME OVER" "#ff4d6d" 1 "8x8"
+    hw.text 82 98 "PRESS R TO PLAY AGAIN" "#f7f3e3" 1 "8x8"
+    hw.text 76 112 "F2:SHEET  F3:X-RAY ISA" "#5ce1e6" 1 "5x7"
+  }
+}

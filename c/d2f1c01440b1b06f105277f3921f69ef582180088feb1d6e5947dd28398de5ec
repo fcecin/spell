@@ -1,0 +1,77 @@
+#! crt
+; spells/mode40.spell — 40x25 Chunky Retro Mode + Single-Glyph `@` Reader Macro!
+; Proves the machine can rewrite its parser down to a single UTF-8 character.
+
+hw.mode "text" 40 25
+hw.title "spell — 40x25 Chunky Mode (@ Reader Macro)"
+
+reg _banner_ops (list)
+reg cur_x 18
+reg cur_y 14
+reg trail (list)
+
+opcode add_at (col row color text) {
+  set _banner_ops (push _banner_ops (list col row color text))
+}
+
+; SINGLE-CHARACTER READER MACRO: `@col,row,#color text...`
+; Immediately parses coordinates + color straight off the raw UTF-8 tape!
+reader @ {
+  local ln (tape.line)
+  local sp (sidx ln " ")
+  local head ln
+  local body ""
+  if (> sp 0) {
+    set head (sslice ln 0 sp)
+    set body (sslice ln (+ sp 1))
+  }
+  local ps (ssplit head ",")
+  local c (to_int (lget ps 0 "0"))
+  local r (to_int (lget ps 1 "0"))
+  local col (lget ps 2 "#ffe066")
+  tape.emit (str "add_at " c " " r " \"" col "\" \"" body "\"\n")
+}
+
+; Look — from THIS BYTE ONWARD, `@col,row,#color` IS native syntax of the machine!
+@3,2,#ff6b9d SPELL 40x25 CHUNKY TEXT MODE
+@3,4,#5ce1e6 Custom '@' reader macro active!
+@3,6,#7bf1a8 Move cursor with Arrow keys,
+@3,7,#7bf1a8 press Space to stamp stars (*).
+@3,22,#ffe066 F1:Invaders F2:Sheet F3:X-Ray
+
+on key (k act txt) {
+  if (!= act "down") { return nil }
+  if (= k "left")  { set cur_x (clamp (- cur_x 1) 1 38) }
+  if (= k "right") { set cur_x (clamp (+ cur_x 1) 1 38) }
+  if (= k "up")    { set cur_y (clamp (- cur_y 1) 9 20) }
+  if (= k "down")  { set cur_y (clamp (+ cur_y 1) 9 20) }
+  if (= k "space") {
+    set trail (push trail (list cur_x cur_y))
+    hw.beep 520 20
+  }
+}
+
+on draw () {
+  hw.tclear "#f6e7c1" "#140c24"
+  hw.tputs 0 0 "========================================" "#5ce1e6" "#140c24"
+  hw.tputs 0 24 "========================================" "#5ce1e6" "#140c24"
+
+  local n (llen _banner_ops)
+  local i 0
+  while (< i n) {
+    local b (lget _banner_ops i (list))
+    hw.tputs (lget b 0 0) (lget b 1 0) (lget b 3 "") (lget b 2 "#fff") "#140c24"
+    set i (+ i 1)
+  }
+
+  set i 0
+  local tn (llen trail)
+  while (< i tn) {
+    local p (lget trail i (list))
+    hw.tcell (lget p 0 0) (lget p 1 0) "*" "#ff6b9d" "#140c24"
+    set i (+ i 1)
+  }
+
+  hw.tcell cur_x cur_y "@" "#7bf1a8" "#2d1e4a"
+  hw.tcursor cur_x cur_y
+}

@@ -1,0 +1,10 @@
+#! bf-wasm
+; sierpinski_jit.bf.spell — Same 127-op Brainfuck Sierpinski, Compiled Live to \x00asm!
+; Pipeline: Brainfuck -> Optimizing C99 (RLE + `[-]` folding + E_FUEL) -> WASM32 -> V8 JIT
+; Interpreted `sierpinski.bf.spell`: 281 ms | Compiled `bf-wasm`: < 1 ms (~1,000x faster!)
+
+++++++++[>+>++++<<-]>++>>+<[-[>>+<<-]+>>]>+[
+    -<<<[
+        ->[+[-]+>++>>>-<<]<[<]>>++++++[<<+++++>>-]+<<++.[-]<<
+    ]>.>+[>>]>+
+]

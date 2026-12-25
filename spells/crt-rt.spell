@@ -1,0 +1,279 @@
+; ============================================================================
+; crt-rt.spell — Shared C99 Software-CRT Runtime & Generic AOT Runner (DNA)
+;
+; Shared by AOT-compiling languages (`tiny-c`, `mini-lua`, `scheme-aot`).
+; Uses ONLY orthogonal `compute` + `surface`/`crt` + `clock`.
+; ============================================================================
+
+(def CRT_RT_C "
+int fb[256000];
+int txt_x[128]; int txt_y[128]; int txt_s[128]; int txt_c[128]; int txt_n = 0; int txt_dropped = 0;
+int beep_f[16]; int beep_d[16]; int beep_n = 0;
+char sbuf[8192]; int sp = 0;
+int get_fb(void) { return (int)fb; }
+int fb_bytes(void) { return 1024000; }
+int get_txt_n(void) { return txt_n; }
+int get_txt_dropped(void) { return txt_dropped; }
+int get_txt_x(int i) { return txt_x[i]; }
+int get_txt_y(int i) { return txt_y[i]; }
+int get_txt_s(int i) { return txt_s[i]; }
+int get_txt_c(int i) { return txt_c[i]; }
+int get_beep_n(void) { return beep_n; }
+int get_beep_f(int i) { return beep_f[i]; }
+int get_beep_d(int i) { return beep_d[i]; }
+void reset_frame(void) { txt_n = 0; txt_dropped = 0; beep_n = 0; sp = 0; }
+int _hnib(int c) {
+  if (c >= 48 && c <= 57) return c - 48;
+  if (c >= 97 && c <= 102) return c - 87;
+  if (c >= 65 && c <= 70) return c - 55;
+  return 0;
+}
+int _col(char *s) {
+  if (!s || s[0] != 35) return -16777216;
+  int r = _hnib(s[1]) * 16 + _hnib(s[2]);
+  int g = _hnib(s[3]) * 16 + _hnib(s[4]);
+  int b = _hnib(s[5]) * 16 + _hnib(s[6]);
+  return (-16777216) | (r & 255) | ((g & 255) << 8) | ((b & 255) << 16);
+}
+int _streq(char *a, char *b) {
+  int i = 0;
+  while (a[i] && b[i]) { if (a[i] != b[i]) return 0; i = i + 1; }
+  return a[i] == b[i];
+}
+int _max(int a, int b) { return a > b ? a : b; }
+int _min(int a, int b) { return a < b ? a : b; }
+int _abs(int a) { return a < 0 ? (0 - a) : a; }
+void crt_clear(char *c) {
+  int v = _col(c);
+  for (int i = 0; i < 256000; i = i + 1) fb[i] = v;
+}
+void crt_rect(int x, int y, int w, int h, char *c) {
+  int v = _col(c);
+  int x0 = x < 0 ? 0 : x; int y0 = y < 0 ? 0 : y;
+  int x1 = x + w; if (x1 > 640) x1 = 640;
+  int y1 = y + h; if (y1 > 400) y1 = 400;
+  for (int yy = y0; yy < y1; yy = yy + 1) {
+    int row = yy * 640;
+    for (int xx = x0; xx < x1; xx = xx + 1) fb[row + xx] = v;
+  }
+}
+void crt_rect_f(int x, int y, int w, int h, char *c, int fill) {
+  if (fill) { crt_rect(x, y, w, h, c); return; }
+  crt_rect(x, y, w, 1, c); crt_rect(x, y + h - 1, w, 1, c);
+  crt_rect(x, y, 1, h, c); crt_rect(x + w - 1, y, 1, h, c);
+}
+void crt_line(int x0, int y0, int x1, int y1, char *c) {
+  int v = _col(c);
+  int dx = _abs(x1 - x0); int sx = x0 < x1 ? 1 : -1;
+  int dy = 0 - _abs(y1 - y0); int sy = y0 < y1 ? 1 : -1;
+  int err = dx + dy;
+  for (int st = 0; st < 2000; st = st + 1) {
+    if (x0 >= 0 && x0 < 640 && y0 >= 0 && y0 < 400) fb[y0 * 640 + x0] = v;
+    if (x0 == x1 && y0 == y1) break;
+    int e2 = 2 * err;
+    if (e2 >= dy) { err = err + dy; x0 = x0 + sx; }
+    if (e2 <= dx) { err = err + dx; y0 = y0 + sy; }
+  }
+}
+void crt_text(int x, int y, char *s, char *c) {
+  if (txt_n < 128) { txt_x[txt_n] = x; txt_y[txt_n] = y; txt_s[txt_n] = (int)s; txt_c[txt_n] = (int)c; txt_n = txt_n + 1; }
+  else { txt_dropped = txt_dropped + 1; }
+}
+void crt_text6(int x, int y, char *s, char *c, int sc, char *f) { crt_text(x, y, s, c); }
+void crt_beep(int f, int d) {
+  if (beep_n < 16) { beep_f[beep_n] = f; beep_d[beep_n] = d; beep_n = beep_n + 1; }
+}
+/* Strictly bounds-checked string arena (fixes M11 sbuf overflow!) */
+char *_cat_ss(char *a, char *b) {
+  if (sp >= 8190) { sbuf[8191] = 0; return &sbuf[8191]; }
+  int base = sp; int i = 0;
+  while (a[i] && sp < 8190) { sbuf[sp] = a[i]; sp = sp + 1; i = i + 1; }
+  i = 0;
+  while (b[i] && sp < 8190) { sbuf[sp] = b[i]; sp = sp + 1; i = i + 1; }
+  sbuf[sp] = 0; sp = sp + 1;
+  return &sbuf[base];
+}
+char *str_cat(char *a, int v) {
+  if (sp >= 8190) { sbuf[8191] = 0; return &sbuf[8191]; }
+  int base = sp; int i = 0;
+  while (a[i] && sp < 8190) { sbuf[sp] = a[i]; sp = sp + 1; i = i + 1; }
+  if (v < 0 && sp < 8190) { sbuf[sp] = 45; sp = sp + 1; v = 0 - v; }
+  char tmp[16]; int tn = 0;
+  if (v == 0) { tmp[0] = 48; tn = 1; }
+  while (v > 0 && tn < 15) { tmp[tn] = (char)(48 + (v % 10)); tn = tn + 1; v = v / 10; }
+  while (tn > 0 && sp < 8190) { tn = tn - 1; sbuf[sp] = tmp[tn]; sp = sp + 1; }
+  sbuf[sp] = 0; sp = sp + 1;
+  return &sbuf[base];
+}
+")
+
+(defn crt-rt/discover-globals (c-body)
+  (let ((out (list)) (names (list)) (seen (map)) (depth 0))
+    (for (raw-ln (str/split c-body "\n"))
+      (let ((ln (str/trim raw-ln)))
+        (when (and (= depth 0)
+                   (str/starts-with? ln "int ")
+                   (str/contains? ln "=")
+                   (not (str/contains? ln "("))
+                   (not (str/contains? ln "[")))
+          (let ((rest (str/trim (str/slice ln 4 (str/index-of ln "=")))))
+            (when (and (> (str/len rest) 0) (not (str/contains? rest " "))
+                       (not (str/starts-with? rest "_")) (not (has? seen rest)))
+              (set! seen (assoc seen rest true))
+              (set! names (push names rest))
+              (set! out (push out (str "int reg_" rest "(void) { return " rest "; }"))))))
+        (let ((bs (str/to-bytes ln)))
+          (for (b bs)
+            (cond ((= b 123) (set! depth (+ depth 1)))
+                  ((= b 125) (set! depth (max 0 (- depth 1))))
+                  (else nil))))))
+    (list (str/join out "\n") names)))
+
+(defn crt-rt/run (opts)
+  (let ((c-body   (get opts "c_body"))
+        (lang     (get opts "lang"))
+        (lang-f   (get opts "lang_file"))
+        (name     (get opts "name"))
+        (raw      (get opts "raw"))
+        (pins     (get opts "pins"))
+        (key-fn   (get opts "key_fn"))
+        (surf     (get pins "surface" nil))
+        (crt      (get pins "crt" nil))
+        (comp     (get pins "compute" nil))
+        (clock    (get pins "clock" nil)))
+    (when (and (not (fn? surf)) (not (fn? crt)))
+      (error "E_NO_PIN: crt-rt.spell requires pin 'surface' or 'crt'"))
+    (when (not (fn? comp)) (error "E_NO_PIN: crt-rt.spell requires pin 'compute'"))
+
+    (defn disp-crt () (if (fn? crt) crt (cloud/surface->crt surf)))
+
+    (let ((now-ms (fn () (if (fn? clock) (clock "mono-ms" (list)) 0)))
+          (disc   (crt-rt/discover-globals c-body))
+          (getters (nth disc 0))
+          (gnames  (nth disc 1))
+          (full-c  (str CRT_RT_C "\n" c-body "\n" getters "\nint main(void) { return 0; }\n"))
+          (t0      (now-ms))
+          (wasm-bytes (comp "compile-c" (list full-c)))
+          (cc-ms   (max 0 (- (now-ms) t0)))
+          (can-exec (try (comp "has-exec?" (list)) (catch _ true)))
+          (wid nil) (fb-ptr 0)
+          (has-tick false) (has-key false) (has-key-code false) (has-mouse-code false)
+          (exp-set (map)))
+
+      (when can-exec
+        (let ((m (comp "compile" (list wasm-bytes (str lang ":" name)))))
+          (set! wid (get m "id"))
+          (for (e (get m "exports" (list))) (set! exp-set (assoc exp-set e true)))
+          (set! fb-ptr         (comp "call" (list wid "get_fb")))
+          (set! has-tick       (has? exp-set "tick"))
+          (set! has-key        (has? exp-set "on_key"))
+          (set! has-key-code   (has? exp-set "on_key_code"))
+          (set! has-mouse-code (has? exp-set "on_mouse_code"))
+          (when (has? exp-set "init") (comp "call" (list wid "init")))))
+
+      (defn drain-beeps! ()
+        (when (not (nil? wid))
+          (let ((bn (comp "call" (list wid "get_beep_n"))))
+            (for (bi (range 0 bn))
+              ((disp-crt) "beep" (list (comp "call" (list wid "get_beep_f" bi))
+                                       (comp "call" (list wid "get_beep_d" bi))))))))
+
+      (defn draw! ()
+        (if (nil? wid)
+          (let ((c (disp-crt)))
+            (c "mode" (list "video" 640 400))
+            (c "clear" (list "#080c14"))
+            (c "text" (list 16 16 (str "AOT:" lang " (" (len wasm-bytes) " B .wasm in " cc-ms " ms)") "#7bf1a8" 1 "8x8")))
+          (do
+            (comp "call" (list wid "reset_frame"))
+            (comp "call" (list wid "draw"))
+            (if (fn? surf)
+              (surf "blit" (list wid fb-ptr 640 400))
+              ((disp-crt) "blit" (list wid fb-ptr 640 400)))
+            (let ((tn (comp "call" (list wid "get_txt_n")))
+                  (cmds (list)))
+              (for (ti (range 0 tn))
+                (let ((tx (comp "call" (list wid "get_txt_x" ti)))
+                      (ty (comp "call" (list wid "get_txt_y" ti)))
+                      (sp (comp "call" (list wid "get_txt_s" ti)))
+                      (cp (comp "call" (list wid "get_txt_c" ti))))
+                  (set! cmds (push cmds (list "text" tx ty
+                    (comp "read" (list wid sp 256 "cstr"))
+                    (comp "read" (list wid cp 64 "cstr")) 1 "8x8")))))
+              (when (> (len cmds) 0)
+                (if (fn? surf)
+                  (surf "draw" (list cmds))
+                  (for (it cmds) ((disp-crt) "text" (list/slice it 1 (len it)))))))
+            (drain-beeps!))))
+
+      (defn tick! ()
+        (when (and (not (nil? wid)) has-tick)
+          (comp "call" (list wid "tick"))))
+
+      (defn on-key! (args)
+        (when (and (not (nil? wid)) (= (nth args 1) "down"))
+          (let ((kc (key-fn (nth args 0))))
+            (when (> kc 0)
+              (comp "call" (list wid "reset_frame"))
+              (cond
+                (has-key-code (comp "call" (list wid "on_key_code" kc)))
+                (has-key      (comp "call" (list wid "on_key" kc)))
+                (else nil))
+              (drain-beeps!)))))
+
+      (defn on-mouse! (args)
+        (when (and (not (nil? wid)) has-mouse-code)
+          (let ((act (nth args 0))
+                (ac (cond ((= act "down") 1) ((= act "move") 2) ((= act "up") 3) (else 0))))
+            (when (> ac 0)
+              (comp "call" (list wid "reset_frame"))
+              (comp "call" (list wid "on_mouse_code" ac (to-int (nth args 2)) (to-int (nth args 3))))
+              (drain-beeps!)))))
+
+      (map
+        "clocks" (str "AOT:" lang)
+        "fps" (if has-tick 60 30)
+        "has-hook?" (fn (h)
+          (cond ((= h "draw") true)
+                ((= h "tick") has-tick)
+                ((= h "key")  (or has-key has-key-code))
+                ((= h "mouse") has-mouse-code)
+                (else false)))
+        "hook!" (fn (h args)
+          (cond ((= h "tick")  (tick!))
+                ((= h "draw")  (draw!))
+                ((= h "key")   (on-key! args))
+                ((= h "mouse") (on-mouse! args))
+                (else nil)))
+        "root_name" (fn () name)
+        "tape"      (fn () raw)
+        "lineage"   (fn () (list lang-f name))
+        "pins"      (fn () (list/sort (keys pins)))
+        "readers"   (fn () (list (list (str lang "->C99->WASM") lang-f) (list "crt-rt" "crt-rt.spell")))
+        "user_ops"  (fn () (list (list "draw" name)))
+        "reg_list"  (fn ()
+          (let ((out (list (list "wasm_len" (len wasm-bytes) "crt-rt.spell")
+                           (list "cc_ms" cc-ms "crt-rt.spell"))))
+            (for (gn gnames)
+              (let ((gfn (str "reg_" gn)))
+                (when (and (not (nil? wid)) (has? exp-set gfn))
+                  (set! out (push out (list gn (comp "call" (list wid gfn)) name))))))
+            out))
+        "reg"       (fn (k)
+          (let ((gfn (str "reg_" k)))
+            (cond
+              ((= k "wasm_bytes") wasm-bytes)
+              ((= k "wasm_len")   (len wasm-bytes))
+              ((= k "cc_ms")      cc-ms)
+              ((= k "target")     lang)
+              ((= k "c_src")      full-c)
+              ((and (not (nil? wid)) (has? exp-set gfn)) (comp "call" (list wid gfn)))
+              (else nil))))
+        "dispose!"  (fn ()
+          (when (and (not (nil? wid)) (fn? comp))
+            (try (comp "drop" (list wid)) (catch _ nil))
+            (set! wid nil))
+          true)))))
+
+(fn (ctx)
+  (map "c_header" CRT_RT_C "run" crt-rt/run))

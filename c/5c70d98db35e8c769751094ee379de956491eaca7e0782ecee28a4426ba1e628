@@ -1,0 +1,66 @@
+#! /c/7fdc0e78a636a7ef27bd06f0393dfc83bcc3a92b7e11c2c8ea3a1c086c59ffae
+#! /c/87307fd57185249efeedbe6ffa2dc42480938c330d2ddc789bfc6f394c088839
+#! /c/f4884a9df5a3b8523ee6141b5559f015e041bd0f63fe102e69ada43874f481f1
+#! /c/df6089f37da76e662a27273619f42092424e4dda42f937c12d1d326cd3306df0
+// mandelbrot.c.spell -- Fixed-Point Mandelbrot Set in Pure C Syntax on SPELL/1!
+// Press Up/Down to zoom, Left/Right to pan, R to reset!
+
+int zoom = 28;
+int pan_x = -36;
+int max_iter = 14;
+
+int mandel(int cx, int cy) {
+  int zx = 0;
+  int zy = 0;
+  int it = 0;
+  while (it < max_iter) {
+    int zx2 = (zx * zx) / 256;
+    int zy2 = (zy * zy) / 256;
+    if (zx2 + zy2 > 1024) {
+      return it;
+    }
+    int nzy = (2 * zx * zy) / 256 + cy;
+    zx = zx2 - zy2 + cx;
+    zy = nzy;
+    it = it + 1;
+  }
+  return max_iter;
+}
+
+void on_key(int kc) {
+  if (kc == 1) { zoom = zoom - 4; if (zoom < 6) { zoom = 6; } crt_beep(740, 12); }
+  if (kc == 2) { zoom = zoom + 4; if (zoom > 60) { zoom = 60; } crt_beep(460, 12); }
+  if (kc == 3) { pan_x = pan_x - 20; crt_beep(560, 10); }
+  if (kc == 4) { pan_x = pan_x + 20; crt_beep(620, 10); }
+  if (kc == 5) { zoom = 28; pan_x = -36; crt_beep(800, 14); }
+}
+
+void draw() {
+  crt_clear("#080b14");
+  crt_text(16, 10, "TINY-C MANDELBROT SET (FIXED-POINT C ON SPELL/1)", "#ffe066");
+  int cols = 48;
+  int rows = 28;
+  for (int py = 0; py < rows; py = py + 1) {
+    int cy = (py - 14) * zoom;
+    for (int px = 0; px < cols; px = px + 1) {
+      int cx = (px - 29) * zoom + pan_x * 4;
+      int it = mandel(cx, cy);
+      int sx = 32 + px * 12;
+      int sy = 34 + py * 12;
+      if (it == max_iter) {
+        crt_rect(sx, sy, 11, 11, "#05070e");
+      } else if (it > 10) {
+        crt_rect(sx, sy, 11, 11, "#ffe066");
+      } else if (it > 7) {
+        crt_rect(sx, sy, 11, 11, "#ff6b9d");
+      } else if (it > 4) {
+        crt_rect(sx, sy, 11, 11, "#5ce1e6");
+      } else if (it > 2) {
+        crt_rect(sx, sy, 11, 11, "#3b82f6");
+      } else {
+        crt_rect(sx, sy, 11, 11, "#172554");
+      }
+    }
+  }
+  crt_text(16, 382, str_cat("Up/Down: Zoom | Left/Right: Pan | R: Reset | scale=", zoom), "#7bf1a8");
+}

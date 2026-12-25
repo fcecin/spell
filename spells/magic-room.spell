@@ -1,0 +1,411 @@
+; ============================================================================
+; spells/magic-room.spell — Living Cathode-Ray Instrument (`#! magic-room`)
+;
+; Single-tube 640x400 WASM32 phosphor simulation (zero host fillText chrome):
+;   - 32-bit persistence buffer (`persist[256000]`) with exponential decay
+;   - Smooth continuous sub-pixel beam integration (zero integer-snap knots)
+;   - Real 160x100 2-pass separable optical glass halation bloom (~14px radius)
+;   - Incandescent bone-white active electron write-head hotter than cusps
+;   - Optional single-line endpoint URL traced into the exact same phosphor
+;     buffer with a crisp 5x7 1px-stroke bitmap font (7px pitch -> 2px clear
+;     gap between glyphs, razor-legible at 2x upscale, glowing with glass halo)
+; ============================================================================
+
+(fn (ctx)
+  (let ((pins (get ctx "pins"))
+        (surf (get pins "surface" nil))
+        (crt  (get pins "crt" nil))
+        (comp (get pins "compute" nil))
+        (name (get ctx "name" "magic-home.spell"))
+        (raw  (get ctx "raw" ""))
+        (mcp-url (let ((found ""))
+                   (for (ln (str/split (get ctx "body" "") "\n"))
+                     (let ((t (str/trim ln)))
+                       (when (or (str/starts-with? t "https://") (str/starts-with? t "http://"))
+                         (set! found t))))
+                   found))
+        (sub-boot (get ctx "boot" nil)))
+
+    (when (and (nil? surf) (nil? crt))
+      (error "E_NO_PIN: magic-room.spell requires pin 'surface' or 'crt'"))
+
+    ; Encode URL bytes into C initializer lines (max 88 chars so 88*7 = 616 <= 640)
+    (defn url->c-init (u)
+      (let ((s (if (> (str/len u) 88) (str/slice u 0 88) u))
+            (n (str/len s))
+            (out (str "  url_len = " n ";\n")))
+        (let ((i 0))
+          (while (< i n)
+            (set! out (str out "  url_ch[" i "] = " (str/byte-at s i) ";\n"))
+            (set! i (+ i 1))))
+        out))
+
+    ; 60 Hz C99->WASM32 Living Cathode-Ray Instrument when `compute` exec is present!
+    (if (and (fn? comp) (try (comp "has-exec?" (list)) (catch _ false)) (fn? sub-boot))
+      (let ((c-horizon (str
+        "#! c-wasm\n"
+        "int persist[256000];\n"
+        "int glow_a[16000];\n"
+        "int glow_b[16000];\n"
+        "int sin_lut[256];\n"
+        "int url_ch[96];\n"
+        "int url_len = 0;\n"
+        "int mx = 320; int my = 200; int m_active = 0;\n"
+        "int hover_url = 0; int copied_ttl = 0;\n"
+        "int phase = 0;\n"
+        "int prev_x = 320 << 4; int prev_y = 200 << 4;\n"
+        "int head_x = 320; int head_y = 200;\n"
+        "int _px(int r, int g, int b) {\n"
+        "  if (r < 0) r = 0; if (r > 255) r = 255;\n"
+        "  if (g < 0) g = 0; if (g > 255) g = 255;\n"
+        "  if (b < 0) b = 0; if (b > 255) b = 255;\n"
+        "  return (-16777216) | r | (g << 8) | (b << 16);\n"
+        "}\n"
+        "int _sin256(int a) {\n"
+        "  a = a & 255;\n"
+        "  int sign = 1;\n"
+        "  if (a >= 128) { a = a - 128; sign = -1; }\n"
+        "  if (a > 64) a = 128 - a;\n"
+        "  int v = (a * (128 - a)) >> 2;\n"
+        "  v = (v * 3 + ((v * v) >> 10)) >> 2;\n"
+        "  return sign * v;\n"
+        "}\n"
+        "int _sin_fp(int fp) {\n"
+        "  int idx = (fp >> 8) & 255;\n"
+        "  int frac = fp & 255;\n"
+        "  int a = sin_lut[idx];\n"
+        "  int b = sin_lut[(idx + 1) & 255];\n"
+        "  return a + (((b - a) * frac) >> 8);\n"
+        "}\n"
+        "/* Crisp 5x7 1px-stroke bitmap glyph rows (bits 4..0 = left..right, 5 cols x 7 rows) */\n"
+        "int _glyph_row(int ch, int r) {\n"
+        "  if (ch >= 65 && ch <= 90) ch = ch + 32;\n"
+        "  if (ch == 97) { /* a */ return r==2?14:r==3?1:r==4?15:r==5?17:r==6?15:0; }\n"
+        "  if (ch == 98) { /* b */ return r==0?16:r==1?16:r==2?22:r==3?25:r==4?17:r==5?17:r==6?30:0; }\n"
+        "  if (ch == 99) { /* c */ return r==2?14:r==3?16:r==4?16:r==5?17:r==6?14:0; }\n"
+        "  if (ch == 100) { /* d */ return r==0?1:r==1?1:r==2?13:r==3?19:r==4?17:r==5?17:r==6?15:0; }\n"
+        "  if (ch == 101) { /* e */ return r==2?14:r==3?17:r==4?31:r==5?16:r==6?14:0; }\n"
+        "  if (ch == 102) { /* f */ return r==0?6:r==1?9:r==2?8:r==3?28:r==4?8:r==5?8:r==6?8:0; }\n"
+        "  if (ch == 103) { /* g */ return r==1?15:r==2?17:r==3?17:r==4?15:r==5?1:r==6?14:0; }\n"
+        "  if (ch == 104) { /* h */ return r==0?16:r==1?16:r==2?22:r==3?25:r==4?17:r==5?17:r==6?17:0; }\n"
+        "  if (ch == 105) { /* i */ return r==0?4:r==2?12:r==3?4:r==4?4:r==5?4:r==6?14:0; }\n"
+        "  if (ch == 106) { /* j */ return r==0?2:r==2?6:r==3?2:r==4?2:r==5?18:r==6?12:0; }\n"
+        "  if (ch == 107) { /* k */ return r==0?16:r==1?16:r==2?18:r==3?20:r==4?24:r==5?20:r==6?18:0; }\n"
+        "  if (ch == 108) { /* l */ return r==0?12:r==1?4:r==2?4:r==3?4:r==4?4:r==5?4:r==6?14:0; }\n"
+        "  if (ch == 109) { /* m */ return r==2?26:r==3?21:r==4?21:r==5?17:r==6?17:0; }\n"
+        "  if (ch == 110) { /* n */ return r==2?22:r==3?25:r==4?17:r==5?17:r==6?17:0; }\n"
+        "  if (ch == 111) { /* o */ return r==2?14:r==3?17:r==4?17:r==5?17:r==6?14:0; }\n"
+        "  if (ch == 112) { /* p */ return r==2?30:r==3?17:r==4?17:r==5?30:r==6?16:r==7?16:0; }\n"
+        "  if (ch == 113) { /* q */ return r==2?15:r==3?17:r==4?17:r==5?15:r==6?1:r==7?1:0; }\n"
+        "  if (ch == 114) { /* r */ return r==2?22:r==3?25:r==4?16:r==5?16:r==6?16:0; }\n"
+        "  if (ch == 115) { /* s */ return r==2?15:r==3?16:r==4?14:r==5?1:r==6?30:0; }\n"
+        "  if (ch == 116) { /* t */ return r==1?8:r==2?28:r==3?8:r==4?8:r==5?9:r==6?6:0; }\n"
+        "  if (ch == 117) { /* u */ return r==2?17:r==3?17:r==4?17:r==5?19:r==6?13:0; }\n"
+        "  if (ch == 118) { /* v */ return r==2?17:r==3?17:r==4?17:r==5?10:r==6?4:0; }\n"
+        "  if (ch == 119) { /* w */ return r==2?17:r==3?17:r==4?21:r==5?21:r==6?10:0; }\n"
+        "  if (ch == 120) { /* x */ return r==2?17:r==3?10:r==4?4:r==5?10:r==6?17:0; }\n"
+        "  if (ch == 121) { /* y */ return r==2?17:r==3?17:r==4?15:r==5?1:r==6?14:0; }\n"
+        "  if (ch == 122) { /* z */ return r==2?31:r==3?2:r==4?4:r==5?8:r==6?31:0; }\n"
+        "  if (ch == 48) { /* 0 */ return r==0?14:r==1?17:r==2?19:r==3?21:r==4?25:r==5?17:r==6?14:0; }\n"
+        "  if (ch == 49) { /* 1 */ return r==0?4:r==1?12:r==2?4:r==3?4:r==4?4:r==5?4:r==6?14:0; }\n"
+        "  if (ch == 50) { /* 2 */ return r==0?14:r==1?17:r==2?1:r==3?6:r==4?8:r==5?16:r==6?31:0; }\n"
+        "  if (ch == 51) { /* 3 */ return r==0?14:r==1?17:r==2?1:r==3?6:r==4?1:r==5?17:r==6?14:0; }\n"
+        "  if (ch == 52) { /* 4 */ return r==0?2:r==1?6:r==2?10:r==3?18:r==4?31:r==5?2:r==6?2:0; }\n"
+        "  if (ch == 53) { /* 5 */ return r==0?31:r==1?16:r==2?30:r==3?1:r==4?1:r==5?17:r==6?14:0; }\n"
+        "  if (ch == 54) { /* 6 */ return r==0?6:r==1?8:r==2?16:r==3?30:r==4?17:r==5?17:r==6?14:0; }\n"
+        "  if (ch == 55) { /* 7 */ return r==0?31:r==1?1:r==2?2:r==3?4:r==4?8:r==5?8:r==6?8:0; }\n"
+        "  if (ch == 56) { /* 8 */ return r==0?14:r==1?17:r==2?17:r==3?14:r==4?17:r==5?17:r==6?14:0; }\n"
+        "  if (ch == 57) { /* 9 */ return r==0?14:r==1?17:r==2?17:r==3?15:r==4?1:r==5?2:r==6?12:0; }\n"
+        "  if (ch == 58) { /* : */ return r==2?4:r==5?4:0; }\n"
+        "  if (ch == 47) { /* / */ return r==0?1:r==1?2:r==2?2:r==3?4:r==4?8:r==5?8:r==6?16:0; }\n"
+        "  if (ch == 46) { /* . */ return r==6?4:0; }\n"
+        "  if (ch == 45) { /* - */ return r==3?14:0; }\n"
+        "  if (ch == 95) { /* _ */ return r==6?31:0; }\n"
+        "  if (ch == 63) { /* ? */ return r==0?14:r==1?17:r==2?2:r==3?4:r==4?4:r==6?4:0; }\n"
+        "  if (ch == 61) { /* = */ return r==2?31:r==4?31:0; }\n"
+        "  if (ch == 64) { /* @ */ return r==0?14:r==1?17:r==2?23:r==3?21:r==4?23:r==5?16:r==6?14:0; }\n"
+        "  return 0;\n"
+        "}\n"
+        "int _stamp_glyph(int gx, int gy, int ch, int energy) {\n"
+        "  int bleed = energy >> 3;\n"
+        "  for (int r = 0; r < 8; r = r + 1) {\n"
+        "    int bits = _glyph_row(ch, r);\n"
+        "    if (bits) {\n"
+        "      int py = gy + r;\n"
+        "      if (py >= 1 && py < 399) {\n"
+        "        int row = py * 640;\n"
+        "        for (int c = 0; c < 5; c = c + 1) {\n"
+        "          if ((bits >> (4 - c)) & 1) {\n"
+        "            int px = gx + c;\n"
+        "            if (px >= 1 && px < 639) {\n"
+        "              int idx = row + px;\n"
+        "              if (persist[idx] < energy) persist[idx] = energy;\n"
+        "              if (persist[idx - 1] < bleed) persist[idx - 1] = bleed;\n"
+        "              if (persist[idx + 1] < bleed) persist[idx + 1] = bleed;\n"
+        "              if (persist[idx - 640] < bleed) persist[idx - 640] = bleed;\n"
+        "              if (persist[idx + 640] < bleed) persist[idx + 640] = bleed;\n"
+        "            }\n"
+        "          }\n"
+        "        }\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "  return 0;\n"
+        "}\n"
+        "int _deposit(int x4, int y4, int energy) {\n"
+        "  int cx = x4 >> 4;\n"
+        "  int cy = y4 >> 4;\n"
+        "  for (int dy = -2; dy <= 2; dy = dy + 1) {\n"
+        "    int py = cy + dy;\n"
+        "    if (py >= 0 && py < 400) {\n"
+        "      int oy = (py << 4) + 8 - y4;\n"
+        "      int oy2 = oy * oy;\n"
+        "      int row = py * 640;\n"
+        "      for (int dx = -2; dx <= 2; dx = dx + 1) {\n"
+        "        int px = cx + dx;\n"
+        "        if (px >= 0 && px < 640) {\n"
+        "          int ox = (px << 4) + 8 - x4;\n"
+        "          int d2 = ox * ox + oy2;\n"
+        "          if (d2 < 1280) {\n"
+        "            int add = (energy * 72) / (72 + d2);\n"
+        "            int idx = row + px;\n"
+        "            int nv = persist[idx] + add;\n"
+        "            if (nv > 48000) nv = 48000;\n"
+        "            persist[idx] = nv;\n"
+        "          }\n"
+        "        }\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "  return 0;\n"
+        "}\n"
+        "int _beam_x4(int p, int drift) {\n"
+        "  int breath = 900 + (_sin_fp(drift * 2) >> 3);\n"
+        "  int c1 = _sin_fp(p * 19 + drift);\n"
+        "  int c2 = _sin_fp(p * 9 - drift * 3);\n"
+        "  int sx = ((c1 * 184 + c2 * 48) * breath) >> 16;\n"
+        "  return (320 << 4) + sx;\n"
+        "}\n"
+        "int _beam_y4(int p, int drift) {\n"
+        "  int breath = 900 + (_sin_fp(drift * 2 + 16384) >> 3);\n"
+        "  int c1 = _sin_fp(p * 12 + 16384);\n"
+        "  int c2 = _sin_fp(p * 6 + drift * 2);\n"
+        "  int sy = ((c1 * 112 + c2 * 30) * breath) >> 16;\n"
+        "  return (196 << 4) + sy;\n"
+        "}\n"
+        "int _step_trace(void) {\n"
+        "  for (int i = 0; i < 256000; i = i + 1) {\n"
+        "    int v = persist[i];\n"
+        "    if (v > 28) persist[i] = (v * 246) >> 8;\n"
+        "    else persist[i] = 0;\n"
+        "  }\n"
+        "  /* Continuous drift + seamless intra-frame energy ramp -> ZERO frame-boundary notches! */\n"
+        "  for (int s = 0; s < 84; s = s + 1) {\n"
+        "    int p = phase * 84 + s;\n"
+        "    int drift = phase * 41 + (s * 41) / 84;\n"
+        "    int nx4 = _beam_x4(p, drift);\n"
+        "    int ny4 = _beam_y4(p, drift);\n"
+        "    if (m_active) {\n"
+        "      int dx = (mx << 4) - nx4; int dy = (my << 4) - ny4;\n"
+        "      int d2 = (dx >> 4) * (dx >> 4) + (dy >> 4) * (dy >> 4);\n"
+        "      if (d2 < 16000) {\n"
+        "        int pull = (16000 - d2) / 260;\n"
+        "        nx4 = nx4 + (dx * pull) / 256;\n"
+        "        ny4 = ny4 + (dy * pull) / 256;\n"
+        "      }\n"
+        "    }\n"
+        "    int vx = nx4 - prev_x; if (vx < 0) vx = 0 - vx;\n"
+        "    int vy = ny4 - prev_y; if (vy < 0) vy = 0 - vy;\n"
+        "    int spd = vx + vy;\n"
+        "    int segs = 1 + (spd / 6);\n"
+        "    if (segs > 24) segs = 24;\n"
+        "    int energy = 42000 / (28 + spd);\n"
+        "    if (energy > 1100) energy = 1100;\n"
+        "    int ramp = 246 + (s * 10) / 84;\n"
+        "    int per_e = (((energy * 4) / (segs + 3)) * ramp) >> 8;\n"
+        "    if (per_e < 40) per_e = 40;\n"
+        "    for (int k = 1; k <= segs; k = k + 1) {\n"
+        "      int ix4 = prev_x + ((nx4 - prev_x) * k) / segs;\n"
+        "      int iy4 = prev_y + ((ny4 - prev_y) * k) / segs;\n"
+        "      _deposit(ix4, iy4, per_e);\n"
+        "    }\n"
+        "    prev_x = nx4; prev_y = ny4;\n"
+        "  }\n"
+        "  head_x = prev_x >> 4;\n"
+        "  head_y = prev_y >> 4;\n"
+        "  phase = phase + 1;\n"
+        "  return 0;\n"
+        "}\n"
+        "int _build_halation(void) {\n"
+        "  /* Downsample 640x400 -> 160x100 quarter-res optical glass halation buffer */\n"
+        "  for (int gy = 0; gy < 100; gy = gy + 1) {\n"
+        "    int r0 = (gy * 4) * 640;\n"
+        "    int r2 = (gy * 4 + 2) * 640;\n"
+        "    int grow = gy * 160;\n"
+        "    for (int gx = 0; gx < 160; gx = gx + 1) {\n"
+        "      int x0 = gx * 4;\n"
+        "      int s = persist[r0 + x0] + persist[r0 + x0 + 2] + persist[r2 + x0] + persist[r2 + x0 + 2];\n"
+        "      glow_a[grow + gx] = s >> 2;\n"
+        "    }\n"
+        "  }\n"
+        "  /* 2-pass separable wide optical blur (~14 px native glass scatter radius) */\n"
+        "  for (int pass = 0; pass < 2; pass = pass + 1) {\n"
+        "    for (int y = 0; y < 100; y = y + 1) {\n"
+        "      int row = y * 160;\n"
+        "      for (int x = 0; x < 160; x = x + 1) {\n"
+        "        int sum = glow_a[row + x] * 2;\n"
+        "        if (x >= 1) sum = sum + glow_a[row + x - 1] * 2;\n"
+        "        if (x + 1 < 160) sum = sum + glow_a[row + x + 1] * 2;\n"
+        "        if (x >= 2) sum = sum + glow_a[row + x - 2];\n"
+        "        if (x + 2 < 160) sum = sum + glow_a[row + x + 2];\n"
+        "        glow_b[row + x] = sum >> 3;\n"
+        "      }\n"
+        "    }\n"
+        "    for (int y = 0; y < 100; y = y + 1) {\n"
+        "      int row = y * 160;\n"
+        "      for (int x = 0; x < 160; x = x + 1) {\n"
+        "        int sum = glow_b[row + x] * 2;\n"
+        "        if (y >= 1) sum = sum + glow_b[row - 160 + x] * 2;\n"
+        "        if (y + 1 < 100) sum = sum + glow_b[row + 160 + x] * 2;\n"
+        "        if (y >= 2) sum = sum + glow_b[row - 320 + x];\n"
+        "        if (y + 2 < 100) sum = sum + glow_b[row + 320 + x];\n"
+        "        glow_a[row + x] = sum >> 3;\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "  return 0;\n"
+        "}\n"
+        "int init(void) {\n"
+        "  for (int i = 0; i < 256; i = i + 1) sin_lut[i] = _sin256(i);\n"
+        "  for (int i = 0; i < 256000; i = i + 1) persist[i] = 0;\n"
+        (url->c-init mcp-url)
+        "  phase = 95;\n"
+        "  prev_x = _beam_x4(phase * 84, phase * 41);\n"
+        "  prev_y = _beam_y4(phase * 84, phase * 41);\n"
+        "  for (int k = 0; k < 185; k = k + 1) _step_trace();\n"
+        "  return 0;\n"
+        "}\n"
+        "int on_mouse(int act, int x, int y) {\n"
+        "  mx = x; my = y; m_active = 1;\n"
+        "  hover_url = (url_len > 0 && y >= 364) ? 1 : 0;\n"
+        "  if (hover_url && act == 1) copied_ttl = 65;\n"
+        "  return 0;\n"
+        "}\n"
+        "int render(int t) {\n"
+        "  _step_trace();\n"
+        "  if (copied_ttl > 0) copied_ttl = copied_ttl - 1;\n"
+        "  /* Stamp crisp 5x7 phosphor URL readout directly into the SAME CRT tube buffer */\n"
+        "  if (url_len > 0) {\n"
+        "    int u_e = copied_ttl > 0 ? 16500 : (hover_url ? 8600 : 4200);\n"
+        "    int total_w = url_len * 7 - 2;\n"
+        "    int sx = (640 - total_w) / 2;\n"
+        "    if (sx < 8) sx = 8;\n"
+        "    if (copied_ttl > 0) {\n"
+        "      int csx = (640 - (6 * 7 - 2)) / 2;\n"
+        "      _stamp_glyph(csx,      374, 99, u_e);\n"
+        "      _stamp_glyph(csx + 7,  374, 111, u_e);\n"
+        "      _stamp_glyph(csx + 14, 374, 112, u_e);\n"
+        "      _stamp_glyph(csx + 21, 374, 105, u_e);\n"
+        "      _stamp_glyph(csx + 28, 374, 101, u_e);\n"
+        "      _stamp_glyph(csx + 35, 374, 100, u_e);\n"
+        "    } else {\n"
+        "      for (int i = 0; i < url_len; i = i + 1) {\n"
+        "        _stamp_glyph(sx + i * 7, 374, url_ch[i], u_e);\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "  _build_halation();\n"
+        "  for (int y = 0; y < 400; y = y + 1) {\n"
+        "    int row = y * 640;\n"
+        "    int gy0 = y >> 2;\n"
+        "    int gy1 = gy0 + 1; if (gy1 > 99) gy1 = 99;\n"
+        "    int fy = y & 3;\n"
+        "    int grow0 = gy0 * 160;\n"
+        "    int grow1 = gy1 * 160;\n"
+        "    int hdy = y - head_y;\n"
+        "    int hdy2 = hdy * hdy;\n"
+        "    int near_y = (hdy >= -32 && hdy <= 32) ? 1 : 0;\n"
+        "    int is_cx = (y == 196) ? 1 : 0;\n"
+        "    for (int x = 0; x < 640; x = x + 1) {\n"
+        "      int v = persist[row + x];\n"
+        "      /* Bilinear optical glass halation veil (~14 px smooth scatter) */\n"
+        "      int gx0 = x >> 2;\n"
+        "      int gx1 = gx0 + 1; if (gx1 > 159) gx1 = 159;\n"
+        "      int fx = x & 3;\n"
+        "      int g00 = glow_a[grow0 + gx0];\n"
+        "      int g10 = glow_a[grow0 + gx1];\n"
+        "      int g01 = glow_a[grow1 + gx0];\n"
+        "      int g11 = glow_a[grow1 + gx1];\n"
+        "      int gt = g00 * (4 - fx) + g10 * fx;\n"
+        "      int gb = g01 * (4 - fx) + g11 * fx;\n"
+        "      int halo = (gt * (4 - fy) + gb * fy) >> 6;\n"
+        "      /* Incandescent write-head with C1 smooth zero-at-boundary taper (ZERO disc cliff!) */\n"
+        "      int spot = 0;\n"
+        "      if (near_y) {\n"
+        "        int hdx = x - head_x;\n"
+        "        if (hdx >= -32 && hdx <= 32) {\n"
+        "          int d2 = hdx * hdx + hdy2;\n"
+        "          if (d2 < 1024) {\n"
+        "            int rem = 1024 - d2;\n"
+        "            int taper = (rem * rem) >> 10;\n"
+        "            spot = ((135000 / (5 + d2 * 2)) * taper) >> 10;\n"
+        "          }\n"
+        "        }\n"
+        "      }\n"
+        "      int tot = v + halo + spot;\n"
+        "      /* Whisper-faint physical etched center crosshair ticks (no chrome) */\n"
+        "      int etch = 0;\n"
+        "      if (is_cx && ((x >= 306 && x <= 316) || (x >= 324 && x <= 334))) etch = 160;\n"
+        "      if (x == 320 && ((y >= 182 && y <= 192) || (y >= 200 && y <= 210))) etch = 160;\n"
+        "      tot = tot + etch;\n"
+        "      int e = (tot * 255) / (tot + 5400);\n"
+        "      int hot = tot > 11000 ? ((tot - 11000) * 190) / (tot + 12000) : 0;\n"
+        "      int r = 4 + ((e * 238) >> 8) + hot;\n"
+        "      int g = 4 + ((e * 172) >> 8) + ((hot * 5) >> 2);\n"
+        "      int b = 3 + ((e * 74) >> 8)  + ((hot * 7) >> 2);\n"
+        "      fb[row + x] = _px(r, g, b);\n"
+        "    }\n"
+        "  }\n"
+        "  return 0;\n"
+        "}\n")))
+        (let ((inst (sub-boot c-horizon name pins)))
+          (if (map? inst)
+            (let ((base-hook (get inst "hook!")))
+              (assoc inst
+                "clocks" "Phosphor Scope (60 Hz)"
+                "lineage" (fn () (list "c-wasm.spell" "magic-room.spell" name))
+                "hook!" (fn (h args)
+                  (when (and (= h "mouse")
+                             (> (str/len mcp-url) 0)
+                             (= (nth args 0) "down")
+                             (>= (nth args 3) 364))
+                    (if (fn? surf)
+                      (try (surf "copy" (list mcp-url)) (catch _ nil))
+                      (try (crt "copy" (list mcp-url)) (catch _ nil))))
+                  (base-hook h args))))
+            inst)))
+
+      ; Pure CRT/surface fallback (headless / no WASM exec)
+      (let ((c (if (fn? crt) crt (cloud/surface->crt surf)))
+            (ticks 0))
+        (c "mode" (list "video" 640 400))
+        (defn draw! ()
+          (c "clear" (list "#040403"))
+          (c "circle" (list 320 200 88 "#422d14" false))
+          (c "circle" (list 320 200 64 "#d8a45c" false)))
+        (map
+          "clocks"    "Phosphor Scope"
+          "fps"       30
+          "has-hook?" (fn (h) (or (= h "tick") (= h "draw") (= h "mouse")))
+          "hook!"     (fn (h args)
+                        (cond ((= h "tick")  (set! ticks (+ ticks 1)))
+                              ((= h "draw")  (draw!))
+                              (else nil)))
+          "root_name" (fn () name)
+          "tape"      (fn () raw)
+          "lineage"   (fn () (list "magic-room.spell" name))
+          "pins"      (fn () (list/sort (keys pins)))
+          "readers"   (fn () (list (list "horizon" "magic-room.spell")))
+          "user_ops"  (fn () (list))
+          "reg_list"  (fn () (list))
+          "reg"       (fn (_k) nil))))))

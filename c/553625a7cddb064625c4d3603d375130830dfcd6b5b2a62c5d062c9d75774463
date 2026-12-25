@@ -1,0 +1,6 @@
+#! /c/c01c24e2722376fd9bc812ca7785485ce3ba03a0faa060a5c98c3094fa50f1a7
+Item,Qty,Price,Total,Note
+Node Kit,2,2250,=B1*C1,Hardware
+PoW Fuel,5,400,=B2*C2,CES Lease
+Relay,1,800,=B3*C3,Mesh
+Total,,,=SUM(D1:D3),Live!

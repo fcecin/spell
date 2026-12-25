@@ -1,0 +1,210 @@
+; spells/forth.spell — Zero-Grammar Stack Machine on the 8-Line Ouroboros!
+; Starts at Byte 0 with ZERO hardcoded `;`, `"`, `if`, `while`, or `hw.*`,
+; boots its own 30-line `boot` layer, collapses `hw.*` straight to `PIN`,
+; and runs `on-tick` / `on-draw` / `on-key` words compiled from user Forth!
+
+(fn (ctx)
+  (let ((pins (get ctx "pins"))
+        (tname (get ctx "name" "app.forth"))
+        (body  (get ctx "body" ""))
+        (full  (get ctx "raw" ""))
+        (OP_LIT 0) (OP_PRIM 1) (OP_CALL 2) (OP_JZ 3) (OP_JMP 4) (OP_LOAD 5) (OP_STORE 6) (OP_PIN 7)
+        (OP_NAMES (map "LIT" 0 "PRIM" 1 "CALL" 2 "JZ" 3 "JMP" 4 "LOAD" 5 "STORE" 6 "PIN" 7))
+        (stk (list)) (cells (map)) (dict (map))
+        (compiling false) (cur-name "") (cur-imm false) (cur-code (list)) (cur-origin "forth.spell")
+        (tape-src "") (tape-bs (list)) (tape-len 0) (tape-pos 0)
+        (steps 0) (max-steps 200000))
+
+    (defn int-str? (s)
+      (let ((n (str/len s)))
+        (if (= n 0) false
+          (let ((bs (str/to-bytes s)) (i (if (= (nth bs 0) 45) 1 0)) (ok true))
+            (if (>= i n) false
+              (do (while (and (< i n) ok)
+                    (let ((b (nth bs i))) (when (or (< b 48) (> b 57)) (set! ok false)))
+                    (set! i (+ i 1)))
+                  ok))))))
+
+    (defn spush! (v) (set! stk (push stk v)))
+    (defn spop! ()
+      (let ((n (len stk)))
+        (when (= n 0) (error "forth: stack underflow"))
+        (let ((v (nth stk (- n 1))))
+          (set! stk (list/slice stk 0 (- n 1)))
+          v)))
+    (defn truth (v) (and (not (nil? v)) (not (= v false)) (not (= v 0))))
+    (defn b2i (b) (if b 1 0))
+    (defn rbyte! () (if (>= tape-pos tape-len) -1 (let ((b (nth tape-bs tape-pos))) (set! tape-pos (+ tape-pos 1)) b)))
+    (defn rpeek () (if (>= tape-pos tape-len) -1 (nth tape-bs tape-pos)))
+    (defn ws? (b) (or (= b 32) (= b 9) (= b 10) (= b 13)))
+    (defn rword! ()
+      (while (and (< tape-pos tape-len) (ws? (nth tape-bs tape-pos))) (set! tape-pos (+ tape-pos 1)))
+      (let ((p0 tape-pos))
+        (while (and (< tape-pos tape-len) (not (ws? (nth tape-bs tape-pos)))) (set! tape-pos (+ tape-pos 1)))
+        (if (= tape-pos p0) "" (str/slice tape-src p0 tape-pos))))
+
+    (def exec-code! nil)
+    (def run-word! nil)
+
+    (defn do-pin! ()
+      (let ((argc (to-int (spop!))) (cmd (to-str (spop!))) (port (to-str (spop!))) (rev (list)) (i 0))
+        (while (< i argc) (set! rev (push rev (spop!))) (set! i (+ i 1)))
+        (let ((args (list)) (j (- argc 1)))
+          (while (>= j 0) (set! args (push args (nth rev j))) (set! j (- j 1)))
+          (when (not (has? pins port)) (error (str "E_NO_PIN: pin '" port "' is not mounted")))
+          (let ((res ((get pins port) cmd args)))
+            (when (not (nil? res)) (spush! res))))))
+
+    (defn run-prim! (pid)
+      (cond
+        ((= pid 1)  (spush! (nth stk (- (len stk) 1)))) ; dup
+        ((= pid 2)  (spop!))                            ; drop
+        ((= pid 3)  (let ((b (spop!)) (a (spop!))) (spush! b) (spush! a))) ; swap
+        ((= pid 4)  (spush! (nth stk (- (len stk) 2)))) ; over
+        ((= pid 5)  (let ((b (to-int (spop!))) (a (to-int (spop!)))) (spush! (+ a b))))
+        ((= pid 6)  (let ((b (to-int (spop!))) (a (to-int (spop!)))) (spush! (- a b))))
+        ((= pid 7)  (let ((b (to-int (spop!))) (a (to-int (spop!)))) (spush! (* a b))))
+        ((= pid 8)  (let ((b (to-int (spop!))) (a (to-int (spop!)))) (spush! (if (= b 0) 0 (/ a b)))))
+        ((= pid 9)  (let ((b (to-int (spop!))) (a (to-int (spop!)))) (spush! (if (= b 0) 0 (% a b)))))
+        ((= pid 10) (let ((b (spop!)) (a (spop!))) (spush! (b2i (= a b)))))
+        ((= pid 11) (let ((b (to-int (spop!))) (a (to-int (spop!)))) (spush! (b2i (< a b)))))
+        ((= pid 12) (let ((b (to-int (spop!))) (a (to-int (spop!)))) (spush! (b2i (> a b)))))
+        ((= pid 13) (spush! (if (truth (spop!)) 0 1)))
+        ((= pid 14) (spush! (rbyte!)))
+        ((= pid 15) (spush! (rpeek)))
+        ((= pid 16) (spush! (rword!)))
+        ((= pid 17) (spush! (len cur-code)))
+        ((= pid 18) (let ((arg (spop!)) (op (to-int (spop!)))) (set! cur-code (push cur-code (list op arg)))))
+        ((= pid 19) (let ((tgt (spop!)) (idx (to-int (spop!))))
+                      (set! cur-code (list/set cur-code idx (list (nth (nth cur-code idx) 0) tgt)))))
+        ((= pid 20) (spush! (if compiling 1 0)))
+        ((= pid 21) (let ((b (to-str (spop!))) (a (to-str (spop!)))) (spush! (str a b))))
+        ((= pid 22) (let ((e (to-int (spop!))) (s (to-int (spop!))) (st (to-str (spop!)))) (spush! (str/slice st s e))))
+        ((= pid 23) (spush! (str/from-bytes (list (to-int (spop!))))))
+        ((= pid 24) (spush! (to-str (spop!))))
+        ((= pid 25) (let ((nm (to-str (spop!)))) (spush! (get cells nm 0))))
+        ((= pid 26) (let ((nm (to-str (spop!))) (v (spop!))) (set! cells (assoc cells nm v))))
+        ((= pid 27) (do-pin!))
+        ((= pid 28) (let ((c (spop!)) (b (spop!)) (a (spop!))) (spush! b) (spush! c) (spush! a)))
+        ((= pid 29) (let ((nm (rword!))) (set! compiling true) (set! cur-name nm) (set! cur-imm false) (set! cur-code (list))))
+        ((= pid 30) (let ((nm (rword!))) (set! compiling true) (set! cur-name nm) (set! cur-imm true) (set! cur-code (list))))
+        ((= pid 31) (set! dict (assoc dict cur-name (map "imm" cur-imm "kind" "code" "code" cur-code "origin" cur-origin))) (set! compiling false))
+        ((= pid 32) (let ((oid (get OP_NAMES (rword!)))) (if compiling (set! cur-code (push cur-code (list OP_LIT oid))) (spush! oid))))
+        ((= pid 33) (let ((t (rword!))) (if compiling (set! cur-code (push cur-code (list OP_LIT t))) (spush! t))))
+        ((= pid 34) (let ((wn (to-str (spop!))))
+                      (let ((e (get dict wn)))
+                        (if (= (get e "kind") "prim")
+                          (let ((wp (get e "pid")))
+                            (cond ((= wp 25) (set! cur-code (push cur-code (list OP_LOAD nil))))
+                                  ((= wp 26) (set! cur-code (push cur-code (list OP_STORE nil))))
+                                  ((= wp 27) (set! cur-code (push cur-code (list OP_PIN nil))))
+                                  (else      (set! cur-code (push cur-code (list OP_PRIM wp))))))
+                          (set! cur-code (push cur-code (list OP_CALL wn)))))))
+        (else (error (str "forth: bad prim " pid)))))
+
+    (set! exec-code! (fn (code)
+      (let ((ip 0) (n (len code)))
+        (while (< ip n)
+          (set! steps (+ steps 1))
+          (when (> steps max-steps) (error "E_FUEL: forth step limit exceeded"))
+          (let ((ins (nth code ip)))
+            (let ((op (nth ins 0)) (arg (nth ins 1)))
+              (set! ip (+ ip 1))
+              (cond
+                ((= op OP_LIT)   (spush! arg))
+                ((= op OP_PRIM)  (run-prim! arg))
+                ((= op OP_CALL)  (run-word! arg))
+                ((= op OP_JZ)    (when (not (truth (spop!))) (set! ip arg)))
+                ((= op OP_JMP)   (set! ip arg))
+                ((= op OP_LOAD)  (spush! (get cells (to-str (spop!)) 0)))
+                ((= op OP_STORE) (let ((nm (to-str (spop!))) (v (spop!))) (set! cells (assoc cells nm v))))
+                ((= op OP_PIN)   (do-pin!))
+                (else nil))))))))
+
+    (set! run-word! (fn (nm)
+      (when (not (has? dict nm)) (error (str "forth: unknown word '" nm "'")))
+      (let ((e (get dict nm)))
+        (if (= (get e "kind") "prim") (run-prim! (get e "pid")) (exec-code! (get e "code"))))))
+
+    (defn eval-tape! (src)
+      (set! tape-src src) (set! tape-bs (str/to-bytes src))
+      (set! tape-len (len tape-bs)) (set! tape-pos 0)
+      (let ((go true))
+        (while (and go (< tape-pos tape-len))
+          (let ((w (rword!)))
+            (if (= w "") (set! go false)
+              (cond
+                ((int-str? w) (let ((iv (to-int w))) (if compiling (set! cur-code (push cur-code (list OP_LIT iv))) (spush! iv))))
+                ((has? dict w)
+                 (let ((e (get dict w)))
+                   (if (and compiling (not (get e "imm")))
+                     (if (= (get e "kind") "prim")
+                       (let ((pid (get e "pid")))
+                         (cond ((= pid 25) (set! cur-code (push cur-code (list OP_LOAD nil))))
+                               ((= pid 26) (set! cur-code (push cur-code (list OP_STORE nil))))
+                               ((= pid 27) (set! cur-code (push cur-code (list OP_PIN nil))))
+                               (else       (set! cur-code (push cur-code (list OP_PRIM pid))))))
+                       (set! cur-code (push cur-code (list OP_CALL w))))
+                     (run-word! w))))
+                (else (error (str "forth: unknown word '" w "'")))))))))
+
+    (defn rp (nm pid imm) (set! dict (assoc dict nm (map "imm" imm "kind" "prim" "pid" pid))))
+    (rp "dup" 1 false) (rp "drop" 2 false) (rp "swap" 3 false) (rp "over" 4 false)
+    (rp "+" 5 false) (rp "-" 6 false) (rp "*" 7 false) (rp "/" 8 false) (rp "%" 9 false)
+    (rp "=" 10 false) (rp "<" 11 false) (rp ">" 12 false) (rp "not" 13 false)
+    (rp "byte" 14 false) (rp "peek" 15 false) (rp "word" 16 false) (rp "here" 17 false)
+    (rp "emit2" 18 false) (rp "patch" 19 false) (rp "comp?" 20 false) (rp "scat" 21 false)
+    (rp "sslice" 22 false) (rp "chr" 23 false) (rp "to-str" 24 false) (rp "load" 25 false)
+    (rp "store" 26 false) (rp "pin" 27 false) (rp "rot" 28 false)
+    (rp "def" 29 true) (rp "def-imm" 30 true) (rp "end" 31 true) (rp "op" 32 true) (rp "tok" 33 true) (rp "emit-w" 34 false)
+
+    ; Boot Layer 1 (if/while/;/"/hw.* compile-time collapse!) purely in userland Forth!
+    (eval-tape! "
+      def-imm if     here op JZ 0 emit2 end
+      def-imm then   here patch end
+      def-imm else   here op JMP 0 emit2 swap here patch end
+      def-imm begin  here end
+      def-imm while  here op JZ 0 emit2 swap end
+      def-imm repeat op JMP swap emit2 here patch end
+      def-imm ;      begin byte dup -1 = not over 10 = not * while drop repeat drop end
+      def-imm \"     peek 32 = if byte drop then tok x 0 0 sslice begin byte dup -1 = not over 34 = not * while chr scat repeat drop comp? if op LIT swap emit2 then end
+      def _crt       comp? if swap op LIT \" crt\" emit2 op LIT swap emit2 op LIT swap emit2 \" pin\" emit-w else swap \" crt\" swap rot pin then end
+      def-imm hw.mode  \" mode\"  3 _crt end
+      def-imm hw.clear \" clear\" 1 _crt end
+      def-imm hw.rect  \" rect\"  5 _crt end
+      def-imm hw.pixel \" pixel\" 3 _crt end
+      def-imm hw.text  \" text\"  4 _crt end
+      def-imm hw.beep  \" beep\"  2 _crt end
+    ")
+
+    ; Boot the user's Forth cartridge!
+    (set! cur-origin tname)
+    (eval-tape! body)
+
+    (map
+      "clocks" (if (has? dict "on-tick") "2-clock stack-vm (30 FPS)" "2-clock stack-vm")
+      "has-hook?" (fn (h) (has? dict (str "on-" h)))
+      "hook!" (fn (h args)
+                (let ((wn (str "on-" h)))
+                  (when (has? dict wn)
+                    (set! steps 0)
+                    (when (= h "key")
+                      (set! cells (assoc cells "key" (nth args 0) "act" (nth args 1))))
+                    (run-word! wn))))
+      "root_name" (fn () tname)
+      "tape"      (fn () full)
+      "lineage"   (fn () (list "forth.spell" tname))
+      "pins"      (fn () (list/sort (keys pins)))
+      "readers"   (fn () (list (list ";" "forth.spell") (list "\"" "forth.spell") (list "hw." "forth.spell")))
+      "user_ops"  (fn () (let ((out (list)))
+                           (for (k (list/sort (keys dict)))
+                             (when (= (get (get dict k) "kind") "code")
+                               (set! out (push out (list k (get (get dict k) "origin" tname))))))
+                           out))
+      "reg_list"  (fn () (let ((out (list)))
+                           (for (k (list/sort (keys cells)))
+                             (set! out (push out (list k (get cells k) tname))))
+                           out))
+      "reg"       (fn (k) (get cells k nil))
+      "steps"     (fn () steps)
+      "set-inspect!" (fn (_) nil))))

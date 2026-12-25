@@ -1,0 +1,38 @@
+#! md
+# A Machine Is a Language
+
+> Every `.spell` file is plain UTF-8 text. Line 0 names the machine
+> that eats the rest of these bytes.
+
+## 0-Clock Paper (`cat >> file.txt`)
+
+This file contains ZERO code. Not a single loop, function, or variable.
+It is pure static Markdown prose -- yet it boots on the exact same
+8-line Ouroboros (`boot.shimu`) and 640x400 `shimu.wasm` glass as
+Space Invaders, the CSV Spreadsheet, and the Forth stack machine.
+
+## Click `#! md` on the Left!
+
+In the Layer-IDE on the left, click `#! md` on line 1 (or click
+`md.spell` in the Vertical Tower breadcrumb above the editor).
+
+- You jump straight into `md.spell` -- the 95-line ribosome machine
+  rendering this very sheet of paper.
+- Change `#f5f1e6` (the paper color) to `#0f172a`, hit Ctrl+Enter,
+  and watch this essay flip to dark mode live.
+- No build step. No framework. No etched chrome.
+
+```
+boot-tape(src, pins, resolve):
+  if src starts with "#! <ref>":
+    boot(resolve(ref))(rest, pins, resolve)
+  else:
+    eval-ribosome(src, pins, resolve)
+```
+
+## Four Paradigms, One 8-Line Law
+
+- `#! md`         -> 0-clock static paper (you are reading it!)
+- `#! csv-sheet`  -> raw CSV data booted into a 1x ribosome spreadsheet
+- `#! arcade`     -> 3-layer macro tower (`spell0 -> crt -> arcade`)
+- `#! forth`      -> zero-grammar Quantum Floor stack machine

@@ -1,0 +1,323 @@
+#! /c/aea3b2943e028dbebf6227fcef55adc5c44995b5fa592e7196015a2cb1ae3a02
+; spells/scheme.spell — A REAL Scheme Interpreter Bootstrapped INSIDE `spell0`!
+; Zero Shimu Floor code! Vertical tower:
+;   [wasm32] -> spell0.spell -> crt.spell -> scheme.spell -> <your .scm.spell>
+;
+; Supports: `define` (vars + `(define (f x) ...)`), `lambda` (real lexical closures!),
+; `let`, `if`, `begin`, `set!`, `quote`, `cons`/`car`/`cdr`/`list`/`null?`,
+; `+ - * / % = < <= > >= min max abs`, and CRT primitives (`crt-clear`, `crt-rect`,
+; `crt-line`, `crt-text`, `crt-beep`). Hooks: `(draw)` and `(on-key k)`!
+
+hw.mode "video" 640 400
+hw.title "spell — Bootstrapped Scheme on spell0"
+
+reg scm_globals (map)
+reg scm_last 0
+reg scm_forms 0
+
+opcode scm_is_ws (ch) {
+  return (or (= ch " ") (= ch "\t") (= ch "\n") (= ch "\r"))
+}
+
+opcode scm_tokenize (src) {
+  local toks (list)
+  local n (slen src)
+  local i 0
+  while (< i n) {
+    local ch (sslice src i (+ i 1))
+    if (scm_is_ws ch) {
+      set i (+ i 1)
+    } else if (= ch ";") {
+      while (and (< i n) (!= (sslice src i (+ i 1)) "\n")) { set i (+ i 1) }
+    } else if (or (= ch "(") (= ch ")")) {
+      set toks (push toks ch)
+      set i (+ i 1)
+    } else if (= ch "\"") {
+      set i (+ i 1)
+      local s ""
+      while (and (< i n) (!= (sslice src i (+ i 1)) "\"")) {
+        local c2 (sslice src i (+ i 1))
+        if (and (= c2 "\\") (< (+ i 1) n)) {
+          set i (+ i 1)
+          set s (str s (sslice src i (+ i 1)))
+        } else {
+          set s (str s c2)
+        }
+        set i (+ i 1)
+      }
+      if (< i n) { set i (+ i 1) }
+      set toks (push toks (map "__str" s))
+    } else {
+      local p0 i
+      while (and (< i n) (not (scm_is_ws (sslice src i (+ i 1)))) (!= (sslice src i (+ i 1)) "(") (!= (sslice src i (+ i 1)) ")") (!= (sslice src i (+ i 1)) ";")) {
+        set i (+ i 1)
+      }
+      local w (sslice src p0 i)
+      if (is_int w) {
+        set toks (push toks (to_int w))
+      } else {
+        set toks (push toks w)
+      }
+    }
+  }
+  return toks
+}
+
+opcode scm_parse_at (toks idx) {
+  local t (lget toks idx)
+  if (= t "(") {
+    local lst (list)
+    local p (+ idx 1)
+    local n (llen toks)
+    while (and (< p n) (!= (lget toks p) ")")) {
+      local pr (scm_parse_at toks p)
+      set lst (push lst (lget pr 0))
+      set p (lget pr 1)
+    }
+    return (list lst (+ p 1))
+  }
+  return (list t (+ idx 1))
+}
+
+; Real R5RS Proper Tail-Call Optimization (TCO) trampoline loop!
+; `if`, `begin`, `let`, and closure tail calls reuse the exact same stack frame!
+opcode scm_eval_node (expr env) {
+  while true {
+    if (mhas expr "__str") { return (mget expr "__str" "") }
+    if (> (llen expr) 0) {
+      local head (lget expr 0)
+      if (= head "quote") {
+        return (lget expr 1)
+      } else if (= head "begin") {
+        local bn (llen expr)
+        local bi 1
+        while (< bi (- bn 1)) {
+          scm_eval_node (lget expr bi) env
+          set bi (+ bi 1)
+        }
+        set expr (lget expr (- bn 1))
+      } else if (= head "if") {
+        local condv (scm_eval_node (lget expr 1) env)
+        if (and (!= condv false) (!= condv 0)) {
+          set expr (lget expr 2)
+        } else if (> (llen expr) 3) {
+          set expr (lget expr 3)
+        } else {
+          return 0
+        }
+      } else if (= head "lambda") {
+        return (map "__clos" 1 "params" (lget expr 1) "body" (lslice expr 2 (llen expr)) "env" env)
+      } else if (= head "let") {
+        local binds (lget expr 1)
+        local nenv env
+        local i 0
+        while (< i (llen binds)) {
+          local b (lget binds i)
+          set nenv (mset nenv (lget b 0) (scm_eval_node (lget b 1) env))
+          set i (+ i 1)
+        }
+        local ln (llen expr)
+        local li 2
+        while (< li (- ln 1)) {
+          scm_eval_node (lget expr li) nenv
+          set li (+ li 1)
+        }
+        set env nenv
+        set expr (lget expr (- ln 1))
+      } else if (= head "define") {
+        local target (lget expr 1)
+        if (> (llen target) 0) {
+          local fname (lget target 0)
+          local params (lslice target 1 (llen target))
+          local body (lslice expr 2 (llen expr))
+          local clos (map "__clos" 1 "params" params "body" body "env" env)
+          set scm_globals (mset scm_globals fname clos)
+          return fname
+        } else {
+          local val (scm_eval_node (lget expr 2) env)
+          set scm_globals (mset scm_globals target val)
+          return val
+        }
+      } else if (= head "set!") {
+        local k (lget expr 1)
+        local val (scm_eval_node (lget expr 2) env)
+        set scm_globals (mset scm_globals k val)
+        return val
+      } else {
+        local fnv (scm_eval_node head env)
+        local av (list)
+        local i 1
+        while (< i (llen expr)) {
+          set av (push av (scm_eval_node (lget expr i) env))
+          set i (+ i 1)
+        }
+        if (mhas fnv "__clos") {
+          local ps (mget fnv "params")
+          local cenv (mget fnv "env")
+          local j 0
+          while (< j (llen ps)) {
+            set cenv (mset cenv (lget ps j) (lget av j 0))
+            set j (+ j 1)
+          }
+          local cbody (mget fnv "body")
+          local cn (llen cbody)
+          local ci 0
+          while (< ci (- cn 1)) {
+            scm_eval_node (lget cbody ci) cenv
+            set ci (+ ci 1)
+          }
+          set env cenv
+          set expr (lget cbody (- cn 1))
+        } else if (= fnv "+") {
+          local s 0
+          local k 0
+          while (< k (llen av)) {
+            set s (+ s (lget av k 0))
+            set k (+ k 1)
+          }
+          return s
+        } else if (= fnv "-") {
+          if (= (llen av) 1) { return (- (lget av 0 0)) }
+          return (- (lget av 0 0) (lget av 1 0))
+        } else if (= fnv "*") {
+          local p 1
+          local k 0
+          while (< k (llen av)) {
+            set p (* p (lget av k 1))
+            set k (+ k 1)
+          }
+          return p
+        } else if (= fnv "/")   { return (/ (lget av 0 0) (lget av 1 1)) }
+        else if (= fnv "%")     { return (% (lget av 0 0) (lget av 1 1)) }
+        else if (= fnv "=")     { return (= (lget av 0) (lget av 1)) }
+        else if (= fnv "<")     { return (< (lget av 0) (lget av 1)) }
+        else if (= fnv "<=")    { return (<= (lget av 0) (lget av 1)) }
+        else if (= fnv ">")     { return (> (lget av 0) (lget av 1)) }
+        else if (= fnv ">=")    { return (>= (lget av 0) (lget av 1)) }
+        else if (= fnv "min")   { return (min (lget av 0 0) (lget av 1 0)) }
+        else if (= fnv "max")   { return (max (lget av 0 0) (lget av 1 0)) }
+        else if (= fnv "abs")   { return (abs (lget av 0 0)) }
+        else if (= fnv "str") {
+          local s ""
+          local k 0
+          while (< k (llen av)) {
+            set s (str s (lget av k ""))
+            set k (+ k 1)
+          }
+          return s
+        } else if (= fnv "list")  { return av }
+        else if (= fnv "cons") {
+          local out (list (lget av 0))
+          local tl (lget av 1 (list))
+          local k 0
+          while (< k (llen tl)) {
+            set out (push out (lget tl k))
+            set k (+ k 1)
+          }
+          return out
+        } else if (= fnv "car")   { return (lget (lget av 0 (list)) 0 0) }
+        else if (= fnv "cdr") {
+          local xs (lget av 0 (list))
+          return (lslice xs 1 (llen xs))
+        }
+        else if (= fnv "null?")   { return (= (llen (lget av 0 (list))) 0) }
+        else if (= fnv "length")  { return (llen (lget av 0 (list))) }
+        else if (= fnv "crt-clear") {
+          hw.clear (lget av 0 "#0a0d16")
+          return 0
+        } else if (= fnv "crt-rect") {
+          hw.rect (lget av 0 0) (lget av 1 0) (lget av 2 10) (lget av 3 10) (lget av 4 "#5ce1e6") (= (lget av 5 1) 1)
+          return 0
+        } else if (= fnv "crt-line") {
+          hw.line (lget av 0 0) (lget av 1 0) (lget av 2 10) (lget av 3 10) (lget av 4 "#5ce1e6")
+          return 0
+        } else if (= fnv "crt-text") {
+          hw.text (lget av 0 0) (lget av 1 0) (to_str (lget av 2 "")) (lget av 3 "#f8fafc") (lget av 4 1) (lget av 5 "8x8")
+          return 0
+        } else if (= fnv "crt-beep") {
+          hw.beep (lget av 0 440) (lget av 1 20)
+          return 0
+        } else {
+          return 0
+        }
+      }
+    } else {
+      if (is_int expr) { return expr }
+      if (= expr "#t") { return true }
+      if (= expr "#f") { return false }
+      if (mhas env expr) { return (mget env expr 0) }
+      if (mhas scm_globals expr) { return (mget scm_globals expr 0) }
+      return expr
+    }
+  }
+}
+
+opcode scm_eval (src) {
+  local toks (scm_tokenize src)
+  local p 0
+  local res 0
+  while (< p (llen toks)) {
+    local pr (scm_parse_at toks p)
+    set res (scm_eval_node (lget pr 0) (map))
+    set scm_last res
+    set scm_forms (+ scm_forms 1)
+    set p (lget pr 1)
+  }
+  return res
+}
+
+opcode scm_quote_str (s) {
+  local a (sreplace s "\\" "\\\\")
+  local b (sreplace a "\"" "\\\"")
+  local c (sreplace b "\n" "\\n")
+  return (str "\"" c "\"")
+}
+
+on draw () {
+  if (mhas scm_globals "draw") {
+    scm_eval "(draw)"
+  }
+}
+
+on key (k act txt) {
+  if (and (= act "down") (mhas scm_globals "on-key")) {
+    scm_eval (str "(on-key " (scm_quote_str k) ")")
+  }
+}
+
+; Character-level "(" reader macro: intercepts top-level Scheme S-expressions right off the tape!
+reader "(" {
+  local buf "("
+  local depth 1
+  local in_str false
+  local esc false
+  while (> depth 0) {
+    local ch (tape.next)
+    if (= ch "") {
+      set depth 0
+    } else {
+      set buf (str buf ch)
+      if in_str {
+        if esc {
+          set esc false
+        } else if (= ch "\\") {
+          set esc true
+        } else if (= ch "\"") {
+          set in_str false
+        }
+      } else {
+        if (= ch "\"") {
+          set in_str true
+        } else if (= ch ";") {
+          local rest (tape.line)
+          set buf (str buf rest "\n")
+        } else if (= ch "(") {
+          set depth (+ depth 1)
+        } else if (= ch ")") {
+          set depth (- depth 1)
+        }
+      }
+    }
+  }
+  tape.emit (str "scm_eval " (scm_quote_str buf))
+}

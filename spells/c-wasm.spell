@@ -1,0 +1,652 @@
+; ============================================================================
+; c-wasm.spell — Live C99 -> WASM32 (\x00asm) AOT Tongue on 7-Pin SPELL/1
+;
+; Uses ONLY orthogonal `compute` (pure C99->WASM compile & exec) + `surface`
+; (pixel blit & optional 2D HUD) / `crt` + `clock`. Zero graphics inside `compute`.
+;
+; Cartridge exports (all optional except `render`):
+;   int frame_w(void) / int frame_h(void)     -> framebuffer size (default 640x400; <= 1024000 B)
+;   int init(void)                            -> called once after instantiation
+;   int tick(void)                            -> called at fixed 60 Hz
+;   int render(int tick)                      -> writes RGBA32 pixels into `fb[]`
+;   int on_key(int code)                      -> 1=Up 2=Dn 3=Lt 4=Rt 5=Space 6=R 7=P 8=S 9=G 10=C
+;   int on_mouse(int act, int x, int y)       -> act: 1=down 2=move 3=up
+;
+; Pre-injected zero-import C99 helpers:
+;   snd_play(hz, ms, wave, vol) / snd_beep(hz, ms)
+;   store_get / store_put / store_del
+;   chan_send(msg) / chan_recv(out, cap)
+;   net_get(url) / net_post(url, body) / net_poll(status_out, body_out, cap)
+;   sys_boot(ref) / sys_boot_src(src, name) / sys_back() / sys_copy(s)
+; ============================================================================
+
+(fn (ctx)
+  (let ((pins    (get ctx "pins"))
+        (surf    (get pins "surface" nil))
+        (crt     (get pins "crt" nil))
+        (comp    (get pins "compute" nil))
+        (store   (get pins "store" nil))
+        (chan    (get pins "chan" nil))
+        (net     (get pins "net" nil))
+        (clock   (get pins "clock" nil))
+        (body    (get ctx "body"))
+        (name    (get ctx "name"))
+        (raw     (get ctx "raw")))
+    (when (and (nil? surf) (nil? crt))
+      (error "E_NO_PIN: c-wasm requires pin 'surface' or 'crt'"))
+
+    (defn disp-crt () (if (fn? crt) crt (cloud/surface->crt surf)))
+
+    (if (not (fn? comp))
+      (map
+        "clocks" "Requires pin 'compute' (WASM32)"
+        "fps" 30
+        "has-hook?" (fn (h) (= h "draw"))
+        "hook!" (fn (h args)
+          (when (= h "draw")
+            (let ((c (disp-crt)))
+              (c "mode" (list "video" 640 400))
+              (c "clear" (list "#0d0f18"))
+              (c "text" (list 24 140 "c-wasm requires capability pin 'compute' (Tier-1 Shimu WASM32)." "#ff6b9d" 1 "8x8")))))
+        "root_name" (fn () name)
+        "tape"      (fn () raw)
+        "lineage"   (fn () (list "c-wasm.spell" name))
+        "pins"      (fn () (list/sort (keys pins)))
+        "readers"   (fn () (list (list "pin:compute->wasm32" "c-wasm.spell")))
+        "user_ops"  (fn () (list))
+        "reg_list"  (fn () (list))
+        "reg"       (fn (k) nil))
+
+      (let ((now-ms (fn () (if (fn? clock) (clock "mono-ms" (list)) 0)))
+            (full-c (str
+              "int fb[1048576];\n"
+              "int get_fb(void) { return (int)fb; }\n"
+              "int fb_bytes(void) { return 4194304; }\n"
+              "int _cw_cpy(char *d, const char *s, int lim) {\n"
+              "  int i = 0;\n"
+              "  if (s) { while (s[i] && i < lim) { d[i] = s[i]; i = i + 1; } }\n"
+              "  d[i] = 0; return i;\n"
+              "}\n"
+              "int _cw_out(char *out, int cap, const char *src, int len) {\n"
+              "  if (!out || cap <= 0) return 0;\n"
+              "  if (len >= cap) len = cap - 1;\n"
+              "  int i = 0;\n"
+              "  while (i < len) { out[i] = src[i]; i = i + 1; }\n"
+              "  out[len] = 0; return len;\n"
+              "}\n"
+              "int _snd_q[64]; int _snd_n = 0;\n"
+              "int snd_play(int hz, int ms, int wave, int vol) {\n"
+              "  if (_snd_n < 16 && hz >= 30 && hz <= 8000 && ms > 0) {\n"
+              "    int *q = _snd_q + (_snd_n << 2); _snd_n = _snd_n + 1;\n"
+              "    q[0] = hz;\n"
+              "    q[1] = ms < 5 ? 5 : (ms > 1000 ? 1000 : ms);\n"
+              "    q[2] = (wave < 0 || wave > 4) ? 0 : wave;\n"
+              "    q[3] = vol < 1 ? 1 : (vol > 100 ? 100 : vol);\n"
+              "  }\n"
+              "  return 0;\n"
+              "}\n"
+              "int snd_beep(int hz, int ms) { return snd_play(hz, ms, 0, 50); }\n"
+              "int snd_drain_count(void) { int n = _snd_n; _snd_n = 0; return n; }\n"
+              "int snd_drain_hz(int i) { return _snd_q[i << 2]; }\n"
+              "int snd_drain_ms(int i) { return _snd_q[(i << 2) + 1]; }\n"
+              "int snd_drain_wave(int i) { return _snd_q[(i << 2) + 2]; }\n"
+              "int snd_drain_vol(int i) { return _snd_q[(i << 2) + 3]; }\n"
+              "unsigned char _st_buf[65536]; int _st_len = 0;\n"
+              "int st_buf_ptr(void) { return (int)_st_buf; }\n"
+              "int st_set_len(int n) { _st_len = (n >= 0 && n <= 65536) ? n : 0; return 0; }\n"
+              "int _st_eq(const char *a, int off) {\n"
+              "  int i = 0; int lim = _st_len - off; unsigned char *p = _st_buf + off;\n"
+              "  while (1) {\n"
+              "    unsigned char ca = (unsigned char)a[i];\n"
+              "    unsigned char cb = i < lim ? p[i] : 0;\n"
+              "    if (ca != cb) return 0;\n"
+              "    if (ca == 0) return 1;\n"
+              "    i = i + 1;\n"
+              "  }\n"
+              "}\n"
+              "int store_get(const char *key, char *out, int cap) {\n"
+              "  int pos = 0; int found = -1; int flen = 0; int lim = _st_len; unsigned char *b = _st_buf;\n"
+              "  while (pos < lim) {\n"
+              "    int k0 = pos;\n"
+              "    while (pos < lim && b[pos]) pos = pos + 1;\n"
+              "    if (pos >= lim) break;\n"
+              "    pos = pos + 1; int v0 = pos;\n"
+              "    while (pos < lim && b[pos]) pos = pos + 1;\n"
+              "    int vl = pos - v0;\n"
+              "    if (pos < lim) pos = pos + 1;\n"
+              "    if (_st_eq(key, k0)) {\n"
+              "      found = (vl == 1 && b[v0] == 1) ? -1 : v0;\n"
+              "      flen = vl;\n"
+              "    }\n"
+              "  }\n"
+              "  return found < 0 ? -1 : _cw_out(out, cap, (const char *)(b + found), flen);\n"
+              "}\n"
+              "unsigned char _st_q[33800]; int _st_qn = 0;\n"
+              "int _st_append(const char *key, const char *val, int is_del) {\n"
+              "  int p = _st_len;\n"
+              "  if (p <= 61310) {\n"
+              "    char *d = (char *)_st_buf + p;\n"
+              "    int kl = _cw_cpy(d, key, 127);\n"
+              "    int vl = 1;\n"
+              "    if (is_del) { d[kl + 1] = 1; d[kl + 2] = 0; }\n"
+              "    else { vl = _cw_cpy(d + kl + 1, val, 4095); }\n"
+              "    _st_len = p + kl + vl + 2;\n"
+              "  }\n"
+              "  int n = _st_qn;\n"
+              "  if (n < 8) {\n"
+              "    char *q = (char *)_st_q + n * 4225; _st_qn = n + 1;\n"
+              "    *q = is_del + 1;\n"
+              "    _cw_cpy(q + 1, key, 127);\n"
+              "    _cw_cpy(q + 129, val, is_del ? 0 : 4095);\n"
+              "  }\n"
+              "  return 0;\n"
+              "}\n"
+              "int store_put(const char *key, const char *val) { return _st_append(key, val, 0); }\n"
+              "int store_del(const char *key) { return _st_append(key, \"\", 1); }\n"
+              "int st_q_count(void) { int n = _st_qn; _st_qn = 0; return n; }\n"
+              "int st_q_op(int i) { return _st_q[i * 4225]; }\n"
+              "int st_q_key_ptr(int i) { return (int)(_st_q + i * 4225 + 1); }\n"
+              "int st_q_val_ptr(int i) { return (int)(_st_q + i * 4225 + 129); }\n"
+              "char _sys_boot_ref[256]; int _sys_boot_p = 0;\n"
+              "int sys_boot(const char *ref) { _cw_cpy(_sys_boot_ref, ref, 255); _sys_boot_p = 1; return 0; }\n"
+              "int sys_boot_pending(void) { int p = _sys_boot_p; _sys_boot_p = 0; return p; }\n"
+              "int sys_boot_ptr(void) { return (int)_sys_boot_ref; }\n"
+              "char _sys_src_buf[65536]; char _sys_src_name[64]; int _sys_src_p = 0;\n"
+              "int sys_boot_src(const char *src, const char *name) {\n"
+              "  if (!src) return -1;\n"
+              "  _cw_cpy(_sys_src_buf, src, 65535);\n"
+              "  _cw_cpy(_sys_src_name, (name && name[0]) ? name : \"sketch.spell\", 63);\n"
+              "  _sys_src_p = 1; return 0;\n"
+              "}\n"
+              "int sys_boot_src_pending(void) { int p = _sys_src_p; _sys_src_p = 0; return p; }\n"
+              "int sys_boot_src_ptr(void) { return (int)_sys_src_buf; }\n"
+              "int sys_boot_src_name_ptr(void) { return (int)_sys_src_name; }\n"
+              "int _sys_back_p = 0;\n"
+              "int sys_back(void) { _sys_back_p = 1; return 0; }\n"
+              "int sys_back_pending(void) { int p = _sys_back_p; _sys_back_p = 0; return p; }\n"
+              "char _sys_copy_txt[256]; int _sys_copy_p = 0;\n"
+              "int sys_copy(const char *s) { _cw_cpy(_sys_copy_txt, s, 255); _sys_copy_p = 1; return 0; }\n"
+              "int sys_copy_pending(void) { int p = _sys_copy_p; _sys_copy_p = 0; return p; }\n"
+              "int sys_copy_ptr(void) { return (int)_sys_copy_txt; }\n"
+              "char _ch_out[8192]; int _ch_out_n = 0; int _ch_avail = 0;\n"
+              "int ch_set_avail(int v) { _ch_avail = v != 0; return 0; }\n"
+              "int chan_send(const char *msg) {\n"
+              "  if (!_ch_avail || !msg || _ch_out_n >= 16) return -1;\n"
+              "  _cw_cpy(_ch_out + (_ch_out_n << 9), msg, 511); _ch_out_n = _ch_out_n + 1;\n"
+              "  return 0;\n"
+              "}\n"
+              "int ch_out_count(void) { int n = _ch_out_n; _ch_out_n = 0; return n; }\n"
+              "int ch_out_ptr(int i) { return (int)(_ch_out + ((i & 15) << 9)); }\n"
+              "char _ch_in[16384]; int _ch_in_len[32]; int _ch_in_head = 0; int _ch_in_tail = 0; int _ch_in_cnt = 0;\n"
+              "int ch_in_cap(void) { return 511; }\n"
+              "int ch_in_free(void) { return 32 - _ch_in_cnt; }\n"
+              "int ch_in_ptr(void) { return (int)(_ch_in + (_ch_in_tail << 9)); }\n"
+              "int ch_in_push(int len) {\n"
+              "  if (_ch_in_cnt >= 32) return -1;\n"
+              "  len = len < 0 ? 0 : (len > 511 ? 511 : len);\n"
+              "  int t = _ch_in_tail;\n"
+              "  _ch_in[(t << 9) + len] = 0; _ch_in_len[t] = len;\n"
+              "  _ch_in_tail = (t + 1) & 31; _ch_in_cnt = _ch_in_cnt + 1; return 0;\n"
+              "}\n"
+              "int chan_recv(char *out, int cap) {\n"
+              "  if (_ch_in_cnt <= 0) return -1;\n"
+              "  int s = _ch_in_head;\n"
+              "  _ch_in_head = (s + 1) & 31; _ch_in_cnt = _ch_in_cnt - 1;\n"
+              "  return _cw_out(out, cap, _ch_in + (s << 9), _ch_in_len[s]);\n"
+              "}\n"
+              "char _net_ou[4096]; char _net_ob[262144]; int _net_or[8]; int _net_op[8];\n"
+              "int _net_on = 0; int _net_avail = 0; int _net_seq = 1;\n"
+              "int net_set_avail(int v) { _net_avail = v != 0; return 0; }\n"
+              "int _net_q(const char *url, const char *body, int post) {\n"
+              "  if (!_net_avail || !url || _net_on >= 8) return -1;\n"
+              "  int s = _net_on; _net_on = s + 1;\n"
+              "  _cw_cpy(_net_ou + (s << 9), url, 511);\n"
+              "  _cw_cpy(_net_ob + (s << 15), body, 32767);\n"
+              "  _net_op[s] = post;\n"
+              "  int r = _net_seq; _net_seq = r < 2147483647 ? r + 1 : 1;\n"
+              "  _net_or[s] = r; return r;\n"
+              "}\n"
+              "int net_get(const char *url) { return _net_q(url, (const char *)0, 0); }\n"
+              "int net_post(const char *url, const char *body) { return _net_q(url, body, 1); }\n"
+              "int net_out_count(void) { int n = _net_on; _net_on = 0; return n; }\n"
+              "int net_out_rid(int i) { return _net_or[i & 7]; }\n"
+              "int net_out_is_post(int i) { return _net_op[i & 7]; }\n"
+              "int net_out_url_ptr(int i) { return (int)(_net_ou + ((i & 7) << 9)); }\n"
+              "int net_out_body_ptr(int i) { return (int)(_net_ob + ((i & 7) << 15)); }\n"
+              "char _net_ib[262144]; int _net_ir[8]; int _net_is[8]; int _net_il[8];\n"
+              "int _net_ih = 0; int _net_it = 0; int _net_ic = 0;\n"
+              "int net_in_free(void) { return 8 - _net_ic; }\n"
+              "int net_in_ptr(void) { return (int)(_net_ib + (_net_it << 15)); }\n"
+              "int net_in_push(int rid, int status, int len) {\n"
+              "  if (_net_ic >= 8) return -1;\n"
+              "  len = len < 0 ? 0 : (len > 32767 ? 32767 : len);\n"
+              "  int t = _net_it;\n"
+              "  _net_ib[(t << 15) + len] = 0;\n"
+              "  _net_ir[t] = rid; _net_is[t] = status; _net_il[t] = len;\n"
+              "  _net_it = (t + 1) & 7; _net_ic = _net_ic + 1; return 0;\n"
+              "}\n"
+              "int net_poll(int *status_out, char *body_out, int cap) {\n"
+              "  if (_net_ic <= 0) return 0;\n"
+              "  int s = _net_ih;\n"
+              "  _net_ih = (s + 1) & 7; _net_ic = _net_ic - 1;\n"
+              "  if (status_out) *status_out = _net_is[s];\n"
+              "  _cw_out(body_out, cap, _net_ib + (s << 15), _net_il[s]);\n"
+              "  return _net_ir[s];\n"
+              "}\n"
+              "int se_mask(void) {\n"
+              "  return (_snd_n > 0) | ((_st_qn > 0) << 1) | ((_ch_out_n > 0) << 2) |\n"
+              "         (_sys_copy_p << 3) | (_sys_src_p << 4) | (_sys_boot_p << 5) |\n"
+              "         (_sys_back_p << 6) | ((_net_on > 0) << 7);\n"
+              "}\n"
+              body
+              (if (str/contains? body "int main(") "" "\nint main(void) { return 0; }\n")))
+            (t0 (now-ms))
+            (wasm-bytes (comp "compile-c" (list full-c)))
+            (cc-ms (max 0 (- (now-ms) t0)))
+            (can-exec (try (comp "has-exec?" (list)) (catch _ true)))
+            (wid nil)
+            (wmeta (map "bytes" (len wasm-bytes) "cc_ms" cc-ms "cached" false "exports" (list)))
+            (fb-ptr 0)
+            (fb-cap 4194304)
+            (fw 640)
+            (fh 400)
+            (auto-vp false)
+            (has-init false)
+            (has-tick false)
+            (has-render false)
+            (has-resize false)
+            (has-key false)
+            (has-key-mod false)
+            (has-char false)
+            (has-mouse false)
+            (has-mouse-btn false)
+            (has-ckit-mouse false)
+            (has-ckit-end false)
+            (has-ckit-dim false)
+            (has-snd false)
+            (has-snd-wave false)
+            (has-st-buf false)
+            (has-st-q false)
+            (has-sys-boot false)
+            (has-sys-boot-src false)
+            (has-sys-back false)
+            (has-sys-copy false)
+            (has-se-mask false)
+            (has-ch false)
+            (has-ch-in false)
+            (has-net false)
+            (has-net-in false)
+            (net-ch nil)
+            (net-owned false)
+            (net-inflight (map))
+            (has-hud-val false)
+            (pumped-this-step false)
+            (need-ckit-end false)
+            (ticks 0)
+            (last-hud-v 0))
+
+        (defn fit-viewport (vw vh)
+          (let ((w (max 64 (min 2048 (to-int vw))))
+                (h (max 64 (min 1600 (to-int vh)))))
+            (while (> (* w h) 1048576)
+              (set! w (max 64 (/ (* w 98) 100)))
+              (set! h (max 64 (/ (* h 98) 100))))
+            (list (- w (% w 2)) (- h (% h 2)))))
+
+        (defn pump-chan-in! ()
+          (when (and (not (nil? wid)) has-ch-in (fn? chan))
+            (let ((msgs (try (chan "poll" (list)) (catch _ (list)))))
+              (when (and (list? msgs) (> (len msgs) 0))
+                (for (m msgs)
+                  (when (> (comp "call" (list wid "ch_in_free")) 0)
+                    (let ((bs (str/to-bytes (to-str m))))
+                      (let ((n (min 511 (len bs)))
+                            (dst (comp "call" (list wid "ch_in_ptr"))))
+                        (let ((ok (if (> n 0)
+                                    (let ((slice (if (> (len bs) n) (list/slice bs 0 n) bs)))
+                                      (try (do (comp "write-bytes" (list wid dst slice)) true) (catch _ false)))
+                                    true)))
+                          (when ok (comp "call" (list wid "ch_in_push" n))))))))))))
+
+        (defn pump-net-in! ()
+          (when (and (not (nil? wid)) has-net-in (fn? net) (not (nil? net-ch)) (> (len (keys net-inflight)) 0))
+            (let ((free (comp "call" (list wid "net_in_free"))))
+              (when (> free 0)
+                (let ((msgs (if net-owned
+                              (try (net "poll" (list net-ch free)) (catch _ (list)))
+                              (if (fn? chan) (try (chan "recv" (list net-ch free)) (catch _ (list))) (list)))))
+                  (when (and (list? msgs) (> (len msgs) 0))
+                    (for (m msgs)
+                      (when (and (map? m) (> (comp "call" (list wid "net_in_free")) 0))
+                        (let ((hrid (to-str (get m "id" ""))))
+                          (when (has? net-inflight hrid)
+                            (let ((wrid (get net-inflight hrid 0))
+                                  (st   (to-int (get m "status" 0)))
+                                  (rawb (to-str (get m "body" "")))
+                                  (emsg (get m "err" nil)))
+                              (set! net-inflight (dissoc net-inflight hrid))
+                              (let ((txt (if (and (= st 0) (= (str/len rawb) 0) (not (nil? emsg)))
+                                           (to-str emsg)
+                                           rawb)))
+                                (let ((bstr (if (> (str/len txt) 32767) (str/slice txt 0 32767) txt))
+                                      (dst  (comp "call" (list wid "net_in_ptr"))))
+                                  (let ((n (if (> (str/len bstr) 0)
+                                             (try
+                                               (let ((wb (comp "write-bytes" (list wid dst bstr 32767))))
+                                                 (if (int? wb) wb (min 32767 (len (str/to-bytes bstr)))))
+                                               (catch _ -1))
+                                             0)))
+                                    (when (>= n 0)
+                                      (comp "call" (list wid "net_in_push" wrid st n)))))))))))))))))
+
+        (defn load-store! ()
+          (when (and (not (nil? wid)) (fn? store) has-st-buf)
+            (let ((packed (try (store "pack" (list)) (catch _ (list)))))
+              (if (and (list? packed) (> (len packed) 0))
+                (let ((sptr (comp "call" (list wid "st_buf_ptr"))))
+                  (try
+                    (do (comp "write-bytes" (list wid sptr packed))
+                        (comp "call" (list wid "st_set_len" (len packed))))
+                    (catch _ nil)))
+                (try (comp "call" (list wid "st_set_len" 0)) (catch _ nil))))))
+
+        (defn drain-side-effects! ()
+          (when (not (nil? wid))
+            (let ((sm (if has-se-mask (comp "call" (list wid "se_mask")) 255)))
+              (when (!= sm 0)
+                (when (and has-snd (fn? crt) (!= (bit/and sm 1) 0))
+                  (let ((n (comp "call" (list wid "snd_drain_count"))) (i 0))
+                    (while (< i n)
+                      (let ((hz (comp "call" (list wid "snd_drain_hz" i)))
+                            (ms (comp "call" (list wid "snd_drain_ms" i))))
+                        (if has-snd-wave
+                          (let ((wv (comp "call" (list wid "snd_drain_wave" i)))
+                                (vl (comp "call" (list wid "snd_drain_vol" i))))
+                            (try (crt "beep" (list hz ms wv vl)) (catch _ nil)))
+                          (try (crt "beep" (list hz ms)) (catch _ nil))))
+                      (set! i (+ i 1)))))
+                (when (and has-st-q (fn? store) (!= (bit/and sm 2) 0))
+                  (let ((qn (comp "call" (list wid "st_q_count"))) (i 0))
+                    (while (< i qn)
+                      (let ((op (comp "call" (list wid "st_q_op" i)))
+                            (kp (comp "call" (list wid "st_q_key_ptr" i)))
+                            (vp (comp "call" (list wid "st_q_val_ptr" i))))
+                        (let ((k (comp "read" (list wid kp 128 "cstr"))))
+                          (when (> (str/len k) 0)
+                            (if (= op 2)
+                              (try (store "del" (list k)) (catch _ nil))
+                              (let ((v (comp "read" (list wid vp 4096 "cstr"))))
+                                (try (store "put" (list k v)) (catch _ nil)))))))
+                      (set! i (+ i 1)))))
+                (when (and has-ch (fn? chan) (!= (bit/and sm 4) 0))
+                  (let ((cn (comp "call" (list wid "ch_out_count"))) (i 0))
+                    (while (< i cn)
+                      (let ((mp (comp "call" (list wid "ch_out_ptr" i))))
+                        (let ((msg (comp "read" (list wid mp 512 "cstr"))))
+                          (try (chan "send" (list msg)) (catch _ nil))))
+                      (set! i (+ i 1)))))
+                (when (and has-net (fn? net) (not (nil? net-ch)) (!= (bit/and sm 128) 0))
+                  (let ((nn (comp "call" (list wid "net_out_count"))) (i 0))
+                    (while (< i nn)
+                      (let ((wrid (comp "call" (list wid "net_out_rid" i)))
+                            (post (!= (comp "call" (list wid "net_out_is_post" i)) 0))
+                            (up   (comp "call" (list wid "net_out_url_ptr" i)))
+                            (bp   (comp "call" (list wid "net_out_body_ptr" i))))
+                        (let ((url  (comp "read" (list wid up 512 "cstr")))
+                              (body (if post (comp "read" (list wid bp 32768 "cstr")) ""))
+                              (hdrs (if post (map "Content-Type" "application/json") (map))))
+                          (let ((hrid (try
+                                        (net "req" (list (map "method" (if post "POST" "GET")
+                                                              "url" url
+                                                              "headers" hdrs
+                                                              "body" body
+                                                              "reply" net-ch)))
+                                        (catch _ nil))))
+                            (if (not (nil? hrid))
+                              (set! net-inflight (assoc net-inflight (to-str hrid) wrid))
+                              (when (> (comp "call" (list wid "net_in_free")) 0)
+                                (comp "call" (list wid "net_in_push" wrid 0 0)))))))
+                      (set! i (+ i 1)))))
+                (when (and has-sys-copy (fn? surf) (!= (bit/and sm 8) 0) (> (comp "call" (list wid "sys_copy_pending")) 0))
+                  (let ((cp (comp "call" (list wid "sys_copy_ptr"))))
+                    (let ((txt (comp "read" (list wid cp 256 "cstr"))))
+                      (when (> (str/len txt) 0) (try (surf "copy" (list txt)) (catch _ nil))))))
+                (when (and has-sys-boot-src (fn? surf) (!= (bit/and sm 16) 0) (> (comp "call" (list wid "sys_boot_src_pending")) 0))
+                  (let ((sp (comp "call" (list wid "sys_boot_src_ptr")))
+                        (np (comp "call" (list wid "sys_boot_src_name_ptr"))))
+                    (let ((src (comp "read" (list wid sp 65536 "cstr")))
+                          (nm  (comp "read" (list wid np 64 "cstr"))))
+                      (when (> (str/len src) 0)
+                        (try (surf "boot-src" (list src (if (> (str/len nm) 0) nm "sketch.spell"))) (catch _ nil))))))
+                (when (and has-sys-boot (fn? surf) (!= (bit/and sm 32) 0) (> (comp "call" (list wid "sys_boot_pending")) 0))
+                  (let ((bp (comp "call" (list wid "sys_boot_ptr"))))
+                    (let ((ref (comp "read" (list wid bp 256 "cstr"))))
+                      (when (> (str/len ref) 0) (try (surf "boot" (list ref)) (catch _ nil))))))
+                (when (and has-sys-back (fn? surf) (!= (bit/and sm 64) 0) (> (comp "call" (list wid "sys_back_pending")) 0))
+                  (try (surf "back" (list)) (catch _ nil)))))))
+
+        (when can-exec
+          (let ((m (comp "compile" (list wasm-bytes name))))
+            (set! wid (get m "id"))
+            (set! wmeta (assoc m "cc_ms" cc-ms))
+            (let ((exps (get m "exports" (list))))
+              (defn exp? (s)
+                (let ((ok false))
+                  (for (e exps) (when (= e s) (set! ok true)))
+                  ok))
+              (set! has-init       (exp? "init"))
+              (set! has-tick       (exp? "tick"))
+              (set! has-render     (exp? "render"))
+              (set! has-resize     (exp? "on_resize"))
+              (when (not has-render)
+                (error "E_FLOOR: c-wasm cartridge must export `int render(int tick)`"))
+              (set! has-key        (exp? "on_key"))
+              (set! has-key-mod    (exp? "on_key_mod"))
+              (set! has-char       (exp? "on_char"))
+              (set! has-mouse      (exp? "on_mouse"))
+              (set! has-mouse-btn  (exp? "on_mouse_btn"))
+              (set! has-ckit-mouse (exp? "ckit_mouse"))
+              (set! has-ckit-end   (exp? "ckit_end_frame"))
+              (set! has-ckit-dim   (exp? "ckit_set_dim"))
+              (set! has-snd          (exp? "snd_drain_count"))
+              (set! has-snd-wave     (and (exp? "snd_drain_wave") (exp? "snd_drain_vol")))
+              (set! has-st-buf       (and (exp? "st_buf_ptr") (exp? "st_set_len")))
+              (set! has-st-q         (exp? "st_q_count"))
+              (set! has-sys-boot     (exp? "sys_boot_pending"))
+              (set! has-sys-boot-src (exp? "sys_boot_src_pending"))
+              (set! has-sys-back     (exp? "sys_back_pending"))
+              (set! has-sys-copy     (exp? "sys_copy_pending"))
+              (set! has-se-mask      (exp? "se_mask"))
+              (set! has-ch           (and (exp? "ch_out_count") (exp? "ch_in_push") (exp? "ch_in_free")))
+              (set! has-ch-in        (and has-ch (str/contains? body "chan_recv")))
+              (set! has-net          (and (exp? "net_out_count") (exp? "net_in_push") (exp? "net_in_free")))
+              (set! has-net-in       (and has-net (str/contains? body "net_poll")))
+              (set! has-hud-val      (exp? "hud_val"))
+              (set! fb-ptr (comp "call" (list wid "get_fb")))
+              (when (exp? "fb_bytes") (set! fb-cap (comp "call" (list wid "fb_bytes"))))
+              (when (exp? "frame_w")
+                (let ((rw (comp "call" (list wid "frame_w"))))
+                  (if (<= rw 0)
+                    (do
+                      (set! auto-vp true)
+                      (let ((vp (if (fn? surf) (try (surf "viewport" (list)) (catch _ (list 1280 800))) (list 640 400))))
+                        (let ((fit (fit-viewport (nth vp 0) (nth vp 1))))
+                          (set! fw (nth fit 0))
+                          (set! fh (nth fit 1)))))
+                    (do
+                      (set! fw rw)
+                      (when (exp? "frame_h") (set! fh (comp "call" (list wid "frame_h"))))))))
+              (when (and (not auto-vp) (not (exp? "frame_w")) (exp? "frame_h"))
+                (set! fh (comp "call" (list wid "frame_h"))))
+              ; Enforce strict framebuffer bounds against `fb[]` capacity (P03-12)!
+              (when (or (<= fw 0) (<= fh 0) (> (* fw fh 4) fb-cap))
+                (error (str "E_WASM_OOB: frame " fw "x" fh " exceeds fb_bytes (" fb-cap ")")))
+              ; Pre-load persistent local machine disk into `_st_buf` before `init()`!
+              (load-store!)
+              (when (and has-ch (fn? chan))
+                (when (exp? "ch_set_avail") (comp "call" (list wid "ch_set_avail" 1)))
+                (try (chan "join" (list)) (catch _ nil)))
+              (when (and has-net (fn? net))
+                (let ((ich (try (net "new-inbox" (list)) (catch _ nil))))
+                  (if (not (nil? ich))
+                    (do (set! net-ch ich) (set! net-owned true))
+                    (when (fn? chan)
+                      (let ((fch (try (chan "new" (list (map "cap" 32))) (catch _ nil))))
+                        (when (not (nil? fch)) (set! net-ch fch))))))
+                (when (and (not (nil? net-ch)) (exp? "net_set_avail"))
+                  (comp "call" (list wid "net_set_avail" 1))))
+              (when has-ckit-dim (comp "call" (list wid "ckit_set_dim" fw fh)))
+              (when (exp? "ckit_seed")
+                (let ((sd (if (fn? clock) (try (clock "seed" (list)) (catch _ (now-ms))) (now-ms))))
+                  (when (> (to-int sd) 0) (comp "call" (list wid "ckit_seed" (to-int sd))))))
+              (when has-init (do (comp "call" (list wid "init")) (drain-side-effects!))))))
+
+        (defn key->code (k)
+          (cond
+            ((= k "up") 1) ((= k "down") 2) ((= k "left") 3) ((= k "right") 4)
+            ((= k "space") 5) ((= k "r") 6) ((= k "p") 7) ((= k "s") 8)
+            ((= k "g") 9) ((= k "c") 10) ((= k "w") 11) ((= k "a") 12) ((= k "d") 13)
+            ((= k "enter") 14) ((= k "backspace") 15) ((= k "tab") 16) ((= k "escape") 17)
+            ((= k "home") 18) ((= k "end") 19) ((= k "pageup") 20) ((= k "pagedown") 21) ((= k "delete") 22)
+            ((= (str/len k) 1) (str/byte-at k 0))
+            (else 0)))
+
+        (defn key->char (k txt)
+          (cond
+            ((and (str? txt) (>= (str/len txt) 1))
+             (let ((b (str/byte-at txt 0)))
+               (if (and (>= b 32) (<= b 126)) b 0)))
+            ((= k "enter") 13)
+            ((= k "backspace") 8)
+            ((= k "tab") 9)
+            ((= k "escape") 27)
+            ((= k "delete") 127)
+            ((= k "space") 32)
+            (else 0)))
+
+        (defn draw! ()
+          (if (nil? wid)
+            (let ((c (disp-crt)))
+              (c "mode" (list "video" 640 400))
+              (c "clear" (list "#090d16"))
+              (c "text" (list 16 16 (str "C-WASM COMPILED: " (len wasm-bytes) " B \\x00asm in " cc-ms " ms (headless)") "#7bf1a8" 1 "8x8")))
+            (do
+              (when (not pumped-this-step)
+                (pump-chan-in!)
+                (pump-net-in!))
+              (set! pumped-this-step false)
+              (when has-render
+                (set! last-hud-v (comp "call" (list wid "render" ticks))))
+              (when (and has-ckit-end need-ckit-end)
+                (set! need-ckit-end false)
+                (comp "call" (list wid "ckit_end_frame")))
+              (drain-side-effects!)
+              (if (fn? surf)
+                (surf "blit" (list wid fb-ptr fw fh))
+                ((disp-crt) "blit" (list wid fb-ptr fw fh)))
+              (when has-hud-val
+                (let ((hval (comp "call" (list wid "hud_val")))
+                      (cmds (list
+                        (list "rect" 0 2 640 20 "rgba(8,12,22,0.72)" true)
+                        (list "text" 10 6 (str "C->WASM32 AOT | " name " | " fw "x" fh " | " (len wasm-bytes) " B .wasm (" cc-ms " ms cc) | val=" hval) "#7bf1a8" 1 "5x7"))))
+                  (if (fn? surf)
+                    (surf "draw" (list cmds))
+                    (for (it cmds)
+                      (when (= (nth it 0) "rect") ((disp-crt) "rect" (list/slice it 1 (len it))))
+                      (when (= (nth it 0) "text") ((disp-crt) "text" (list/slice it 1 (len it)))))))))))
+
+        (defn tick! ()
+          (set! ticks (+ ticks 1))
+          (pump-chan-in!)
+          (pump-net-in!)
+          (set! pumped-this-step true)
+          (when (and (not (nil? wid)) has-tick)
+            (comp "call" (list wid "tick"))))
+
+        (defn on-resize! (args)
+          (when (and (not (nil? wid)) auto-vp (>= (len args) 2))
+            (let ((fit (fit-viewport (nth args 0) (nth args 1))))
+              (set! fw (nth fit 0))
+              (set! fh (nth fit 1))
+              (when has-ckit-dim (comp "call" (list wid "ckit_set_dim" fw fh)))
+              (when has-resize (comp "call" (list wid "on_resize" fw fh)))
+              (drain-side-effects!))))
+
+        (defn on-key! (args)
+          (when (and (not (nil? wid)) (= (nth args 1) "down"))
+            (let ((k (nth args 0))
+                  (txt (if (>= (len args) 3) (nth args 2) ""))
+                  (mods (if (>= (len args) 4) (to-int (nth args 3)) 0)))
+              (let ((is-mod-chord (and has-key-mod (> (bit/and mods 14) 0))))
+                (when (and has-char (not is-mod-chord))
+                  (let ((ch (key->char k txt)))
+                    (when (> ch 0) (comp "call" (list wid "on_char" ch)))))
+                (let ((code (if (or has-key has-key-mod) (key->code k) 0)))
+                  (when (and has-key-mod (> code 0))
+                    (comp "call" (list wid "on_key_mod" code mods)))
+                  (when (and has-key (> code 0))
+                    (comp "call" (list wid "on_key" code)))))
+              (drain-side-effects!))))
+
+        (defn on-mouse! (args)
+          (when (not (nil? wid))
+            (let ((act (nth args 0))
+                  (raw-btn (to-int (nth args 1)))
+                  (btn (if (> raw-btn 0) (- raw-btn 1) 0))
+                  (vx (to-int (nth args 2)))
+                  (vy (to-int (nth args 3)))
+                  (ac (cond ((= act "down") 1) ((= act "move") 2) ((= act "up") 3) (else 0))))
+              (when (> ac 0)
+                (when has-ckit-mouse
+                  (comp "call" (list wid "ckit_mouse" ac btn vx vy))
+                  (when (or (= ac 1) (= ac 3))
+                    (set! need-ckit-end true)))
+                (when has-mouse-btn  (comp "call" (list wid "on_mouse_btn" ac btn vx vy)))
+                (when has-mouse      (comp "call" (list wid "on_mouse" ac vx vy)))
+                (when (or (!= ac 2) has-mouse has-mouse-btn)
+                  (drain-side-effects!))))))
+
+        (map
+          "clocks" "C->WASM32 (60 Hz)"
+          "fps" 60
+          "has-hook?" (fn (h)
+            (cond ((= h "draw") true)
+                  ((= h "tick") (or has-tick has-render))
+                  ((= h "key") (or has-key has-char has-key-mod))
+                  ((= h "mouse") (or has-mouse has-mouse-btn has-ckit-mouse))
+                  ((= h "resize") auto-vp)
+                  ((= h "sync_store") (and (fn? store) has-st-buf))
+                  (else false)))
+          "hook!" (fn (h args)
+            (cond ((= h "tick")       (tick!))
+                  ((= h "draw")       (draw!))
+                  ((= h "key")        (on-key! args))
+                  ((= h "mouse")      (on-mouse! args))
+                  ((= h "resize")     (on-resize! args))
+                  ((= h "sync_store") (load-store!))
+                  (else nil)))
+          "root_name" (fn () name)
+          "tape"      (fn () raw)
+          "lineage"   (fn () (list "c-wasm.spell" name))
+          "pins"      (fn () (list/sort (keys pins)))
+          "readers"   (fn () (list (list "pin:compute->wasm32" "c-wasm.spell")))
+          "user_ops"  (fn () (list (list "render" name)))
+          "reg_list"  (fn () (list (list "wasm_len" (len wasm-bytes) "c-wasm.spell") (list "cc_ms" cc-ms "c-wasm.spell") (list "ticks" ticks name)))
+          "dispose!"  (fn ()
+                        (when (not (nil? net-ch))
+                          (if net-owned
+                            (try (net "close-inbox" (list net-ch)) (catch _ nil))
+                            (when (fn? chan) (try (chan "close" (list net-ch)) (catch _ nil))))
+                          (set! net-ch nil))
+                        (when (and (not (nil? wid)) (fn? comp)) (try (comp "drop" (list wid)) (catch _ nil)) (set! wid nil))
+                        true)
+          "reg"       (fn (k)
+            (cond ((= k "wasm_bytes") wasm-bytes)
+                  ((= k "wasm_len")   (len wasm-bytes))
+                  ((= k "cc_ms")      cc-ms)
+                  ((= k "meta")       wmeta)
+                  ((= k "ticks")      ticks)
+                  ((= k "hud_val")    last-hud-v)
+                  ((= k "fw")         fw)
+                  ((= k "fh")         fh)
+                  (else nil))))))))

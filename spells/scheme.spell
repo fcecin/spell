@@ -1,0 +1,16 @@
+; spells/scheme.spell — Self-Optimizing Scheme on SPELL/1
+; - AOT mode (when capability `pin "compute"` is present): compiles Scheme via
+;   `scheme-aot.spell` (beta-reducing closure factories -> \x00asm!).
+; - Interpreter mode (`#! interp` revoking `compute`, or headless without exec):
+;   delegates cleanly to `scheme-spell0.spell` (4-layer Scheme inside `spell0`).
+
+(fn (ctx)
+  (let ((pins (get ctx "pins"))
+        (body (get ctx "body"))
+        (name (get ctx "name"))
+        (sub-boot (get ctx "boot"))
+        (comp (get pins "compute" nil)))
+    (if (and (fn? comp)
+             (or (try (comp "force-aot?" (list)) (catch _ false)) (try (comp "has-exec?" (list)) (catch _ false))))
+      (sub-boot (str "#! scheme-aot\n" body) name pins)
+      (sub-boot (str "#! scheme-spell0\n" body) name pins))))
