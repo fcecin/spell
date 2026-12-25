@@ -1,0 +1,1043 @@
+#! c-kit
+/* keys: [DRAG] Pan  [N] Note  [S] Sea  [T] Link  [1..4] Ink */
+/* LOOMWEAVE - Multiplayer Human & [AI]-Citizen Spatial Tabletop (60 FPS WASM32) */
+
+#define MAX_CARDS   48
+#define MAX_THREADS 64
+#define MAX_PEERS   16
+#define MAX_SEA     16
+#define CARD_NOTE    1
+#define CARD_SPELL   2
+#define NOTE_W     212
+#define NOTE_H      94
+#define SPELL_W    224
+#define SPELL_H    106
+#define MODE_IDLE    0
+#define MODE_NOTE    1
+#define MODE_SEA     2
+#define MODE_THREAD  3
+#define PEER_TTL  3600
+
+/* Palette: Brazilian Serigraph Cotton Rag x Plan 9 Rio */
+int c_paper,c_paper_a,c_paper_b,c_dot,c_cross,c_vellum,c_laid,c_rule;
+int c_ink_blk,c_mid,c_mut,c_dim,c_btn_bg,c_btn_hov,c_ai_red,c_wish_bg;
+int spot_ink[4];
+
+/* Viewport, camera, interaction & drag state */
+int tick_cnt=0,last_vw=0,last_vh=0,last_mx=-1,last_my=-1;
+int cam_x=-640,cam_y=-342,cam_custom=0,cur_ink=0,ui_mode=0,sel_card=-1,thread_from=-1;
+int drag_kind=0,drag_card=-1,drag_mx0=0,drag_my0=0,drag_ox0=0,drag_oy0=0,drag_moved=0;
+
+/* Sovereign identity & sync */
+char my_pub[72],my_id[12],my_handle[24];
+int my_wx=-12,my_wy=-156,hb_cd=0,move_bc_cd=0,card_seq=1,sync_cursor=-1,sync_cd=0;
+
+/* Cards (single-writer Living Actor Pages) */
+int c_used[MAX_CARDS],c_kind[MAX_CARDS],c_role[MAX_CARDS];
+int c_wx[MAX_CARDS],c_wy[MAX_CARDS],c_ink[MAX_CARDS],z_ord[MAX_CARDS];
+char c_cid[MAX_CARDS*16],c_oid[MAX_CARDS*12],c_hdl[MAX_CARDS*24];
+char c_sha[MAX_CARDS*68],c_tng[MAX_CARDS*20],c_txt[MAX_CARDS*160];
+char st_cid[16],st_oid[12],st_hdl[24],st_sha[68],st_tng[20],st_txt[160];
+
+/* Lineage ink threads */
+int t_used[MAX_THREADS],t_ink[MAX_THREADS];
+char t_from[MAX_THREADS*16],t_to[MAX_THREADS*16],t_oid[MAX_THREADS*12];
+
+/* Live peer avatars (human & [AI]) */
+int p_used[MAX_PEERS],p_role[MAX_PEERS],p_seen[MAX_PEERS];
+int p_wx[MAX_PEERS],p_wy[MAX_PEERS],p_vx[MAX_PEERS],p_vy[MAX_PEERS];
+char p_id[MAX_PEERS*12],p_hdl[MAX_PEERS*24];
+
+/* Live CES World Sea catalog */
+int sea_cnt=0,sea_rid=0,sea_state=0,sea_scroll=0,sea_seeded_live=0,sea_bytes[MAX_SEA];
+char sea_sha[MAX_SEA*68],sea_name[MAX_SEA*40],sea_title[MAX_SEA*48],sea_tng[MAX_SEA*20];
+
+/* Composer, net, chan, MCP store bridge & toast */
+char note_buf[128],net_rx[32768],ch_in_buf[512],ch_tx[512],ai_buf[1024],last_ai_cmd[1024];
+char toast_msg[96],sb[256];
+int note_len=0,note_drop_wx=0,note_drop_wy=0,net_st[1],ai_poll_cd=0;
+int stat_rejected=0,stat_rendered_avatars=0,toast_ttl=0,toast_col=0,sp=0;
+int chime_hz[8]={294,330,392,440,494,587,659,784};
+
+/* -- 1. Integer String, Hash, Wire Builder & Audio -- */
+int s_len(const char *s){int n=0;while(s[n])n++;return n;}
+int s_low(int c){return(c>='A'&&c<='Z')?(c+32):c;}
+int s_cpy(char *d,int cap,const char *s){
+  int i=0;if(s){while(s[i]&&i<cap-1){d[i]=s[i];i++;}}if(cap>0)d[i]=0;return i;
+}
+int s_eq(const char *a,const char *b){
+  int i=0;while(a[i]&&b[i]){if(a[i]!=b[i])return 0;i++;}return(!a[i]&&!b[i])?1:0;
+}
+int s_starts(const char *s,const char *p){int i=0;while(p[i]){if(s[i]!=p[i])return 0;i++;}return 1;}
+int s_ends(const char *s,const char *suf){
+  int sl=s_len(s),fl=s_len(suf);if(fl>sl)return 0;
+  for(int i=0;i<fl;i++)if(s_low(s[sl-fl+i])!=s_low(suf[i]))return 0;
+  return 1;
+}
+int s_atoi(const char *s){
+  int i=0,neg=0,v=0;while(s[i]==' '||s[i]=='\t')i++;
+  if(s[i]=='-'){neg=1;i++;}else if(s[i]=='+')i++;
+  while(s[i]>='0'&&s[i]<='9')v=v*10+(s[i++]-'0');return neg?-v:v;
+}
+int hex_val(int c){
+  if(c>='0'&&c<='9')return c-'0';
+  if(c>='a'&&c<='f')return c-'a'+10;
+  if(c>='A'&&c<='F')return c-'A'+10;
+  return -1;
+}
+int is_hex64(const char *s){
+  int n=0;while(s[n]){int c=s[n];if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')))return 0;n++;}
+  return n==64;
+}
+int hash_str(const char *s){int h=5381;for(int i=0;s[i];i++)h=((h<<5)+h)^(s[i]&255);return h&2147483647;}
+int sb_rst(void){sp=0;sb[0]=0;return 0;}
+int sb_c(int c){if(sp<254)sb[sp++]=(char)c;sb[sp]=0;return sp;}
+int sb_s(const char *s){int i=0;while(s[i]&&sp<254)sb[sp++]=s[i++];sb[sp]=0;return sp;}
+int sb_sn(const char *s,int n){int i=0;while(s[i]&&i<n&&sp<254)sb[sp++]=s[i++];sb[sp]=0;return sp;}
+int sb_i(int v){
+  char t[16];int n=0;if(v<0){sb_c('-');v=-v;}if(!v)return sb_c('0');
+  while(v>0&&n<14){t[n++]=(char)('0'+(v%10));v/=10;}while(n>0)sb_c(t[--n]);return sp;
+}
+int tx_f(int p,const char *s){
+  if(p>0&&p<509)ch_tx[p++]='|';
+  int i=0;while(s[i]&&p<509){int c=s[i++];ch_tx[p++]=(c=='|'||c=='\n'||c=='\r')?'/':(char)c;}
+  ch_tx[p]=0;return p;
+}
+int tx_fi(int p,int v){sb_rst();sb_i(v);return tx_f(p,sb);}
+int set_toast(const char *m,int col,int ttl){s_cpy(toast_msg,96,m);toast_col=col;toast_ttl=ttl;return 0;}
+int tap_snd(int d){return snd_play(iclamp(176+d,120,320),22,2,14);}
+int play_chime(const char *seed){
+  int h=hash_str(seed);
+  snd_play(chime_hz[h&7],85,1,18);snd_play(chime_hz[((h>>3)+2)&7],130,2,16);return 0;
+}
+int infer_tongue(const char *title,const char *sha,char *out,int cap){
+  for(int i=0;i<sea_cnt;i++)if(s_eq(sea_sha+i*68,sha)&&sea_tng[i*20])return s_cpy(out,cap,sea_tng+i*20);
+  if(s_ends(title,".lua.spell"))return s_cpy(out,cap,"lua-wasm");
+  if(s_ends(title,".tracker.spell"))return s_cpy(out,cap,"tracker");
+  if(s_ends(title,".coral.spell"))return s_cpy(out,cap,"coral-room");
+  if(s_ends(title,".md.spell"))return s_cpy(out,cap,"md");
+  return s_cpy(out,cap,"c-kit");
+}
+
+/* -- 2. Serigraph Cotton Rag Palette, Overprint & Sigil -- */
+int init_palette(void){
+  c_paper=rgb(246,241,230);c_paper_a=rgb(240,234,222);c_paper_b=rgb(251,248,240);
+  c_dot=rgb(198,189,173);c_cross=rgb(184,174,156);
+  c_vellum=rgb(252,250,244);c_laid=rgb(250,243,224);c_rule=rgb(222,214,199);
+  c_ink_blk=rgb(24,24,27);c_mid=rgb(58,55,50);c_mut=rgb(104,98,89);c_dim=rgb(146,138,126);
+  c_btn_bg=rgb(247,242,232);c_btn_hov=rgb(235,227,212);c_wish_bg=rgb(250,228,172);
+  spot_ink[0]=rgb(29,78,137);  /* Ultramarine #1d4e89 */
+  spot_ink[1]=rgb(223,154,30); /* Cadmium Saffron #df9a1e */
+  spot_ink[2]=rgb(30,120,88);  /* Botanical Viridian #1e7858 */
+  spot_ink[3]=rgb(201,58,39);  /* Cinnabar #c93a27 */
+  c_ai_red=spot_ink[3];return 0;
+}
+int box_draw(int x,int y,int w,int h,int bg,int bd){fill_rect(x,y,w,h,bg);stroke_rect(x,y,w,h,bd);return 0;}
+int overprint_rect(int x,int y,int w,int h,int ink){
+  int x0=iclamp(x,0,CK_W),y0=iclamp(y,0,CK_H),x1=iclamp(x+w,x0,CK_W),y1=iclamp(y+h,y0,CK_H);
+  if(x1<=x0||y1<=y0)return 0;
+  int ir=ink&255,ig=(ink>>8)&255,ib=(ink>>16)&255,n=x1-x0;
+  for(int py=y0;py<y1;py++){
+    int *p=fb+py*CK_W+x0;
+    for(int i=0;i<n;i++){
+      int d=p[i];
+      p[i]=(-16777216)|(((d&255)*ir)>>8)|(((((d>>8)&255)*ig)>>8)<<8)|(((((d>>16)&255)*ib)>>8)<<16);
+    }
+  }
+  return 0;
+}
+int draw_shadow(int x,int y,int w,int h,int off,int col){
+  overprint_rect(x+w,y+off,off,h,col);overprint_rect(x+off,y+h,w-off,off,col);return 0;
+}
+int draw_text_n(int x,int y,const char *s,int maxc,int col){
+  if(maxc<=0)return 0;
+  int len=s_len(s),cx=x,lim=(len>maxc)?(maxc-1):len;
+  for(int i=0;i<lim;i++){draw_char(cx,y,s[i],col,1);cx+=6;}
+  if(len>maxc&&maxc>=2){draw_char(cx,y,'.',col,1);cx+=6;}
+  return cx-x;
+}
+int draw_wrapped(int x,int y,int max_cols,int max_lines,const char *s,int col){
+  int len=s_len(s),pos=0,line=0;
+  while(pos<len&&line<max_lines){
+    while(pos<len&&s[pos]==' ')pos++;if(pos>=len)break;
+    int rem=len-pos,take=(rem<=max_cols)?rem:max_cols;
+    if(rem>max_cols){for(int i=take;i>2;i--)if(s[pos+i]==' '){take=i;break;}}
+    int is_last=(line==max_lines-1&&pos+take<len)?1:0;
+    int lim=is_last?(take>2?take-2:take):take,cx=x;
+    for(int i=0;i<lim;i++){draw_char(cx,y+line*11,s[pos+i],col,1);cx+=6;}
+    if(is_last){draw_char(cx,y+line*11,'.',col,1);draw_char(cx+6,y+line*11,'.',col,1);}
+    pos+=take;line++;
+  }
+  return line;
+}
+int draw_sigil16(int x,int y,const char *seed){
+  const char *s=s_starts(seed,"/c/")?(seed+3):seed;
+  int h0=0,h1=0,h2=0,h3=0;
+  if(s_len(s)>=8&&hex_val(s[0])>=0&&hex_val(s[1])>=0){
+    h0=(hex_val(s[0])<<4)|(hex_val(s[1])&15);h1=(hex_val(s[2])<<4)|(hex_val(s[3])&15);
+    h2=(hex_val(s[4])<<4)|(hex_val(s[5])&15);h3=(hex_val(s[6])<<4)|(hex_val(s[7])&15);
+  }else{int hh=hash_str(s);h0=hh&255;h1=(hh>>8)&255;h2=(hh>>16)&255;h3=((hh>>4)^hh)&255;}
+  int ia=spot_ink[h0&3],ib=spot_ink[((h0&3)+1+((h0>>2)%3))&3];
+  box_draw(x,y,16,16,c_vellum,c_ink_blk);
+  int motif=(h0>>4)&3,bits=(h1<<8)|h2;
+  for(int r=0;r<7;r++)for(int c=0;c<4;c++){
+    int on=0;
+    if(motif==0&&(r==0||r==6||c==0))on=((r+c)&1)?1:0;
+    else if(motif==1&&(iabs(r-3)+iabs(c-3)==3))on=1;
+    else if(motif==2&&(r==1||(c==1&&r>=1&&r<=5)))on=1;
+    else if(motif==3&&((r==0&&c<=1)||(r==6&&c<=1)||(r==3&&c==0)))on=1;
+    if(r>=1&&r<=5&&c>=1&&c<=3&&((bits>>(((r-1)*3+(c-1))&15))&1))on=1;
+    if(r==3&&c==3)on=2;
+    if(on){
+      int col=(on==2)?ib:(((h3>>((r+c)&7))&1)?ib:ia);
+      int px0=x+1+c*2,px1=x+1+(6-c)*2,py0=y+1+r*2;
+      fill_rect(px0,py0,2,2,col);if(px1!=px0)fill_rect(px1,py0,2,2,col);
+    }
+  }
+  if(h3&1)fill_rect(x+1,y+13,14,2,ib);else fill_rect(x+7,y+2,2,12,(h3&2)?c_ink_blk:ia);
+  return 0;
+}
+int draw_badge_ai(int x,int y){
+  box_draw(x,y,28,12,c_ai_red,c_ink_blk);draw_text(x+2,y+3,"[AI]",c_vellum,1);return 28;
+}
+int btn_chip(int x,int y,int w,int h,const char *lbl,int active_col){
+  int hov=ui_hit(x,y,w,h),act=(active_col!=0)?1:0;
+  box_draw(x,y,w,h,act?active_col:(hov?c_btn_hov:c_btn_bg),(act||hov)?c_ink_blk:c_mut);
+  int tw=s_len(lbl)*6;
+  draw_text(x+(w-tw)/2,y+(h-7)/2,lbl,act?c_vellum:c_ink_blk,1);
+  return hov;
+}
+
+/* -- 3. Single-Writer Living Actor Page Engine (`loom` Law) -- */
+char *card_cid(int i){return c_cid+i*16;}
+char *card_oid(int i){return c_oid+i*12;}
+char *card_hdl(int i){return c_hdl+i*24;}
+char *card_sha(int i){return c_sha+i*68;}
+char *card_tng(int i){return c_tng+i*20;}
+char *card_txt(int i){return c_txt+i*160;}
+int card_w(int i){return(c_kind[i]==CARD_SPELL)?SPELL_W:NOTE_W;}
+int card_h(int i){return(c_kind[i]==CARD_SPELL)?SPELL_H:NOTE_H;}
+
+int card_find_cid(const char *cid){
+  for(int i=0;i<MAX_CARDS;i++)if(c_used[i]&&s_eq(card_cid(i),cid))return i;
+  return -1;
+}
+int card_raise(int idx){
+  int pos=-1;for(int i=0;i<MAX_CARDS;i++)if(z_ord[i]==idx){pos=i;break;}
+  if(pos>=0){for(int i=pos;i<MAX_CARDS-1;i++)z_ord[i]=z_ord[i+1];z_ord[MAX_CARDS-1]=idx;}
+  return 0;
+}
+int card_commit(int kind,int role,int wx,int wy,int ink){
+  if(!st_cid[0]||!st_oid[0])return -1;
+  ink=ink&3;
+  int idx=card_find_cid(st_cid);
+  if(idx>=0){
+    /* SINGLE-WRITER ENFORCEMENT: reject if sender_id != card.owner_id */
+    if(!s_eq(card_oid(idx),st_oid)){
+      stat_rejected++;
+      sb_rst();sb_s("REJECTED: ");sb_s(st_oid);sb_s(" != ");sb_s(card_oid(idx));
+      set_toast(sb,spot_ink[3],210);snd_play(128,55,2,20);
+      return -2;
+    }
+    c_kind[idx]=kind;c_role[idx]=role?1:0;
+    c_wx[idx]=iclamp(wx,-4000,4000);c_wy[idx]=iclamp(wy,-4000,4000);c_ink[idx]=ink;
+    if(st_hdl[0])s_cpy(card_hdl(idx),24,st_hdl);
+    if(kind==CARD_SPELL&&st_sha[0])s_cpy(card_sha(idx),68,st_sha);
+    if(st_tng[0])s_cpy(card_tng(idx),20,st_tng);
+    else if(kind==CARD_SPELL)infer_tongue(st_txt,card_sha(idx),card_tng(idx),20);
+    s_cpy(card_txt(idx),160,st_txt);return idx;
+  }
+  int slot=-1;for(int i=0;i<MAX_CARDS;i++)if(!c_used[i]){slot=i;break;}
+  if(slot<0)return -1;
+  c_used[slot]=1;c_kind[slot]=kind;c_role[slot]=role?1:0;
+  c_wx[slot]=iclamp(wx,-4000,4000);c_wy[slot]=iclamp(wy,-4000,4000);c_ink[slot]=ink;
+  s_cpy(card_cid(slot),16,st_cid);s_cpy(card_oid(slot),12,st_oid);
+  s_cpy(card_hdl(slot),24,st_hdl[0]?st_hdl:st_oid);s_cpy(card_sha(slot),68,st_sha);
+  if(st_tng[0])s_cpy(card_tng(slot),20,st_tng);
+  else if(kind==CARD_SPELL)infer_tongue(st_txt,st_sha,card_tng(slot),20);
+  else card_tng(slot)[0]=0;
+  s_cpy(card_txt(slot),160,st_txt);card_raise(slot);return slot;
+}
+int thread_add(const char *oid,const char *fc,const char *tc,int ink){
+  if(!fc[0]||!tc[0]||s_eq(fc,tc))return -1;
+  for(int i=0;i<MAX_THREADS;i++){
+    if(t_used[i]&&s_eq(t_from+i*16,fc)&&s_eq(t_to+i*16,tc)){
+      if(!s_eq(t_oid+i*12,oid)){stat_rejected++;return -2;}
+      t_ink[i]=ink&3;return i;
+    }
+  }
+  for(int i=0;i<MAX_THREADS;i++)if(!t_used[i]){
+    t_used[i]=1;t_ink[i]=ink&3;
+    s_cpy(t_from+i*16,16,fc);s_cpy(t_to+i*16,16,tc);s_cpy(t_oid+i*12,12,oid);return i;
+  }
+  return -1;
+}
+int peer_is_live(int i){
+  if(i<0||i>=MAX_PEERS||!p_used[i]||(tick_cnt-p_seen[i])>PEER_TTL)return 0;
+  const char *id=p_id+i*12;
+  return (id[0]&&!s_eq(id,my_id)&&!s_eq(id,"plaza001"))?1:0;
+}
+int peer_touch(const char *pid,const char *hdl,int role,int wx,int wy,int force_pos){
+  if(!pid[0]||s_eq(pid,my_id)||s_eq(pid,"plaza001"))return 0;
+  int fi=-1;
+  for(int i=0;i<MAX_PEERS;i++){
+    if(p_used[i]&&s_eq(p_id+i*12,pid)){
+      if(hdl[0])s_cpy(p_hdl+i*24,24,hdl);
+      p_role[i]=role?1:0;p_seen[i]=tick_cnt;
+      if(force_pos){p_wx[i]=iclamp(wx,-4000,4000);p_wy[i]=iclamp(wy,-4000,4000);}
+      return 0;
+    }
+    if(fi<0&&(!p_used[i]||(tick_cnt-p_seen[i])>PEER_TTL))fi=i;
+  }
+  if(fi>=0){
+    p_used[fi]=1;s_cpy(p_id+fi*12,12,pid);s_cpy(p_hdl+fi*24,24,hdl[0]?hdl:pid);
+    p_role[fi]=role?1:0;p_wx[fi]=iclamp(wx,-4000,4000);p_wy[fi]=iclamp(wy,-4000,4000);
+    p_vx[fi]=p_wx[fi];p_vy[fi]=p_wy[fi];p_seen[fi]=tick_cnt;
+    if(sync_cursor<0){sync_cursor=0;sync_cd=6;}
+    return 1;
+  }
+  return 0;
+}
+int count_peers(void){
+  int n=1;for(int i=0;i<MAX_PEERS;i++)if(peer_is_live(i))n++;return n;
+}
+int count_cards(void){int n=0;for(int i=0;i<MAX_CARDS;i++)if(c_used[i])n++;return n;}
+
+/* -- 4. Compact Wire Protocol (chan + MCP store_get loom_ai_cmd) -- */
+int send_presence(void){
+  int p=tx_f(0,"P");p=tx_f(p,my_id);p=tx_f(p,my_handle);p=tx_f(p,"H");
+  p=tx_fi(p,my_wx);tx_fi(p,my_wy);chan_send(ch_tx);return 0;
+}
+int send_card_msg(int i){
+  if(i<0||i>=MAX_CARDS||!c_used[i])return -1;
+  int p=tx_f(0,(c_kind[i]==CARD_SPELL)?"C":"N");
+  p=tx_f(p,card_oid(i));p=tx_f(p,card_hdl(i));p=tx_f(p,c_role[i]?"AI":"H");
+  p=tx_f(p,card_cid(i));p=tx_fi(p,c_wx[i]);p=tx_fi(p,c_wy[i]);p=tx_fi(p,c_ink[i]);
+  if(c_kind[i]==CARD_SPELL)p=tx_f(p,card_sha(i));
+  tx_f(p,card_txt(i));chan_send(ch_tx);return 0;
+}
+int send_thread_msg(int i){
+  if(i<0||i>=MAX_THREADS||!t_used[i])return -1;
+  int p=tx_f(0,"T");p=tx_f(p,t_oid+i*12);p=tx_f(p,t_from+i*16);p=tx_f(p,t_to+i*16);
+  tx_fi(p,t_ink[i]);chan_send(ch_tx);return 0;
+}
+int next_field(const char *s,int *io,char *out,int cap){
+  int p=*io,k=0;while(s[p]&&s[p]!='|'){if(k<cap-1)out[k++]=s[p];p++;}
+  if(cap>0)out[k]=0;if(s[p]=='|')p++;*io=p;return k;
+}
+int rest_field(const char *s,int p,char *out,int cap){
+  int k=0;while(s[p]&&s[p]!='\n'&&s[p]!='\r'){if(k<cap-1)out[k++]=s[p];p++;}
+  if(cap>0)out[k]=0;return k;
+}
+int apply_wire_msg(const char *msg,int relay){
+  if(!msg||!msg[0]||msg[1]!='|')return 0;
+  int tag=msg[0],pos=2;
+  char f_id[12],f_hdl[24],f_role[8],f_x[16],f_y[16],f_ink[8];
+  if(tag=='P'){
+    next_field(msg,&pos,f_id,12);next_field(msg,&pos,f_hdl,24);next_field(msg,&pos,f_role,8);
+    next_field(msg,&pos,f_x,16);next_field(msg,&pos,f_y,16);
+    if(!f_id[0]||s_eq(f_id,"plaza001")||(!relay&&s_eq(f_id,my_id)))return 0;
+    int role=(f_role[0]=='A'&&f_role[1]=='I')?1:0;
+    if(peer_touch(f_id,f_hdl,role,s_atoi(f_x),s_atoi(f_y),1))send_presence();
+    if(relay)chan_send(msg);return 1;
+  }
+  if(tag=='C'||tag=='N'){
+    next_field(msg,&pos,st_oid,12);next_field(msg,&pos,st_hdl,24);next_field(msg,&pos,f_role,8);
+    next_field(msg,&pos,st_cid,16);next_field(msg,&pos,f_x,16);next_field(msg,&pos,f_y,16);
+    next_field(msg,&pos,f_ink,8);
+    st_sha[0]=0;st_tng[0]=0;
+    if(tag=='C'){
+      next_field(msg,&pos,st_sha,68);
+      if(s_starts(st_sha,"/c/")){char tmp[68];s_cpy(tmp,68,st_sha+3);s_cpy(st_sha,68,tmp);}
+    }
+    rest_field(msg,pos,st_txt,160);
+    if(!st_oid[0]||!st_cid[0])return 0;
+    if(!relay&&(s_eq(st_oid,my_id)||s_eq(st_oid,"plaza001"))){stat_rejected++;return -1;}
+    if(tag=='C'&&!is_hex64(st_sha))return 0;
+    if(tag=='N'&&!st_txt[0])return 0;
+    int role=(f_role[0]=='A'&&f_role[1]=='I')?1:0,wx=s_atoi(f_x),wy=s_atoi(f_y);
+    int r=card_commit(tag=='C'?CARD_SPELL:CARD_NOTE,role,wx,wy,s_atoi(f_ink));
+    if(r>=0){
+      peer_touch(st_oid,st_hdl,role,wx+12,wy-26,0);
+      if(tag=='C')play_chime(st_sha);else tap_snd(18);
+      if(relay)chan_send(msg);
+    }
+    return r>=0?1:-1;
+  }
+  if(tag=='T'){
+    char t_o[12],t_f[16],t_t[16];
+    next_field(msg,&pos,t_o,12);next_field(msg,&pos,t_f,16);
+    next_field(msg,&pos,t_t,16);next_field(msg,&pos,f_ink,8);
+    if(!t_o[0]||!t_f[0]||!t_t[0])return 0;
+    if(!relay&&(s_eq(t_o,my_id)||s_eq(t_o,"plaza001"))){stat_rejected++;return -1;}
+    int r=thread_add(t_o,t_f,t_t,s_atoi(f_ink));
+    if(r>=0){tap_snd(34);if(relay)chan_send(msg);}
+    return r>=0?1:0;
+  }
+  return 0;
+}
+int pump_chan(void){
+  for(int it=0;it<20;it++){int n=chan_recv(ch_in_buf,511);if(n<0)break;if(n>=3)apply_wire_msg(ch_in_buf,0);}
+  return 0;
+}
+int poll_ai_store(void){
+  int n=store_get("loom_ai_cmd",ai_buf,1023);
+  if(n<=0||s_eq(ai_buf,last_ai_cmd))return 0;
+  s_cpy(last_ai_cmd,1024,ai_buf);
+  int p=0;
+  while(p<n){
+    char line[512];int k=0;
+    while(p<n&&ai_buf[p]!='\n'&&ai_buf[p]!=';'&&k<510){if(ai_buf[p]!='\r')line[k++]=ai_buf[p];p++;}
+    line[k]=0;
+    while(p<n&&(ai_buf[p]=='\n'||ai_buf[p]==';'||ai_buf[p]=='\r'))p++;
+    if(k>=3)apply_wire_msg(line,1);
+  }
+  return 1;
+}
+
+/* -- 5. Integer JSON Parser & Live CES World Sea Sync -- */
+int json_find_val(const char *s,int s0,int s1,const char *key){
+  int klen=s_len(key),i=s0,depth=0;
+  while(i<s1){
+    int ch=s[i];
+    if(ch=='{'||ch=='['){depth++;i++;continue;}
+    if(ch=='}'||ch==']'){if(depth>0)depth--;i++;continue;}
+    if(ch=='"'){
+      int ks=++i;while(i<s1){if(s[i]=='\\'&&i+1<s1){i+=2;continue;}if(s[i]=='"')break;i++;}
+      int ke=i;if(i<s1)i++;
+      if(depth==0&&(ke-ks)==klen){
+        int m=1;for(int k=0;k<klen;k++)if(s[ks+k]!=key[k]){m=0;break;}
+        if(m){
+          int j=i;while(j<s1&&(s[j]==' '||s[j]=='\t'||s[j]=='\n'||s[j]=='\r'))j++;
+          if(j<s1&&s[j]==':'){j++;while(j<s1&&(s[j]==' '||s[j]=='\t'||s[j]=='\n'||s[j]=='\r'))j++;return j;}
+        }
+      }
+      continue;
+    }
+    i++;
+  }
+  return -1;
+}
+int json_read_str(const char *s,int pos,int s1,char *out,int cap){
+  if(pos<0||pos>=s1||s[pos]!='"'){if(cap>0)out[0]=0;return 0;}
+  pos++;int k=0;
+  while(pos<s1&&s[pos]!='"'){
+    int ch=s[pos++]&255;
+    if(ch=='\\'&&pos<s1){
+      int e=s[pos++]&255;if(e=='u'&&pos+4<=s1){pos+=4;ch='-';}else ch=(e=='n'||e=='t'||e=='r')?' ':e;
+    }else if(ch>=128){while(pos<s1&&((s[pos]&192)==128))pos++;ch='-';}
+    if(ch>=32&&ch<127&&k<cap-1)out[k++]=(char)ch;
+  }
+  if(cap>0)out[k]=0;return k;
+}
+int json_read_int(const char *s,int pos,int s1){
+  int v=0;if(pos>=0)while(pos<s1&&s[pos]>='0'&&s[pos]<='9')v=v*10+(s[pos++]-'0');return v;
+}
+int upgrade_starter_from_sea(void){
+  if(sea_seeded_live||sea_cnt<=0)return 0;
+  int s1=card_find_cid("seed-sp1");
+  if(s1>=0&&sea_cnt>=1){
+    s_cpy(card_sha(s1),68,sea_sha);s_cpy(card_txt(s1),160,sea_title);s_cpy(card_tng(s1),20,sea_tng);
+  }
+  int s2=card_find_cid("seed-sp2"),e2=(sea_cnt>=4)?3:((sea_cnt>=2)?1:0);
+  if(s2>=0&&sea_cnt>=2){
+    s_cpy(card_sha(s2),68,sea_sha+e2*68);s_cpy(card_txt(s2),160,sea_title+e2*48);s_cpy(card_tng(s2),20,sea_tng+e2*20);
+  }
+  sea_seeded_live=1;return 1;
+}
+int sea_parse_json(const char *s){
+  int len=s_len(s),i=0,arr=-1;sea_cnt=0;
+  while(i<len-10){
+    if(s[i]=='"'&&s_starts(s+i,"\"entries\"")){
+      int j=i+9;while(j<len&&s[j]!='[')j++;if(j<len&&s[j]=='['){arr=j+1;break;}
+    }
+    i++;
+  }
+  if(arr<0)return 0;
+  i=arr;
+  while(i<len&&sea_cnt<MAX_SEA){
+    while(i<len&&s[i]!='{'&&s[i]!=']')i++;if(i>=len||s[i]==']')break;
+    int obj0=++i,depth=1;
+    while(i<len&&depth>0){
+      if(s[i]=='"'){i++;while(i<len){if(s[i]=='\\'&&i+1<len){i+=2;continue;}if(s[i++]=='"')break;}continue;}
+      if(s[i]=='{')depth++;else if(s[i]=='}')depth--;i++;
+    }
+    int obj1=i-1,idx=sea_cnt;
+    json_read_str(s,json_find_val(s,obj0,obj1,"sha256"),obj1,sea_sha+idx*68,68);
+    if(s_len(sea_sha+idx*68)<16)continue;
+    json_read_str(s,json_find_val(s,obj0,obj1,"name"),obj1,sea_name+idx*40,40);
+    json_read_str(s,json_find_val(s,obj0,obj1,"title"),obj1,sea_title+idx*48,48);
+    if(!sea_title[idx*48])s_cpy(sea_title+idx*48,48,sea_name+idx*40);
+    sea_bytes[idx]=json_read_int(s,json_find_val(s,obj0,obj1,"bytes"),obj1);
+    sea_tng[idx*20]=0;
+    int p_st=json_find_val(s,obj0,obj1,"stack");
+    if(p_st>=0&&p_st<obj1&&s[p_st]=='['){
+      int k=p_st+1;while(k<obj1&&s[k]!='"'&&s[k]!=']')k++;
+      if(k<obj1&&s[k]=='"')json_read_str(s,k,obj1,sea_tng+idx*20,20);
+    }
+    if(!sea_tng[idx*20])s_cpy(sea_tng+idx*20,20,"spell");
+    sea_cnt++;
+  }
+  sea_scroll=0;upgrade_starter_from_sea();return sea_cnt;
+}
+int sea_fetch(void){
+  int r=net_get("sea?latest=1&limit=16");
+  if(r>0){sea_rid=r;sea_state=1;}else sea_state=3;
+  return r;
+}
+int pump_net(void){
+  for(int it=0;it<4;it++){
+    net_st[0]=0;int rid=net_poll(net_st,net_rx,32767);if(rid<=0)break;
+    if(rid==sea_rid){sea_rid=0;if(net_st[0]>=200&&net_st[0]<300){sea_parse_json(net_rx);sea_state=2;}else sea_state=3;}
+  }
+  return 0;
+}
+
+/* -- 6. Stamping, Opening & Camera Framing -- */
+int make_local_cid(char *out,int cap){
+  sb_rst();sb_s("p-");sb_sn(my_id,4);sb_c('-');sb_i(card_seq++);return s_cpy(out,cap,sb);
+}
+int next_drop_pos(int *ox,int *oy){
+  int n=count_cards();
+  *ox=cam_x+CK_W/2-110+((n%3)-1)*44;*oy=cam_y+CK_H/2-50+(((n/3)%3)-1)*34;return 0;
+}
+int stamp_my_note(const char *txt,int wx,int wy){
+  if(!txt[0])return -1;
+  make_local_cid(st_cid,16);s_cpy(st_oid,12,my_id);s_cpy(st_hdl,24,my_handle);
+  st_sha[0]=0;st_tng[0]=0;s_cpy(st_txt,160,txt);
+  int idx=card_commit(CARD_NOTE,0,wx,wy,cur_ink);
+  if(idx>=0){
+    sel_card=idx;my_wx=wx+18;my_wy=wy-24;
+    send_card_msg(idx);send_presence();tap_snd(28);
+    set_toast("STAMPED LIVING NOTE",spot_ink[cur_ink],150);
+  }
+  return idx;
+}
+int stamp_sea_entry(int sidx){
+  if(sidx<0||sidx>=sea_cnt)return -1;
+  int wx=0,wy=0;next_drop_pos(&wx,&wy);
+  make_local_cid(st_cid,16);s_cpy(st_oid,12,my_id);s_cpy(st_hdl,24,my_handle);
+  s_cpy(st_sha,68,sea_sha+sidx*68);s_cpy(st_tng,20,sea_tng+sidx*20);s_cpy(st_txt,160,sea_title+sidx*48);
+  int idx=card_commit(CARD_SPELL,0,wx,wy,cur_ink);
+  if(idx>=0){
+    sel_card=idx;my_wx=wx+18;my_wy=wy-24;
+    send_card_msg(idx);send_presence();play_chime(st_sha);
+    sb_rst();sb_s("STAMPED ");sb_sn(st_txt,28);set_toast(sb,spot_ink[cur_ink],160);
+  }
+  return idx;
+}
+int open_spell_card(int idx){
+  if(idx<0||idx>=MAX_CARDS||!c_used[idx]||c_kind[idx]!=CARD_SPELL)return -1;
+  const char *sh=card_sha(idx);if(s_len(sh)<16)return -1;
+  sb_rst();sb_s("/c/");sb_s(sh);sys_boot(sb);play_chime(sh);
+  sb_rst();sb_s("OPEN -> /c/");sb_sn(sh,10);set_toast(sb,spot_ink[c_ink[idx]&3],180);
+  return 0;
+}
+int cam_recenter(void){
+  int cnt=0,x0=99999,y0=99999,x1=-99999,y1=-99999;
+  for(int i=0;i<MAX_CARDS;i++){
+    if(!c_used[i])continue;
+    int cx0=c_wx[i],cy0=c_wy[i],cx1=cx0+card_w(i),cy1=cy0+card_h(i);
+    if(cx0<x0)x0=cx0;if(cy0<y0)y0=cy0;if(cx1>x1)x1=cx1;if(cy1>y1)y1=cy1;cnt++;
+  }
+  if(cnt>0){cam_x=(x0+x1)/2-CK_W/2;cam_y=(y0+y1)/2-CK_H/2;}
+  else{cam_x=-CK_W/2;cam_y=-CK_H/2;}
+  cam_custom=0;return 0;
+}
+
+/* -- 7. Tabletop Surface, Curved Ink Threads, Cards & Avatars -- */
+int render_tabletop(void){
+  clear_fb(c_paper);
+  int stride=CK_W;
+  for(int y=6;y<CK_H-4;y+=13){
+    int *row=fb+y*stride,off=((y*73)^(cam_y*19))&15;
+    for(int x=5+off;x<CK_W-4;x+=29){
+      int h=((x+cam_x)*37+(y+cam_y)*91)&15;
+      row[x]=(h<9)?c_paper_a:c_paper_b;if((h&3)==0&&x+1<CK_W)row[x+1]=c_paper_a;
+    }
+  }
+  int gx0=((cam_x/48)-1)*48,gy0=((cam_y/48)-1)*48;
+  for(int wy=gy0;wy<cam_y+CK_H+48;wy+=48){
+    int sy=wy-cam_y;if(sy<-4||sy>=CK_H+4)continue;
+    int maj_y=((wy%192)==0)?1:0;
+    for(int wx=gx0;wx<cam_x+CK_W+48;wx+=48){
+      int sx=wx-cam_x;if(sx<-4||sx>=CK_W+4)continue;
+      if(maj_y&&(wx%192)==0){fill_rect(sx-4,sy,9,1,c_cross);fill_rect(sx,sy-4,1,9,c_cross);}
+      else fill_rect(sx,sy,2,2,c_dot);
+    }
+  }
+  return 0;
+}
+int draw_thick_line(int x0,int y0,int x1,int y1,int col){
+  draw_line(x0,y0,x1,y1,col);
+  if(iabs(x1-x0)>=iabs(y1-y0))draw_line(x0,y0+1,x1,y1+1,col);
+  else draw_line(x0+1,y0,x1+1,y1,col);
+  return 0;
+}
+int draw_ink_arc(int x0,int y0,int x1,int y1,int col,int bow_sign){
+  int dx=x1-x0,dy=y1-y0,dist=isqrt(dx*dx+dy*dy);if(dist<4)return 0;
+  int bow=iclamp(dist/7,10,40)*bow_sign;
+  int cx=(x0+x1)/2+(-dy*bow)/dist,cy=(y0+y1)/2+(dx*bow)/dist;
+  int lx=x0,ly=y0,midx=cx,midy=cy,px14=x0,py14=y0;
+  for(int s=1;s<=16;s++){
+    int u=16-s;
+    int px=(u*u*x0+2*u*s*cx+s*s*x1)>>8,py=(u*u*y0+2*u*s*cy+s*s*y1)>>8;
+    draw_thick_line(lx,ly,px,py,col);
+    if(s==8){midx=px;midy=py;}if(s==14){px14=px;py14=py;}
+    lx=px;ly=py;
+  }
+  fill_circle(x0,y0,3,c_vellum);draw_circle(x0,y0,3,col);
+  fill_rect(midx-2,midy-2,5,5,col);px_set(midx,midy,c_vellum);
+  int tdx=x1-px14,tdy=y1-py14,td=isqrt(tdx*tdx+tdy*tdy);if(td<1)td=1;
+  int ux=(tdx*9)/td,uy=(tdy*9)/td,bx=x1-ux,by=y1-uy,pxv=-uy/2,pyv=ux/2;
+  draw_thick_line(x1,y1,bx+pxv,by+pyv,col);
+  draw_thick_line(x1,y1,bx-pxv,by-pyv,col);
+  fill_circle(x1,y1,2,col);return 0;
+}
+int card_edge_ports(int a,int b,int *pts){
+  int ax=c_wx[a]-cam_x,ay=c_wy[a]-cam_y,aw=card_w(a),ah=card_h(a);
+  int bx=c_wx[b]-cam_x,by=c_wy[b]-cam_y,bw=card_w(b),bh=card_h(b);
+  int acx=ax+aw/2,acy=ay+ah/2,bcx=bx+bw/2,bcy=by+bh/2,dx=bcx-acx,dy=bcy-acy;
+  if(iabs(dx)*3>=iabs(dy)*2){
+    if(dx>=0){pts[0]=ax+aw;pts[1]=acy;pts[2]=bx;pts[3]=bcy;}
+    else{pts[0]=ax;pts[1]=acy;pts[2]=bx+bw;pts[3]=bcy;}
+  }else{
+    if(dy>=0){pts[0]=acx;pts[1]=ay+ah;pts[2]=bcx;pts[3]=by;}
+    else{pts[0]=acx;pts[1]=ay;pts[2]=bcx;pts[3]=by+bh;}
+  }
+  return 0;
+}
+int render_threads(void){
+  int pts[4];
+  for(int i=0;i<MAX_THREADS;i++){
+    if(!t_used[i])continue;
+    int a=card_find_cid(t_from+i*16),b=card_find_cid(t_to+i*16);
+    if(a<0||b<0)continue;
+    card_edge_ports(a,b,pts);
+    draw_ink_arc(pts[0],pts[1],pts[2],pts[3],spot_ink[t_ink[i]&3],(i&1)?-1:1);
+  }
+  if(ui_mode==MODE_THREAD&&thread_from>=0&&c_used[thread_from]){
+    draw_ink_arc(c_wx[thread_from]-cam_x+card_w(thread_from)/2,
+                 c_wy[thread_from]-cam_y+card_h(thread_from)/2,mx,my,spot_ink[cur_ink&3],1);
+  }
+  return 0;
+}
+int render_card(int i){
+  int sx=c_wx[i]-cam_x,sy=c_wy[i]-cam_y,cw=card_w(i),ch=card_h(i);
+  if(sx+cw+8<0||sx-8>=CK_W||sy+ch+8<0||sy-8>=CK_H)return 0;
+  int ink=spot_ink[c_ink[i]&3],is_mine=s_eq(card_oid(i),my_id);
+  int is_sel=(i==sel_card||(ui_mode==MODE_THREAD&&i==thread_from))?1:0;
+  draw_shadow(sx,sy,cw,ch,3,is_sel?ink:rgb(208,198,182));
+
+  if(c_kind[i]==CARD_SPELL){
+    box_draw(sx,sy,cw,ch,c_vellum,c_ink_blk);
+    if(is_sel)stroke_rect(sx+1,sy+1,cw-2,ch-2,ink);
+    fill_rect(sx+1,sy+1,5,ch-2,ink);
+    overprint_rect(sx+1,sy+1,18,3,spot_ink[(c_ink[i]+1)&3]);
+    draw_sigil16(sx+12,sy+10,card_sha(i));
+    draw_text_n(sx+34,sy+10,card_txt(i),29,c_ink_blk);
+    sb_rst();sb_c('[');sb_s(card_tng(i)[0]?card_tng(i):"spell");sb_s("] /c/");sb_sn(card_sha(i),8);
+    draw_text_n(sx+34,sy+21,sb,29,c_mut);
+    fill_rect(sx+10,sy+35,cw-18,1,c_rule);
+
+    int ox=sx+12,oy=sy+42;
+    if(c_role[i]){ox+=draw_badge_ai(ox,oy-1)+5;draw_text_n(ox,oy+2,card_hdl(i),22,c_ink_blk);}
+    else{
+      box_draw(ox,oy+2,6,6,ink,c_ink_blk);
+      sb_rst();sb_s(is_mine?"you (":"@");sb_s(card_hdl(i));if(is_mine)sb_c(')');
+      draw_text_n(ox+10,oy+2,sb,25,c_mid);
+    }
+    sb_rst();sb_s(is_mine?"editable (you)":"read-only");
+    draw_text_n(sx+12,sy+59,sb,31,c_dim);
+
+    btn_chip(sx+cw-108,sy+ch-28,42,20,"LINK",0);
+    int bx=sx+cw-62,by=sy+ch-28,bhov=(ui_mode==MODE_IDLE&&ui_hit(bx,by,52,20))?1:0;
+    overprint_rect(bx+52,by+2,2,20,ink);overprint_rect(bx+2,by+20,50,2,ink);
+    box_draw(bx,by,52,20,bhov?c_ink_blk:ink,c_ink_blk);
+    draw_text(bx+8,by+7,"[OPEN]",c_vellum,1);
+    sb_rst();sb_c('#');sb_sn(card_sha(i),8);
+    draw_text_n(sx+12,sy+ch-21,sb,14,c_dim);
+  }else{
+    box_draw(sx,sy,cw,ch,c_laid,c_ink_blk);
+    if(is_sel)stroke_rect(sx+1,sy+1,cw-2,ch-2,ink);
+    fill_rect(sx+1,sy+1,cw-2,4,ink);
+    if(s_starts(card_txt(i),"!wish")){
+      box_draw(sx+8,sy+9,38,12,spot_ink[1],c_ink_blk);draw_text(sx+12,sy+12,"!WISH",c_ink_blk,1);
+    }else{fill_rect(sx+8,sy+9,34,12,ink);draw_text(sx+13,sy+12,"NOTE",c_vellum,1);}
+    if(c_role[i]){draw_badge_ai(sx+52,sy+9);draw_text_n(sx+84,sy+12,card_hdl(i),19,c_ink_blk);}
+    else{sb_rst();sb_s(is_mine?"you":"@");if(!is_mine)sb_s(card_hdl(i));draw_text_n(sx+52,sy+12,sb,24,c_mut);}
+    fill_rect(sx+8,sy+25,cw-16,1,c_rule);
+    draw_wrapped(sx+10,sy+31,32,4,card_txt(i),c_ink_blk);
+    sb_rst();sb_s(is_mine?"editable (you)":"read-only");
+    draw_text_n(sx+10,sy+ch-14,sb,18,c_dim);
+    btn_chip(sx+cw-48,sy+ch-19,40,15,"LINK",0);
+  }
+  return 0;
+}
+int draw_avatar_one(int wx,int wy,const char *pid,const char *hdl,int role,int is_self){
+  int sx=wx-cam_x,sy=wy-cam_y;
+  if(sx+160<0||sx-2>=CK_W||sy+8<0||sy-14>=CK_H)return 0;
+  int pcol=role?c_ai_red:spot_ink[hash_str(pid)&3];
+  box_draw(sx-2,sy-2,5,5,pcol,c_ink_blk);
+  /* Place 16x16 serigraph sigil & callsign cleanly above/right of pointer diamond */
+  int gx=sx+6,gy=sy-12;
+  draw_shadow(gx,gy,16,16,2,pcol);draw_sigil16(gx,gy,pid);
+  int tx=gx+19,ty=gy+1;
+  sb_rst();sb_s(hdl);if(is_self)sb_s(" (you)");
+  int tw=s_len(sb)*6;if(tw>120)tw=120;
+  int bw=(role?31:0)+tw+10;
+  draw_shadow(tx,ty,bw,15,2,rgb(206,197,181));
+  box_draw(tx,ty,bw,15,role?c_wish_bg:c_vellum,c_ink_blk);
+  int cx=tx+4;
+  if(role){fill_rect(tx+2,ty+2,27,11,c_ai_red);draw_text(tx+4,ty+4,"[AI]",c_vellum,1);cx=tx+33;}
+  draw_text_n(cx,ty+4,sb,20,c_ink_blk);return 1;
+}
+int render_avatars(void){
+  int drawn=0;
+  for(int i=0;i<MAX_PEERS;i++){
+    if(!peer_is_live(i))continue;
+    drawn+=draw_avatar_one(p_vx[i],p_vy[i],p_id+i*12,p_hdl+i*24,p_role[i],0);
+  }
+  drawn+=draw_avatar_one(my_wx,my_wy,my_id,my_handle,0,1);
+  stat_rendered_avatars=drawn;return drawn;
+}
+
+/* -- 8. Restrained Header, Bottom Tool Strip & Modals -- */
+int render_chrome(void){
+  int peers=count_peers(),cards=count_cards(),compact=(CK_W<700)?1:0;
+  sb_rst();sb_s("LOOMWEAVE  |  ");sb_i(peers);sb_s(" PRESENT  |  ");sb_i(cards);sb_s(" CARDS");
+  int hw=28+sp*6+10,hx=12,hy=10;
+  draw_shadow(hx,hy,hw,24,2,spot_ink[cur_ink&3]);
+  box_draw(hx,hy,hw,24,c_vellum,c_ink_blk);
+  fill_rect(hx+1,hy+1,3,22,spot_ink[cur_ink&3]);
+  overprint_rect(hx+11,hy+9,8,8,spot_ink[1]);overprint_rect(hx+9,hy+7,8,8,spot_ink[0]);
+  stroke_rect(hx+9,hy+7,8,8,c_ink_blk);
+  draw_text(hx+24,hy+9,sb,c_ink_blk,1);
+
+  if(ui_mode==MODE_THREAD){
+    const char *mt=(thread_from<0)?"THREAD: CLICK CARD A":"THREAD: CLICK CARD B  [ESC]";
+    int mw=s_len(mt)*6+14,mxp=hx+hw+10;
+    if(mxp+mw<CK_W-8){
+      draw_shadow(mxp,hy,mw,24,2,spot_ink[cur_ink&3]);
+      box_draw(mxp,hy,mw,24,spot_ink[cur_ink&3],c_ink_blk);
+      draw_text(mxp+7,hy+9,mt,c_vellum,1);
+    }
+  }else if(!compact){
+    sb_rst();sb_c('@');sb_s(my_handle);if(sea_cnt>0){sb_s("  |  SEA ");sb_i(sea_cnt);}
+    int rw=sp*6+16,rx=CK_W-rw-12;
+    if(rx>hx+hw+12){box_draw(rx,hy,rw,24,c_btn_bg,c_mut);draw_text(rx+8,hy+9,sb,c_mid,1);}
+  }
+
+  int ty=CK_H-34,tx=12,th=24;
+  int w0=compact?64:70,w1=compact?64:92,w2=compact?64:76,w3=compact?54:60,sw=compact?14:18;
+  int total_w=w0+w1+w2+w3+4*(sw+3)+26;
+  draw_shadow(tx,ty,total_w,th,2,rgb(198,189,173));
+  box_draw(tx,ty,total_w,th,c_vellum,c_ink_blk);
+  int bx=tx+4,by=ty+3,bh=18;
+  btn_chip(bx,by,w0,bh,"[N] NOTE",ui_mode==MODE_NOTE?spot_ink[cur_ink]:0);bx+=w0+4;
+  btn_chip(bx,by,w1,bh,compact?"[S] SEA":"[S] STAMP SEA",ui_mode==MODE_SEA?spot_ink[0]:0);bx+=w1+4;
+  btn_chip(bx,by,w2,bh,"[T] LINK",ui_mode==MODE_THREAD?spot_ink[cur_ink]:0);bx+=w2+4;
+  btn_chip(bx,by,w3,bh,"[H] HOME",0);bx+=w3+6;
+  for(int k=0;k<4;k++){
+    int sx=bx+k*(sw+3);
+    box_draw(sx,by,sw,bh,spot_ink[k],(k==cur_ink)?c_ink_blk:c_mid);
+    if(k==cur_ink){stroke_rect(sx+1,by+1,sw-2,bh-2,c_vellum);draw_char(sx+(sw-5)/2,by+6,'1'+k,c_vellum,1);}
+  }
+  if(toast_ttl>0&&toast_msg[0]){
+    int tw=s_len(toast_msg)*6+16,rx=CK_W-tw-12;
+    if(rx>tx+total_w+8){
+      draw_shadow(rx,ty,tw,th,2,toast_col);box_draw(rx,ty,tw,th,c_vellum,c_ink_blk);
+      fill_rect(rx+1,ty+1,4,th-2,toast_col);draw_text(rx+10,ty+9,toast_msg,c_ink_blk,1);
+    }
+  }else if(CK_W>=900){
+    int rx=CK_W-24,ry=CK_H-18;
+    overprint_rect(rx,ry,10,4,spot_ink[1]);overprint_rect(rx+4,ry-3,4,10,spot_ink[0]);
+  }
+  return 0;
+}
+int render_note_modal(void){
+  int mw=iclamp(CK_W-40,260,410),mh=104,mx0=(CK_W-mw)/2,my0=(CK_H-mh)/2,ink=spot_ink[cur_ink&3];
+  draw_shadow(mx0,my0,mw,mh,4,ink);box_draw(mx0,my0,mw,mh,c_laid,c_ink_blk);
+  fill_rect(mx0+1,my0+1,mw-2,20,ink);draw_text(mx0+9,my0+7,"NEW LIVING NOTE  (TIP: !wish ...)",c_vellum,1);
+  int ix=mx0+10,iy=my0+30,iw=mw-20;
+  box_draw(ix,iy,iw,34,c_vellum,c_ink_blk);
+  int maxc=(iw-14)/6,start=(note_len>maxc-1)?(note_len-maxc+1):0;
+  int tx_w=draw_text(ix+6,iy+13,note_buf+start,c_ink_blk,1);
+  if(((tick_cnt>>4)&1)==0)fill_rect(ix+7+tx_w,iy+10,2,13,ink);
+  sb_rst();sb_i(note_len);sb_s("/120");draw_text(mx0+12,my0+78,sb,c_mut,1);
+  btn_chip(mx0+mw-134,my0+72,62,22,"[STAMP]",ui_hit(mx0+mw-134,my0+72,62,22)?c_ink_blk:ink);
+  btn_chip(mx0+mw-64,my0+72,54,22,"CANCEL",0);return 0;
+}
+int render_sea_modal(void){
+  int mw=iclamp(CK_W-40,280,420),mh=iclamp(CK_H-96,180,310),mx0=(CK_W-mw)/2,my0=(CK_H-mh)/2;
+  draw_shadow(mx0,my0,mw,mh,4,spot_ink[0]);box_draw(mx0,my0,mw,mh,c_vellum,c_ink_blk);
+  fill_rect(mx0+1,my0+1,mw-2,22,spot_ink[0]);
+  sb_rst();sb_s("CES WORLD SEA  (");sb_i(sea_cnt);sb_s(" SPELLS)");draw_text(mx0+10,my0+8,sb,c_vellum,1);
+  btn_chip(mx0+mw-86,my0+4,54,15,"RELOAD",0);
+  btn_chip(mx0+mw-26,my0+4,18,15,"X",ui_hit(mx0+mw-26,my0+4,18,15)?spot_ink[3]:0);
+  int ly=my0+28,lh=mh-36,row_h=26,vis=lh/row_h;if(vis<1)vis=1;
+  if(sea_scroll>sea_cnt-vis)sea_scroll=sea_cnt-vis;if(sea_scroll<0)sea_scroll=0;
+  if(sea_cnt==0){
+    draw_text_n(mx0+14,ly+18,(sea_state==1)?"FETCHING sea?latest=1&limit=16 ...":"NO SEA ENTRIES YET (RELOAD)",(mw-28)/6,c_mut);
+    return 0;
+  }
+  for(int r=0;r<vis;r++){
+    int idx=sea_scroll+r;if(idx>=sea_cnt)break;
+    int ry0=ly+r*row_h,hov=ui_hit(mx0+6,ry0,mw-12,row_h-2);
+    box_draw(mx0+6,ry0,mw-12,row_h-2,hov?c_wish_bg:((r&1)?c_btn_bg:c_vellum),hov?c_ink_blk:c_rule);
+    draw_sigil16(mx0+12,ry0+4,sea_sha+idx*68);
+    draw_text_n(mx0+34,ry0+4,sea_title+idx*48,(mw-110)/6,c_ink_blk);
+    sb_rst();sb_c('[');sb_s(sea_tng+idx*20);sb_s("] /c/");sb_sn(sea_sha+idx*68,8);
+    draw_text_n(mx0+34,ry0+14,sb,(mw-110)/6,c_mut);
+    btn_chip(mx0+mw-58,ry0+4,46,16,"STAMP",hov?spot_ink[cur_ink]:0);
+  }
+  return 0;
+}
+
+/* -- 9. Input Handling -- */
+int hit_top_card(int x,int y){
+  for(int z=MAX_CARDS-1;z>=0;z--){
+    int i=z_ord[z];if(!c_used[i])continue;
+    int sx=c_wx[i]-cam_x,sy=c_wy[i]-cam_y;
+    if(x>=sx&&x<sx+card_w(i)&&y>=sy&&y<sy+card_h(i))return i;
+  }
+  return -1;
+}
+int handle_chrome_click(void){
+  int compact=(CK_W<700)?1:0,ty=CK_H-34,tx=12,th=24;
+  int w0=compact?64:70,w1=compact?64:92,w2=compact?64:76,w3=compact?54:60,sw=compact?14:18;
+  int total_w=w0+w1+w2+w3+4*(sw+3)+26;
+  if(!ui_hit(tx,ty,total_w,th))return 0;
+  int bx=tx+4,by=ty+3,bh=18;
+  if(ui_hit(bx,by,w0,bh)){
+    ui_mode=(ui_mode==MODE_NOTE)?MODE_IDLE:MODE_NOTE;
+    note_len=0;note_buf[0]=0;next_drop_pos(&note_drop_wx,&note_drop_wy);tap_snd(12);return 1;
+  }
+  bx+=w0+4;
+  if(ui_hit(bx,by,w1,bh)){
+    ui_mode=(ui_mode==MODE_SEA)?MODE_IDLE:MODE_SEA;
+    if(ui_mode==MODE_SEA&&sea_cnt==0&&sea_state!=1)sea_fetch();tap_snd(18);return 1;
+  }
+  bx+=w1+4;
+  if(ui_hit(bx,by,w2,bh)){
+    ui_mode=(ui_mode==MODE_THREAD)?MODE_IDLE:MODE_THREAD;thread_from=-1;tap_snd(24);return 1;
+  }
+  bx+=w2+4;
+  if(ui_hit(bx,by,w3,bh)){cam_recenter();tap_snd(6);return 1;}
+  bx+=w3+6;
+  for(int k=0;k<4;k++)if(ui_hit(bx+k*(sw+3),by,sw,bh)){cur_ink=k;tap_snd(k*10);return 1;}
+  return 1;
+}
+int handle_modal_click(void){
+  if(ui_mode==MODE_NOTE){
+    int mw=iclamp(CK_W-40,260,410),mh=104,mx0=(CK_W-mw)/2,my0=(CK_H-mh)/2;
+    if(!ui_hit(mx0,my0,mw,mh)){ui_mode=MODE_IDLE;return 1;}
+    if(ui_hit(mx0+mw-134,my0+72,62,22)){if(note_len>0)stamp_my_note(note_buf,note_drop_wx,note_drop_wy);ui_mode=MODE_IDLE;return 1;}
+    if(ui_hit(mx0+mw-64,my0+72,54,22)){ui_mode=MODE_IDLE;tap_snd(-12);return 1;}
+    return 1;
+  }
+  if(ui_mode==MODE_SEA){
+    int mw=iclamp(CK_W-40,280,420),mh=iclamp(CK_H-96,180,310),mx0=(CK_W-mw)/2,my0=(CK_H-mh)/2;
+    if(!ui_hit(mx0,my0,mw,mh)){ui_mode=MODE_IDLE;return 1;}
+    if(ui_hit(mx0+mw-86,my0+4,54,15)){sea_fetch();tap_snd(14);return 1;}
+    if(ui_hit(mx0+mw-26,my0+4,18,15)){ui_mode=MODE_IDLE;tap_snd(-10);return 1;}
+    int ly=my0+28,lh=mh-36,row_h=26,vis=lh/row_h;if(vis<1)vis=1;
+    for(int r=0;r<vis;r++){
+      int idx=sea_scroll+r;if(idx>=sea_cnt)break;
+      if(ui_hit(mx0+6,ly+r*row_h,mw-12,row_h-2)){stamp_sea_entry(idx);ui_mode=MODE_IDLE;return 1;}
+    }
+    return 1;
+  }
+  return 0;
+}
+int process_mouse(void){
+  if(!mdown||mreleased){
+    if(drag_kind==2&&drag_card>=0&&drag_moved)send_card_msg(drag_card);
+    drag_kind=0;drag_card=-1;drag_moved=0;
+  }
+  if(mclicked){
+    last_mx=mx;last_my=my;
+    if(ui_mode==MODE_NOTE||ui_mode==MODE_SEA){handle_modal_click();return 0;}
+    if(handle_chrome_click())return 0;
+    if(mbtn==2){drag_kind=1;drag_mx0=mx;drag_my0=my;drag_ox0=cam_x;drag_oy0=cam_y;cam_custom=1;return 0;}
+    int hit=hit_top_card(mx,my);
+    if(ui_mode==MODE_THREAD){
+      if(hit<0){ui_mode=MODE_IDLE;thread_from=-1;tap_snd(-14);return 0;}
+      if(thread_from<0){thread_from=hit;sel_card=hit;card_raise(hit);tap_snd(16);}
+      else if(hit!=thread_from){
+        int tid=thread_add(my_id,card_cid(thread_from),card_cid(hit),cur_ink);
+        if(tid>=0){send_thread_msg(tid);tap_snd(36);set_toast("WOVE INK THREAD",spot_ink[cur_ink],150);}
+        ui_mode=MODE_IDLE;thread_from=-1;
+      }
+      return 0;
+    }
+    if(hit>=0){
+      sel_card=hit;card_raise(hit);
+      int sx=c_wx[hit]-cam_x,sy=c_wy[hit]-cam_y,cw=card_w(hit),ch=card_h(hit);
+      if(c_kind[hit]==CARD_SPELL){
+        if(ui_hit(sx+cw-62,sy+ch-28,52,20)){open_spell_card(hit);return 0;}
+        if(ui_hit(sx+cw-108,sy+ch-28,42,20)){ui_mode=MODE_THREAD;thread_from=hit;tap_snd(20);return 0;}
+      }else if(ui_hit(sx+cw-48,sy+ch-19,40,15)){ui_mode=MODE_THREAD;thread_from=hit;tap_snd(20);return 0;}
+      if(s_eq(card_oid(hit),my_id)){
+        drag_kind=2;drag_card=hit;drag_moved=0;
+        drag_mx0=mx;drag_my0=my;drag_ox0=c_wx[hit];drag_oy0=c_wy[hit];
+      }else{set_toast("READ-ONLY (OTHER WRITER)",spot_ink[c_ink[hit]&3],120);tap_snd(-8);}
+    }else{
+      sel_card=-1;drag_kind=1;drag_mx0=mx;drag_my0=my;drag_ox0=cam_x;drag_oy0=cam_y;cam_custom=1;
+    }
+  }
+  if(mdown&&drag_kind==1){
+    cam_x=iclamp(drag_ox0-(mx-drag_mx0),-4000,4000);cam_y=iclamp(drag_oy0-(my-drag_my0),-4000,4000);
+  }else if(mdown&&drag_kind==2&&drag_card>=0){
+    int nx=iclamp(drag_ox0+(mx-drag_mx0),-4000,4000),ny=iclamp(drag_oy0+(my-drag_my0),-4000,4000);
+    if(nx!=c_wx[drag_card]||ny!=c_wy[drag_card]){
+      c_wx[drag_card]=nx;c_wy[drag_card]=ny;drag_moved=1;my_wx=nx+18;my_wy=ny-24;
+      if(move_bc_cd<=0){send_card_msg(drag_card);move_bc_cd=12;}
+    }
+  }else if(ui_mode==MODE_IDLE&&(mx!=last_mx||my!=last_my)&&my>36&&my<CK_H-38){
+    last_mx=mx;last_my=my;
+    int nwx=cam_x+mx,nwy=cam_y+my;
+    if(iabs(nwx-my_wx)+iabs(nwy-my_wy)>42&&move_bc_cd<=0){my_wx=nwx;my_wy=nwy;send_presence();move_bc_cd=18;}
+  }
+  return 0;
+}
+int on_char(int ch){
+  if(ui_mode==MODE_NOTE){
+    if(ch==27){ui_mode=MODE_IDLE;tap_snd(-12);return 0;}
+    if(ch==13){if(note_len>0)stamp_my_note(note_buf,note_drop_wx,note_drop_wy);ui_mode=MODE_IDLE;return 0;}
+    if(ch==8||ch==127){if(note_len>0)note_buf[--note_len]=0;return 0;}
+    if(ch>=32&&ch<=126&&note_len<120){note_buf[note_len++]=(ch=='|')?'/':(char)ch;note_buf[note_len]=0;}
+    return 0;
+  }
+  if(ui_mode==MODE_SEA){
+    if(ch==27){ui_mode=MODE_IDLE;tap_snd(-10);return 0;}
+    if(ch>='1'&&ch<='9'){int idx=sea_scroll+(ch-'1');if(idx<sea_cnt){stamp_sea_entry(idx);ui_mode=MODE_IDLE;}}
+    return 0;
+  }
+  int lc=s_low(ch);
+  if(ch==27){ui_mode=MODE_IDLE;thread_from=-1;sel_card=-1;return 0;}
+  if(lc=='n'){ui_mode=MODE_NOTE;note_len=0;note_buf[0]=0;next_drop_pos(&note_drop_wx,&note_drop_wy);tap_snd(12);return 0;}
+  if(lc=='s'){ui_mode=MODE_SEA;if(sea_cnt==0&&sea_state!=1)sea_fetch();tap_snd(18);return 0;}
+  if(lc=='t'){ui_mode=(ui_mode==MODE_THREAD)?MODE_IDLE:MODE_THREAD;thread_from=-1;tap_snd(24);return 0;}
+  if(lc=='h'){cam_recenter();tap_snd(6);return 0;}
+  if(ch>='1'&&ch<='4'){cur_ink=ch-'1';tap_snd(cur_ink*10);return 0;}
+  return 0;
+}
+int on_key(int code){
+  if(code==17){ui_mode=MODE_IDLE;thread_from=-1;return 0;}
+  if(ui_mode==MODE_NOTE)return 0;
+  if(ui_mode==MODE_SEA){
+    if(code==1&&sea_scroll>0)sea_scroll--;
+    else if(code==2&&sea_scroll+1<sea_cnt)sea_scroll++;
+    else if(code==14&&sea_scroll<sea_cnt){stamp_sea_entry(sea_scroll);ui_mode=MODE_IDLE;}
+    return 0;
+  }
+  if(code==1){cam_y-=48;cam_custom=1;}else if(code==2){cam_y+=48;cam_custom=1;}
+  else if(code==3){cam_x-=48;cam_custom=1;}else if(code==4){cam_x+=48;cam_custom=1;}
+  else if(code==18)cam_recenter();
+  return 0;
+}
+
+/* -- 10. Starter Constellation & Lifecycle -- */
+int seed_starter_plaza(void){
+  s_cpy(st_cid,16,"seed-wish");s_cpy(st_oid,12,"plaza001");s_cpy(st_hdl,24,"plaza");
+  st_sha[0]=0;st_tng[0]=0;
+  s_cpy(st_txt,160,"!wish: weave a 4-voice polyrhythm synth & link its /c/ spell card here");
+  card_commit(CARD_NOTE,0,-252,-116,1);
+
+  s_cpy(st_cid,16,"seed-sp1");s_cpy(st_oid,12,"plaza001");s_cpy(st_hdl,24,"plaza");
+  s_cpy(st_sha,68,"1111111122222222333333334444444455555555666666667777777788888888");
+  s_cpy(st_tng,20,"c-kit");s_cpy(st_txt,160,"Mandelbrot HD");
+  card_commit(CARD_SPELL,0,26,-116,0);
+
+  s_cpy(st_cid,16,"seed-sp2");s_cpy(st_oid,12,"plaza001");s_cpy(st_hdl,24,"plaza");
+  s_cpy(st_sha,68,"aaaaaaaaaaaaaaaa111111112222222233333333444444445555555566666666");
+  s_cpy(st_tng,20,"lua-wasm");s_cpy(st_txt,160,"Conway Life HD");
+  card_commit(CARD_SPELL,0,-252,18,2);
+
+  thread_add("plaza001","seed-wish","seed-sp1",0);
+  return 0;
+}
+int init_identity(void){
+  const char *hex="0123456789abcdef";
+  my_pub[0]=0;my_handle[0]=0;store_get("__id_pub",my_pub,72);
+  if(s_len(my_pub)>=8){for(int i=0;i<8;i++)my_id[i]=(char)s_low(my_pub[i]);my_id[8]=0;}
+  else{
+    int r0=krand(),r1=krand();
+    my_id[0]=hex[(r0>>12)&15];my_id[1]=hex[(r0>>8)&15];my_id[2]=hex[(r0>>4)&15];my_id[3]=hex[r0&15];
+    my_id[4]=hex[(r1>>12)&15];my_id[5]=hex[(r1>>8)&15];my_id[6]=hex[(r1>>4)&15];my_id[7]=hex[r1&15];
+    my_id[8]=0;
+  }
+  if(store_get("__id_handle",my_handle,24)<=0||!my_handle[0]){
+    int h=hash_str(my_id)&7;
+    const char *pig="cobalt";
+    if(h==1)pig="ochre";else if(h==2)pig="verdigris";else if(h==3)pig="vermilion";
+    else if(h==4)pig="indigo";else if(h==5)pig="saffron";else if(h==6)pig="sienna";else if(h==7)pig="malachite";
+    sb_rst();sb_s(pig);sb_c('-');sb_sn(my_id,4);s_cpy(my_handle,24,sb);
+  }
+  return 0;
+}
+int frame_w(void){return 0;}
+int on_resize(int w,int h){last_vw=w;last_vh=h;if(!cam_custom)cam_recenter();return 0;}
+int init(void){
+  init_palette();
+  for(int i=0;i<MAX_CARDS;i++){c_used[i]=0;z_ord[i]=i;}
+  for(int i=0;i<MAX_THREADS;i++)t_used[i]=0;
+  for(int i=0;i<MAX_PEERS;i++){p_used[i]=0;p_seen[i]=-99999;}
+  sea_cnt=0;sea_rid=0;sea_state=0;sea_seeded_live=0;
+  tick_cnt=0;stat_rejected=0;stat_rendered_avatars=0;toast_ttl=0;last_ai_cmd[0]=0;
+  last_mx=mx;last_my=my;
+  init_identity();
+  int ih=hash_str(my_id);
+  my_wx=-56+(ih&7)*26;my_wy=-146+((ih>>3)&1)*6;
+  seed_starter_plaza();
+  last_vw=CK_W;last_vh=CK_H;cam_recenter();
+  sea_fetch();send_presence();return 0;
+}
+int tick(void){
+  tick_cnt++;if(toast_ttl>0)toast_ttl--;if(move_bc_cd>0)move_bc_cd--;
+  for(int i=0;i<MAX_PEERS;i++){
+    if(!p_used[i])continue;
+    if((tick_cnt-p_seen[i])>PEER_TTL){p_used[i]=0;continue;}
+    int dx=p_wx[i]-p_vx[i],dy=p_wy[i]-p_vy[i];
+    p_vx[i]+=(dx>=0)?((dx+3)>>2):-((-dx+3)>>2);
+    p_vy[i]+=(dy>=0)?((dy+3)>>2):-((-dy+3)>>2);
+  }
+  if(++hb_cd>=120){hb_cd=0;send_presence();}
+  if(sync_cursor>=0){
+    if(sync_cd>0)sync_cd--;
+    else{
+      while(sync_cursor<MAX_CARDS&&(!c_used[sync_cursor]||!s_eq(card_oid(sync_cursor),my_id)))sync_cursor++;
+      if(sync_cursor<MAX_CARDS){send_card_msg(sync_cursor);sync_cursor++;sync_cd=4;}
+      else sync_cursor=-1;
+    }
+  }
+  if(++ai_poll_cd>=30){ai_poll_cd=0;poll_ai_store();}
+  pump_chan();pump_net();return 0;
+}
+int render(int t){
+  if(CK_W!=last_vw||CK_H!=last_vh)on_resize(CK_W,CK_H);
+  process_mouse();render_tabletop();render_threads();
+  for(int z=0;z<MAX_CARDS;z++){int i=z_ord[z];if(c_used[i])render_card(i);}
+  render_avatars();render_chrome();
+  if(ui_mode==MODE_NOTE)render_note_modal();
+  else if(ui_mode==MODE_SEA)render_sea_modal();
+  return 0;
+}
+
+/* -- 11. Headless Inspection Exports -- */
+int lw_card_count(void){return count_cards();}
+int lw_thread_count(void){int n=0;for(int i=0;i<MAX_THREADS;i++)if(t_used[i])n++;return n;}
+int lw_peer_count(void){return count_peers();}
+int lw_rendered_avatars(void){return stat_rendered_avatars;}
+int lw_sea_count(void){return sea_cnt;}
+int lw_rejected_writes(void){return stat_rejected;}
+int lw_my_id_ptr(void){return(int)my_id;}
+int lw_my_handle_ptr(void){return(int)my_handle;}
+int lw_find_cid(int slot){return(slot>=0&&slot<MAX_CARDS&&c_used[slot])?(int)card_cid(slot):0;}
+int lw_card_owner_ptr(int slot){return(slot>=0&&slot<MAX_CARDS&&c_used[slot])?(int)card_oid(slot):0;}
+int lw_card_text_ptr(int slot){return(slot>=0&&slot<MAX_CARDS&&c_used[slot])?(int)card_txt(slot):0;}
+int lw_card_sha_ptr(int slot){return(slot>=0&&slot<MAX_CARDS&&c_used[slot])?(int)card_sha(slot):0;}
+int lw_card_role(int slot){return(slot>=0&&slot<MAX_CARDS&&c_used[slot])?c_role[slot]:-1;}
+int lw_card_open_sx(int slot){return(slot>=0&&slot<MAX_CARDS&&c_used[slot]&&c_kind[slot]==CARD_SPELL)?(c_wx[slot]-cam_x+SPELL_W-36):-9999;}
+int lw_card_open_sy(int slot){return(slot>=0&&slot<MAX_CARDS&&c_used[slot]&&c_kind[slot]==CARD_SPELL)?(c_wy[slot]-cam_y+SPELL_H-18):-9999;}
