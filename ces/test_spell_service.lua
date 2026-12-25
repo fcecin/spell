@@ -590,9 +590,9 @@ local j_ref = svc.json_decode(bd_ref)
 check("POST /m/<id>/cast supports unlimited-size /c/<sha256> ref-cast",
   st_ref == 200 and j_ref.ok == true and j_ref.sha256 == ref_h and j_ref.ref == "/c/" .. ref_h, bd_ref)
 
--- 10. O(1) published Sea ring eviction (70 publishes -> <= 64 in Sea & ces.kv!)
+-- 10. O(1) published Sea ring eviction (70 unpinned publishes -> <= 64 in Sea & ces.kv!)
 for i = 1, 70 do
-  svc.on_l2call("publish " .. svc.json_encode({ source = "#! md\n# Pub " .. i .. "\n", name = "p" .. i .. ".spell" }), { payer = OWNER_PK })
+  svc.on_l2call("publish " .. svc.json_encode({ source = "#! md\n# Pub " .. i .. "\n", name = "p" .. i .. ".spell", pinned = false }), { payer = OWNER_PK })
 end
 local st_stat = svc.json_decode(svc.on_l2call("stat", { payer = OTHER_PK }))
 check("O(1) published Sea ring caps ces.kv at <= 64 entries with zero room keys",
@@ -887,9 +887,15 @@ local _, _, bd_lt = http_req("POST", "/m/" .. MID_A .. "/mcp",
   svc.json_encode({ jsonrpc = "2.0", id = 704, method = "tools/call", params = { name = "list_tongues", arguments = {} } }),
   { ["Content-Type"] = "application/json" })
 local lt_j = svc.json_decode(svc.json_decode(bd_lt).result.content[1].text)
-local has_frame_layer = false
-for i = 1, #lt_j.composable_layers do if lt_j.composable_layers[i] == "frame" then has_frame_layer = true end end
-check("list_tongues.composable_layers includes 'frame'", has_frame_layer, bd_lt)
+local layer_set = {}
+for i = 1, #lt_j.composable_layers do layer_set[lt_j.composable_layers[i]] = true end
+check("list_tongues.composable_layers includes frame, rio, wiretap, halftone, biti (AUD11-20)",
+  layer_set["frame"] and layer_set["rio"] and layer_set["wiretap"] and layer_set["halftone"] and layer_set["biti"], bd_lt)
+
+local st_slim, _, bd_slim = http_req("GET", "/sea?limit=2")
+local slim_j = svc.json_decode(bd_slim)
+check("GET /sea?limit=2 honors ?limit=N (1..64) while returning total count (AUD11-20)",
+  st_slim == 200 and slim_j.ok == true and #slim_j.entries == 2 and slim_j.count >= 3, bd_slim)
 
 local MID_EMPTY = "444444444444444444444444"
 local _, _, bd_pke = http_req("POST", "/m/" .. MID_EMPTY .. "/mcp",
@@ -1159,6 +1165,226 @@ check("MAX_MACHINES idle-LRU evicts oldest >30s idle machine for newcomer while 
   nw_frames[1] and nw_frames[1].type == "welcome" and
   newcomer_full.closed == true and nf_frames[1] and nf_frames[1].type == "error",
   "evicted1=" .. tostring(idle_ws[1].closed) .. " nw=" .. tostring(nw_frames[1] and nw_frames[1].type) .. " full=" .. tostring(nf_frames[1] and nf_frames[1].type))
+for i = 2, 64 do active_listener.on_close(idle_ws[i]) end
+active_listener.on_close(newcomer_ok)
+end)()
+
+-- 15. Audit-11 Hardening Suite (AUD11-03, AUD11-10, AUD11-11, AUD11-12, AUD11-14, AUD11-17)
+;(function()
+-- 15a. AUD11-03 & AUD11-14: render_glass_shell emits default_pack_hash & pack_untrusted; GLASS_CSP drops wildcard wss:/127.0.0.1/localhost & sets frame-ancestors 'none'
+local st_g, hd_g, bd_g = http_req("GET", "/")
+check("AUD11-03: render_glass_shell emits pack_hash, default_pack_hash & pack_untrusted in __SPELL_PAYLOAD__",
+  st_g == 200 and
+  bd_g:find("default_pack_hash", 1, true) ~= nil and
+  bd_g:find("pack_untrusted", 1, true) ~= nil and
+  bd_g:find("pack_hash", 1, true) ~= nil)
+check("AUD11-14: GLASS_CSP drops ws://127.0.0.1:*, ws://localhost:*, wildcard wss:, uses wss://<host>, and enforces frame-ancestors 'none' + X-Frame-Options: DENY",
+  hd_g:find("frame-ancestors 'none'", 1, true) ~= nil and
+  hd_g:find("X-Frame-Options: DENY", 1, true) ~= nil and
+  hd_g:find("wss://ces.pubcom.org", 1, true) ~= nil and
+  hd_g:find("ws://127.0.0.1:*", 1, true) == nil and
+  hd_g:find("ws://localhost:*", 1, true) == nil and
+  hd_g:find(" wss: ", 1, true) == nil and
+  bd_g:find("ws://127.0.0.1:*", 1, true) == nil and
+  bd_g:find("ws://localhost:*", 1, true) == nil and
+  bd_g:find(" wss: ", 1, true) == nil, hd_g)
+
+-- 15b. AUD11-12: Host / X-Forwarded-Host sanitization across /, /agent.json, /sea, /atlas, and atlas_http_cache
+check("AUD11-12: sanitize_host accepts valid hosts and falls back to ces.pubcom.org on bad chars",
+  svc.sanitize_host("ces.pubcom.org") == "ces.pubcom.org" and
+  svc.sanitize_host("127.0.0.1:8080") == "127.0.0.1:8080" and
+  svc.sanitize_host("evil.com/pwn") == "ces.pubcom.org" and
+  svc.sanitize_host("evil.com?x=1") == "ces.pubcom.org" and
+  svc.sanitize_host("evil.com#frag") == "ces.pubcom.org" and
+  svc.sanitize_host("user@evil.com") == "ces.pubcom.org" and
+  svc.sanitize_host("evil.com bad") == "ces.pubcom.org" and
+  svc.sanitize_host("evil..com") == "ces.pubcom.org" and
+  svc.sanitize_host("<script>") == "ces.pubcom.org" and
+  svc.sanitize_host("") == "ces.pubcom.org")
+
+local _, _, bd_bad_ag = http_req("GET", "/agent.json", nil, { ["X-Forwarded-Host"] = "evil.com/inject?x=1" })
+local bad_ag = svc.json_decode(bd_bad_ag)
+local _, _, bd_bad_atl = http_req("GET", "/atlas", nil, { ["X-Forwarded-Host"] = "evil.com@pwn" })
+check("AUD11-12: malicious X-Forwarded-Host sanitized to ces.pubcom.org in /agent.json and /atlas",
+  bad_ag.service_url == "https://ces.pubcom.org/@demo/spell/" and
+  bd_bad_atl:find("evil.com", 1, true) == nil and
+  bd_bad_atl:find("https://ces.pubcom.org/@demo/spell", 1, true) ~= nil, bd_bad_ag)
+
+-- 15c. AUD11-10: HTTP header smuggling / invalid Content-Length / Transfer-Encoding rejected with 400 + closed
+local function send_raw_http(raw_wire)
+  local c = new_conn()
+  active_listener.on_open(c)
+  active_listener.on_data(c, raw_wire)
+  local out = c:output()
+  local st = tonumber(out:match("^HTTP/1%.1 (%d+)")) or 0
+  return st, c.closed, out
+end
+local st_te, cl_te = send_raw_http("POST /publish HTTP/1.1\r\nHost: ces.pubcom.org\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+local st_dupcl, cl_dupcl = send_raw_http("POST /publish HTTP/1.1\r\nHost: ces.pubcom.org\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}")
+local st_badcl1, cl_badcl1 = send_raw_http("POST /publish HTTP/1.1\r\nHost: ces.pubcom.org\r\nContent-Length: -5\r\n\r\n")
+local st_badcl2, cl_badcl2 = send_raw_http("POST /publish HTTP/1.1\r\nHost: ces.pubcom.org\r\nContent-Length: 10abc\r\n\r\n")
+local st_badcl3, cl_badcl3 = send_raw_http("POST /publish HTTP/1.1\r\nHost: ces.pubcom.org\r\nContent-Length: 0x10\r\n\r\n")
+check("AUD11-10: Transfer-Encoding, duplicate Content-Length, and non-decimal Content-Length rejected with 400 + close",
+  st_te == 400 and cl_te and
+  st_dupcl == 400 and cl_dupcl and
+  st_badcl1 == 400 and cl_badcl1 and
+  st_badcl2 == 400 and cl_badcl2 and
+  st_badcl3 == 400 and cl_badcl3,
+  string.format("te=%d dup=%d neg=%d abc=%d hex=%d", st_te, st_dupcl, st_badcl1, st_badcl2, st_badcl3))
+
+-- 15d. AUD11-10: MAX_TOTAL_BUF evicts largest stalled sockets without killing legitimate incoming HTTP request!
+local stalled = {}
+local big_partial_body = "POST /publish HTTP/1.1\r\nHost: ces.pubcom.org\r\nContent-Type: application/json\r\nContent-Length: 200000\r\n\r\n" .. string.rep("x", 32768)
+for i = 1, 32 do
+  local sc = new_conn()
+  active_listener.on_open(sc)
+  active_listener.on_data(sc, big_partial_body)
+  stalled[i] = sc
+end
+local st_legit, _, bd_legit = http_req("GET", "/agent.json")
+local evicted_stalled = 0
+for i = 1, 32 do if stalled[i].closed then evicted_stalled = evicted_stalled + 1 end end
+check("AUD11-10: 32 stalled partial-body sockets cannot kill legitimate HTTP request (largest stalled buffer evicted)",
+  st_legit == 200 and evicted_stalled >= 1 and bd_legit:find('"name":"spell"', 1, true) ~= nil,
+  "status=" .. st_legit .. " evicted=" .. evicted_stalled)
+
+-- 15e. AUD11-10: 5-second strict timeout evicts stalled incomplete HTTP/WS buffers while keeping idle established WS alive!
+local ws_est = open_ws("/ws?m=777777777777777777777777")
+local stalled_ws = new_conn()
+active_listener.on_open(stalled_ws)
+-- Send partial WS frame header claiming 100 bytes with only 10 bytes delivered
+active_listener.on_data(stalled_ws, svc.u32be(100) .. "partial123")
+mock_now_us = mock_now_us + 6 * 1000000
+svc.sweep_stale_conns()
+local remaining_open_stalled = 0
+for i = 1, 32 do if not stalled[i].closed then remaining_open_stalled = remaining_open_stalled + 1 end end
+check("AUD11-10: 5s partial-buffer timeout evicts stalled HTTP and partial WS sockets while keeping established WS open",
+  remaining_open_stalled == 0 and stalled_ws.closed == true and ws_est.closed == false,
+  "rem_http=" .. remaining_open_stalled .. " stalled_ws=" .. tostring(stalled_ws.closed) .. " est_ws=" .. tostring(ws_est.closed))
+active_listener.on_close(ws_est)
+
+-- 15f. AUD11-11: Owner-published flagship world is pinned and survives 64+ anonymous publishes; sea_pin pins/unpins; 64 pinned -> 503 E_SEA_FULL!
+svc.on_l2call("sea_prune " .. svc.json_encode({ before_ms = now_ms and 9999999999999 or 9999999999999, erase_blobs = true }), { payer = OWNER_PK })
+local flagship = svc.json_decode(svc.on_l2call("publish " .. svc.json_encode({
+  source = "#! c-kit\n// Flagship Survivor\nint render(int t){return 42;}\n",
+  name = "flagship.c.spell", title = "Flagship World",
+}), { payer = OWNER_PK }))
+check("AUD11-11: owner on_l2call publish marks entry pinned=true", flagship.ok == true and flagship.pinned == true)
+
+-- Flood 68 anonymous public publishes (advancing clock so rate limit refills)
+for i = 1, 68 do
+  mock_now_us = mock_now_us + 10 * 1000000
+  local st_ap = http_req("POST", "/publish", svc.json_encode({
+    source = "#! md\n# Anon Flood " .. i .. "\n", name = "anon" .. i .. ".spell",
+  }), { ["Content-Type"] = "application/json" })
+  assert(st_ap == 200, "anon publish " .. i .. " failed: " .. tostring(st_ap))
+end
+local st_flag_blob = http_req("GET", "/blob/" .. flagship.sha256)
+local _, _, bd_flag_sea = http_req("GET", "/sea")
+check("AUD11-11: owner-pinned flagship survives 68 anonymous publishes in both /sea and /blob",
+  st_flag_blob == 200 and bd_flag_sea:find(flagship.sha256, 1, true) ~= nil, "blob=" .. st_flag_blob)
+
+-- sea_pin owner guard & pin/unpin toggling
+local bad_pin = svc.json_decode(svc.on_l2call("sea_pin " .. svc.json_encode({ sha256 = flagship.sha256, pinned = false }), { payer = OTHER_PK }))
+local unpin_ok = svc.json_decode(svc.on_l2call("sea_pin " .. svc.json_encode({ sha256 = flagship.sha256, pinned = false }), { payer = OWNER_PK }))
+local repin_ok = svc.json_decode(svc.on_l2call("sea_pin " .. svc.json_encode({ sha256 = flagship.sha256, pinned = true }), { payer = OWNER_PK }))
+check("AUD11-11: sea_pin enforces owner guard and toggles pinned flag cleanly",
+  bad_pin.ok == false and bad_pin.err:find("E_FORBIDDEN", 1, true) ~= nil and
+  unpin_ok.ok == true and unpin_ok.pinned == false and
+  repin_ok.ok == true and repin_ok.pinned == true)
+
+-- Fill all 64 slots with pinned owner entries -> anonymous POST /publish returns 503 E_SEA_FULL without touching pinned entries!
+for i = 1, 64 do
+  local p = svc.json_decode(svc.on_l2call("publish " .. svc.json_encode({
+    source = "#! md\n# Pinned Slot " .. i .. "\n", name = "pin" .. i .. ".spell",
+  }), { payer = OWNER_PK }))
+  assert(p.ok == true and p.pinned == true)
+end
+mock_now_us = mock_now_us + 60 * 1000000
+local st_full, _, bd_full = http_req("POST", "/publish", svc.json_encode({
+  source = "#! md\n# Should Refuse\n", name = "refuse.spell",
+}), { ["Content-Type"] = "application/json" })
+check("AUD11-11: when all 64 Sea slots are pinned, anonymous POST /publish returns 503 E_SEA_FULL cleanly",
+  st_full == 503 and bd_full:find("E_SEA_FULL", 1, true) ~= nil, "status=" .. st_full .. " body=" .. bd_full)
+
+-- 15g. AUD11-17: CSWSH Origin check on WS open, topic_join guard when topic full, keepalive ping, & idle-eviction prefers un-acked over active MCP!
+local function open_ws_with_headers(path, extra_hdrs)
+  local c = new_conn()
+  active_listener.on_open(c)
+  local lines = { "GET " .. path .. " HTTP/1.1", "Host: ces.pubcom.org" }
+  if extra_hdrs then for k, v in pairs(extra_hdrs) do lines[#lines + 1] = k .. ": " .. v end end
+  local hs = table.concat(lines, "\r\n") .. "\r\n\r\n"
+  active_listener.on_data(c, svc.u32be(#hs) .. hs)
+  return c
+end
+local ws_cswsh = open_ws_with_headers("/ws?m=888888888888888888888888", { Origin = "https://evil.example" })
+local f_cswsh = decode_ws_frames(ws_cswsh)
+local ws_same_orig = open_ws_with_headers("/ws?m=888888888888888888888888", { Origin = "https://ces.pubcom.org" })
+local f_same_orig = decode_ws_frames(ws_same_orig)
+local ws_no_orig = open_ws_with_headers("/ws?m=999999999999999999999999", nil)
+local f_no_orig = decode_ws_frames(ws_no_orig)
+check("AUD11-17: WS CSWSH rejects cross-origin with 403/E_FORBIDDEN while allowing matching Origin and origin-less CLI clients",
+  ws_cswsh.closed == true and f_cswsh[1] and f_cswsh[1].status == 403 and
+  ws_same_orig.closed == false and f_same_orig[1] and f_same_orig[1].type == "welcome" and
+  ws_no_orig.closed == false and f_no_orig[1] and f_no_orig[1].type == "welcome")
+active_listener.on_close(ws_same_orig)
+active_listener.on_close(ws_no_orig)
+
+-- topic_join guard: fill topic to MAX_PEERS_PER_TOPIC (32), then 33rd peer sends `chan` -> must NOT broadcast to the 32 peers!
+local full_peers = {}
+for i = 1, 32 do
+  local p = open_ws("/ws?m=" .. string.format("b%023x", i))
+  local jw = svc.json_encode({ type = "chan_join", topic = "crowded-topic" })
+  active_listener.on_data(p, svc.u32be(#jw) .. jw)
+  full_peers[i] = p
+end
+local outsider = open_ws("/ws?m=" .. string.format("b%023x", 33))
+local p1_before = #decode_ws_frames(full_peers[1])
+local rogue_msg = svc.json_encode({ type = "chan", topic = "crowded-topic", msg = "unjoined-spam" })
+active_listener.on_data(outsider, svc.u32be(#rogue_msg) .. rogue_msg)
+local p1_after = #decode_ws_frames(full_peers[1])
+check("AUD11-17: ws.on_message guards send_to_peers with topic_join() return value (33rd unjoined peer cannot spam full topic)",
+  p1_after == p1_before, "before=" .. p1_before .. " after=" .. p1_after)
+for i = 1, 32 do active_listener.on_close(full_peers[i]) end
+active_listener.on_close(outsider)
+
+-- Idle eviction prefers un-acked/zero-cast idle machines over active MCP machines + `{ type = "ping" }` keeps silent tab alive!
+mock_now_us = mock_now_us + 5 * 1000000
+local mcp_mid = string.format("c%023x", 1)
+local zero_mid = string.format("c%023x", 2)
+local ws_mcp = open_ws("/ws?m=" .. mcp_mid)
+-- Give ws_mcp real MCP activity (cast + ack)
+http_req("POST", "/m/" .. mcp_mid .. "/cast", svc.json_encode({ source = "#! md\n# Active MCP\n" }), { ["Content-Type"] = "application/json" })
+local mcp_ack = svc.json_encode({ type = "ack", seq = 1, ok = true, runtime = "wasm32" })
+active_listener.on_data(ws_mcp, svc.u32be(#mcp_ack) .. mcp_ack)
+-- Advance 5s so ws_mcp is OLDER than ws_zero, then open ws_zero & ws_pinged (both un-acked/zero-cast)
+mock_now_us = mock_now_us + 5 * 1000000
+local ws_zero = open_ws("/ws?m=" .. zero_mid)
+local ws_pinged = open_ws("/ws?m=" .. string.format("c%023x", 3))
+-- Advance 25s, send keepalive ping on ws_pinged, and open fresh machines 4..64
+mock_now_us = mock_now_us + 25 * 1000000
+local ping_wire = svc.json_encode({ type = "ping" })
+active_listener.on_data(ws_pinged, svc.u32be(#ping_wire) .. ping_wire)
+local others = {}
+for i = 4, 64 do
+  others[i] = open_ws("/ws?m=" .. string.format("c%023x", i))
+end
+-- Advance 10s (ws_mcp idle 40s tier-1, ws_zero idle 35s tier-0, ws_pinged & others idle 10s)
+mock_now_us = mock_now_us + 10 * 1000000
+local ws_new = open_ws("/ws?m=" .. string.format("c%023x", 65))
+check("AUD11-17: idle eviction evicts un-acked zero-cast ws_zero BEFORE older active MCP ws_mcp",
+  ws_zero.closed == true and ws_mcp.closed == false and ws_pinged.closed == false and ws_new.closed == false,
+  "zero=" .. tostring(ws_zero.closed) .. " mcp=" .. tostring(ws_mcp.closed) .. " pinged=" .. tostring(ws_pinged.closed))
+-- Next newcomer evicts tier-1 idle ws_mcp while ws_pinged stays alive thanks to ping; 67th is rejected (proving ping kept ws_pinged non-idle!)
+local ws_new2 = open_ws("/ws?m=" .. string.format("c%023x", 66))
+local ws_new3 = open_ws("/ws?m=" .. string.format("c%023x", 67))
+check("AUD11-17: { type = 'ping' } keeps silent tab alive past 30s idle eviction window",
+  ws_mcp.closed == true and ws_new2.closed == false and ws_pinged.closed == false and ws_new3.closed == true,
+  "mcp=" .. tostring(ws_mcp.closed) .. " pinged=" .. tostring(ws_pinged.closed) .. " new3=" .. tostring(ws_new3.closed))
+active_listener.on_close(ws_pinged)
+active_listener.on_close(ws_new)
+active_listener.on_close(ws_new2)
+for i = 4, 64 do active_listener.on_close(others[i]) end
 end)()
 
 print(string.format("ces/test_spell_service.lua: PASSED=%d FAILED=%d (LuaJIT micro-tier CES service)", pass, fail))

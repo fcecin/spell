@@ -47,6 +47,7 @@ local MAX_TOPICS_PER_WS     = 4           -- per-socket LRU topic cap
 local MAX_PEERS_PER_TOPIC   = 32
 local MAX_SEA_RING          = 64          -- Bounded O(1) rent ring in ces.kv for published programs
 local HTTP_IDLE_US          = 30 * 1000000
+local PARTIAL_BUF_IDLE_US   = 5 * 1000000 -- Strict 5s cap for incomplete HTTP heads/bodies & partial WS frames
 local WS_IDLE_US            = 180 * 1000000
 local MAX_TX_RETRIES        = 25          -- <= 250 ms backpressure cap per HTTP response
 local MAX_JSON_NODES        = 2048
@@ -149,6 +150,33 @@ local function sha256_hex(s)
   local raw = ces.sha256(s)
   if type(raw) == "string" and #raw == 32 then return tohex(raw) end
   return tostring(raw or "")
+end
+
+local function sanitize_host(raw)
+  if type(raw) ~= "string" then return "ces.pubcom.org" end
+  if #raw == 0 or #raw > 128 then return "ces.pubcom.org" end
+  if raw:find("..", 1, true) then return "ces.pubcom.org" end
+  if not raw:match("^[A-Za-z0-9._:%-]+$") then return "ces.pubcom.org" end
+  local first = raw:byte(1)
+  if first == 46 or first == 45 or first == 58 then return "ces.pubcom.org" end
+  return raw
+end
+
+local function extract_origin_host(origin)
+  if type(origin) ~= "string" then return nil end
+  local o = trim(origin)
+  if #o == 0 or #o > 256 then return nil end
+  local rest = o:match("^https?://(.+)$")
+  if not rest then return nil end
+  if rest:find("/", 1, true) or rest:find("?", 1, true) or rest:find("#", 1, true) or rest:find("@", 1, true) then
+    return nil
+  end
+  local lo = rest:lower()
+  if #lo == 0 or #lo > 128 or lo:find("..", 1, true) then return nil end
+  if not lo:match("^[a-z0-9._:%-]+$") then return nil end
+  local first = lo:byte(1)
+  if first == 46 or first == 45 or first == 58 then return nil end
+  return lo
 end
 
 local function sanitize_prefix(p)
@@ -1121,6 +1149,13 @@ local function perform_cast(mid, body, is_owner_call)
   }, 200
 end
 
+local function find_oldest_unpinned_idx()
+  for i = #state.sea, 1, -1 do
+    if state.sea[i].pinned ~= true then return i end
+  end
+  return nil
+end
+
 -- ---- Immutable Public Publish (Seals into `ces.kv` + World Map Atlas -> Returns `#c=<sha256>` Share URL!) ----
 local function perform_publish(body, origin_base, is_owner_call)
   if not is_owner_call and state.public_paused then
@@ -1147,9 +1182,15 @@ local function perform_publish(body, origin_base, is_owner_call)
 
   -- Duplicate sha already present in Sea + KV: return idempotently with 0 token & 0 KV deposit cost!
   if existing_entry and (not kv or already_in_kv) then
+    if is_owner_call and body.pinned ~= false and existing_entry.pinned ~= true then
+      existing_entry.pinned = true
+      state.sea_rev = state.sea_rev + 1
+      save_sea_index()
+    end
     return {
       ok = true,
       duplicate = true,
+      pinned = existing_entry.pinned == true,
       sha256 = sha,
       true_name = "/c/" .. sha,
       ref = "blob/" .. sha,
@@ -1161,6 +1202,10 @@ local function perform_publish(body, origin_base, is_owner_call)
       updated_ms = existing_entry.updated_ms or now_ms(),
       stack = existing_entry.stack or extract_stack(src),
     }, 200
+  end
+
+  if not is_owner_call and not existing_entry and #state.sea >= MAX_SEA_RING and not find_oldest_unpinned_idx() then
+    return nil, 503, "E_SEA_FULL: all 64 sea slots are pinned"
   end
 
   if not is_owner_call then
@@ -1186,6 +1231,8 @@ local function perform_publish(body, origin_base, is_owner_call)
   local title = tostring(body.title or name):sub(1, 96)
   local caption = tostring(body.caption or ""):sub(1, 200)
   local ts_ms = now_ms()
+  local prev_pinned = existing_entry and existing_entry.pinned == true
+  local is_pinned = prev_pinned or (is_owner_call and body.pinned ~= false)
 
   -- Deduplicate existing entry with same sha256 before prepending newest-first
   for i = #state.sea, 1, -1 do
@@ -1202,9 +1249,16 @@ local function perform_publish(body, origin_base, is_owner_call)
     bytes = #src,
     stack = stack,
     pins = (#pins > 0) and pins or { _empty_array = true },
+    pinned = is_pinned and true or nil,
   })
   while #state.sea > MAX_SEA_RING do
-    local old = table.remove(state.sea)
+    local vidx = find_oldest_unpinned_idx()
+    local old
+    if vidx then
+      old = table.remove(state.sea, vidx)
+    else
+      old = table.remove(state.sea)
+    end
     if old and old.sha256 and kv and not is_sha_referenced(old.sha256) then
       pcall(kv.erase, kv, "b:" .. old.sha256)
     end
@@ -1215,6 +1269,7 @@ local function perform_publish(body, origin_base, is_owner_call)
 
   return {
     ok = true,
+    pinned = is_pinned,
     sha256 = sha,
     true_name = "/c/" .. sha,
     ref = "blob/" .. sha,
@@ -1230,19 +1285,30 @@ local function perform_publish(body, origin_base, is_owner_call)
 end
 
 -- ---- ~3 KiB Magic Glass Remote Boot Shell (Loads Runtime from `/c/<sha256>`) ----
-local GLASS_CSP = table.concat({
-  "default-src 'none'",
-  "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:",
-  "worker-src blob:",
-  "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' data: blob:",
-  "connect-src 'self' ws://127.0.0.1:* ws://localhost:* wss: https://raw.githubusercontent.com https://fcecin.github.io https://ces.pubcom.org",
-  "base-uri 'none'",
-  "object-src 'none'",
-  "form-action 'none'",
-}, "; ")
+-- Note: 'unsafe-inline' is retained in script-src/style-src for the inline CAS loader and runtime-injected H.app_css/H.app_js;
+-- wildcard wss:/ws://127.0.0.1:*/ws://localhost:* are removed and frame-ancestors 'none' is enforced on HTTP responses.
+local function build_glass_csp(proto, host, for_header)
+  local safe_host = sanitize_host(host)
+  local ws_origin = ((proto == "http") and "ws://" or "wss://") .. safe_host
+  local parts = {
+    "default-src 'none'",
+    "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:",
+    "worker-src blob:",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "connect-src 'self' " .. ws_origin .. " https://raw.githubusercontent.com https://fcecin.github.io https://ces.pubcom.org",
+    "base-uri 'none'",
+    "object-src 'none'",
+    "form-action 'none'",
+  }
+  if for_header then
+    parts[#parts + 1] = "frame-ancestors 'none'"
+  end
+  return table.concat(parts, "; ")
+end
 
-local function render_glass_shell(prefix, origin_base)
+local function render_glass_shell(prefix, origin_base, proto, host)
+  local meta_csp = build_glass_csp(proto, host, false)
   local cfg_json = json_encode({
     base = prefix,
     assets = state.assets,
@@ -1265,65 +1331,53 @@ local function render_glass_shell(prefix, origin_base)
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="]] .. GLASS_CSP .. [[">
+<meta http-equiv="Content-Security-Policy" content="]] .. meta_csp .. [[">
 <title>spell</title>
 <style>html,body{margin:0;width:100%;height:100%;background:#0b0c0e;overflow:hidden}</style>
 </head>
 <body>
 <script type="application/json" id="magic-agent-manifest">]] .. agent_json .. [[</script>
-<div class="stage">
-  <div class="glass-shell" id="glass-shell">
-    <canvas id="crt-canvas" width="640" height="400" tabindex="0" aria-label="spell" style="touch-action:none"></canvas>
-  </div>
-  <div class="cloud-stage" id="cloud-stage"></div>
-</div>
+<div class="stage"><div class="glass-shell" id="glass-shell"><canvas id="crt-canvas" width="640" height="400" tabindex="0" aria-label="spell" style="touch-action:none"></canvas></div><div class="cloud-stage" id="cloud-stage"></div></div>
 <script>
-(async function(){
-  const CFG = ]] .. cfg_json .. [[;
-  const A = CFG.assets || {};
-  const qsPack = (new URLSearchParams(location.search).get('pack') || '').replace(/^\/c\//, '');
-  const packHash = /^[0-9a-f]{64}$/.test(qsPack) ? qsPack : A.pack;
-  if (!A.wasm || !A.host || !packHash) { console.error('E_ASSETS: missing /c/ hashes'); return; }
-  const hex = (b) => Array.from(new Uint8Array(b), (x) => x.toString(16).padStart(2,'0')).join('');
-  const u8ToB64 = (u8) => { let s = ''; for (let i = 0; i < u8.length; i += 8192) s += String.fromCharCode.apply(null, u8.subarray(i, i + 8192)); return btoa(s); };
-  async function getCasBuf(h) {
-    let r = await fetch('/c/' + h);
-    if (r.status === 400) r = await fetch('/p/cas/' + h);
-    if (!r.ok) throw new Error('E_NOT_FOUND: /c/' + h);
-    const b = await r.arrayBuffer();
-    if (crypto && crypto.subtle && hex(await crypto.subtle.digest('SHA-256', b)) !== h) throw new Error('E_INTEGRITY: /c/' + h);
-    return b;
-  }
-  async function decJson(buf) {
-    const u8 = new Uint8Array(buf), max = 16 << 20;
-    let ch = [u8];
-    if (u8[0] === 31 && u8[1] === 139) {
-      const rd = new Blob([u8]).stream().pipeThrough(new DecompressionStream('gzip')).getReader();
-      ch = []; let tot = 0, r;
-      while (!(r = await rd.read()).done) {
-        if ((tot += r.value.byteLength) > max) { rd.cancel().catch(() => {}); throw new Error('E_FUEL'); }
-        ch.push(r.value);
-      }
-    } else if (u8.byteLength > max) throw new Error('E_FUEL');
-    return JSON.parse(await new Blob(ch).text());
-  }
-  try {
-    const [wasmBuf, hostBuf, packBuf] = await Promise.all([getCasBuf(A.wasm), getCasBuf(A.host), getCasBuf(packHash)]);
-    const [H, P] = await Promise.all([decJson(hostBuf), decJson(packBuf)]);
-    if (!P || P.format !== 'spell-pack/1' || !P.files || typeof P.files !== 'object' || Array.isArray(P.files)) throw new Error('E_BAD_PACK');
-    const st = document.createElement('style'); st.textContent = H.app_css; document.head.appendChild(st);
-    const addTxt = (id, txt) => { const s = document.createElement('script'); s.type='text/plain'; s.id=id; s.textContent=txt; document.body.appendChild(s); };
-    const runJs = (txt) => { const s = document.createElement('script'); s.textContent = txt; document.body.appendChild(s); };
-    if (H.wasm_host) addTxt('shimu-wasm-host-src', H.wasm_host);
-    addTxt('spell-sha256-src', H.sha256);
-    addTxt('spell-worker-src', H.worker);
-    runJs(H.sha256);
-    runJs(H.runtime);
-    window.__SPELL_REMOTE__ = { base: CFG.base, pack: '/c/' + packHash };
-    window.__SPELL_PAYLOAD__ = Object.assign({}, H.kernel, { spells: P.files, hashes: P.hashes || {} });
-    window.__SPELL_WASM_B64__ = u8ToB64(new Uint8Array(wasmBuf));
-    runJs(H.app_js);
-  } catch (e) { console.error('[spell boot]', String(e && e.message || e)); }
+(async()=>{
+const CFG=]] .. cfg_json .. [[,A=CFG.assets||{};
+const qsP=(new URLSearchParams(location.search).get('pack')||'').replace(/^\/c\//,'');
+const packHash=/^[0-9a-f]{64}$/.test(qsP)?qsP:A.pack;
+if(!A.wasm||!A.host||!packHash){console.error('E_ASSETS: missing /c/ hashes');return;}
+const hex=(b)=>Array.from(new Uint8Array(b),(x)=>x.toString(16).padStart(2,'0')).join('');
+const u8ToB64=(u)=>{let s='';for(let i=0;i<u.length;i+=8192)s+=String.fromCharCode.apply(null,u.subarray(i,i+8192));return btoa(s);};
+async function getCasBuf(h){
+let r=await fetch('/c/'+h);
+if(r.status===400)r=await fetch('/p/cas/'+h);
+if(!r.ok)throw new Error('E_NOT_FOUND: /c/'+h);
+const b=await r.arrayBuffer();
+if(crypto&&crypto.subtle&&hex(await crypto.subtle.digest('SHA-256',b))!==h)throw new Error('E_INTEGRITY: /c/'+h);
+return b;
+}
+async function decJson(buf){
+const u8=new Uint8Array(buf),max=16<<20;let ch=[u8];
+if(u8[0]===31&&u8[1]===139){
+const rd=new Blob([u8]).stream().pipeThrough(new DecompressionStream('gzip')).getReader();
+ch=[];let tot=0,r;
+while(!(r=await rd.read()).done){if((tot+=r.value.byteLength)>max){rd.cancel().catch(()=>{});throw new Error('E_FUEL');}ch.push(r.value);}
+}else if(u8.byteLength>max)throw new Error('E_FUEL');
+return JSON.parse(await new Blob(ch).text());
+}
+try{
+const[wasmBuf,hostBuf,packBuf]=await Promise.all([getCasBuf(A.wasm),getCasBuf(A.host),getCasBuf(packHash)]);
+const[H,P]=await Promise.all([decJson(hostBuf),decJson(packBuf)]);
+if(!P||P.format!=='spell-pack/1'||!P.files||typeof P.files!=='object'||Array.isArray(P.files))throw new Error('E_BAD_PACK');
+const st=document.createElement('style');st.textContent=H.app_css;document.head.appendChild(st);
+const addTxt=(id,txt)=>{const s=document.createElement('script');s.type='text/plain';s.id=id;s.textContent=txt;document.body.appendChild(s);};
+const runJs=(txt)=>{const s=document.createElement('script');s.textContent=txt;document.body.appendChild(s);};
+if(H.wasm_host)addTxt('shimu-wasm-host-src',H.wasm_host);
+addTxt('spell-sha256-src',H.sha256);addTxt('spell-worker-src',H.worker);
+runJs(H.sha256);runJs(H.runtime);
+window.__SPELL_REMOTE__={base:CFG.base,pack:'/c/'+packHash};
+window.__SPELL_PAYLOAD__=Object.assign({},H.kernel,{spells:P.files,hashes:P.hashes||{},pack_hash:packHash,default_pack_hash:A.pack,pack_untrusted:packHash!==A.pack});
+window.__SPELL_WASM_B64__=u8ToB64(new Uint8Array(wasmBuf));
+runJs(H.app_js);
+}catch(e){console.error('[spell boot]',String(e&&e.message||e));}
 })();
 </script>
 </body>
@@ -2515,7 +2569,7 @@ local function handle_mcp_request(req, machine_id, origin_base, cas_origin)
         pack_url = (#pack_h == 64) and (cas_origin .. "/c/" .. pack_h) or "",
         fast_aot_tongues = { "c-kit", "c-wasm", "lua-wasm", "bf-wasm" },
         multiplayer_tongues = { "coral-room", "sea" },
-        composable_layers = { "frame", "amber-crt", "profile", "wasm-jit", "interp", "alias", "sea" },
+        composable_layers = { "frame", "rio", "wiretap", "halftone", "biti", "amber-crt", "profile", "wasm-jit", "interp", "alias", "sea" },
         pins = { "surface", "compute", "chan", "cas", "store", "net", "clock", "proc" },
         c_kit_hint = "RECOMMENDED: Start with `#! c-kit` (C99->WASM32 up to 1,048,576 px: 640x400 default, 1280x720/1280x800, or dynamic native viewport frame_w()==0, plus 95-glyph 5x7 font with descenders, 2D/gradient/round-rect/alpha, buttons/sliders, on_char, multi-wave WebAudio snd_play/snd_beep, zero-room multiplayer chan_send/chan_recv, async HTTPS net_get/net_post/net_poll, persistent store_get/store_put/store_del, and sys_boot/sys_boot_src). Call read_guide({topic:'c-kit'}).",
         c_wasm_hint = "Raw pixel shader mode: `#! c-wasm` with `int render(int t)` writing `fb[y*W+x]` (W*H <= 1048576).",
@@ -2736,14 +2790,15 @@ local function handle_http_request(req)
   local method = req.method
   local path = req.path or "/"
   local prefix = sanitize_prefix(req.headers["x-forwarded-prefix"] or "")
-  local host = req.headers["x-forwarded-host"] or req.headers["host"] or "ces.pubcom.org"
+  local host = sanitize_host(req.headers["x-forwarded-host"] or req.headers["host"])
   local proto = (req.headers["x-forwarded-proto"] == "http") and "http" or "https"
   local cas_origin = proto .. "://" .. host
   local origin_base = cas_origin .. prefix
 
   if (method == "GET" or method == "HEAD") and (path == "/" or path == "/index.html") then
-    return make_resp(200, "text/html; charset=utf-8", render_glass_shell(prefix, origin_base), {
-      ["Content-Security-Policy"] = GLASS_CSP,
+    return make_resp(200, "text/html; charset=utf-8", render_glass_shell(prefix, origin_base, proto, host), {
+      ["Content-Security-Policy"] = build_glass_csp(proto, host, true),
+      ["X-Frame-Options"] = "DENY",
       ["Cache-Control"] = "no-store",
     })
   end
@@ -2820,7 +2875,12 @@ local function handle_http_request(req)
   if (method == "GET" or method == "HEAD") and path == "/sea" then
     local q = parse_query(req.query)
     local latest_only = (q.latest == "1" or q.latest == "true" or q.latest_only == "1" or q.latest_only == "true" or q.dedup == "1" or q.dedup == "true")
-    local entries, cnt = list_sea_entries(origin_base, nil, latest_only)
+    local lim = nil
+    if q.limit ~= nil and #q.limit > 0 then
+      local n = tonumber(q.limit)
+      if n then lim = math.min(MAX_SEA_RING, math.max(1, math.floor(n))) end
+    end
+    local entries, cnt = list_sea_entries(origin_base, lim, latest_only)
     return json_resp(200, { ok = true, count = cnt, entries = entries }, { ["Cache-Control"] = "no-store" })
   end
 
@@ -2874,6 +2934,16 @@ end
 -- ---- WebSocket Handler (`progws.js` Over `ces.conn`: Ephemeral Machine Cable + Topic `chan`) ----
 local function handle_ws_open(ws)
   state.stats.ws_opens = state.stats.ws_opens + 1
+  local raw_origin = ws.headers and ws.headers["origin"] or ""
+  if type(raw_origin) == "string" and #trim(raw_origin) > 0 then
+    local expected_host = sanitize_host(ws.headers and (ws.headers["x-forwarded-host"] or ws.headers["host"])):lower()
+    local origin_host = extract_origin_host(raw_origin)
+    if not origin_host or origin_host ~= expected_host then
+      ws.send(json_encode({ type = "error", status = 403, err = "E_FORBIDDEN: cross-origin WebSocket denied" }))
+      ws.close()
+      return
+    end
+  end
   local q = parse_query(ws.query)
   local mid = q.m or ""
   if not is_valid_machine(mid) then
@@ -2885,7 +2955,7 @@ local function handle_ws_open(ws)
   if not peers then
     if ws_machine_count >= MAX_MACHINES then
       local now = now_us()
-      local evict_mid, oldest_us = nil, nil
+      local evict_mid, evict_tier, oldest_us = nil, nil, nil
       for cmid, cpeers in pairs(ws_machines) do
         local mach_last = 0
         for _, cws in pairs(cpeers) do
@@ -2893,9 +2963,13 @@ local function handle_ws_open(ws)
           if lu > mach_last then mach_last = lu end
         end
         if (now - mach_last) > MACHINE_IDLE_EVICT_US then
-          if not oldest_us or mach_last < oldest_us then
-            oldest_us = mach_last
+          local mst = state.machines[cmid]
+          local is_active_mcp = (mst ~= nil) and (((mst.seq or 0) > 0) or (mst.last_ack ~= nil))
+          local tier = is_active_mcp and 1 or 0
+          if not evict_mid or tier < evict_tier or (tier == evict_tier and mach_last < oldest_us) then
             evict_mid = cmid
+            evict_tier = tier
+            oldest_us = mach_last
           end
         end
       end
@@ -2950,7 +3024,9 @@ local function handle_ws_open(ws)
 
     local msg = json_decode(payload)
     if type(msg) ~= "table" then return end
-    if msg.type == "chan_join" and type(msg.topic) == "string" then
+    if msg.type == "ping" then
+      return
+    elseif msg.type == "chan_join" and type(msg.topic) == "string" then
       topic_join(ws, msg.topic)
     elseif msg.type == "chan" and type(msg.msg) == "string" then
       if #msg.msg > MAX_CHAN_MSG_BYTES then return end
@@ -2959,8 +3035,7 @@ local function handle_ws_open(ws)
       if chan_cnt > CHAN_MSG_PER_SEC then return end
       state.stats.ws_msgs = state.stats.ws_msgs + 1
       local topic = type(msg.topic) == "string" and msg.topic:sub(1, 96) or ""
-      if #topic > 0 then
-        topic_join(ws, topic)
+      if #topic > 0 and topic_join(ws, topic) then
         send_to_peers(ws_topics[topic], {
           type = "chan",
           topic = topic,
@@ -3076,6 +3151,7 @@ local function parse_http_head(head)
   local path = qpos and target:sub(1, qpos - 1) or target
   local query = qpos and target:sub(qpos + 1) or ""
   local headers = {}
+  local seen_cl = false
   if first_end then
     local pos = first_end + 2
     while pos <= #head do
@@ -3085,6 +3161,15 @@ local function parse_http_head(head)
       if col and col > 1 then
         local k = trim(ln:sub(1, col - 1)):lower()
         local v = trim(ln:sub(col + 1))
+        if k == "transfer-encoding" then
+          return nil, "transfer-encoding not supported"
+        end
+        if k == "content-length" then
+          if seen_cl then
+            return nil, "duplicate content-length"
+          end
+          seen_cl = true
+        end
         headers[k] = v
       end
       if not nl then break end
@@ -3146,6 +3231,32 @@ local function set_buf_bytes(st, n)
   if n < 0 then n = 0 end
   total_buf_bytes = math.max(0, total_buf_bytes + (n - st.buf_bytes))
   st.buf_bytes = n
+  if n > 0 then
+    if not st.buf_since_us then st.buf_since_us = now_us() end
+  else
+    st.buf_since_us = nil
+  end
+end
+
+local function evict_largest_buffers()
+  while total_buf_bytes > MAX_TOTAL_BUF do
+    local victim_conn = nil
+    local victim_bytes = -1
+    local victim_last = math.huge
+    for _, cst in pairs(conns) do
+      if not cst.closed then
+        local b = cst.buf_bytes or 0
+        local lu = cst.last_us or 0
+        if b > victim_bytes or (b == victim_bytes and lu < victim_last) then
+          victim_bytes = b
+          victim_last = lu
+          victim_conn = cst.conn
+        end
+      end
+    end
+    if not victim_conn or victim_bytes <= 0 then break end
+    close_conn(victim_conn)
+  end
 end
 
 local function cleanup_conn(id)
@@ -3195,7 +3306,10 @@ end
 local function on_http_data(st, conn, data)
   st.buf = (st.buf or "") .. data
   set_buf_bytes(st, #st.buf)
-  if total_buf_bytes > MAX_TOTAL_BUF then close_conn(conn); return end
+  if total_buf_bytes > MAX_TOTAL_BUF then
+    evict_largest_buffers()
+    if st.closed then return end
+  end
   if not st.req then
     if #st.buf > MAX_HEAD_BYTES and not st.buf:find("\r\n\r\n", 1, true) then
       write_http_resp(conn, make_resp(413, "text/plain", "Header too large"), false)
@@ -3210,7 +3324,16 @@ local function on_http_data(st, conn, data)
       close_conn(conn)
       return
     end
-    local cl = tonumber(req.headers["content-length"] or "0") or 0
+    local raw_cl = req.headers["content-length"]
+    local cl = 0
+    if raw_cl ~= nil then
+      if not raw_cl:match("^%d+$") then
+        write_http_resp(conn, make_resp(400, "text/plain", "Bad Request"), false)
+        close_conn(conn)
+        return
+      end
+      cl = tonumber(raw_cl) or -1
+    end
     if cl < 0 or cl > MAX_BODY_BYTES then
       write_http_resp(conn, json_resp(413, { ok = false, err = "E_PAYLOAD_TOO_LARGE: exceeds 256 KiB limit" }), false)
       close_conn(conn)
@@ -3236,7 +3359,10 @@ end
 local function on_ws_data(st, conn, data)
   st.buf = (st.buf or "") .. data
   set_buf_bytes(st, #st.buf)
-  if total_buf_bytes > MAX_TOTAL_BUF then close_conn(conn); return end
+  if total_buf_bytes > MAX_TOTAL_BUF then
+    evict_largest_buffers()
+    if st.closed then return end
+  end
   local pos = 1
   local blen = #st.buf
   local frames = 0
@@ -3251,6 +3377,7 @@ local function on_ws_data(st, conn, data)
     if not st.ws then
       local sep = payload:find("\r\n\r\n", 1, true)
       local hs = parse_http_head(sep and payload:sub(1, sep - 1) or payload)
+      if not hs then close_conn(conn); return end
       st.ws = make_ws(conn, hs)
       pcall(handle_ws_open, st.ws)
     elseif st.ws.on_message then
@@ -3325,6 +3452,29 @@ local function handle_l2call(memo, info)
     local res, _, cerr = perform_publish(parsed, "", true)
     if not res then return json_encode({ ok = false, err = cerr }) end
     return json_encode(res)
+  elseif cmd == "sea_pin" then
+    local parsed, perr = json_decode(rest)
+    if type(parsed) ~= "table" then
+      return json_encode({ ok = false, err = "E_BAD_JSON: " .. tostring(perr) })
+    end
+    local sha = tostring(parsed.sha256 or ""):gsub("^/c/", "")
+    if not is_hex64(sha) then
+      return json_encode({ ok = false, err = "E_BAD_HEADER: sha256 must be 64 lowercase hex chars" })
+    end
+    if type(parsed.pinned) ~= "boolean" then
+      return json_encode({ ok = false, err = "E_BAD_ARGS: pinned must be boolean" })
+    end
+    local hit = nil
+    for i = 1, #state.sea do
+      if state.sea[i].sha256 == sha then hit = state.sea[i]; break end
+    end
+    if not hit then
+      return json_encode({ ok = false, err = "E_NOT_FOUND" })
+    end
+    hit.pinned = parsed.pinned and true or nil
+    state.sea_rev = state.sea_rev + 1
+    save_sea_index()
+    return json_encode({ ok = true, sha256 = sha, pinned = parsed.pinned })
   elseif cmd == "purge" then
     local sha = trim(rest)
     if not is_hex64(sha) then return json_encode({ ok = false, err = "E_BAD_HEADER" }) end
@@ -3488,16 +3638,25 @@ if ces and ces.conn and ces.conn.set_listener then
   ces.conn.set_listener(listener)
 end
 
-if ces and ces.every then
-  ces.every(15000, function()
-    local now = now_us()
-    local stale = {}
-    for _, st in pairs(conns) do
-      local lim = (st.mode == "ws") and WS_IDLE_US or HTTP_IDLE_US
-      if now - st.last_us >= lim then stale[#stale + 1] = st.conn end
+local function sweep_stale_conns()
+  local now = now_us()
+  local stale = {}
+  for _, st in pairs(conns) do
+    local is_partial = (st.mode ~= "ws") or (not st.ws) or ((st.buf_bytes or 0) > 0)
+    if is_partial then
+      local since = st.buf_since_us or st.last_us or 0
+      if (now - since) >= PARTIAL_BUF_IDLE_US then
+        stale[#stale + 1] = st.conn
+      end
+    elseif (now - (st.last_us or 0)) >= WS_IDLE_US then
+      stale[#stale + 1] = st.conn
     end
-    for i = 1, #stale do close_conn(stale[i]) end
-  end)
+  end
+  for i = 1, #stale do close_conn(stale[i]) end
+end
+
+if ces and ces.every then
+  ces.every(5000, sweep_stale_conns)
   ces.every(86400000, keep_keys)
 end
 
@@ -3520,8 +3679,10 @@ if _G._SPELL_TEST_MODE then
     json_encode = json_encode,
     json_decode = json_decode,
     validate_spell = validate_spell,
+    sanitize_host = sanitize_host,
     stage_put = stage_put,
     write_http_resp = write_http_resp,
+    sweep_stale_conns = sweep_stale_conns,
     set_pack_index = function(idx)
       PACK_INDEX_CACHE = idx
       state.sea_rev = state.sea_rev + 1
