@@ -765,7 +765,11 @@ int net_pump(void){
       grim_rid=0;
       if(st>=200&&st<300){
         grim_parse_json(net_rx);grim_state=2;
-        if(!grim_logged){grim_logged=1;sb_rst();sb_s("sea     : ");sb_i(g_count);sb_s(" worlds synced in grimoire");term_push(sb,2);}
+        if(!grim_logged){
+          grim_logged=1;
+          if(g_count>0){grim_sel_kind=0;grim_sel_idx=0;grim_scroll=0;}
+          sb_rst();sb_s("sea     : ");sb_i(g_count);sb_s(" worlds synced in grimoire");term_push(sb,2);
+        }
       }else{grim_state=3;grim_err_st=st;}
     }else if(rid==atlas_rid){atlas_rid=0;if(st>=200&&st<300)atlas_parse_layers(net_rx);}
     else if(rid==pub_rid){

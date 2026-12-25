@@ -1425,12 +1425,12 @@ try {
       cf3.last_err === 'LKG recovered from crashed root ' + rootASha.slice(0, 12),
       JSON.stringify({ world: run3.win.__MAGIC__.getWorld()?.name, cf3 }));
 
-    // (f) Default __id_handle (`id-<first4hex>`) when __id_handle is deleted + 64 KiB store cap + 32 KiB rpc_res frame guard
+    // (f) Default __id_handle (`<pigment>-<first4hex>`) when __id_handle is deleted + 64 KiB store cap + 32 KiB rpc_res frame guard
     run3.sentRoomMsgs.length = 0;
     await run3.hostHooks.onRoomMessage({ type: 'rpc_req', req_id: 20, op: 'state', args: { op: 'del', key: '__id_handle' } });
     const defHandle = run3.win.__MAGIC__.identity.handle;
-    check('magic/app.js defaults __id_handle to id-<first4hex> when no custom handle is in IDB_KV',
-      defHandle === 'id-' + id1.pub.slice(0, 4) && run3.getStoreMirror().__id_handle === defHandle,
+    check('magic/app.js defaults __id_handle to <pigment>-<first4hex> when no custom handle is in IDB_KV',
+      new RegExp('^[a-z]+-' + id1.pub.slice(0, 4) + '$').test(defHandle) && !defHandle.startsWith('id-') && run3.getStoreMirror().__id_handle === defHandle,
       JSON.stringify({ defHandle, mirror: run3.getStoreMirror().__id_handle }));
 
     const hugeImport = {};

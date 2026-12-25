@@ -502,10 +502,28 @@
     return /^app:[0-9a-f]{64}:/.test(rawKey);
   }
 
+  const PIGMENT_CALLSIGNS = [
+    'cobalt', 'ochre', 'saffron', 'cinnabar',
+    'viridian', 'indigo', 'umber', 'sienna',
+    'verdigris', 'carmine', 'bistre', 'ultramarine',
+    'madder', 'azurite', 'orpiment', 'malachite',
+  ];
+
+  function defaultPigmentHandle(pubHex) {
+    const p = String(pubHex || '').toLowerCase();
+    if (/^[0-9a-f]{4}/.test(p)) {
+      const idx = ((parseInt(p[0], 16) << 1) ^ parseInt(p[1], 16) ^ parseInt(p[3], 16)) & 15;
+      return PIGMENT_CALLSIGNS[idx] + '-' + p.slice(0, 4);
+    }
+    return 'cobalt-0000';
+  }
+
   function currentIdHandle() {
     const custom = rawKvMap['__id_handle'];
-    if (typeof custom === 'string' && custom.trim().length > 0) return custom;
-    return sovereignId.pub ? ('id-' + sovereignId.pub.slice(0, 4)) : 'id-0000';
+    if (typeof custom === 'string' && custom.trim().length > 0 && !/^id-[0-9a-f]{4}$/i.test(custom.trim())) {
+      return custom;
+    }
+    return defaultPigmentHandle(sovereignId.pub);
   }
 
   function buildStoreMirrorSnapshot() {
