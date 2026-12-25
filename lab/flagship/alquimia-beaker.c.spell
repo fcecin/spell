@@ -1,0 +1,803 @@
+#! c-kit
+/* keys: [CLICK] Pour/Stir  [F] Flame  [D] Distill  [C] Rinse  [B] Share Vial */
+/* ALQUIMIA: CORE BEAKER -- MSX / Serigraph Alchemy Workbench (60 FPS WASM32) */
+
+#define FW 64
+#define FH 56
+#define FC 3584
+#define MP 128
+#define MV 8
+#define MD 24
+#define R rgb
+#define C iclamp
+#define A iabs
+#define F fill_rect
+#define S stroke_rect
+#define T draw_text
+
+int frame_w(void) { return 0; }
+
+/* 64x56 integer 2D fluid-vortex & thermal convection field */
+int fl_r[FC], fl_g[FC], fl_b[FC], fl_r2[FC], fl_g2[FC], fl_b2[FC];
+int fl_vx[FC], fl_vy[FC], fl_heat[FC], fmask_l[FH], fmask_r[FH];
+
+/* Particles: 1=pour 2=splash 3=bubble 4=ember 5=vapor 6=drip 7=spark 8=toad_hop */
+int pt_k[MP], pt_x[MP], pt_y[MP], pt_vx[MP], pt_vy[MP], pt_life[MP], pt_col[MP], pt_sz[MP];
+
+/* 6 base reagents + 2 P2P visitor vial slots */
+int reg_r[MV] = { 54, 62, 232, 56, 220, 116, 90, 90 };
+int reg_g[MV] = { 48, 156, 90, 184, 230, 68, 90, 90 };
+int reg_b[MV] = { 56, 200, 42, 140, 236, 184, 90, 90 };
+int reg_visc[MV] = { 72, 22, 48, 56, 30, 82, 50, 50 };
+int reg_vol[MV] = { 30, 52, 88, 46, 40, 62, 60, 60 };
+int reg_used[MV] = { 1, 1, 1, 1, 1, 1, 0, 0 };
+int reg_bit[MV] = { 1, 2, 4, 8, 16, 32, 64, 64 };
+int reg_note[MV] = { 220, 294, 392, 330, 440, 262, 349, 494 };
+int reg_hover[MV], vis_count = 0;
+char reg_name[MV * 24], vis_soul[400], vis_peer[32];
+
+int inited = 0, ticks = 0, hitstop = 0, halo_timer = 0, halo_r = 220, halo_g = 120, halo_b = 60;
+int flame_on = 0, burner_heat = 0, liq_level = 0;
+int mix_mask = 0, mix_pours = 0, mix_heated = 0, mix_distilled = 0, mix_stirred = 0;
+int cur_recipe = -1, cur_r = 60, cur_g = 110, cur_b = 140;
+int cur_ar = 120, cur_ag = 190, cur_ab = 210, cur_visc = 40, cur_vol = 40;
+int cur_n1 = 294, cur_n2 = 440, cur_fx = 0;
+int alem_level = 0, alem_r = 60, alem_g = 140, alem_b = 180;
+int distill_anim = 0, rinse_anim = 0, share_anim = 0;
+int pour_slot = -1, pour_t = 0, pour_dur = 26, drag_vial = -1, prev_mx = -1, prev_my = -1;
+
+char my_peer[12], cur_name[40], cur_sub[64], cur_soul[208], ch_buf[512], st_buf[4096];
+int disc_count = 0, disc_keys[MD];
+char disc_souls[MD * 192];
+
+int g_sc = 2, g_shelf_y = 100, g_bench_y = 480;
+int g_vx[MV], g_vy[MV], g_vw = 38, g_vh = 56;
+int g_cx = 420, g_cy = 340, g_cell = 4, g_fw = 256, g_fh = 224;
+int g_bx = 420, g_by = 476, g_bw = 80, g_bh = 44;
+int g_ax = 860, g_ay = 370, g_aw = 104, g_ah = 156;
+int g_vlx = 640, g_vly = 210;
+int g_rx = 160, g_ry = 510, g_rw = 74, g_rh = 36;
+int g_shx = 980, g_shy = 510, g_shw = 72, g_shh = 38;
+int _gb_b = 0, _gb_str = 0;
+
+/* String & hex helpers */
+int slen(const char *s){int n=0;while(s[n])n++;return n;}
+int scpy(char *d,const char *s,int c){int i=0;while(s[i]&&i<c-1){d[i]=s[i];i++;}d[i]=0;return i;}
+int scat(char *d,const char *s,int c){int i=slen(d),j=0;while(s[j]&&i<c-1)d[i++]=s[j++];d[i]=0;return i;}
+int scati(char *d,int v,int c){
+  char t[16];int p=0,ng=0;if(!v)return scat(d,"0",c);if(v<0){ng=1;v=-v;}
+  while(v>0&&p<14){t[p++]=(char)(48+v%10);v/=10;}if(ng)t[p++]=45;
+  for(int i=0;i<p/2;i++){char x=t[i];t[i]=t[p-1-i];t[p-1-i]=x;}t[p]=0;return scat(d,t,c);
+}
+int hdig(int v){v&=15;return v<10?48+v:87+v;}
+int hval(int c){if(c>=48&&c<=57)return c-48;if(c>=97&&c<=102)return c-87;if(c>=65&&c<=70)return c-55;return 0;}
+int scath2(char *d,int v,int c){char t[3];t[0]=(char)hdig((v>>4)&15);t[1]=(char)hdig(v&15);t[2]=0;return scat(d,t,c);}
+int seq(const char *a,const char *b){int i=0;while(1){if(a[i]!=b[i])return 0;if(!a[i])return 1;i++;}}
+int spint(const char *s,int l){int v=0,i=0;while(i<l&&s[i]>=48&&s[i]<=57){v=v*10+s[i]-48;i++;}return v;}
+int sphex(const char *s,int l){int v=0,i=0;while(i<l){v=(v<<4)|hval(s[i]);i++;}return v;}
+int shash(const char *s){int h=216613626;for(int i=0;s[i];i++)h=((h^(unsigned char)s[i])*16777619)&2147483647;return h;}
+int pword(const char *tbl,int idx,char *o,int cap){
+  int cnt=1;for(int i=0;tbl[i];i++)if(tbl[i]==124)cnt++;
+  int w=A(idx)%cnt,u=0,p=0,j=0;while(tbl[p]&&u<w){if(tbl[p]==124)u++;p++;}
+  while(tbl[p]&&tbl[p]!=124&&j<cap-1)o[j++]=tbl[p++];o[j]=0;return j;
+}
+
+int spawn_pt(int k,int x,int y,int vx,int vy,int life){
+  for(int i=0;i<MP;i++)if(!pt_k[i]){
+    pt_k[i]=k;pt_x[i]=x<<4;pt_y[i]=y<<4;pt_vx[i]=vx;pt_vy[i]=vy;pt_life[i]=life;pt_col[i]=R(240,210,140);pt_sz[i]=2;return i;
+  }
+  return -1;
+}
+int set_pt_vis(int i,int col,int sz){if(i>=0&&i<MP){pt_col[i]=col;pt_sz[i]=sz;}return 0;}
+
+/* Blown-glass Crucible silhouette mask */
+int init_flask_mask(void){
+  for(int y=0;y<FH;y++){
+    int hw=10;
+    if(y<10)hw=9+(y<2?2:0);
+    else if(y<18){int t=y-10;hw=9+(t*t*14)/64;}
+    else{
+      int dy=y-34,r2=29*29-(dy*dy*135)/100;
+      hw=r2>0?isqrt(r2):10;
+      if(y>49){int fl=22-(y-49)*2;if(hw>fl)hw=fl;}
+    }
+    hw=C(hw,8,30);fmask_l[y]=32-hw;fmask_r[y]=32+hw;
+  }
+  return 0;
+}
+
+/* Deterministic 3-note PSG/FM alchemy chord */
+int play_chord(int n1,int n2,int visc,int vol){
+  int w1=visc>65?1:0,w2=vol>70?2:1,n3=(n2*3)/2;if(n3>1480)n3/=2;
+  snd_play(C(n1,140,1400),210,w1,34);snd_play(C(n2,180,1800),280,w2,28);snd_play(C(n3,220,2200),340,0,22);
+  return 0;
+}
+
+/* Pack <= 180-byte ALQ1 Hyle Soul wire string */
+int build_soul(void){
+  int fl=(mix_heated?1:0)|(mix_distilled?2:0)|(mix_stirred?4:0)|((mix_mask&64)?8:0);
+  int rc=(mix_mask&127)|((fl&15)<<7);
+  cur_soul[0]=0;scat(cur_soul,"ALQ1|",200);scat(cur_soul,my_peer,200);scat(cur_soul,"|",200);
+  scati(cur_soul,fl,200);scat(cur_soul,"|",200);
+  scath2(cur_soul,cur_r,200);scath2(cur_soul,cur_g,200);scath2(cur_soul,cur_b,200);scat(cur_soul,"|",200);
+  scati(cur_soul,cur_visc,200);scat(cur_soul,"|",200);scati(cur_soul,cur_vol,200);scat(cur_soul,"|",200);
+  scati(cur_soul,cur_n1,200);scat(cur_soul,"|",200);scati(cur_soul,cur_n2,200);scat(cur_soul,"|",200);
+  scath2(cur_soul,(rc>>8)&255,200);scath2(cur_soul,rc&255,200);scat(cur_soul,"|",200);scat(cur_soul,cur_name,198);
+  return slen(cur_soul);
+}
+
+int save_shelf_store(void){
+  st_buf[0]=0;int st=disc_count>14?disc_count-14:0;
+  for(int i=st;i<disc_count;i++){if(i>st)scat(st_buf,"\n",4000);scat(st_buf,disc_souls+i*192,4000);}
+  if(st_buf[0])store_put("alq_shelf",st_buf);
+  return 0;
+}
+
+int record_discovery(int rkey){
+  build_soul();
+  for(int i=0;i<disc_count;i++)if(disc_keys[i]==rkey)return 0;
+  if(disc_count<MD){
+    disc_keys[disc_count]=rkey;scpy(disc_souls+disc_count*192,cur_soul,192);disc_count++;
+    hitstop=3;halo_timer=54;halo_r=cur_r;halo_g=cur_g;halo_b=cur_b;
+    play_chord(cur_n1,cur_n2,cur_visc,cur_vol);
+    for(int i=0;i<18;i++){
+      int ang=(i*14)&255;
+      int p=spawn_pt(7,g_cx+(kcos(ang)*44)/1024,g_cy+(ksin(ang)*44)/1024,(kcos(ang)*28)/1024,(ksin(ang)*28)/1024-8,28+(krand()&15));
+      set_pt_vis(p,R(C(cur_ar+35,0,255),C(cur_ag+35,0,255),C(cur_ab+35,0,255)),2+(i&1));
+    }
+    save_shelf_store();
+  }
+  return 1;
+}
+
+int set_sub(const char *nm,int rr,int gg,int bb,int visc,int vol){
+  scpy(cur_name,nm,40);cur_r=C(rr,0,255);cur_g=C(gg,0,255);cur_b=C(bb,0,255);
+  cur_visc=C(visc,10,99);cur_vol=C(vol,10,99);
+  int h=shash(nm);int pn[5];pn[0]=262;pn[1]=294;pn[2]=330;pn[3]=392;pn[4]=440;
+  cur_n1=pn[h%5];cur_n2=pn[(h/7)%5]+((h&1)?131:66);
+  return 0;
+}
+int set_ac(int r,int g,int b,int fx){cur_ar=r;cur_ag=g;cur_ab=b;cur_fx=fx;return 0;}
+
+int build_subtitle(void){
+  cur_sub[0]=0;int n=0;
+  for(int i=0;i<6;i++)if(mix_mask&(1<<i)){if(n++)scat(cur_sub," + ",64);scat(cur_sub,reg_name+i*24,64);}
+  if(mix_mask&64){if(n++)scat(cur_sub," + ",64);scat(cur_sub,"Visitor Vial",64);}
+  if(mix_heated)scat(cur_sub," (heated)",64);
+  if(mix_distilled)scat(cur_sub," (distilled)",64);
+  return 0;
+}
+
+int tint_fluid(int strn){
+  int top=FH-liq_level;if(top<6)top=6;
+  int tr=cur_r<<4,tg=cur_g<<4,tb=cur_b<<4,ar=cur_ar<<4,ag=cur_ag<<4,ab=cur_ab<<4;
+  for(int y=top;y<FH;y++){
+    int xl=fmask_l[y],xr=fmask_r[y],row=y*FW;
+    for(int x=xl;x<xr;x++){
+      int i=row+x,sw=((x*5+y*3+ticks)&31)<9?1:0;
+      int rr=sw?ar:tr,gg=sw?ag:tg,bb=sw?ab:tb;
+      fl_r[i]+=((rr-fl_r[i])*strn)>>8;fl_g[i]+=((gg-fl_g[i])*strn)>>8;fl_b[i]+=((bb-fl_b[i])*strn)>>8;
+    }
+  }
+  return 0;
+}
+
+int evaluate_reaction(void){
+  if(!mix_mask||liq_level<4)return 0;
+  int m=mix_mask,h=mix_heated,d=mix_distilled,rid=-1;cur_fx=0;
+  /* 16 Contact-Point Mythic Overrides */
+  if(m==7&&h){rid=1;set_sub("Crimson Quarantine",218,34,62,68,84);set_ac(252,128,54,1);}
+  else if(m==24&&d){rid=2;set_sub("Glass-Toad Elixir",44,232,142,42,76);set_ac(158,252,186,2);}
+  else if(m==36){rid=3;set_sub("Sun-Moth Resin",240,182,44,86,52);set_ac(255,228,122,3);}
+  else if(m==50){rid=4;set_sub("Moon-Well Brine",84,134,238,34,64);set_ac(198,220,255,4);}
+  else if(m==25){rid=5;set_sub("Copper-Mirror Ink",44,168,162,74,40);set_ac(216,152,82,5);}
+  else if(m==5&&h){rid=6;set_sub("Cinder-Crown Tar",204,68,28,92,70);set_ac(252,166,56,1);}
+  else if(m==10){rid=7;set_sub("Moss-Bell Tincture",68,198,118,30,48);set_ac(156,238,176,2);}
+  else if(m==33){rid=8;set_sub("Velvet Eclipse",108,48,168,82,44);set_ac(186,122,242,4);}
+  else if(m==20&&h){rid=9;set_sub("Kiln-Fulgurite",246,134,92,54,90);set_ac(255,236,188,6);}
+  else if(m==6&&d){rid=10;set_sub("Storm-Kettle Vapor",140,212,232,18,96);set_ac(248,224,152,6);}
+  else if(m==40){rid=11;set_sub("Swamp-Lantern Oil",148,224,68,62,68);set_ac(226,252,132,3);}
+  else if(m==19){rid=12;set_sub("Tide-Slate Wash",128,164,188,38,36);set_ac(204,224,236,4);}
+  else if(m==44&&h){rid=13;set_sub("Phoenix Patina",232,108,84,58,88);set_ac(64,226,196,1);}
+  else if(m==18&&d){rid=14;set_sub("Crystalline Tear",196,238,252,14,58);set_ac(248,252,255,5);}
+  else if(m==37&&d){rid=15;set_sub("Nocturne Quicksilver",192,174,240,78,82);set_ac(244,238,255,5);}
+  else if((m&64)&&(m&63)){
+    rid=16+(m&63);char w1[20],w2[20],nm[40];
+    pword("Far-Shore|Borrowed|Twin-Kiln|Wanderer|Cross-Sea|Lantern",m+h*3+d*5,w1,20);
+    pword("Elixir|Amalgam|Dew|Resin|Tincture|Cordial|Brine",m*3+d*7,w2,20);
+    nm[0]=0;scat(nm,w1,40);scat(nm," ",40);scat(nm,w2,40);
+    int rr=0,gg=0,bb=0,vv=0,vo=0,cnt=0;
+    for(int i=0;i<MV;i++)if(reg_used[i]&&(m&reg_bit[i])){rr+=reg_r[i];gg+=reg_g[i];bb+=reg_b[i];vv+=reg_visc[i];vo+=reg_vol[i];cnt++;}
+    if(cnt<1)cnt=1;
+    set_sub(nm,C(rr/cnt+24,24,255),C(gg/cnt+18,24,255),C(bb/cnt+24,24,255),vv/cnt,vo/cnt+12);
+    set_ac(C(cur_r+56,0,255),C(cur_g+48,0,255),C(cur_b+56,0,255),3);
+  } else {
+    int bits=0,rr=0,gg=0,bb=0,vv=0,vo=0;
+    for(int i=0;i<6;i++)if(m&(1<<i)){bits++;rr+=reg_r[i];gg+=reg_g[i];bb+=reg_b[i];vv+=reg_visc[i];vo+=reg_vol[i];}
+    if((m&64)&&reg_used[6]){bits++;rr+=reg_r[6];gg+=reg_g[6];bb+=reg_b[6];vv+=reg_visc[6];vo+=reg_vol[6];}
+    if(bits<1)return 0;
+    rr/=bits;gg/=bits;bb/=bits;vv/=bits;vo/=bits;
+    if(h){rr=C(rr+32,0,255);gg=C(gg+10,0,255);vo=C(vo+18,10,99);}
+    if(d){rr=C(rr+24,0,255);gg=C(gg+28,0,255);bb=C(bb+28,0,255);vv=C(vv-16,10,99);}
+    if(bits>=2||h||d){
+      rid=100+m+h*128+d*256;char w1[20],w2[20],nm[40];
+      pword("Smoked|Gilded|Bitter|Silver|Quiet|Warm|Amber|Still|Pale|Deep",m*5+h*3+d*7,w1,20);
+      pword("Cordial|Tincture|Draft|Brine|Essence|Oil|Ink|Serum|Balm|Wash",m*11+h*5+d*2,w2,20);
+      nm[0]=0;scat(nm,w1,40);scat(nm," ",40);scat(nm,w2,40);
+      set_sub(nm,rr,gg,bb,vv,vo);set_ac(C(rr+48,0,255),C(gg+44,0,255),C(bb+48,0,255),h?1:(d?5:4));
+    } else {
+      int sg=0;for(int i=0;i<MV;i++)if(reg_used[i]&&(m&reg_bit[i])){sg=i;break;}
+      set_sub(reg_name+sg*24,reg_r[sg],reg_g[sg],reg_b[sg],reg_visc[sg],reg_vol[sg]);
+      set_ac(C(cur_r+36,0,255),C(cur_g+36,0,255),C(cur_b+36,0,255),0);
+      cur_recipe=-1;build_subtitle();build_soul();return 0;
+    }
+  }
+  cur_recipe=rid;build_subtitle();tint_fluid(128);record_discovery(rid);return 1;
+}
+
+int parse_alq1(const char *msg,int is_rem){
+  if(msg[0]!='A'||msg[1]!='L'||msg[2]!='Q'||msg[3]!='1'||msg[4]!='|')return 0;
+  int p=5,fn=0,f0[10],fl[10];
+  while(fn<9){f0[fn]=p;while(msg[p]&&msg[p]!='|')p++;fl[fn]=p-f0[fn];fn++;if(msg[p]=='|')p++;else break;}
+  if(fn<9||fl[2]<6||fl[8]<1)return 0;
+  char peer[12];int pl=fl[0]<11?fl[0]:11;for(int i=0;i<pl;i++)peer[i]=msg[f0[0]+i];peer[pl]=0;
+  if(is_rem&&seq(peer,my_peer))return 0;
+  int rv=sphex(msg+f0[2],6),rr=(rv>>16)&255,gg=(rv>>8)&255,bb=rv&255;
+  int visc=C(spint(msg+f0[3],fl[3]),10,99),vol=C(spint(msg+f0[4],fl[4]),10,99),n1=C(spint(msg+f0[5],fl[5]),160,1200);
+  char nm[24];int nl=fl[8]<23?fl[8]:23;for(int i=0;i<nl;i++)nm[i]=msg[f0[8]+i];nm[nl]=0;
+  if(is_rem){
+    int slot=6+(vis_count&1);if(!reg_used[6])slot=6;else if(!reg_used[7])slot=7;
+    reg_used[slot]=1;reg_r[slot]=rr;reg_g[slot]=gg;reg_b[slot]=bb;reg_visc[slot]=visc;reg_vol[slot]=vol;reg_note[slot]=n1;
+    scpy(reg_name+slot*24,nm,24);scpy(vis_soul+(slot-6)*200,msg,198);scpy(vis_peer+(slot-6)*16,peer,15);
+    vis_count++;snd_play(n1,140,0,26);snd_play((n1*3)/2,220,1,20);
+    for(int i=0;i<10;i++){
+      int sp=spawn_pt(7,g_vx[slot]+g_vw/2,g_vy[slot]+g_vh/2,(krand()&31)-16,-12-(krand()&15),26);
+      set_pt_vis(sp,R(rr,gg,bb),2);
+    }
+    return 1;
+  }
+  if(disc_count<MD){disc_keys[disc_count]=shash(nm);scpy(disc_souls+disc_count*192,msg,192);disc_count++;}
+  return 1;
+}
+
+int deposit_reagent(int slot){
+  if(slot<0||slot>=MV||!reg_used[slot])return 0;
+  int add=liq_level<36?11:4,ot=FH-liq_level;liq_level=C(liq_level+add,10,44);int nt=FH-liq_level;
+  int rr=reg_r[slot]<<4,gg=reg_g[slot]<<4,bb=reg_b[slot]<<4;
+  for(int y=nt;y<FH;y++){
+    int xl=fmask_l[y],xr=fmask_r[y],row=y*FW;
+    for(int x=xl;x<xr;x++){
+      int i=row+x;
+      if(y<ot){fl_r[i]=rr;fl_g[i]=gg;fl_b[i]=bb;fl_vx[i]=x<32?-18:18;fl_vy[i]=24;}
+      else if(A(x-32)<12&&y<nt+18){
+        int bl=160-A(x-32)*8;
+        fl_r[i]+=((rr-fl_r[i])*bl)>>8;fl_g[i]+=((gg-fl_g[i])*bl)>>8;fl_b[i]+=((bb-fl_b[i])*bl)>>8;
+        fl_vy[i]+=36;fl_vx[i]+=x<32?-28:28;
+      }
+    }
+  }
+  mix_mask|=reg_bit[slot];mix_pours++;if(flame_on)mix_heated=1;
+  int hz=reg_note[slot]+((mix_pours&3)*28);
+  snd_play(hz,90,0,32);snd_play((hz*5)/4,130,1,22);
+  for(int i=0;i<12;i++){
+    int p=spawn_pt(2,g_cx+((krand()&15)-8),g_cy+g_fh/2-liq_level*g_cell,(krand()&31)-16,-24-(krand()&23),20+(krand()&11));
+    set_pt_vis(p,R(reg_r[slot],reg_g[slot],reg_b[slot]),2);
+  }
+  evaluate_reaction();return 1;
+}
+
+int start_pour(int s){if(s<0||s>=MV||!reg_used[s])return 0;pour_slot=s;pour_t=0;deposit_reagent(s);return 1;}
+int toggle_flame(void){
+  flame_on=flame_on?0:1;
+  if(flame_on){snd_play(160,90,4,34);snd_play(240,110,1,24);if(liq_level>0){mix_heated=1;evaluate_reaction();}}
+  else snd_play(190,60,0,18);
+  return flame_on;
+}
+int trigger_distill(void){
+  if(liq_level<4){snd_play(180,50,1,18);return 0;}
+  distill_anim=64;mix_distilled=1;if(flame_on)mix_heated=1;evaluate_reaction();
+  alem_r=cur_r;alem_g=cur_g;alem_b=cur_b;alem_level=C(alem_level+36,36,92);
+  snd_play(520,70,0,26);snd_play(660,110,0,24);snd_play(784,160,1,20);return 1;
+}
+int trigger_rinse(void){
+  rinse_anim=24;liq_level=0;alem_level=0;mix_mask=0;mix_pours=0;mix_heated=0;mix_distilled=0;mix_stirred=0;
+  cur_recipe=-1;cur_fx=0;cur_name[0]=0;cur_sub[0]=0;cur_soul[0]=0;
+  for(int i=0;i<FC;i++){fl_r[i]=0;fl_g[i]=0;fl_b[i]=0;fl_vx[i]=0;fl_vy[i]=0;fl_heat[i]=0;}
+  snd_play(420,70,4,24);snd_play(310,110,0,24);
+  for(int i=0;i<16;i++){
+    int p=spawn_pt(2,g_cx+((krand()&63)-32),g_cy+((krand()&31)-16),(krand()&31)-16,-16-(krand()&15),22);
+    set_pt_vis(p,R(142,204,232),2);
+  }
+  return 1;
+}
+int trigger_share(void){
+  if(liq_level<4||!cur_name[0]){snd_play(160,50,1,18);return 0;}
+  build_soul();chan_send(cur_soul);share_anim=38;
+  snd_play(440,80,0,26);snd_play(587,100,0,24);snd_play(880,160,1,22);
+  for(int i=0;i<14;i++){
+    int p=spawn_pt(7,g_ax,g_ay-g_ah/3,(krand()&31)-16,-28-(krand()&23),32);
+    set_pt_vis(p,R(C(cur_r+40,0,255),C(cur_g+40,0,255),C(cur_b+40,0,255)),2);
+  }
+  return 1;
+}
+
+int update_layout(void){
+  int w=CK_W,h=CK_H;
+  g_sc=(w>=900&&h>=520)?2:1;
+  g_shelf_y=(h>=540)?(h*19)/100:(h*21)/100;
+  g_bench_y=(h>=540)?(h*76)/100:(h*77)/100;
+  int margin=(w>=900)?(w*10)/100:16,span=w-margin*2,step=span/MV;
+  g_vw=(w>=900)?46:32;g_vh=(h>=540)?60:44;
+  for(int i=0;i<MV;i++){
+    int ex=(i>=6)?(w>=900?20:6):0;
+    g_vx[i]=margin+i*step+(step-g_vw)/2+ex;g_vy[i]=g_shelf_y-g_vh-2;
+  }
+  g_cell=(w>=1000&&h>=600)?4:((h>=500)?3:2);
+  g_fw=FW*g_cell;g_fh=FH*g_cell;
+  g_cx=(w*37)/100;g_cy=g_bench_y-(g_fh/2)-(g_sc==2?48:32);
+  g_bw=g_sc==2?84:56;g_bh=g_sc==2?42:28;g_bx=g_cx;g_by=g_bench_y+(g_sc==2?2:0);
+  g_aw=g_sc==2?102:68;g_ah=g_sc==2?178:118;g_ax=(w*72)/100;g_ay=g_bench_y-g_ah/2+(g_sc==2?10:6);
+  /* Valve mounted directly on the copper arch midpoint (t=0.5 of Bezier) */
+  int t_x0=g_cx+fmask_r[0]*g_cell-g_fw/2-4,t_y0=g_cy-g_fh/2+4;
+  int t_x2=g_ax,t_y2=g_ay-g_ah/2+2;
+  int ctrl_x=(t_x0+t_x2)/2,ctrl_y=(t_y0<t_y2?t_y0:t_y2)-(g_sc==2?44:28);
+  if(ctrl_y<g_shelf_y+26)ctrl_y=g_shelf_y+26;
+  g_vlx=(t_x0+2*ctrl_x+t_x2)/4;
+  g_vly=(t_y0+2*ctrl_y+t_y2)/4;
+  g_rw=g_sc==2?88:60;g_rh=g_sc==2?36:26;g_rx=C(g_cx-g_fw/2-g_rw-(g_sc==2?28:12),14,w/4);g_ry=g_bench_y+(g_sc==2?20:10);
+  g_shw=g_sc==2?88:60;g_shh=g_sc==2?36:26;g_shx=C(g_ax+g_aw/2+(g_sc==2?24:10),w/2,w-g_shw-14);g_shy=g_bench_y+(g_sc==2?20:10);
+  return 0;
+}
+
+int step_fluid(void){
+  if(liq_level<2)return 0;
+  int top=FH-liq_level;if(top<6)top=6;
+  if(flame_on){
+    burner_heat=C(burner_heat+3,0,100);
+    for(int y=FH-5;y<FH;y++)for(int x=20;x<44;x++){
+      int i=y*FW+x;fl_heat[i]=C(fl_heat[i]+24,0,255);fl_vy[i]-=10+(krand()&7);fl_vx[i]+=x<32?-3:3;
+    }
+    if((ticks&3)==0){
+      int bx=g_cx+(((krand()&31)-16)*g_cell)/2,by=g_cy+g_fh/2-4*g_cell;
+      int p=spawn_pt(3,bx,by,(krand()&7)-4,-18-(krand()&15),26+(krand()&15));
+      set_pt_vis(p,R(C(cur_ar+30,0,255),C(cur_ag+30,0,255),C(cur_ab+30,0,255)),g_sc==2?3:2);
+    }
+  } else if(burner_heat>0)burner_heat--;
+
+  int damp=C(248-(cur_visc>>3),220,248);
+  for(int y=top;y<FH;y++){
+    int xl=fmask_l[y],xr=fmask_r[y],row=y*FW;
+    for(int x=xl;x<xr;x++){
+      int i=row+x,ht=fl_heat[i];
+      if(ht>4){fl_vy[i]-=(ht>>4);fl_heat[i]=(ht*244)>>8;if(y>top&&fl_heat[i-FW]<240)fl_heat[i-FW]+=(ht>>5);}
+      int vx=(fl_vx[i]*damp)>>8,vy=(fl_vy[i]*damp)>>8;
+      if(x<=xl+2&&vx<0)vx=-vx>>1;if(x>=xr-3&&vx>0)vx=-vx>>1;
+      if(y<=top+1&&vy<0){vy=-vy>>1;vx+=x<32?-4:4;}if(y>=FH-2&&vy>0)vy=-vy>>1;
+      fl_vx[i]=C(vx,-96,96);fl_vy[i]=C(vy,-96,96);
+      int sx=C(x-(vx>>4),xl,xr-1),sy=C(y-(vy>>4),top,FH-1),si=sy*FW+sx;
+      int l=x>xl?i-1:i,r=x+1<xr?i+1:i,u=y>top?i-FW:i,d=y+1<FH?i+FW:i;
+      fl_r2[i]=(fl_r[si]*4+fl_r[l]+fl_r[r]+fl_r[u]+fl_r[d])>>3;
+      fl_g2[i]=(fl_g[si]*4+fl_g[l]+fl_g[r]+fl_g[u]+fl_g[d])>>3;
+      fl_b2[i]=(fl_b[si]*4+fl_b[l]+fl_b[r]+fl_b[u]+fl_b[d])>>3;
+    }
+  }
+  for(int y=top;y<FH;y++){
+    int xl=fmask_l[y],xr=fmask_r[y],row=y*FW;
+    for(int x=xl;x<xr;x++){int i=row+x;fl_r[i]=fl_r2[i];fl_g[i]=fl_g2[i];fl_b[i]=fl_b2[i];}
+  }
+
+  int sy=g_cy+g_fh/2-liq_level*g_cell;
+  if(cur_fx==1&&(ticks&3)==0){
+    int ang=(ticks*5)&255;
+    int p=spawn_pt(4,g_cx+(kcos(ang)*(g_fw/3))/1024,sy+(ksin(ang)*14)/1024,-(ksin(ang)*10)/1024,-10,28);
+    set_pt_vis(p,R(255,118,56),2);
+  } else if(cur_fx==2&&(ticks%7)==0){
+    int p=spawn_pt(8,g_cx+((krand()%(g_fw/2))-g_fw/4),sy-2,(krand()&15)-8,-28-(krand()&15),34);
+    set_pt_vis(p,R(112,255,178),g_sc==2?4:3);
+  } else if(cur_fx==3&&(ticks%5)==0){
+    int ang=(ticks*7)&255;
+    int p=spawn_pt(7,g_cx+(kcos(ang)*(g_fw/4))/1024,sy-4,(kcos(ang+64)*12)/1024,-14,38);
+    set_pt_vis(p,R(255,224,108),2);
+  } else if(cur_fx==6&&(ticks&3)==0){
+    int p=spawn_pt(7,g_cx+((krand()&31)-16),sy-2,(krand()&31)-16,-24,20);
+    set_pt_vis(p,R(255,240,184),2);
+  }
+  return 0;
+}
+
+int init(void){
+  if(inited)return 0;inited=1;init_flask_mask();
+  scpy(reg_name+0*24,"Soot",24);scpy(reg_name+1*24,"River-Dew",24);scpy(reg_name+2*24,"Ember",24);
+  scpy(reg_name+3*24,"Verdigris",24);scpy(reg_name+4*24,"Salt-Glass",24);scpy(reg_name+5*24,"Night-Sap",24);
+  reg_name[6*24]=0;reg_name[7*24]=0;
+  int idv=(krand()<<12)^krand();
+  for(int i=0;i<6;i++)my_peer[i]=(char)hdig((idv>>(20-i*4))&15);my_peer[6]=0;
+  update_layout();
+  int sl=store_get("alq_shelf",st_buf,4095);
+  if(sl>0){int p=0;while(p<sl){int e=p;while(e<sl&&st_buf[e]!=10)e++;st_buf[e]=0;if(e>p)parse_alq1(st_buf+p,0);p=e+1;}}
+  return 0;
+}
+
+int handle_mouse(void){
+  update_layout();
+  for(int i=0;i<MV;i++)reg_hover[i]=(reg_used[i]&&ui_hit(g_vx[i]-4,g_vy[i]-8,g_vw+8,g_vh+20))?1:0;
+  if(mclicked){
+    mclicked=0;int hit=0;
+    for(int i=0;i<MV;i++)if(reg_hover[i]){drag_vial=i;hit=1;break;}
+    if(!hit&&ui_hit(g_bx-g_bw/2-8,g_by-20,g_bw+16,g_bh+24)){toggle_flame();hit=1;}
+    if(!hit&&(ui_hit(g_vlx-24,g_vly-24,48,48)||ui_hit(g_ax-g_aw/2-6,g_ay-g_ah/2-6,g_aw+12,g_ah+12))){trigger_distill();hit=1;}
+    if(!hit&&ui_hit(g_rx-6,g_ry-6,g_rw+12,g_rh+16)){trigger_rinse();hit=1;}
+    if(!hit&&ui_hit(g_shx-6,g_shy-6,g_shw+12,g_shh+16)){trigger_share();hit=1;}
+  }
+  if(mdown&&drag_vial<0&&liq_level>2){
+    int fx0=g_cx-g_fw/2,fy0=g_cy-g_fh/2;
+    if(mx>=fx0&&mx<fx0+g_fw&&my>=fy0&&my<fy0+g_fh){
+      int gx=(mx-fx0)/g_cell,gy=(my-fy0)/g_cell;
+      int dx=prev_mx>=0?C(mx-prev_mx,-24,24):0,dy=prev_my>=0?C(my-prev_my,-24,24):0;
+      if(!dx&&!dy){dx=6;dy=-4;}
+      for(int oy=-4;oy<=4;oy++){
+        int yy=gy+oy;if(yy>=FH-liq_level&&yy<FH)for(int ox=-4;ox<=4;ox++){
+          int xx=gx+ox;if(xx>=fmask_l[yy]&&xx<fmask_r[yy]&&ox*ox+oy*oy<=18){
+            int idx=yy*FW+xx;fl_vx[idx]=C(fl_vx[idx]+dx*4-oy*5,-96,96);fl_vy[idx]=C(fl_vy[idx]+dy*4+ox*5,-96,96);
+          }
+        }
+      }
+      if(!mix_stirred&&(A(dx)+A(dy))>=2){mix_stirred=1;if((ticks&7)==0)snd_play(260+((gx*4)&127),35,0,14);}
+    }
+  }
+  if(mreleased){mreleased=0;if(drag_vial>=0){start_pour(drag_vial);drag_vial=-1;}}
+  prev_mx=mx;prev_my=my;return 0;
+}
+
+int tick(void){
+  if(!inited)init();ticks++;handle_mouse();
+  int n=chan_recv(ch_buf,511);while(n>0){parse_alq1(ch_buf,1);n=chan_recv(ch_buf,511);}
+  if(halo_timer>0)halo_timer--;if(rinse_anim>0)rinse_anim--;if(share_anim>0)share_anim--;
+  if(hitstop>0){hitstop--;return 0;}
+  if(pour_slot>=0){pour_t++;if(pour_t>=pour_dur)pour_slot=-1;}
+  if(distill_anim>0){
+    distill_anim--;
+    if((distill_anim%5)==0){
+      int p=spawn_pt(6,g_ax,g_ay-g_ah/2+8,0,18,36);
+      set_pt_vis(p,R(C(alem_r+36,0,255),C(alem_g+36,0,255),C(alem_b+36,0,255)),g_sc==2?3:2);
+    }
+    if((distill_anim%4)==0){
+      int p=spawn_pt(5,g_cx+((krand()&7)-4),g_cy-g_fh/2,(krand()&7)-4,-14,24);
+      set_pt_vis(p,R(C(cur_ar+20,0,255),C(cur_ag+20,0,255),C(cur_ab+20,0,255)),2);
+    }
+  }
+  if(flame_on&&(ticks%4)==0){
+    int p=spawn_pt(4,g_bx+((krand()&15)-8),g_by-14,(krand()&7)-4,-14-(krand()&7),18);
+    set_pt_vis(p,R(255,178+(krand()&63),58),2);
+  }
+  step_fluid();
+  int sy=(g_cy+g_fh/2-liq_level*g_cell)<<4,as=(g_ay+g_ah/2-(alem_level*(g_ah-28))/100)<<4;
+  for(int i=0;i<MP;i++){
+    int k=pt_k[i];if(!k)continue;
+    if(--pt_life[i]<=0){pt_k[i]=0;continue;}
+    pt_x[i]+=pt_vx[i];pt_y[i]+=pt_vy[i];
+    if(k==2||k==8){pt_vy[i]+=3;if(k==8&&pt_y[i]>sy){pt_y[i]=sy;pt_vy[i]=-(A(pt_vy[i])*2)/3;}}
+    else if(k==6){pt_vy[i]+=2;if(pt_y[i]>=as)pt_k[i]=0;}
+    else if(k==3&&pt_y[i]<=sy)pt_k[i]=0;
+  }
+  return 0;
+}
+
+int paint_glow(int cx,int cy,int rx,int ry,int rr,int gg){
+  int bb=_gb_b,str=_gb_str;if(rx<4||ry<4||str<=0)return 0;
+  int w=CK_W,h=CK_H,x0=C((cx-rx)&(~3),0,w-4),x1=C((cx+rx+3)&(~3),0,w-4);
+  int y0=C((cy-ry)&(~3),0,h-4),y1=C((cy+ry+3)&(~3),0,h-4);
+  int irx=(65536)/(rx*rx),iry=(65536)/(ry*ry);
+  if(irx<1)irx=1;if(iry<1)iry=1;
+  int st=g_sc==2?4:4;
+  for(int py=y0;py<y1;py+=st){
+    int dy=py-cy,ny=(dy*dy*iry)>>8;if(ny>=256)continue;
+    int *row0=fb+py*w;
+    for(int px=x0;px<x1;px+=st){
+      int dx=px-cx,d2=((dx*dx*irx)>>8)+ny;if(d2>=256)continue;
+      int f=256-d2,a=((((f*f)>>8)*f*str)>>16);if(a<3)continue;
+      int dst=row0[px],nr=(dst&255)+((rr*a)>>8),ng=((dst>>8)&255)+((gg*a)>>8),nb=((dst>>16)&255)+((bb*a)>>8);
+      if(nr>255)nr=255;if(ng>255)ng=255;if(nb>255)nb=255;
+      int col=(-16777216)|nr|(ng<<8)|(nb<<16);
+      unsigned long u=(unsigned long)(unsigned int)col,cc=u|(u<<32);
+      unsigned long *q0=(unsigned long *)(row0+px);
+      unsigned long *q1=(unsigned long *)(row0+w+px);
+      unsigned long *q2=(unsigned long *)(row0+w*2+px);
+      unsigned long *q3=(unsigned long *)(row0+w*3+px);
+      q0[0]=cc;q0[1]=cc;q1[0]=cc;q1[1]=cc;q2[0]=cc;q2[1]=cc;q3[0]=cc;q3[1]=cc;
+    }
+  }
+  return 0;
+}
+
+int draw_darkroom(void){
+  int w=CK_W,h=CK_H,by=g_bench_y,s=g_sc;
+  fill_grad_v(0,0,w,by,R(20,16,15),R(34,28,25));
+  int bh=s==2?36:26,bw=s==2?92:66,mo=R(16,13,12),hi=R(40,34,30);
+  for(int y=0;y<by;y+=bh){
+    F(0,y,w,1,mo);F(0,y+1,w,1,hi);
+    for(int x=((y/bh)&1)?(bw/2):0;x<w;x+=bw)F(x,y,1,bh,mo);
+  }
+  int flk=(ksin(ticks*11)+kcos(ticks*7))>>7;
+  _gb_b=40;_gb_str=64+flk*2;paint_glow(g_cx,g_cy+24,g_fw+88*s,g_fh+64*s,156,96);
+  if(flame_on){_gb_b=30;_gb_str=118+flk*4;paint_glow(g_bx,g_by-20,g_fw+48*s,g_fh/2+38*s,238,122);}
+  if(liq_level>4){_gb_b=cur_b;_gb_str=86+(halo_timer>0?halo_timer*2:0);paint_glow(g_cx,g_cy+12,g_fw+48*s,g_fh+32*s,cur_r,cur_g);}
+  if(alem_level>10){_gb_b=alem_b;_gb_str=68;paint_glow(g_ax,g_ay+12,g_aw+44*s,g_ah+24*s,alem_r,alem_g);}
+
+  /* Weathered basalt workbench top & carved ashlar stone apron */
+  int top_h=s==2?48:34;
+  fill_grad_v(0,by,w,top_h,R(56,48,44),R(44,38,35));
+  fill_grad_v(0,by+top_h,w,h-by-top_h,R(35,30,27),R(22,18,17));
+  F(0,by,w,2,R(86,75,66));F(0,by+2,w,1,R(28,24,21));
+  F(0,by+top_h,w,3,R(16,13,12));F(0,by+top_h+3,w,1,R(64,55,48));
+  int aw=s==2?144:96;
+  for(int x=aw/2;x<w;x+=aw){F(x,by+top_h+3,1,h-by-top_h-3,R(20,16,15));F(x+1,by+top_h+3,1,h-by-top_h-3,R(46,39,35));}
+  for(int i=0;i<54;i++)F((i*97+23)%w,by+6+((i*37)%(top_h-10)),3,1,(i&1)?R(64,56,50):R(34,29,26));
+
+  if(liq_level>4){_gb_b=cur_b;_gb_str=126+(halo_timer>0?halo_timer*2:0);paint_glow(g_cx,by+18,g_fw+38*s,22*s,cur_r,cur_g);}
+  if(flame_on){_gb_b=26;_gb_str=142+flk*5;paint_glow(g_bx,by+12,g_bw+48*s,19*s,248,128);}
+  if(alem_level>10){_gb_b=alem_b;_gb_str=96;paint_glow(g_ax,by+16,g_aw+32*s,17*s,alem_r,alem_g);}
+  return 0;
+}
+
+int draw_vial(int slot,int vx,int vy,int vw,int vh,int hov){
+  vy-=hov?(g_sc==2?5:3):0;
+  int rr=reg_r[slot],gg=reg_g[slot],bb=reg_b[slot];
+  int liq=R(rr,gg,bb),lhi=R(C(rr+52,0,255),C(gg+52,0,255),C(bb+52,0,255)),llo=R((rr*2)/3,(gg*2)/3,(bb*2)/3);
+  int nw=vw/3,nx=vx+(vw-nw)/2,nh=vh/4,by=vy+nh+2,bh=vh-nh-2;
+  if(hov||slot>=6)S(vx-3,by-3,vw+6,bh+6,hov?R(242,208,128):R(C(rr+36,0,255),C(gg+36,0,255),C(bb+36,0,255)));
+  F(nx+1,vy-4,nw-2,7,R(156,112,72));F(nx+2,vy-4,nw-4,2,R(194,148,98));F(nx+1,vy+2,nw-2,1,R(108,74,46));
+  F(nx-2,vy+3,nw+4,3,R(158,174,184));F(nx,vy+6,nw,nh-3,R(74,86,94));F(nx+1,vy+6,2,nh-3,R(196,214,224));
+  fill_round_rect(vx,by,vw,bh,6,R(46,52,58));fill_round_rect(vx+2,by+2,vw-4,bh-4,4,R(26,28,32));
+  int fh=(bh*68)/100,fy=by+bh-fh-2,bob=hov?(ksin(ticks*14+slot*40)>>9):0;
+  fill_round_rect(vx+3,fy+bob,vw-6,fh-bob,3,liq);
+  F(vx+4,fy+bob+fh-6-bob,vw-8,4,llo);F(vx+4,fy+bob,vw-8,2,lhi);
+  F(vx+5,by+5,2,bh-11,R(224,236,242));F(vx+vw-6,by+7,1,bh-16,R(142,160,172));
+  S(vx,by,vw,bh,hov?R(238,218,168):R(112,126,136));
+  return 0;
+}
+
+int draw_shelf_and_vials(void){
+  int w=CK_W,sy=g_shelf_y,sx0=g_vx[0]-(g_sc==2?28:12),sx1=g_vx[MV-1]+g_vw+(g_sc==2?28:12);
+  if(sx0<8)sx0=8;if(sx1>w-8)sx1=w-8;int sw=sx1-sx0,sh=g_sc==2?18:14;
+  F(sx0+6,sy+sh,sw-6,6,R(14,11,10));
+  int b1=sx0+(sw*16)/100,b2=sx0+(sw*84)/100;
+  F(b1,sy+sh,6,22,R(38,36,38));F(b1+1,sy+sh,2,20,R(74,70,72));
+  F(b2,sy+sh,6,22,R(38,36,38));F(b2+1,sy+sh,2,20,R(74,70,72));
+  fill_grad_v(sx0,sy,sw,sh,R(94,64,42),R(58,38,24));
+  F(sx0,sy,sw,2,R(128,92,62));F(sx0,sy+sh-2,sw,2,R(38,24,16));
+  F(sx0+12,sy+5,sw-24,1,R(74,48,31));F(sx0+28,sy+10,sw-56,1,R(48,31,20));
+  int dx=(g_vx[5]+g_vw+g_vx[6])/2;F(dx-1,sy-6,3,sh+6,R(44,28,18));F(dx,sy-5,1,sh+4,R(112,80,52));
+  for(int i=0;i<MV;i++){
+    int vx=g_vx[i],vy=g_vy[i];
+    if(reg_used[i]){
+      draw_vial(i,vx,vy,g_vw,g_vh,reg_hover[i]);
+      /* Clean non-truncated apothecary shelf tags */
+      char tag[12];tag[0]=0;
+      if(i==0)scpy(tag,"Soot",12);
+      else if(i==1)scpy(tag,g_sc==2?"River-Dew":"Dew",12);
+      else if(i==2)scpy(tag,"Ember",12);
+      else if(i==3)scpy(tag,g_sc==2?"Verdigris":"Verde",12);
+      else if(i==4)scpy(tag,g_sc==2?"Salt-Glass":"Salt",12);
+      else if(i==5)scpy(tag,g_sc==2?"Night-Sap":"Sap",12);
+      else{
+        const char *src=reg_name+i*24;int cap=g_sc==2?9:7,k=0;
+        while(src[k]&&src[k]!=' '&&src[k]!='-'&&k<cap){tag[k]=src[k];k++;}
+        tag[k]=0;if(!tag[0])scpy(tag,"Guest",12);
+      }
+      int tw=draw_text_w(tag,1),tx=vx+(g_vw-tw)/2,ty=sy+(sh-7)/2;
+      F(tx-3,ty-1,tw+6,9,reg_hover[i]?R(62,46,32):R(32,22,16));
+      T(tx,ty,tag,reg_hover[i]?R(248,232,188):R(218,200,170),1);
+    } else {
+      F(vx+4,sy-2,g_vw-8,3,R(42,27,18));F(vx+6,sy-1,g_vw-12,1,R(28,18,12));
+    }
+  }
+  return 0;
+}
+
+int draw_copper_tube(void){
+  int x0=g_cx+fmask_r[0]*g_cell-g_fw/2-4,y0=g_cy-g_fh/2+4;
+  int x2=g_ax,y2=g_ay-g_ah/2+2;
+  int x1=(x0+x2)/2,y1=(y0<y2?y0:y2)-(g_sc==2?44:28);
+  if(y1<g_shelf_y+26)y1=g_shelf_y+26;
+  int st=60,rad=g_sc==2?5:3;
+  int dk=R(84,46,28),md=R(168,98,56),hi=R(238,176,118);
+  /* Continuous smooth copper condensation pipe */
+  for(int i=0;i<=st;i++){
+    int iv=st-i,px=(iv*iv*x0+2*iv*i*x1+i*i*x2)/(st*st),py=(iv*iv*y0+2*iv*i*y1+i*i*y2)/(st*st);
+    F(px-rad-1,py-rad-1,rad*2+2,rad*2+2,dk);
+  }
+  for(int i=0;i<=st;i++){
+    int iv=st-i,px=(iv*iv*x0+2*iv*i*x1+i*i*x2)/(st*st),py=(iv*iv*y0+2*iv*i*y1+i*i*y2)/(st*st);
+    int pc=md;
+    if(distill_anim>0&&A(i-((64-distill_anim)*st)/64)<6)
+      pc=R(C(cur_ar+24,0,255),C(cur_ag+24,0,255),C(cur_ab+24,0,255));
+    F(px-rad+1,py-rad+1,rad*2-2,rad*2-2,pc);
+    F(px,py-rad+1,2,2,hi);
+  }
+  /* Forged brass coupling rings at Crucible neck & Alembic lip */
+  F(x0-4,y0-5,9,10,R(172,124,62));F(x0-3,y0-4,7,2,R(236,192,118));
+  /* Brass Distillation Valve Wheel mounted directly ON the pipe arch */
+  int vx=g_vlx,vy=g_vly,hov=ui_hit(vx-22,vy-22,44,44),vr=g_sc==2?14:10,bc=hov?R(248,214,124):R(206,158,78);
+  F(vx-rad-3,vy-rad-2,rad*2+6,rad*2+4,R(118,74,40));
+  fill_circle(vx,vy,vr+2,R(58,38,20));fill_circle(vx,vy,vr,R(116,82,36));draw_circle(vx,vy,vr,bc);
+  int ang=(distill_anim>0?distill_anim*12:0)&255,sx=(kcos(ang)*(vr-2))/1024,sy=(ksin(ang)*(vr-2))/1024;
+  draw_line(vx-sx,vy-sy,vx+sx,vy+sy,bc);draw_line(vx+sy,vy-sx,vx-sy,vy+sx,bc);
+  fill_circle(vx,vy,3,R(246,218,144));return 0;
+}
+
+int draw_crucible(void){
+  int fx0=g_cx-g_fw/2,fy0=g_cy-g_fh/2,cs=g_cell,w=CK_W,h=CK_H;
+  int lt=fy0+g_fh-cs*3,lb=g_bench_y+10,tw=(g_fw*64)/100;
+  draw_line(g_cx-tw/2,lt,g_cx-tw/2-14,lb,R(38,35,36));draw_line(g_cx-tw/2+1,lt,g_cx-tw/2-13,lb,R(78,72,72));
+  draw_line(g_cx+tw/2,lt,g_cx+tw/2+14,lb,R(38,35,36));draw_line(g_cx+tw/2-1,lt,g_cx+tw/2+13,lb,R(78,72,72));
+  F(g_cx-tw/2-4,lt-2,tw+8,5,R(52,48,48));F(g_cx-tw/2-2,lt-2,tw+4,2,R(94,88,86));
+
+  int top=FH-liq_level;if(top<6)top=6;
+  int gbg=R(24,26,30),rdk=R(78,92,102),rhi=R(188,212,224);
+  for(int y=0;y<FH;y++){
+    int xl=fmask_l[y],xr=fmask_r[y],py0=fy0+y*cs,px0=fx0+xl*cs,sp=(xr-xl)*cs;
+    if(py0+cs<=0||py0>=h)continue;
+    F(px0-2,py0,2,cs,rdk);F(px0+sp,py0,2,cs,rdk);
+    if(liq_level<2||y<top){F(px0,py0,sp,cs,gbg);}
+    else{
+      int row=y*FW,men=y==top?1:0;
+      for(int x=xl;x<xr;x++){
+        int i=row+x,rr=fl_r[i]>>4,gg=fl_g[i]>>4,bb=fl_b[i]>>4,ht=fl_heat[i];
+        if(ht>20){rr+=ht>>3;gg+=ht>>4;}
+        if(men){int wv=ksin(ticks*9+x*14)>>8;rr+=44+wv*4;gg+=48+wv*4;bb+=44+wv*4;}
+        else if(x<=xl+1||x>=xr-2){rr+=18;gg+=22;bb+=26;}
+        else if(y>FH-4){rr=(rr*3)>>2;gg=(gg*3)>>2;bb=(bb*3)>>2;}
+        int col=R(rr,gg,bb),bx=fx0+x*cs;
+        if(bx>=0&&bx+cs<=w&&py0>=0&&py0+cs<=h)
+          for(int sy=0;sy<cs;sy++){int *dst=fb+(py0+sy)*w+bx;for(int sx=0;sx<cs;sx++)dst[sx]=col;}
+      }
+    }
+    if(y>=12&&y<FH-6){
+      F(px0+(sp*14)/100,py0,g_sc==2?4:2,cs,R(210,228,238));
+      F(px0+sp-(sp*12)/100,py0,2,cs,R(136,158,172));
+    }
+  }
+  int ml=fx0+fmask_l[0]*cs,mw=(fmask_r[0]-fmask_l[0])*cs,bl=fx0+fmask_l[FH-1]*cs,bw=(fmask_r[FH-1]-fmask_l[FH-1])*cs;
+  F(ml-4,fy0-3,mw+8,4,rhi);F(ml-2,fy0+1,mw+4,2,rdk);
+  F(bl,fy0+g_fh,bw,3,rdk);F(bl+4,fy0+g_fh-1,bw-8,1,rhi);return 0;
+}
+
+int draw_burner(void){
+  int bx=g_bx,by=g_by,bw=g_bw,bh=g_bh,hov=ui_hit(bx-bw/2-8,by-20,bw+16,bh+24);
+  fill_round_rect(bx-bw/2,by,bw,bh/2+4,6,R(134,96,46));
+  F(bx-bw/2+4,by+2,bw-8,3,R(206,162,86));F(bx-bw/2+4,by+bh/2+1,bw-8,4,R(78,54,26));
+  if(hov)S(bx-bw/2-2,by-2,bw+4,bh/2+8,R(246,208,118));
+  F(bx-8,by-8,16,9,R(164,122,62));F(bx-4,by-11,8,4,R(64,52,46));
+  if(flame_on){
+    int sw1=ksin(ticks*19)>>8,sw2=kcos(ticks*27)>>8,fh=(g_sc==2?30:20)+A(sw1)*2;
+    for(int i=0;i<fh;i+=2){
+      int t=(i*256)/fh,w1=((16-(t*14)/256)*g_sc)/2+2,ox=(sw1*i)/fh+((sw2*(i&7))>>3),fy=by-12-i;
+      F(bx-w1+ox,fy,w1*2,3,R(228,72,28));
+      if(w1>3)F(bx-(w1*2)/3+ox,fy+1,(w1*4)/3,2,R(248,162,42));
+      if(i<(fh*2)/3&&w1>5)F(bx-w1/3+ox/2,fy+1,(w1*2)/3,2,R(255,240,178));
+    }
+    for(int k=0;k<3;k++)F(bx-18+k*16+(ksin(ticks*13+k*60)>>8),by-28-((ticks*2+k*14)%28),8,1,R(238,168,92));
+  }
+  return 0;
+}
+
+int draw_alembic(void){
+  int ax=g_ax,ay=g_ay,aw=g_aw,ah=g_ah,ty=ay-ah/2,by=ay+ah/2,hov=ui_hit(ax-aw/2-4,ty-4,aw+8,ah+8);
+  F(ax-aw/2-4,by+1,aw+8,7,R(58,38,24));F(ax-aw/2-2,by+1,aw+4,2,R(98,68,44));
+  int sy=by-(alem_level*(ah-32))/100,liq=R(alem_r,alem_g,alem_b),lhi=R(C(alem_r+56,0,255),C(alem_g+56,0,255),C(alem_b+56,0,255));
+  for(int y=ty;y<=by;y++){
+    int dy=y-ty,hw=g_sc==2?12:8;
+    if(dy>=ah/3){int t=((dy-ah/3)*256)/((ah*2)/3);hw+=((aw/2-12)*t)/256;if(dy>ah-10)hw-=dy-(ah-10);}
+    if(hw<6)hw=6;
+    int rc=hov?R(228,206,152):R(84,98,108);
+    F(ax-hw-2,y,2,1,rc);F(ax+hw,y,2,1,rc);
+    F(ax-hw,y,hw*2,1,(y>=sy&&alem_level>0)?(y<=sy+2?lhi:liq):R(24,27,32));
+    if(dy>14&&dy<ah-6)F(ax-hw+5,y,g_sc==2?3:2,1,R(206,224,236));
+  }
+  int mw=g_sc==2?15:10;F(ax-mw,ty-2,mw*2,3,R(188,212,224));return 0;
+}
+
+int draw_tag(int cx,int y,const char *s,int fg){
+  int tw=draw_text_w(s,1),x=cx-tw/2;
+  F(x-4,y-2,tw+8,11,R(24,20,18));S(x-4,y-2,tw+8,11,R(64,54,44));
+  T(x,y,s,fg,1);return 0;
+}
+
+int draw_implements(void){
+  int rh=ui_hit(g_rx-6,g_ry-6,g_rw+12,g_rh+16);
+  fill_round_rect(g_rx,g_ry+8,g_rw,g_rh-8,8,R(136,76,44));
+  fill_round_rect(g_rx+3,g_ry+4,g_rw-6,10,4,R(76,142,168));
+  if(rinse_anim>0)F(g_rx+8,g_ry+7,g_rw-16,2,R(188,236,250));
+  S(g_rx,g_ry+4,g_rw,g_rh-4,rh?R(244,208,128):R(188,118,72));
+  draw_tag(g_rx+g_rw/2,g_ry+g_rh+6,"RINSE",rh?R(248,228,184):R(192,176,148));
+
+  int sh=ui_hit(g_shx-6,g_shy-6,g_shw+12,g_shh+16),rdy=(liq_level>=4&&cur_name[0])?1:0;
+  fill_round_rect(g_shx,g_shy+4,g_shw,g_shh-4,6,R(46,38,34));
+  S(g_shx,g_shy+4,g_shw,g_shh-4,sh?R(244,208,128):R(118,98,78));
+  fill_circle(g_shx+g_shw/2,g_shy+g_shh/2+2,g_sc==2?11:8,share_anim>0?R(252,216,118):(rdy?R(186,54,48):R(74,58,52)));
+  draw_circle(g_shx+g_shw/2,g_shy+g_shh/2+2,g_sc==2?7:5,rdy?R(244,188,116):R(112,96,86));
+  draw_tag(g_shx+g_shw/2,g_shy+g_shh+6,"SHARE",sh?R(248,228,184):R(192,176,148));
+
+  draw_tag(g_bx,g_by+g_bh/2+10,"FLAME",flame_on?R(252,192,92):R(192,176,148));
+  draw_tag(g_vlx,g_vly-(g_sc==2?24:18),"DISTILL",distill_anim>0?R(252,226,142):R(192,176,148));
+  return 0;
+}
+
+int draw_pour_stream(void){
+  if(pour_slot>=0){
+    int sx=g_vx[pour_slot]+g_vw/2,sy=g_vy[pour_slot]+10,ex=g_cx,ey=g_cy+g_fh/2-liq_level*g_cell;
+    int mxp=(sx+ex)/2,myp=(sy<ey?sy:ey)-24,rr=reg_r[pour_slot],gg=reg_g[pour_slot],bb=reg_b[pour_slot];
+    int col=R(rr,gg,bb),hi=R(C(rr+64,0,255),C(gg+64,0,255),C(bb+64,0,255)),st=28;
+    for(int i=0;i<=st;i++){
+      int iv=st-i,px=(iv*iv*sx+2*iv*i*mxp+i*i*ex)/(st*st),py=(iv*iv*sy+2*iv*i*myp+i*i*ey)/(st*st);
+      fill_circle(px,py,g_sc==2?4:3,col);F(px-1,py-1,2,2,hi);
+    }
+  }
+  if(drag_vial>=0&&mdown)draw_vial(drag_vial,mx-g_vw/2,my-g_vh/2,g_vw,g_vh,1);
+  return 0;
+}
+
+int draw_parchment_slip(void){
+  if(!cur_name[0])return 0;
+  char line[112];line[0]=0;scat(line,cur_name,112);
+  if(cur_sub[0]){scat(line,"  -  ",112);scat(line,cur_sub,112);}
+  int sc=CK_W>=960?2:1,tw=draw_text_w(line,sc);
+  if(tw>CK_W-64&&sc==2){sc=1;tw=draw_text_w(line,1);}
+  int pad=sc==2?28:18,pw=tw+pad*2,ph=sc==2?28:20,px=(CK_W-pw)/2,py=CK_H-ph-(g_sc==2?14:8);
+  F(px+3,py+3,pw,ph,R(12,10,9));F(px,py,pw,ph,R(234,222,196));S(px,py,pw,ph,R(156,134,98));
+  F(px+4,py+4,2,2,R(124,94,62));F(px+pw-6,py+4,2,2,R(124,94,62));
+  fill_circle(px+(sc==2?14:9),py+ph/2,sc==2?4:3,R(cur_r,cur_g,cur_b));
+  T(px+pad+2,py+(ph-7*sc)/2,line,R(42,32,24),sc);
+  return 0;
+}
+
+int render(int t){
+  if(!inited)init();update_layout();handle_mouse();
+  draw_darkroom();draw_shelf_and_vials();draw_copper_tube();draw_burner();
+  draw_crucible();draw_alembic();draw_implements();draw_pour_stream();
+  for(int i=0;i<MP;i++){
+    int k=pt_k[i];if(!k)continue;
+    int px=pt_x[i]>>4,py=pt_y[i]>>4,sz=pt_sz[i];
+    if(k==3||k==8){fill_circle(px,py,sz,pt_col[i]);F(px-sz/2,py-sz/2,2,1,R(246,252,248));}
+    else if(k==6)F(px-1,py-2,sz,sz+3,pt_col[i]);
+    else F(px,py,sz,sz,pt_col[i]);
+  }
+  if(halo_timer>46){
+    int rad=(56-halo_timer)*(g_sc==2?22:14);
+    draw_circle(g_cx,g_cy,rad,R(C(halo_r+48,0,255),C(halo_g+48,0,255),C(halo_b+48,0,255)));
+    draw_circle(g_cx,g_cy,rad+2,R(246,232,188));
+  }
+  draw_parchment_slip();return 0;
+}
+
+int on_key(int code){
+  if(code==102||code==70)toggle_flame();
+  else if(code==13||code==100||code==68)trigger_distill();
+  else if(code==10||code==99||code==67)trigger_rinse();
+  else if(code==98||code==66)trigger_share();
+  else if(code>=49&&code<=56)start_pour(code-49);
+  return 0;
+}
+int on_resize(int w,int h){update_layout();return 0;}
+
+/* Read-only WASM telemetry exports */
+int stat_discovery_count(void){return disc_count;}
+int stat_current_recipe_id(void){return cur_recipe;}
+int stat_current_name_ptr(void){return (int)cur_name;}
+int stat_current_soul_ptr(void){return (int)cur_soul;}
+int stat_flame_on(void){return flame_on;}
+int stat_distilled(void){return mix_distilled;}
+int stat_visitor_count(void){return vis_count;}
+int stat_liquid_level(void){return liq_level;}
+int stat_hitstop(void){return hitstop;}
+int stat_vial_x(int s){return (s>=0&&s<MV)?g_vx[s]+g_vw/2:0;}
+int stat_vial_y(int s){return (s>=0&&s<MV)?g_vy[s]+g_vh/2:0;}
+int stat_crucible_x(void){return g_cx;}
+int stat_crucible_y(void){return g_cy;}
+int stat_burner_x(void){return g_bx;}
+int stat_burner_y(void){return g_by+g_bh/4;}
+int stat_valve_x(void){return g_vlx;}
+int stat_valve_y(void){return g_vly;}
+int stat_share_x(void){return g_shx+g_shw/2;}
+int stat_share_y(void){return g_shy+g_shh/2;}

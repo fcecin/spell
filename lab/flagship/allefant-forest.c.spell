@@ -1,0 +1,1290 @@
+#! c-kit
+/* keys: [WASD/DRAG] Walk  [CLICK] Plant / Tend */
+/* ALLEFANT: THE WORDLESS FOREST -- 160x120 Toroidal Living Canopy (60 FPS WASM32) */
+
+#define WW 160
+#define WH 120
+#define WC 19200
+#define MC 28
+#define MT 96
+#define MV 12
+#define MF 96
+#define R rgb
+#define C iclamp
+#define A iabs
+#define F fill_rect
+
+int frame_w(void) { return 0; }
+
+/* 160x120 toroidal forest floor, groves, mossy stones & wildflowers (~96 KiB) */
+unsigned char w_ter[WC];    /* 0=forest moss 1=sunlit clearing 2=deep pine 3=brook 4=bank */
+unsigned char w_var[WC];    /* subtle dither/variation */
+unsigned char w_wild[WC];   /* 0=open 1=olive oak 2=viridian pine 3=ancient cypress 4=fern */
+unsigned char w_stone[WC];  /* 0=none 1..3=mossy stones (also placed by wood-sprites) */
+unsigned char w_flw[WC];    /* 0=none 1=cream 2=saffron 3=cobalt 4=berry */
+
+/* 28 autonomous woodland creatures living unwitnessed across the entire 160x120 torus */
+int cr_k[MC];       /* 1=cream moth 2=forest stag 3=indigo wood-sprite 4=golden firefly */
+int cr_x[MC];       /* 0 .. WW*256 - 1 */
+int cr_y[MC];       /* 0 .. WH*256 - 1 */
+int cr_vx[MC];
+int cr_vy[MC];
+int cr_gx[MC];      /* target tile X */
+int cr_gy[MC];      /* target tile Y */
+int cr_st[MC];      /* state: 0=roam 1=drink 2=rest 3=place_stone */
+int cr_tm[MC];      /* state timer */
+int cr_th[MC];      /* thirst / spore energy */
+int cr_ph[MC];      /* wing / walk phase */
+
+/* Planted & peer-synced trees with weathering & silent gift tending */
+int tr_used[MT];
+int tr_tid[MT];
+int tr_tx[MT];
+int tr_ty[MT];
+int tr_sp[MT];      /* 0=olive 1=pine 2=birch 3=blossom */
+int tr_age[MT];
+int tr_hp[MT];      /* 20..100 (100=vibrant emerald, 20=silver weathered wood) */
+int tr_bloom[MT];   /* >0 crimson & saffron blossoms after tending */
+int tr_local[MT];
+char tr_own[MT * 12];
+
+/* Silent remote visitors ("Spotting a God") + fading spore trails */
+int vs_used[MV];
+int vs_x[MV], vs_y[MV], vs_tx[MV], vs_ty[MV];
+int vs_hue[MV], vs_ttl[MV];
+char vs_id[MV * 12];
+
+/* Visual effects: dew rings, blossoms, spore trails, water ripples */
+int fx_k[MF];       /* 1=dew_ring 2=blossom 3=spore 4=water_ring 5=leaf */
+int fx_x[MF], fx_y[MF], fx_vx[MF], fx_vy[MF], fx_life[MF], fx_max[MF], fx_col[MF];
+
+/* World & camera state */
+int inited = 0;
+int ticks = 0;
+int light_phase = 360;  /* starts in lush sunlit golden-morning */
+int sr = 256, sg = 250, sb = 230, twi = 0;
+int cam_x = 80 * 256;
+int cam_y = 60 * 256;
+int cam_vx = 0;
+int cam_vy = 0;
+int tile_px = 24;
+int drag_on = 0;
+int drag_moved = 0;
+int drag_x0 = 0, drag_y0 = 0;
+int prev_mx = -1, prev_my = -1;
+int pres_cd = 0;
+int last_px = -1, last_py = -1;
+int tended_cnt = 0;
+int local_seq = 1;
+int my_hue = 0;
+int my_hash = 0;
+
+char my_id[12];
+char ch_buf[512];
+char out_buf[256];
+char st_buf[4096];
+
+/* Precomputed disc half-width LUT for zero-isqrt serigraph foliage puffs (r=0..20) */
+int disc_lut[441];
+int init_disc_lut(void) {
+  for (int r = 1; r <= 20; r++) {
+    int r2 = r * r;
+    int base = r * 21;
+    for (int dy = 0; dy <= r; dy++) {
+      disc_lut[base + dy] = isqrt(r2 - dy * dy);
+    }
+  }
+  return 0;
+}
+int fdisc(int cx, int cy, int r, int col) {
+  if (r <= 0) return 0;
+  if (r > 20) return fill_circle(cx, cy, r, col);
+  int w = CK_W; int h = CK_H;
+  if (cx + r < 0 || cx - r >= w || cy + r < 0 || cy - r >= h) return 0;
+  int y0 = cy - r; if (y0 < 0) y0 = 0;
+  int y1 = cy + r; if (y1 >= h) y1 = h - 1;
+  int base = r * 21;
+  unsigned long u = (unsigned long)(unsigned int)col;
+  unsigned long cc = u | (u << 32);
+  for (int py = y0; py <= y1; py++) {
+    int dy = py - cy; if (dy < 0) dy = -dy;
+    int dx = disc_lut[base + dy];
+    int x0 = cx - dx; if (x0 < 0) x0 = 0;
+    int x1 = cx + dx + 1; if (x1 > w) x1 = w;
+    if (x0 < x1) _ck_span64(fb + py * w + x0, x1 - x0, col, cc);
+  }
+  return 0;
+}
+
+/* Per-frame lit terrain & foliage palette (eliminates inner-loop lighting math) */
+int c_moss0, c_moss1, c_clear0, c_clear1, c_pine0, c_pine1;
+int c_water0, c_water1, c_water_sh, c_rip, c_bank, c_shad;
+int c_bark0, c_bark1, c_oak0, c_oak1, c_oak2, c_oak3;
+int c_pin0, c_pin1, c_pin2, c_cyp0, c_cyp1, c_cyp2;
+int c_frn0, c_frn1, c_frn2, c_tuft0, c_tuft1, c_st0, c_st1;
+int c_fl1, c_fl2, c_fl3, c_fl4, c_coat, c_belly, c_ant, c_cl0, c_cl1;
+
+/* === Toroidal & string helpers === */
+int wrap_x(int x) { int m = WW << 8; x = x % m; return x < 0 ? x + m : x; }
+int wrap_y(int y) { int m = WH << 8; y = y % m; return y < 0 ? y + m : y; }
+int wrap_tx(int tx) { tx = tx % WW; return tx < 0 ? tx + WW : tx; }
+int wrap_ty(int ty) { ty = ty % WH; return ty < 0 ? ty + WH : ty; }
+int tdx(int a, int b) {
+  int d = b - a; int m = WW << 8; int h = m >> 1;
+  if (d > h) d -= m; else if (d < -h) d += m;
+  return d;
+}
+int tdy(int a, int b) {
+  int d = b - a; int m = WH << 8; int h = m >> 1;
+  if (d > h) d -= m; else if (d < -h) d += m;
+  return d;
+}
+int lit(int r, int g, int b) {
+  int nr = (r * sr) >> 8;
+  int ng = (g * sg) >> 8;
+  int nb = (b * sb) >> 8;
+  return R(C(nr, 0, 255), C(ng, 0, 255), C(nb, 0, 255));
+}
+int slen(const char *s) { int n = 0; while (s[n]) n++; return n; }
+int scpy(char *d, const char *s, int cap) {
+  int i = 0;
+  while (s[i] && i < cap - 1) { d[i] = s[i]; i++; }
+  d[i] = 0;
+  return i;
+}
+int scat(char *d, const char *s, int cap) {
+  int i = slen(d); int j = 0;
+  while (s[j] && i < cap - 1) { d[i] = s[j]; i++; j++; }
+  d[i] = 0;
+  return i;
+}
+int scati(char *d, int v, int cap) {
+  char t[16]; int p = 0; int ng = 0;
+  if (v == 0) return scat(d, "0", cap);
+  if (v < 0) { ng = 1; v = -v; }
+  while (v > 0 && p < 14) { t[p++] = (char)(48 + (v % 10)); v /= 10; }
+  if (ng) t[p++] = 45;
+  for (int i = 0; i < p / 2; i++) { char x = t[i]; t[i] = t[p - 1 - i]; t[p - 1 - i] = x; }
+  t[p] = 0;
+  return scat(d, t, cap);
+}
+int seq(const char *a, const char *b) {
+  int i = 0;
+  while (1) { if (a[i] != b[i]) return 0; if (!a[i]) return 1; i++; }
+}
+int spint(const char *s, int len) {
+  int v = 0; int i = 0; int ng = 0;
+  if (len > 0 && s[0] == 45) { ng = 1; i = 1; }
+  while (i < len && s[i] >= 48 && s[i] <= 57) { v = v * 10 + (s[i] - 48); i++; }
+  return ng ? -v : v;
+}
+int hdig(int v) { v = v & 15; return v < 10 ? 48 + v : 87 + v; }
+
+/* Periodic integer value noise for seamless 160x120 toroidal terrain */
+int h2p(int x, int y, int px, int py) {
+  x = x % px; if (x < 0) x += px;
+  y = y % py; if (y < 0) y += py;
+  unsigned int h = (unsigned int)(x * 374761393 + y * 668265263 + 1442695041);
+  h = (h ^ (h >> 13)) * 1274126177U;
+  return (int)((h ^ (h >> 16)) & 1023U);
+}
+int vnp(int tx, int ty, int cell, int per_x, int per_y) {
+  int fx = (tx * 256) / cell;
+  int fy = (ty * 256) / cell;
+  int ix = fx >> 8; int iy = fy >> 8;
+  int ux = fx & 255; int uy = fy & 255;
+  int sx = (ux * ux * (768 - 2 * ux)) >> 16;
+  int sy = (uy * uy * (768 - 2 * uy)) >> 16;
+  int a = h2p(ix, iy, per_x, per_y);
+  int b = h2p(ix + 1, iy, per_x, per_y);
+  int c = h2p(ix, iy + 1, per_x, per_y);
+  int d = h2p(ix + 1, iy + 1, per_x, per_y);
+  int n0 = a + (((b - a) * sx) >> 8);
+  int n1 = c + (((d - c) * sx) >> 8);
+  return n0 + (((n1 - n0) * sy) >> 8);
+}
+
+/* === Particle / FX helper === */
+int add_fx(int k, int wx, int wy, int vx, int vy, int life) {
+  for (int i = 0; i < MF; i++) {
+    if (fx_k[i] == 0) {
+      fx_k[i] = k; fx_x[i] = wx; fx_y[i] = wy;
+      fx_vx[i] = vx; fx_vy[i] = vy;
+      fx_life[i] = life; fx_max[i] = life;
+      fx_col[i] = R(238, 224, 152);
+      return i;
+    }
+  }
+  return -1;
+}
+int set_fx_col(int i, int col) {
+  if (i >= 0 && i < MF) fx_col[i] = col;
+  return 0;
+}
+
+/* === World -> screen coordinate projection on torus === */
+int w2sx(int wx) {
+  int dx = tdx(cam_x, wx);
+  return (CK_W / 2) + (dx * tile_px) / 256;
+}
+int w2sy(int wy) {
+  int dy = tdy(cam_y, wy);
+  return (CK_H / 2) + (dy * tile_px) / 256;
+}
+int sx2wx(int sx) {
+  int dx = ((sx - (CK_W / 2)) * 256) / tile_px;
+  return wrap_x(cam_x + dx);
+}
+int sy2wy(int sy) {
+  int dy = ((sy - (CK_H / 2)) * 256) / tile_px;
+  return wrap_y(cam_y + dy);
+}
+
+/* === Store persistence for planted trees === */
+int save_trees_store(void) {
+  st_buf[0] = 0;
+  int written = 0;
+  for (int i = 0; i < MT; i++) {
+    if (!tr_used[i]) continue;
+    if (written > 0) scat(st_buf, "\n", 4000);
+    scati(st_buf, tr_tid[i], 4000); scat(st_buf, ",", 4000);
+    scati(st_buf, tr_tx[i], 4000); scat(st_buf, ",", 4000);
+    scati(st_buf, tr_ty[i], 4000); scat(st_buf, ",", 4000);
+    scati(st_buf, tr_sp[i], 4000); scat(st_buf, ",", 4000);
+    scati(st_buf, tr_age[i], 4000); scat(st_buf, ",", 4000);
+    scati(st_buf, tr_hp[i], 4000); scat(st_buf, ",", 4000);
+    scati(st_buf, tr_local[i], 4000); scat(st_buf, ",", 4000);
+    scat(st_buf, tr_own + i * 12, 4000);
+    written++;
+    if (slen(st_buf) > 3800) break;
+  }
+  if (written > 0) store_put("alf_trees", st_buf);
+  return written;
+}
+
+int find_tree_tid(int tid) {
+  for (int i = 0; i < MT; i++) if (tr_used[i] && tr_tid[i] == tid) return i;
+  return -1;
+}
+
+int insert_tree(int tid, int tx, int ty, int sp, int is_loc, const char *own) {
+  int ex = find_tree_tid(tid);
+  if (ex >= 0) return ex;
+  tx = wrap_tx(tx); ty = wrap_ty(ty);
+  for (int i = 0; i < MT; i++) {
+    if (!tr_used[i]) {
+      tr_used[i] = 1; tr_tid[i] = tid; tr_tx[i] = tx; tr_ty[i] = ty;
+      tr_sp[i] = sp & 3; tr_age[i] = 0; tr_hp[i] = 100; tr_bloom[i] = 0;
+      tr_local[i] = is_loc ? 1 : 0;
+      scpy(tr_own + i * 12, own, 12);
+      int idx = ty * WW + tx;
+      if (w_wild[idx] == 4) w_wild[idx] = 0;
+      return i;
+    }
+  }
+  return -1;
+}
+
+int tend_tree_slot(int i, int broadcast) {
+  if (i < 0 || i >= MT || !tr_used[i]) return 0;
+  tr_hp[i] = 100;
+  tr_bloom[i] = 260;
+  tended_cnt = tended_cnt + 1;
+  int wx = (tr_tx[i] << 8) + 128;
+  int wy = (tr_ty[i] << 8) + 128;
+  /* Expanding golden-jade dew rings & crimson/saffron blossoms */
+  for (int r = 0; r < 3; r++) {
+    int f = add_fx(1, wx, wy, 0, 0, 32 + r * 12);
+    set_fx_col(f, r == 0 ? R(142, 242, 168) : R(246, 212, 108));
+  }
+  for (int b = 0; b < 12; b++) {
+    int ang = (b * 21) & 255;
+    int f = add_fx(2, wx, wy - 120, (kcos(ang) * 9) / 1024, (ksin(ang) * 7) / 1024 - 6, 36 + (krand() & 15));
+    set_fx_col(f, (b & 1) ? R(238, 84, 72) : R(248, 206, 74));
+  }
+  /* Warm wooden pentatonic harmonic */
+  snd_play(330, 120, 1, 24);
+  snd_play(440, 180, 0, 22);
+  snd_play(659, 260, 0, 18);
+  if (broadcast) {
+    out_buf[0] = 0;
+    scat(out_buf, "T|", 250);
+    scat(out_buf, my_id, 250);
+    scat(out_buf, "|", 250);
+    scati(out_buf, tr_tid[i], 250);
+    chan_send(out_buf);
+  }
+  save_trees_store();
+  return 1;
+}
+
+int plant_at_tile(int tx, int ty) {
+  tx = wrap_tx(tx); ty = wrap_ty(ty);
+  int idx = ty * WW + tx;
+  if (w_ter[idx] == 3) return 0; /* don't plant in brook water */
+  int sp = (tx * 7 + ty * 13 + ticks) & 3;
+  int tid = ((my_hash & 16383) << 10) | (local_seq & 1023);
+  local_seq = local_seq + 1;
+  int slot = insert_tree(tid, tx, ty, sp, 1, my_id);
+  if (slot < 0) return 0;
+  int wx = (tx << 8) + 128; int wy = (ty << 8) + 128;
+  int f = add_fx(1, wx, wy, 0, 0, 28);
+  set_fx_col(f, R(164, 224, 132));
+  for (int i = 0; i < 6; i++) {
+    int p = add_fx(5, wx, wy, ((krand() & 15) - 8), -8 - (krand() & 7), 24);
+    set_fx_col(p, R(142, 208, 108));
+  }
+  /* Soft wooden marimba note */
+  int pent[5];
+  pent[0] = 262; pent[1] = 294; pent[2] = 330; pent[3] = 392; pent[4] = 440;
+  int hz = pent[(tx + ty) % 5];
+  snd_play(hz, 110, 1, 26);
+  snd_play((hz * 3) / 2, 160, 0, 18);
+
+  out_buf[0] = 0;
+  scat(out_buf, "P|", 250);
+  scat(out_buf, my_id, 250); scat(out_buf, "|", 250);
+  scati(out_buf, tid, 250); scat(out_buf, "|", 250);
+  scati(out_buf, tx, 250); scat(out_buf, "|", 250);
+  scati(out_buf, ty, 250); scat(out_buf, "|", 250);
+  scati(out_buf, sp, 250);
+  chan_send(out_buf);
+  save_trees_store();
+  return 1;
+}
+
+int click_forest(int sx, int sy) {
+  int wx = sx2wx(sx);
+  int wy = sy2wy(sy);
+  /* First check nearby planted trees to tend (prefer weathered or visitor trees!) */
+  int best = -1;
+  int best_d2 = 720 * 720; /* ~2.8 tiles */
+  for (int i = 0; i < MT; i++) {
+    if (!tr_used[i]) continue;
+    int txw = (tr_tx[i] << 8) + 128;
+    int tyw = (tr_ty[i] << 8) + 128;
+    int dx = tdx(wx, txw);
+    int dy = tdy(wy, tyw);
+    int d2 = dx * dx + dy * dy;
+    int needs = (tr_hp[i] < 96 || !tr_local[i]) ? 1 : 0;
+    if (needs && d2 < best_d2) { best_d2 = d2; best = i; }
+    else if (d2 < 240 * 240 && best < 0) { best_d2 = d2; best = i; }
+  }
+  if (best >= 0) {
+    return tend_tree_slot(best, 1);
+  }
+  int tx = wrap_tx(wx >> 8);
+  int ty = wrap_ty(wy >> 8);
+  return plant_at_tile(tx, ty);
+}
+
+/* === Parse chan packets: W|id|wx|wy|hue  P|id|tid|tx|ty|sp  T|id|tid === */
+int handle_chan_msg(const char *msg) {
+  if (!msg[0] || msg[1] != '|') return 0;
+  char kind = msg[0];
+  int p = 2;
+  int f0[6], fl[6];
+  int fn = 0;
+  while (fn < 6) {
+    f0[fn] = p;
+    while (msg[p] && msg[p] != '|') p++;
+    fl[fn] = p - f0[fn];
+    fn++;
+    if (msg[p] == '|') p++; else break;
+  }
+  if (fn < 2) return 0;
+  char pid[12];
+  int pl = fl[0] < 11 ? fl[0] : 11;
+  for (int i = 0; i < pl; i++) pid[i] = msg[f0[0] + i];
+  pid[pl] = 0;
+  if (seq(pid, my_id)) return 0;
+
+  if (kind == 'W' && fn >= 4) {
+    int wx = wrap_x(spint(msg + f0[1], fl[1]));
+    int wy = wrap_y(spint(msg + f0[2], fl[2]));
+    int hue = spint(msg + f0[3], fl[3]) & 255;
+    int slot = -1;
+    for (int i = 0; i < MV; i++) {
+      if (vs_used[i] && seq(vs_id + i * 12, pid)) { slot = i; break; }
+    }
+    if (slot < 0) {
+      for (int i = 0; i < MV; i++) {
+        if (!vs_used[i]) { slot = i; break; }
+      }
+    }
+    if (slot >= 0) {
+      if (!vs_used[slot]) {
+        vs_used[slot] = 1;
+        scpy(vs_id + slot * 12, pid, 12);
+        vs_x[slot] = wx; vs_y[slot] = wy;
+      }
+      vs_tx[slot] = wx; vs_ty[slot] = wy;
+      vs_hue[slot] = hue; vs_ttl[slot] = 480;
+    }
+  } else if (kind == 'P' && fn >= 5) {
+    int tid = spint(msg + f0[1], fl[1]);
+    int tx = wrap_tx(spint(msg + f0[2], fl[2]));
+    int ty = wrap_ty(spint(msg + f0[3], fl[3]));
+    int sp = spint(msg + f0[4], fl[4]);
+    int slot = insert_tree(tid, tx, ty, sp, 0, pid);
+    if (slot >= 0) {
+      int f = add_fx(1, (tx << 8) + 128, (ty << 8) + 128, 0, 0, 28);
+      set_fx_col(f, R(168, 224, 152));
+      save_trees_store();
+    }
+  } else if (kind == 'T' && fn >= 2) {
+    int tid = spint(msg + f0[1], fl[1]);
+    int slot = find_tree_tid(tid);
+    if (slot >= 0) tend_tree_slot(slot, 0);
+  }
+  return 1;
+}
+
+/* === Generate seamless 160x120 toroidal forest & 28 autonomous creatures === */
+int build_forest(void) {
+  /* 1. Multi-octave periodic forest moss clearings & pine groves */
+  for (int ty = 0; ty < WH; ty++) {
+    int row = ty * WW;
+    for (int tx = 0; tx < WW; tx++) {
+      int n = (vnp(tx, ty, 20, 8, 6) * 56 + vnp(tx, ty, 10, 16, 12) * 30 + vnp(tx, ty, 5, 32, 24) * 14) / 100;
+      int h = h2p(tx * 3 + 11, ty * 5 + 7, 1024, 1024);
+      w_var[row + tx] = (unsigned char)(h & 255);
+      if (n > 610) w_ter[row + tx] = 1;       /* sunlit cotton-parchment moss clearing */
+      else if (n < 360) w_ter[row + tx] = 2;  /* deep pine floor */
+      else w_ter[row + tx] = 0;               /* lush olive moss */
+      w_wild[row + tx] = 0;
+      w_stone[row + tx] = 0;
+      w_flw[row + tx] = 0;
+    }
+  }
+
+  /* 2. Carve 3 meandering continuous toroidal Prussian-blue woodland brooks */
+  int prev_y1 = -1; int prev_y2 = -1;
+  for (int tx = 0; tx < WW; tx++) {
+    int a1 = (tx * 256) / WW;
+    int by1 = 52 + (ksin(a1 * 2) * 14 + kcos(a1 * 3 + 40) * 6) / 1024;
+    int by2 = 16 + (kcos(a1 * 2 + 90) * 10 + ksin(a1 * 4) * 4) / 1024;
+    for (int dy = -1; dy <= 1; dy++) {
+      w_ter[wrap_ty(by1 + dy) * WW + tx] = 3;
+      w_ter[wrap_ty(by2 + dy) * WW + tx] = 3;
+    }
+    if (prev_y1 >= 0) {
+      int ylo = prev_y1 < by1 ? prev_y1 : by1;
+      int yhi = prev_y1 > by1 ? prev_y1 : by1;
+      for (int y = ylo - 1; y <= yhi + 1; y++) w_ter[wrap_ty(y) * WW + tx] = 3;
+    }
+    if (prev_y2 >= 0) {
+      int ylo = prev_y2 < by2 ? prev_y2 : by2;
+      int yhi = prev_y2 > by2 ? prev_y2 : by2;
+      for (int y = ylo - 1; y <= yhi + 1; y++) w_ter[wrap_ty(y) * WW + tx] = 3;
+    }
+    prev_y1 = by1; prev_y2 = by2;
+  }
+  int prev_x3 = -1;
+  for (int ty = 0; ty < WH; ty++) {
+    int a3 = (ty * 256) / WH;
+    int bx3 = 96 + (ksin(a3 * 2 + 30) * 16 + kcos(a3 * 3) * 7) / 1024;
+    for (int dx = 0; dx <= 1; dx++) w_ter[ty * WW + wrap_tx(bx3 + dx)] = 3;
+    if (prev_x3 >= 0) {
+      int xlo = prev_x3 < bx3 ? prev_x3 : bx3;
+      int xhi = prev_x3 > bx3 ? prev_x3 : bx3;
+      for (int x = xlo; x <= xhi + 1; x++) w_ter[ty * WW + wrap_tx(x)] = 3;
+    }
+    prev_x3 = bx3;
+  }
+
+  /* 3. Ensure a serene sunlit opening clearing around spawn (80, 60) with brook nearby */
+  for (int ty = 53; ty <= 67; ty++) {
+    for (int tx = 70; tx <= 90; tx++) {
+      int dx = tx - 80; int dy = ty - 60;
+      if (dx * dx * 2 + dy * dy * 4 < 220) {
+        int i = ty * WW + tx;
+        if (w_ter[i] != 3) w_ter[i] = 1;
+      }
+    }
+  }
+
+  /* 4. Mark mossy banks, old-growth canopy groves, stones & wildflowers */
+  for (int ty = 0; ty < WH; ty++) {
+    int row = ty * WW;
+    for (int tx = 0; tx < WW; tx++) {
+      int i = row + tx;
+      if (w_ter[i] == 3) continue;
+      int nb = 0;
+      if (w_ter[wrap_ty(ty - 1) * WW + tx] == 3 || w_ter[wrap_ty(ty + 1) * WW + tx] == 3 ||
+          w_ter[ty * WW + wrap_tx(tx - 1)] == 3 || w_ter[ty * WW + wrap_tx(tx + 1)] == 3) nb = 1;
+      if (nb) w_ter[i] = 4;
+
+      int v = w_var[i];
+      int near_center = (A(tx - 80) < 6 && A(ty - 60) < 4) ? 1 : 0;
+      if (!nb && !near_center) {
+        if (w_ter[i] == 2 && (v % 3) == 0) {
+          w_wild[i] = (v & 1) ? 2 : 3;
+        } else if (w_ter[i] == 0 && (v % 5) == 0) {
+          w_wild[i] = (v & 3) == 0 ? 2 : 1;
+        } else if (w_ter[i] == 1 && (v % 23) == 0) {
+          w_wild[i] = 4;
+        }
+      }
+      if (!w_wild[i]) {
+        if (nb && (v % 6) == 0) w_stone[i] = 1 + (v & 1);
+        else if ((v % 31) == 0) w_stone[i] = 1 + (v % 3);
+        else if (w_ter[i] == 1 && (v % 9) == 0) w_flw[i] = 1 + (v & 3);
+        else if (w_ter[i] == 0 && (v % 19) == 0) w_flw[i] = 1 + (v & 1);
+      }
+    }
+  }
+
+  /* 5. Spawn 28 autonomous woodland creatures across the ENTIRE 160x120 torus */
+  for (int i = 0; i < MC; i++) {
+    int k = (i < 8) ? 1 : ((i < 14) ? 2 : ((i < 20) ? 3 : 4));
+    cr_k[i] = k;
+    /* Place 6 near opening clearing for immediate beauty, rest across all 4 distant quadrants */
+    int tx = 0; int ty = 0;
+    if (i == 0 || i == 8 || i == 14 || i == 20 || i == 21 || i == 1) {
+      tx = wrap_tx(80 + ((i * 7) % 21) - 10);
+      ty = wrap_ty(60 + ((i * 5) % 13) - 6);
+    } else {
+      tx = wrap_tx((i * 37 + 19) % WW);
+      ty = wrap_ty((i * 29 + 13) % WH);
+    }
+    cr_x[i] = (tx << 8) + 128;
+    cr_y[i] = (ty << 8) + 128;
+    cr_gx[i] = wrap_tx(tx + 9);
+    cr_gy[i] = wrap_ty(ty + 7);
+    cr_vx[i] = 0; cr_vy[i] = 0;
+    cr_st[i] = 0;
+    cr_tm[i] = 40 + (i * 17) % 90;
+    cr_th[i] = 30 + (i * 19) % 70;
+    cr_ph[i] = (i * 23) & 255;
+  }
+  return 0;
+}
+
+int init(void) {
+  if (inited) return 0;
+  inited = 1;
+  int idv = (krand() << 12) ^ krand();
+  my_hash = idv & 2147483647;
+  my_hue = (idv >> 4) & 255;
+  my_id[0] = (char)hdig((idv >> 20) & 15);
+  my_id[1] = (char)hdig((idv >> 16) & 15);
+  my_id[2] = (char)hdig((idv >> 12) & 15);
+  my_id[3] = (char)hdig((idv >> 8) & 15);
+  my_id[4] = (char)hdig((idv >> 4) & 15);
+  my_id[5] = (char)hdig(idv & 15);
+  my_id[6] = 0;
+
+  build_forest();
+  init_disc_lut();
+
+  /* Restore persisted trees from store */
+  int sl = store_get("alf_trees", st_buf, 4095);
+  if (sl > 0) {
+    int p = 0;
+    while (p < sl) {
+      int e = p;
+      while (e < sl && st_buf[e] != 10) e++;
+      st_buf[e] = 0;
+      if (e > p) {
+        int q = p; int f0[8], fl[8]; int fn = 0;
+        while (fn < 8) {
+          f0[fn] = q;
+          while (q < e && st_buf[q] != ',') q++;
+          fl[fn] = q - f0[fn];
+          fn++;
+          if (q < e && st_buf[q] == ',') q++; else break;
+        }
+        if (fn >= 7) {
+          int tid = spint(st_buf + f0[0], fl[0]);
+          int tx = spint(st_buf + f0[1], fl[1]);
+          int ty = spint(st_buf + f0[2], fl[2]);
+          int sp = spint(st_buf + f0[3], fl[3]);
+          int age = spint(st_buf + f0[4], fl[4]);
+          int hp = spint(st_buf + f0[5], fl[5]);
+          int loc = spint(st_buf + f0[6], fl[6]);
+          char own[12]; own[0] = 0;
+          if (fn >= 8) {
+            int ol = fl[7] < 11 ? fl[7] : 11;
+            for (int k = 0; k < ol; k++) own[k] = st_buf[f0[7] + k];
+            own[ol] = 0;
+          }
+          int slot = insert_tree(tid, tx, ty, sp, loc, own);
+          if (slot >= 0) { tr_age[slot] = age; tr_hp[slot] = C(hp, 20, 100); }
+        }
+      }
+      p = e + 1;
+    }
+  }
+  return 0;
+}
+
+/* === Autonomous Unwitnessed Alife Tick (runs across entire 160x120 torus!) === */
+int find_near_brook(int tx, int ty, int *ox, int *oy) {
+  int best_d = 9999; int bx = tx; int by = ty;
+  for (int dy = -12; dy <= 12; dy += 2) {
+    int y = wrap_ty(ty + dy);
+    int row = y * WW;
+    for (int dx = -12; dx <= 12; dx += 2) {
+      int x = wrap_tx(tx + dx);
+      if (w_ter[row + x] == 4) {
+        int d = dx * dx + dy * dy;
+        if (d < best_d) { best_d = d; bx = x; by = y; }
+      }
+    }
+  }
+  *ox = bx; *oy = by;
+  return best_d < 9999 ? 1 : 0;
+}
+
+int step_creatures(void) {
+  for (int i = 0; i < MC; i++) {
+    int k = cr_k[i];
+    cr_ph[i] = (cr_ph[i] + (k == 1 ? 12 : (k == 4 ? 7 : 5))) & 255;
+    cr_tm[i] = cr_tm[i] - 1;
+
+    if (k == 1) {
+      /* Pale cream moth: figure-8 clearing orbits + wandering across torus */
+      int gx = (cr_gx[i] << 8) + 128 + (ksin(cr_ph[i]) * 260) / 1024;
+      int gy = (cr_gy[i] << 8) + 128 + (ksin((cr_ph[i] * 2) & 255) * 180) / 1024;
+      int dx = tdx(cr_x[i], wrap_x(gx));
+      int dy = tdy(cr_y[i], wrap_y(gy));
+      cr_vx[i] = C((cr_vx[i] * 7 + C(dx >> 3, -24, 24)) >> 3, -26, 26);
+      cr_vy[i] = C((cr_vy[i] * 7 + C(dy >> 3, -24, 24)) >> 3, -26, 26);
+      cr_x[i] = wrap_x(cr_x[i] + cr_vx[i]);
+      cr_y[i] = wrap_y(cr_y[i] + cr_vy[i]);
+      if (cr_tm[i] <= 0) {
+        cr_tm[i] = 140 + (krand() & 127);
+        cr_gx[i] = wrap_tx(cr_gx[i] + (krand() % 21) - 10);
+        cr_gy[i] = wrap_ty(cr_gy[i] + (krand() % 17) - 8);
+      }
+    } else if (k == 2) {
+      /* Quiet forest stag: grazes, seeks Prussian-blue brook when thirsty, drinks */
+      cr_th[i] = C(cr_th[i] + ((ticks & 3) == 0 ? 1 : 0), 0, 200);
+      if (cr_st[i] == 1) {
+        /* Drinking at brook bank */
+        cr_vx[i] = 0; cr_vy[i] = 0;
+        if ((ticks & 15) == 0) {
+          int f = add_fx(4, cr_x[i], cr_y[i] + 64, 0, 0, 24);
+          set_fx_col(f, R(142, 208, 224));
+        }
+        if (cr_tm[i] <= 0) {
+          cr_st[i] = 0; cr_th[i] = 0; cr_tm[i] = 120 + (krand() & 63);
+          cr_gx[i] = wrap_tx((cr_x[i] >> 8) + (krand() % 25) - 12);
+          cr_gy[i] = wrap_ty((cr_y[i] >> 8) + (krand() % 19) - 9);
+        }
+      } else {
+        if (cr_th[i] > 110 && cr_st[i] == 0) {
+          int bx = 0; int by = 0;
+          if (find_near_brook(cr_x[i] >> 8, cr_y[i] >> 8, &bx, &by)) {
+            cr_gx[i] = bx; cr_gy[i] = by; cr_st[i] = 2; cr_tm[i] = 240;
+          }
+        }
+        int dx = tdx(cr_x[i], (cr_gx[i] << 8) + 128);
+        int dy = tdy(cr_y[i], (cr_gy[i] << 8) + 128);
+        if (A(dx) + A(dy) < 120) {
+          if (cr_st[i] == 2) {
+            cr_st[i] = 1; cr_tm[i] = 85;
+          } else {
+            cr_gx[i] = wrap_tx((cr_x[i] >> 8) + (krand() % 23) - 11);
+            cr_gy[i] = wrap_ty((cr_y[i] >> 8) + (krand() % 19) - 9);
+            cr_tm[i] = 140;
+          }
+        } else {
+          int spd = cr_st[i] == 2 ? 15 : 10;
+          cr_vx[i] = C(dx >> 4, -spd, spd);
+          cr_vy[i] = C(dy >> 4, -spd, spd);
+          int nx = wrap_x(cr_x[i] + cr_vx[i]);
+          int ny = wrap_y(cr_y[i] + cr_vy[i]);
+          if (w_ter[(ny >> 8) * WW + (nx >> 8)] != 3) {
+            cr_x[i] = nx; cr_y[i] = ny;
+          } else {
+            cr_st[i] = 1; cr_tm[i] = 60;
+          }
+        }
+        if (cr_tm[i] <= 0) {
+          cr_st[i] = 0; cr_tm[i] = 120;
+          cr_gx[i] = wrap_tx((cr_x[i] >> 8) + (krand() % 21) - 10);
+          cr_gy[i] = wrap_ty((cr_y[i] >> 8) + (krand() % 17) - 8);
+        }
+      }
+    } else if (k == 3) {
+      /* Hooded indigo wood-sprite: carries spores & places mossy stones along paths */
+      int dx = tdx(cr_x[i], (cr_gx[i] << 8) + 128);
+      int dy = tdy(cr_y[i], (cr_gy[i] << 8) + 128);
+      cr_vx[i] = C(dx >> 4, -12, 12);
+      cr_vy[i] = C(dy >> 4, -12, 12);
+      cr_x[i] = wrap_x(cr_x[i] + cr_vx[i]);
+      cr_y[i] = wrap_y(cr_y[i] + cr_vy[i]);
+      if ((ticks + i * 7) % 24 == 0) {
+        int f = add_fx(3, cr_x[i], cr_y[i] - 48, 0, -3, 28);
+        set_fx_col(f, R(248, 212, 108));
+      }
+      if (A(dx) + A(dy) < 140 || cr_tm[i] <= 0) {
+        int tx = cr_x[i] >> 8; int ty = cr_y[i] >> 8;
+        int idx = ty * WW + tx;
+        if (w_ter[idx] != 3 && !w_wild[idx] && w_stone[idx] == 0) {
+          w_stone[idx] = 1 + ((ticks + i) & 1);
+        }
+        cr_gx[i] = wrap_tx(tx + (krand() % 27) - 13);
+        cr_gy[i] = wrap_ty(ty + (krand() % 21) - 10);
+        cr_tm[i] = 160 + (krand() & 127);
+      }
+    } else {
+      /* Golden firefly: drifting lazily across groves & brooks */
+      int ax = (ksin((cr_ph[i] + i * 31) & 255) * 14) / 1024;
+      int ay = (kcos((cr_ph[i] + i * 19) & 255) * 14) / 1024;
+      cr_vx[i] = C((cr_vx[i] * 7 + ax + ((krand() & 7) - 3)) >> 3, -18, 18);
+      cr_vy[i] = C((cr_vy[i] * 7 + ay + ((krand() & 7) - 3)) >> 3, -18, 18);
+      cr_x[i] = wrap_x(cr_x[i] + cr_vx[i]);
+      cr_y[i] = wrap_y(cr_y[i] + cr_vy[i]);
+    }
+  }
+  return 0;
+}
+
+/* === Mouse & keyboard walking / panning / planting / tending === */
+int handle_mouse(void) {
+  tile_px = (CK_W >= 960) ? 24 : 16;
+  if (mclicked) {
+    mclicked = 0;
+    drag_on = 1;
+    drag_moved = 0;
+    drag_x0 = mx; drag_y0 = my;
+    prev_mx = mx; prev_my = my;
+  }
+  if (mdown && drag_on) {
+    int dx = mx - prev_mx;
+    int dy = my - prev_my;
+    if (A(mx - drag_x0) + A(my - drag_y0) > 6) drag_moved = 1;
+    if (drag_moved && (dx != 0 || dy != 0)) {
+      cam_x = wrap_x(cam_x - (dx * 256) / tile_px);
+      cam_y = wrap_y(cam_y - (dy * 256) / tile_px);
+    }
+    prev_mx = mx; prev_my = my;
+  }
+  if (mreleased) {
+    mreleased = 0;
+    if (drag_on && !drag_moved) {
+      click_forest(mx, my);
+    }
+    drag_on = 0;
+    drag_moved = 0;
+  }
+  return 0;
+}
+
+int update_light(void) {
+  /* Subtle golden-hour -> twilight -> dawn light cycle (3600 ticks = 60s) */
+  int p = light_phase;
+  if (p < 1200) {
+    /* Sunlit golden morning -> warm afternoon */
+    int t = (p * 256) / 1200;
+    sr = 252 + (14 * t) / 256;
+    sg = 250 - (18 * t) / 256;
+    sb = 232 - (38 * t) / 256;
+    twi = (48 * t) / 256;
+  } else if (p < 2100) {
+    /* Golden-hour -> serene Prussian-indigo twilight */
+    int t = ((p - 1200) * 256) / 900;
+    sr = 266 - (108 * t) / 256;
+    sg = 232 - (52 * t) / 256;
+    sb = 194 + (36 * t) / 256;
+    twi = 48 + (162 * t) / 256;
+  } else if (p < 2850) {
+    /* Deep twilight -> soft rose-jade dawn */
+    int t = ((p - 2100) * 256) / 750;
+    sr = 158 + (86 * t) / 256;
+    sg = 180 + (48 * t) / 256;
+    sb = 230 - (14 * t) / 256;
+    twi = 210 - (140 * t) / 256;
+  } else {
+    /* Dawn -> sunlit clearing */
+    int t = ((p - 2850) * 256) / 750;
+    sr = 244 + (8 * t) / 256;
+    sg = 228 + (22 * t) / 256;
+    sb = 216 + (16 * t) / 256;
+    twi = 70 - (70 * t) / 256;
+  }
+  c_moss0    = lit(96, 144, 84);
+  c_moss1    = lit(86, 134, 78);
+  c_clear0   = lit(182, 192, 132);
+  c_clear1   = lit(170, 182, 122);
+  c_pine0    = lit(56, 98, 68);
+  c_pine1    = lit(48, 88, 62);
+  c_water0   = lit(38, 82, 128);
+  c_water1   = lit(48, 98, 146);
+  c_water_sh = lit(64, 126, 162);
+  c_rip      = lit(148, 206, 224);
+  c_bank     = lit(122, 146, 92);
+  c_shad     = lit(34, 58, 48);
+  c_bark0    = lit(78, 56, 42);
+  c_bark1    = lit(112, 82, 60);
+  c_oak0     = lit(36, 90, 54);
+  c_oak1     = lit(46, 108, 62);
+  c_oak2     = lit(78, 142, 72);
+  c_oak3     = lit(138, 182, 88);
+  c_pin0     = lit(26, 72, 54);
+  c_pin1     = lit(44, 106, 72);
+  c_pin2     = lit(92, 152, 86);
+  c_cyp0     = lit(28, 68, 58);
+  c_cyp1     = lit(48, 104, 78);
+  c_cyp2     = lit(108, 156, 94);
+  c_frn0     = lit(54, 118, 64);
+  c_frn1     = lit(88, 152, 74);
+  c_frn2     = lit(126, 178, 84);
+  c_tuft0    = lit(204, 210, 148);
+  c_tuft1    = lit(72, 124, 68);
+  c_st0      = lit(122, 130, 120);
+  c_st1      = lit(166, 176, 154);
+  c_fl1      = lit(244, 238, 214);
+  c_fl2      = lit(244, 200, 74);
+  c_fl3      = lit(116, 156, 228);
+  c_fl4      = lit(218, 82, 68);
+  c_coat     = lit(166, 112, 68);
+  c_belly    = lit(226, 202, 168);
+  c_ant      = lit(218, 202, 168);
+  c_cl0      = lit(42, 66, 128);
+  c_cl1      = lit(68, 100, 174);
+  return 0;
+}
+
+int tick(void) {
+  if (!inited) init();
+  ticks = ticks + 1;
+  light_phase = (light_phase + 1) % 3600;
+  handle_mouse();
+
+  /* Smooth camera inertia from WASD / arrow walk */
+  if (cam_vx != 0 || cam_vy != 0) {
+    cam_x = wrap_x(cam_x + cam_vx);
+    cam_y = wrap_y(cam_y + cam_vy);
+    cam_vx = (cam_vx * 224) >> 8;
+    cam_vy = (cam_vy * 224) >> 8;
+    if (A(cam_vx) < 2) cam_vx = 0;
+    if (A(cam_vy) < 2) cam_vy = 0;
+  }
+
+  /* Drain incoming P2P presence, plantings & silent gift tendings */
+  int n = chan_recv(ch_buf, 511);
+  while (n > 0) {
+    handle_chan_msg(ch_buf);
+    n = chan_recv(ch_buf, 511);
+  }
+
+  /* Throttled wordless presence broadcast W|id|wx|wy|hue */
+  if (pres_cd > 0) pres_cd = pres_cd - 1;
+  int pwx = sx2wx(mx); int pwy = sy2wy(my);
+  if (pres_cd <= 0 && (A(tdx(last_px, pwx)) + A(tdy(last_py, pwy)) > 24 || (ticks % 90) == 0)) {
+    last_px = pwx; last_py = pwy;
+    pres_cd = 14;
+    out_buf[0] = 0;
+    scat(out_buf, "W|", 250);
+    scat(out_buf, my_id, 250); scat(out_buf, "|", 250);
+    scati(out_buf, pwx, 250); scat(out_buf, "|", 250);
+    scati(out_buf, pwy, 250); scat(out_buf, "|", 250);
+    scati(out_buf, my_hue, 250);
+    chan_send(out_buf);
+  }
+
+  /* Step remote god-spirits & spore trails */
+  for (int i = 0; i < MV; i++) {
+    if (!vs_used[i]) continue;
+    vs_ttl[i] = vs_ttl[i] - 1;
+    if (vs_ttl[i] <= 0) { vs_used[i] = 0; continue; }
+    int dx = tdx(vs_x[i], vs_tx[i]);
+    int dy = tdy(vs_y[i], vs_ty[i]);
+    vs_x[i] = wrap_x(vs_x[i] + (dx >> 3));
+    vs_y[i] = wrap_y(vs_y[i] + (dy >> 3));
+    if ((ticks + i * 5) % 9 == 0) {
+      int f = add_fx(3, vs_x[i], vs_y[i], 0, -4, 34);
+      set_fx_col(f, (vs_hue[i] & 1) ? R(246, 206, 98) : R(118, 178, 246));
+    }
+  }
+
+  /* Grow & quietly weather planted trees */
+  for (int i = 0; i < MT; i++) {
+    if (!tr_used[i]) continue;
+    tr_age[i] = tr_age[i] + 1;
+    if (tr_bloom[i] > 0) tr_bloom[i] = tr_bloom[i] - 1;
+    if (tr_age[i] > 80 && tr_bloom[i] == 0 && (tr_age[i] % 6) == 0) {
+      if (tr_hp[i] > 20) tr_hp[i] = tr_hp[i] - 1;
+    }
+  }
+
+  /* Step all 28 unwitnessed creatures across entire 160x120 torus */
+  step_creatures();
+
+  /* Step FX particles */
+  for (int i = 0; i < MF; i++) {
+    if (!fx_k[i]) continue;
+    fx_life[i] = fx_life[i] - 1;
+    if (fx_life[i] <= 0) { fx_k[i] = 0; continue; }
+    fx_x[i] = wrap_x(fx_x[i] + fx_vx[i]);
+    fx_y[i] = wrap_y(fx_y[i] + fx_vy[i]);
+    if (fx_k[i] == 2 || fx_k[i] == 5) fx_vy[i] += 1;
+  }
+  return 0;
+}
+
+/* === Serigraph Canopy, Creature & God-Spirit Drawing === */
+int draw_wild_tree(int sx, int sy, int kind, int var) {
+  int sc = tile_px >= 22 ? 2 : 1;
+  int sway = (ksin((ticks * 2 + var * 3) & 255) * sc) >> 10;
+  if (kind == 4) {
+    fdisc(sx, sy + 2, 4 * sc, c_frn0);
+    fdisc(sx - 3 * sc, sy + 3, 3 * sc, c_frn1);
+    fdisc(sx + 3 * sc, sy + 2, 3 * sc, c_frn2);
+    return 0;
+  }
+  fdisc(sx + 3 * sc, sy + 4 * sc, 7 * sc, c_shad);
+  int tw = kind == 3 ? 3 * sc : 2 * sc;
+  int th = kind == 3 ? 11 * sc : 8 * sc;
+  F(sx - tw / 2, sy - th + 4 * sc, tw, th, c_bark0);
+  F(sx - tw / 2, sy - th + 4 * sc, sc, th, c_bark1);
+
+  int cy = sy - th;
+  if (kind == 1) {
+    fdisc(sx - 4 * sc + sway, cy + 2 * sc, 7 * sc, c_oak0);
+    fdisc(sx + 4 * sc + sway, cy + 2 * sc, 7 * sc, c_oak1);
+    fdisc(sx + sway, cy - 2 * sc, 8 * sc, c_oak2);
+    fdisc(sx - 2 * sc + sway, cy - 4 * sc, 5 * sc, c_oak3);
+  } else if (kind == 2) {
+    fdisc(sx + sway, cy + 3 * sc, 8 * sc, c_pin0);
+    fdisc(sx + sway, cy - 2 * sc, 6 * sc, c_pin1);
+    fdisc(sx - sc + sway, cy - 6 * sc, 4 * sc, c_pin2);
+  } else {
+    fdisc(sx + sway, cy + 2 * sc, 6 * sc, c_cyp0);
+    fdisc(sx + sway, cy - 4 * sc, 5 * sc, c_cyp1);
+    fdisc(sx - sc + sway, cy - 9 * sc, 3 * sc, c_cyp2);
+  }
+  return 0;
+}
+
+int draw_planted_tree(int i, int sx, int sy) {
+  int sc = tile_px >= 22 ? 2 : 1;
+  int age = tr_age[i];
+  int hp = tr_hp[i];   /* 20..100 */
+  int bl = tr_bloom[i];
+  int sp = tr_sp[i];
+
+  /* Blend foliage & bark smoothly from vibrant emerald (hp=100) -> weathered silver-grey (hp=20) */
+  int w = C((100 - hp) * 3, 0, 240); /* 0=vibrant, 240=silver weathered */
+  int iw = 256 - w;
+  int br = (84 * iw + 152 * w) >> 8;
+  int bg = (58 * iw + 150 * w) >> 8;
+  int bb = (42 * iw + 144 * w) >> 8;
+
+  int dr0 = sp == 2 ? 78 : 34; int dg0 = sp == 2 ? 126 : 104; int db0 = sp == 2 ? 64 : 62;
+  int mr0 = sp == 2 ? 132 : 66; int mg0 = sp == 2 ? 168 : 156; int mb0 = sp == 2 ? 74 : 84;
+  int hr0 = sp == 2 ? 204 : 138; int hg0 = sp == 2 ? 198 : 196; int hb0 = sp == 2 ? 96 : 94;
+
+  int c_dk = lit((dr0 * iw + 132 * w) >> 8, (dg0 * iw + 136 * w) >> 8, (db0 * iw + 132 * w) >> 8);
+  int c_md = lit((mr0 * iw + 162 * w) >> 8, (mg0 * iw + 166 * w) >> 8, (mb0 * iw + 160 * w) >> 8);
+  int c_hi = lit((hr0 * iw + 194 * w) >> 8, (hg0 * iw + 198 * w) >> 8, (hb0 * iw + 192 * w) >> 8);
+  int bark = lit(br, bg, bb);
+
+  if (age < 55) {
+    /* Stage 1: Tender two-leaf sprout */
+    F(sx - sc / 2, sy - 3 * sc, sc, 5 * sc, bark);
+    fill_circle(sx - 2 * sc, sy - 3 * sc, 2 * sc, c_md);
+    fill_circle(sx + 2 * sc, sy - 4 * sc, 2 * sc, c_hi);
+  } else if (age < 150) {
+    /* Stage 2: Slender sapling */
+    fill_circle(sx + 2 * sc, sy + 3 * sc, 4 * sc, c_shad);
+    F(sx - sc, sy - 7 * sc, 2 * sc, 9 * sc, bark);
+    fill_circle(sx, sy - 8 * sc, 5 * sc, c_dk);
+    fill_circle(sx - sc, sy - 10 * sc, 4 * sc, c_md);
+    fill_circle(sx - 2 * sc, sy - 11 * sc, 2 * sc, c_hi);
+  } else {
+    /* Stage 3: Full layered serigraph canopy */
+    int sway = (ksin((ticks * 2 + i * 29) & 255) * sc) >> 10;
+    fill_circle(sx + 3 * sc, sy + 4 * sc, 8 * sc, c_shad);
+    F(sx - 2 * sc, sy - 8 * sc, 4 * sc, 11 * sc, bark);
+    int cy = sy - 10 * sc;
+    fill_circle(sx - 5 * sc + sway, cy + 2 * sc, 7 * sc, c_dk);
+    fill_circle(sx + 5 * sc + sway, cy + 2 * sc, 7 * sc, c_dk);
+    fill_circle(sx + sway, cy - 2 * sc, 8 * sc, c_md);
+    fill_circle(sx - 2 * sc + sway, cy - 5 * sc, 5 * sc, c_hi);
+    /* Crimson & saffron blossoms when silently tended! */
+    if (bl > 0 || sp == 3) {
+      int bcol1 = R(238, 78, 68);
+      int bcol2 = R(248, 206, 72);
+      F(sx - 5 * sc + sway, cy - 2 * sc, 2 * sc, 2 * sc, bcol1);
+      F(sx + 3 * sc + sway, cy - 4 * sc, 2 * sc, 2 * sc, bcol2);
+      F(sx - sc + sway, cy + sc, 2 * sc, 2 * sc, bcol2);
+      F(sx + 5 * sc + sway, cy + sc, 2 * sc, 2 * sc, bcol1);
+      if (bl > 0) F(sx - 3 * sc + sway, cy - 6 * sc, 2 * sc, 2 * sc, bcol1);
+    }
+  }
+  return 0;
+}
+
+int draw_creature(int i, int sx, int sy) {
+  int k = cr_k[i];
+  int sc = tile_px >= 22 ? 2 : 1;
+  int ph = cr_ph[i];
+  if (k == 1) {
+    /* Pale cream moth with sculpted fluttering wings & amber spots */
+    int fl = (A(ksin(ph)) * 3 * sc) / 1024 + sc;
+    int col = R(248, 240, 214);
+    int spot = R(218, 178, 96);
+    fill_circle(sx - fl, sy - sc, sc + 1, col);
+    fill_circle(sx + fl, sy - sc, sc + 1, col);
+    F(sx - fl, sy - sc, sc, sc, spot);
+    F(sx + fl - sc / 2, sy - sc, sc, sc, spot);
+    F(sx - sc / 2, sy - 2 * sc, sc, 3 * sc, R(112, 92, 72));
+  } else if (k == 2) {
+    /* Quiet forest stag */
+    int dir = cr_vx[i] >= 0 ? 1 : -1;
+    int dip = cr_st[i] == 1 ? 3 * sc : 0;
+    fill_circle(sx, sy + 4 * sc, 5 * sc, c_shad);
+    F(sx - 4 * sc, sy - 2 * sc, 8 * sc, 4 * sc, c_coat);
+    F(sx - 3 * sc, sy + sc, 6 * sc, sc, c_belly);
+    int step = (cr_vx[i] != 0 || cr_vy[i] != 0) ? ((ksin(ph * 2) * sc) >> 10) : 0;
+    F(sx - 3 * sc + step, sy + 2 * sc, sc, 3 * sc, c_coat);
+    F(sx + 2 * sc - step, sy + 2 * sc, sc, 3 * sc, c_coat);
+    int hx = sx + dir * 4 * sc;
+    int hy = sy - 5 * sc + dip;
+    F(hx - sc, hy, 2 * sc, 4 * sc, c_coat);
+    F(hx + (dir > 0 ? 0 : -2 * sc), hy - sc, 3 * sc, 2 * sc, c_coat);
+    draw_line(hx, hy - sc, hx - dir * sc, hy - 4 * sc, c_ant);
+    draw_line(hx, hy - sc, hx + dir * 2 * sc, hy - 4 * sc, c_ant);
+  } else if (k == 3) {
+    /* Hooded indigo wood-sprite carrying glowing warm-saffron spore lantern */
+    int bob = (ksin(ph) * sc) >> 10;
+    fill_circle(sx, sy + 3 * sc, 3 * sc, c_shad);
+    F(sx - 2 * sc, sy - 3 * sc + bob, 4 * sc, 6 * sc, c_cl0);
+    F(sx - sc, sy - 5 * sc + bob, 2 * sc, 2 * sc, c_cl1);
+    int lx = sx + 3 * sc; int ly = sy - sc + bob;
+    fill_circle(lx, ly, 2 * sc, R(248, 212, 92));
+    F(lx, ly, sc, sc, R(255, 248, 214));
+  } else {
+    /* Golden firefly */
+    int pulse = 180 + ((ksin(ph) * 70) / 1024);
+    int br = C(pulse + (twi >> 2), 160, 255);
+    if (twi > 30) fill_circle(sx, sy, 3 * sc, R(br, (br * 210) >> 8, 86));
+    F(sx - sc / 2, sy - sc / 2, sc + 1, sc + 1, R(255, 244, 156));
+  }
+  return 0;
+}
+
+int draw_god_spirit(int i, int sx, int sy) {
+  int sc = tile_px >= 22 ? 2 : 1;
+  int r1 = 8 * sc + ((ksin(ticks * 4 + i * 40) * sc) >> 9);
+  int r2 = 4 * sc;
+  int ang = (ticks * 3 + i * 50) & 255;
+  int col = (vs_hue[i] & 1) ? R(246, 206, 94) : R(108, 178, 246);
+  int core = R(255, 248, 224);
+  int c0 = (kcos(ang) * r1) / 1024;
+  int s0 = (ksin(ang) * r1) / 1024;
+  draw_line(sx + c0, sy + s0, sx - s0, sy + c0, col);
+  draw_line(sx - s0, sy + c0, sx - c0, sy - s0, col);
+  draw_line(sx - c0, sy - s0, sx + s0, sy - c0, col);
+  draw_line(sx + s0, sy - c0, sx + c0, sy + s0, col);
+  draw_line(sx, sy - r2, sx + r2, sy, core);
+  draw_line(sx + r2, sy, sx, sy + r2, core);
+  draw_line(sx, sy + r2, sx - r2, sy, core);
+  draw_line(sx - r2, sy, sx, sy - r2, core);
+  fill_circle(sx, sy, sc + 1, core);
+  return 0;
+}
+
+int render(int t) {
+  if (!inited) init();
+  tile_px = (CK_W >= 960) ? 24 : 16;
+  handle_mouse();
+  update_light();
+
+  int ts = tile_px;
+  int sc = ts >= 22 ? 2 : 1;
+  int half_x = (CK_W / 2) / ts + 2;
+  int half_y = (CK_H / 2) / ts + 2;
+  int ctx = cam_x >> 8;
+  int cty = cam_y >> 8;
+  int ox = (CK_W / 2) - (((cam_x & 255) * ts) >> 8);
+  int oy = (CK_H / 2) - (((cam_y & 255) * ts) >> 8);
+
+  /* 1. Lush serigraph forest floor, sunlit clearings, organic curved shores, stones & wildflowers */
+  for (int dy = -half_y; dy <= half_y; dy++) {
+    int sy = oy + dy * ts;
+    if (sy + ts <= 0 || sy >= CK_H) continue;
+    int ty = wrap_ty(cty + dy);
+    int ty_u = wrap_ty(ty - 1);
+    int ty_d = wrap_ty(ty + 1);
+    int row = ty * WW;
+    int row_u = ty_u * WW;
+    int row_d = ty_d * WW;
+    for (int dx = -half_x; dx <= half_x; dx++) {
+      int sx = ox + dx * ts;
+      if (sx + ts <= 0 || sx >= CK_W) continue;
+      int tx = wrap_tx(ctx + dx);
+      int tx_l = wrap_tx(tx - 1);
+      int tx_r = wrap_tx(tx + 1);
+      int idx = row + tx;
+      int ter = w_ter[idx];
+      int v = w_var[idx];
+      int bg = c_moss0;
+      if (ter == 0) bg = (v & 1) ? c_moss0 : c_moss1;
+      else if (ter == 1) bg = (v & 1) ? c_clear0 : c_clear1;
+      else if (ter == 2) bg = (v & 1) ? c_pine0 : c_pine1;
+      else if (ter == 3) bg = ((v + (ticks >> 4)) & 3) == 0 ? c_water1 : c_water0;
+      else bg = c_bank;
+      F(sx, sy, ts, ts, bg);
+
+      if (ter == 3) {
+        /* Organic shallow shoreline & rounded bank bevels so brook curves fluidly */
+        int tL = w_ter[row + tx_l] != 3 ? 1 : 0;
+        int tR = w_ter[row + tx_r] != 3 ? 1 : 0;
+        int tU = w_ter[row_u + tx] != 3 ? 1 : 0;
+        int tD = w_ter[row_d + tx] != 3 ? 1 : 0;
+        if (tL) { F(sx, sy, 4 * sc, ts, c_water_sh); F(sx, sy, 2 * sc, ts, c_bank); }
+        if (tR) { F(sx + ts - 4 * sc, sy, 4 * sc, ts, c_water_sh); F(sx + ts - 2 * sc, sy, 2 * sc, ts, c_bank); }
+        if (tU) { F(sx, sy, ts, 3 * sc, c_water_sh); F(sx, sy, ts, sc, c_bank); }
+        if (tD) { F(sx, sy + ts - 3 * sc, ts, 3 * sc, c_water_sh); F(sx, sy + ts - sc, ts, sc, c_bank); }
+        if (tL && tU) fdisc(sx, sy, 4 * sc, c_bank);
+        if (tR && tU) fdisc(sx + ts, sy, 4 * sc, c_bank);
+        if (tL && tD) fdisc(sx, sy + ts, 4 * sc, c_bank);
+        if (tR && tD) fdisc(sx + ts, sy + ts, 4 * sc, c_bank);
+        /* Gentle animated brook shimmer ripples */
+        int rx = sx + 2 + ((v + (ticks >> 1)) % (ts - 8));
+        int ry = sy + 3 + (v % (ts - 6));
+        if ((v & 3) != 3) F(rx, ry, 5 * sc, sc, c_rip);
+      } else {
+        /* Soften square biome seams with organic rounded moss tufts along clearing edges */
+        if (ter == 1) {
+          if (w_ter[row + tx_l] == 0) fdisc(sx, sy + ts / 2, 4 * sc, c_moss0);
+          if (w_ter[row + tx_r] == 0) fdisc(sx + ts, sy + ts / 2, 4 * sc, c_moss0);
+          if (w_ter[row_u + tx] == 0) fdisc(sx + ts / 2, sy, 4 * sc, c_moss0);
+          if (w_ter[row_d + tx] == 0) fdisc(sx + ts / 2, sy + ts, 4 * sc, c_moss0);
+        }
+        /* Subtle dappled moss tuft */
+        if ((v & 7) == 0) {
+          F(sx + (v % (ts - 4)), sy + ((v >> 3) % (ts - 4)), 3 * sc, sc, ter == 1 ? c_tuft0 : c_tuft1);
+        }
+        /* Mossy stones */
+        int st = w_stone[idx];
+        if (st > 0) {
+          int stx = sx + ts / 2; int sty = sy + ts / 2;
+          fdisc(stx, sty, (2 + st) * sc, c_st0);
+          F(stx - sc, sty - sc, 2 * sc, sc, c_st1);
+        }
+        /* Wildflowers */
+        int fl = w_flw[idx];
+        if (fl > 0) {
+          int fx = sx + 4 + (v % (ts - 8));
+          int fy = sy + 4 + ((v >> 2) % (ts - 8));
+          int fc = fl == 1 ? c_fl1 : (fl == 2 ? c_fl2 : (fl == 3 ? c_fl3 : c_fl4));
+          F(fx, fy, 2 * sc, 2 * sc, fc);
+        }
+      }
+    }
+  }
+
+  /* 2. Y-sorted row pass: old-growth canopies, planted trees, creatures & god-spirits */
+  for (int dy = -half_y - 1; dy <= half_y + 2; dy++) {
+    int ty = wrap_ty(cty + dy);
+    int sy = oy + dy * ts + ts / 2;
+    int row = ty * WW;
+
+    /* Wild canopy groves on this row */
+    for (int dx = -half_x - 1; dx <= half_x + 1; dx++) {
+      int tx = wrap_tx(ctx + dx);
+      int wk = w_wild[row + tx];
+      if (wk > 0) {
+        draw_wild_tree(ox + dx * ts + ts / 2, sy, wk, w_var[row + tx]);
+      }
+    }
+
+    /* Planted & peer-synced trees on this row */
+    for (int i = 0; i < MT; i++) {
+      if (tr_used[i] && tr_ty[i] == ty) {
+        int px = w2sx((tr_tx[i] << 8) + 128);
+        int py = w2sy((tr_ty[i] << 8) + 128);
+        if (px >= -48 && px < CK_W + 48 && py >= -48 && py < CK_H + 48) {
+          draw_planted_tree(i, px, py);
+        }
+      }
+    }
+
+    /* Autonomous woodland creatures on this row */
+    for (int i = 0; i < MC; i++) {
+      if ((cr_y[i] >> 8) == ty) {
+        int px = w2sx(cr_x[i]);
+        int py = w2sy(cr_y[i]);
+        if (px >= -24 && px < CK_W + 24 && py >= -24 && py < CK_H + 24) {
+          draw_creature(i, px, py);
+        }
+      }
+    }
+
+    /* Wordless remote god-spirits on this row */
+    for (int i = 0; i < MV; i++) {
+      if (vs_used[i] && (vs_y[i] >> 8) == ty) {
+        int px = w2sx(vs_x[i]);
+        int py = w2sy(vs_y[i]);
+        if (px >= -32 && px < CK_W + 32 && py >= -32 && py < CK_H + 32) {
+          draw_god_spirit(i, px, py);
+        }
+      }
+    }
+  }
+
+  /* 3. Dew rings, blossoms, spore trails & brook ripples */
+  for (int i = 0; i < MF; i++) {
+    int k = fx_k[i];
+    if (!k) continue;
+    int px = w2sx(fx_x[i]);
+    int py = w2sy(fx_y[i]);
+    if (px < -60 || px >= CK_W + 60 || py < -60 || py >= CK_H + 60) continue;
+    if (k == 1 || k == 4) {
+      int prog = fx_max[i] - fx_life[i];
+      int rad = (k == 1) ? (4 + prog * sc) : (2 + (prog * sc) / 2);
+      draw_circle(px, py, rad, fx_col[i]);
+    } else {
+      F(px, py, sc + 1, sc + 1, fx_col[i]);
+    }
+  }
+
+  /* 4. Delicate wordless moss cursor ring (shows affordance without a single glyph) */
+  if (mx >= 0 && mx < CK_W && my >= 0 && my < CK_H) {
+    int r = (5 * sc) + ((ksin(ticks * 6) * sc) >> 10);
+    draw_circle(mx, my, r, lit(236, 228, 186));
+  }
+  return 0;
+}
+
+int on_key(int code) {
+  int step = 88;
+  if (code == 1 || code == 11 || code == 119 || code == 87) cam_vy -= step;
+  else if (code == 2 || code == 8 || code == 115 || code == 83) cam_vy += step;
+  else if (code == 3 || code == 12 || code == 97 || code == 65) cam_vx -= step;
+  else if (code == 4 || code == 13 || code == 100 || code == 68) cam_vx += step;
+  return 0;
+}
+
+int on_resize(int w, int h) { tile_px = (w >= 960) ? 24 : 16; return 0; }
+
+/* Read-only WASM telemetry exports for deterministic offscreen & P2P verification */
+int stat_creature_count(void) { return MC; }
+int stat_creature_x(int i) { return (i >= 0 && i < MC) ? cr_x[i] : -1; }
+int stat_creature_y(int i) { return (i >= 0 && i < MC) ? cr_y[i] : -1; }
+int stat_cam_x(void) { return cam_x; }
+int stat_cam_y(void) { return cam_y; }
+int stat_tile_px(void) { return tile_px; }
+int stat_tree_count(void) {
+  int c = 0;
+  for (int i = 0; i < MT; i++) if (tr_used[i]) c++;
+  return c;
+}
+int stat_tree_health(int i) { return (i >= 0 && i < MT && tr_used[i]) ? tr_hp[i] : -1; }
+int stat_tree_x(int i) { return (i >= 0 && i < MT && tr_used[i]) ? tr_tx[i] : -1; }
+int stat_tree_y(int i) { return (i >= 0 && i < MT && tr_used[i]) ? tr_ty[i] : -1; }
+int stat_tree_screen_x(int i) { return (i >= 0 && i < MT && tr_used[i]) ? w2sx((tr_tx[i] << 8) + 128) : -9999; }
+int stat_tree_screen_y(int i) { return (i >= 0 && i < MT && tr_used[i]) ? w2sy((tr_ty[i] << 8) + 128) : -9999; }
+int stat_visitor_count(void) {
+  int c = 0;
+  for (int i = 0; i < MV; i++) if (vs_used[i]) c++;
+  return c;
+}
+int stat_tended_count(void) { return tended_cnt; }
