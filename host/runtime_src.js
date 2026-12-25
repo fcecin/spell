@@ -395,6 +395,11 @@
     return (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) ? e.key : '';
   }
 
+  function keyMods(e) {
+    if (!e) return 0;
+    return (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0);
+  }
+
   function extractShebangRef(src) {
     if (!src || !src.startsWith('#!')) return null;
     const nl = src.indexOf('\n');
@@ -796,7 +801,7 @@
         if (['space','left','right','up','down','tab','backspace'].includes(k)) e.preventDefault();
         pendingSurfEvents.push({
           sid: op.sid,
-          ev: { type: 'key', key: k, action, text: keyText(e) },
+          ev: { type: 'key', key: k, action, text: keyText(e), mods: keyMods(e) },
         });
         onDirty();
       };
@@ -1231,9 +1236,27 @@
         }
         return callWorker(msg, stepTimeoutMs);
       },
-      sendKey(key, action, text) {
+      sendKey(key, action, text, mods = 0) {
         if (action === 'down') lastGestureMs = performance.now();
-        return callWorker({ cmd: 'key', key, action, text }, stepTimeoutMs);
+        return callWorker({ cmd: 'key', key, action, text, mods: (Number(mods) | 0) & 15 }, stepTimeoutMs);
+      },
+      sendPaste(text) {
+        lastGestureMs = performance.now();
+        return callWorker({ cmd: 'paste', text: String(text ?? '').slice(0, 8192) }, Math.max(stepTimeoutMs, 1500));
+      },
+      syncStore(kv) {
+        const next = {};
+        if (kv && typeof kv === 'object') {
+          for (const [k, v] of Object.entries(kv)) {
+            if (k && v !== undefined && v !== null) next[String(k)] = String(v);
+          }
+        }
+        for (const k of Object.keys(storeMirror)) delete storeMirror[k];
+        Object.assign(storeMirror, next);
+        return callWorker({ cmd: 'sync_store', store: next }, stepTimeoutMs).then((res) => {
+          onDirty();
+          return res;
+        });
       },
       sendMouse(action, button, x, y) {
         if (action === 'down') lastGestureMs = performance.now();
@@ -1347,6 +1370,7 @@
     canvasPoint,
     mouseButton,
     keyText,
+    keyMods,
     extractShebangRef,
     ghRefToUrl,
     createHost,

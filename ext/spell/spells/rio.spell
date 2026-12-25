@@ -20,10 +20,12 @@
         (body       (get ctx "body"))
         (name       (get ctx "name"))
         (sub-boot   (get ctx "boot" nil))
-        (p3-ramp    (list 12 243 5 182 0 32))
+        (ctx-resolve (get ctx "resolve" nil))
         (parent-wid nil)
         (comp-wrapped false)
         (focused-slot 0)
+        (last-key-mods 0)
+        (src-ver-seq 0)
         (slots      (map))
         (slot-gen   (map))
         (slot-sync  (map))
@@ -63,6 +65,7 @@
       "char _rio_sp_buf[65536]; int _rio_sp_off = 0;\n"
       "int _rio_stat[8]; int _rio_frames[8];\n"
       "char _rio_title[1024]; char _rio_badge[512]; char _rio_err[2048];\n"
+      "char _rio_lin[2048]; char _rio_keys[1024]; char _rio_src[114688];\n"
       "int _rio_ev_kind[64]; char _rio_ev_data[16384];\n"
       "int _rio_ev_head[8]; int _rio_ev_tail[8]; int _rio_ev_cnt[8];\n"
       "int _rio_out(char *out, int cap, const char *src) {\n"
@@ -103,6 +106,9 @@
       "  _rio_title[slot << 7] = 0;\n"
       "  _rio_badge[slot << 6] = 0;\n"
       "  _rio_err[slot << 8] = 0;\n"
+      "  _rio_lin[slot << 8] = 0;\n"
+      "  _rio_keys[slot << 7] = 0;\n"
+      "  _rio_src[(slot - 1) << 14] = 0;\n"
       "  _rio_ev_head[slot] = 0; _rio_ev_tail[slot] = 0; _rio_ev_cnt[slot] = 0;\n"
       "  return 0;\n"
       "}\n"
@@ -133,12 +139,32 @@
       "  _rio_title[slot << 7] = 0;\n"
       "  _rio_badge[slot << 6] = 0;\n"
       "  _rio_err[slot << 8] = 0;\n"
+      "  _rio_lin[slot << 8] = 0;\n"
+      "  _rio_keys[slot << 7] = 0;\n"
+      "  _rio_src[(slot - 1) << 14] = 0;\n"
       "  _rio_ev_head[slot] = 0; _rio_ev_tail[slot] = 0; _rio_ev_cnt[slot] = 0;\n"
       "  return 0;\n"
       "}\n"
       "int win_mute(int slot, int muted) {\n"
       "  if (slot < 1 || slot > 7) return -1;\n"
       "  return _rio_push(7, slot, muted ? 1 : 0, 0, 0, 0) < 0 ? -1 : 0;\n"
+      "}\n"
+      "int win_wrap(int slot, const char *layer_ref) {\n"
+      "  if (slot < 1 || slot > 7 || _rio_cn >= 64) return -1;\n"
+      "  int n = 0;\n"
+      "  if (layer_ref) { while (layer_ref[n] && n < 255) n = n + 1; }\n"
+      "  if (_rio_sp_off + n + 1 > 65536) return -1;\n"
+      "  int off = _rio_sp_off;\n"
+      "  char *d = _rio_sp_buf + off;\n"
+      "  int i = 0;\n"
+      "  while (i < n) { d[i] = layer_ref[i]; i = i + 1; }\n"
+      "  d[n] = 0;\n"
+      "  _rio_sp_off = off + n + 1;\n"
+      "  return _rio_push(8, slot, off, n, 0, 0) < 0 ? -1 : 0;\n"
+      "}\n"
+      "int win_set_caps(int slot, int new_caps) {\n"
+      "  if (slot < 1 || slot > 7) return -1;\n"
+      "  return _rio_push(9, slot, new_caps, 0, 0, 0) < 0 ? -1 : 0;\n"
       "}\n"
       "int win_stat(int slot) { return (slot >= 1 && slot <= 7) ? _rio_stat[slot] : WIN_EMPTY; }\n"
       "int win_frames(int slot) { return (slot >= 1 && slot <= 7) ? _rio_frames[slot] : 0; }\n"
@@ -150,6 +176,15 @@
       "}\n"
       "int win_err(int slot, char *out, int cap) {\n"
       "  return (slot >= 1 && slot <= 7) ? _rio_out(out, cap, _rio_err + (slot << 8)) : _rio_out(out, cap, \"\");\n"
+      "}\n"
+      "int win_lineage(int slot, char *out, int cap) {\n"
+      "  return (slot >= 1 && slot <= 7) ? _rio_out(out, cap, _rio_lin + (slot << 8)) : _rio_out(out, cap, \"\");\n"
+      "}\n"
+      "int win_read_src(int slot, char *out, int cap) {\n"
+      "  return (slot >= 1 && slot <= 7) ? _rio_out(out, cap, _rio_src + ((slot - 1) << 14)) : _rio_out(out, cap, \"\");\n"
+      "}\n"
+      "int win_keys(int slot, char *out, int cap) {\n"
+      "  return (slot >= 1 && slot <= 7) ? _rio_out(out, cap, _rio_keys + (slot << 7)) : _rio_out(out, cap, \"\");\n"
       "}\n"
       "int win_poll_event(int slot, char *out, int cap) {\n"
       "  if (slot < 1 || slot > 7 || _rio_ev_cnt[slot] <= 0) {\n"
@@ -175,6 +210,21 @@
       "int rio_title_ptr(int slot) { return (int)(_rio_title + ((slot & 7) << 7)); }\n"
       "int rio_badge_ptr(int slot) { return (int)(_rio_badge + ((slot & 7) << 6)); }\n"
       "int rio_err_ptr(int slot) { return (int)(_rio_err + ((slot & 7) << 8)); }\n"
+      "int rio_lin_ptr(int slot) { return (int)(_rio_lin + ((slot & 7) << 8)); }\n"
+      "int rio_keys_ptr(int slot) { return (int)(_rio_keys + ((slot & 7) << 7)); }\n"
+      "int rio_src_ptr(int slot) { return (slot >= 1 && slot <= 7) ? (int)(_rio_src + ((slot - 1) << 14)) : (int)_rio_src; }\n"
+      "int rio_src_term(int slot, int n) {\n"
+      "  if (slot >= 1 && slot <= 7) {\n"
+      "    if (n < 0) n = 0; else if (n > 16383) n = 16383;\n"
+      "    int base = (slot - 1) << 14;\n"
+      "    if (n == 16383) {\n"
+      "      while (n > 0 && ((unsigned char)_rio_src[base + n - 1] & 192) == 128) n = n - 1;\n"
+      "      if (n > 0 && ((unsigned char)_rio_src[base + n - 1] & 128) != 0) n = n - 1;\n"
+      "    }\n"
+      "    _rio_src[base + n] = 0;\n"
+      "  }\n"
+      "  return 0;\n"
+      "}\n"
       "int rio_ev_free(int slot) { return (slot >= 1 && slot <= 7) ? (8 - _rio_ev_cnt[slot]) : 0; }\n"
       "int rio_ev_ptr(int slot) {\n"
       "  int s = slot & 7;\n"
@@ -211,12 +261,134 @@
       (defn reset-sync! (slot)
         (set! slot-sync (dissoc slot-sync (sk slot))))
 
+      (defn next-src-ver! ()
+        (set! src-ver-seq (+ src-ver-seq 1))
+        src-ver-seq)
+
+      (defn non-empty-err (emsg fallback)
+        (let ((s (str/trim (to-str (if (nil? emsg) "" emsg)))))
+          (if (> (str/len s) 0) s fallback)))
+
       (defn write-cstr! (ptr txt max-bytes)
         (when (not (nil? parent-wid))
           (let ((bs (str/to-bytes (to-str txt)))
                 (lim (- max-bytes 1)))
             (let ((slice (if (> (len bs) lim) (list/slice bs 0 lim) bs)))
               (try (orig-comp "write-bytes" (list parent-wid ptr (push slice 0))) (catch _ nil))))))
+
+      (defn write-src-buf! (slot txt)
+        (when (not (nil? parent-wid))
+          (let ((s (if (str? txt) txt ""))
+                (ptr (try (orig-comp "call" (list parent-wid "rio_src_ptr" slot)) (catch _ 0))))
+            (if (= (str/len s) 0)
+              (try (orig-comp "call" (list parent-wid "rio_src_term" slot 0)) (catch _ nil))
+              (let ((wb (try (orig-comp "write-bytes" (list parent-wid ptr s 16383)) (catch _ -1))))
+                (let ((n (if (int? wb) wb 0)))
+                  (try (orig-comp "call" (list parent-wid "rio_src_term" slot n)) (catch _ nil))))))))
+
+      (defn norm-layer-name (s)
+        (let ((t (str/trim (to-str s))))
+          (if (and (not (str/starts-with? t "/c/")) (str/ends-with? t ".spell"))
+            (str/slice t 0 (- (str/len t) 6))
+            t)))
+
+      (defn strip-spell-ext (s)
+        (let ((t (str/trim (to-str s))))
+          (cond
+            ((and (not (str/starts-with? t "/c/")) (str/ends-with? t ".spell"))
+             (str/slice t 0 (- (str/len t) 6)))
+            ((and (str/starts-with? t "/c/") (> (str/len t) 15))
+             (str/slice t 0 15))
+            (else t))))
+
+      (defn extract-shebang-names (src)
+        (let ((out (list)) (cur (to-str src)) (done false) (n 0))
+          (while (and (not done) (< n 12) (str/starts-with? cur "#!"))
+            (let ((nl (str/index-of cur "\n")))
+              (let ((ln (str/trim (str/slice cur 2 (if (< nl 0) (str/len cur) nl)))))
+                (let ((toks (str/split-ws ln)))
+                  (when (> (len toks) 0)
+                    (let ((tok (nth toks 0)))
+                      (when (not (= (str/lower tok) "keys:"))
+                        (set! out (push out (strip-spell-ext tok)))))))
+                (if (< nl 0)
+                  (set! done true)
+                  (set! cur (str/slice cur (+ nl 1))))))
+            (set! n (+ n 1)))
+          out))
+
+      (defn format-lineage (raw-lin spawn-name base-name layers eff-src)
+        (let ((items (list)))
+          (if (and (list? raw-lin) (> (len raw-lin) 0))
+            (let ((n (len raw-lin)) (i 0))
+              (while (< i n)
+                (let ((el (to-str (nth raw-lin i)))
+                      (is-last (= i (- n 1))))
+                  (when (or (not is-last)
+                            (= n 1)
+                            (and (!= el spawn-name) (!= el base-name)
+                                 (not (str/starts-with? el "win"))
+                                 (not (str/starts-with? el "/c/"))))
+                    (set! items (push items (strip-spell-ext el)))))
+                (set! i (+ i 1))))
+            (set! items (extract-shebang-names eff-src)))
+          (let ((norm (list)) (i 0) (m (len items)))
+            (while (< i m)
+              (if (and (< (+ i 1) m) (= (nth items i) "c-wasm") (= (nth items (+ i 1)) "c-kit"))
+                (do (set! norm (push norm "c-kit"))
+                    (set! norm (push norm "c-wasm"))
+                    (set! i (+ i 2)))
+                (do (set! norm (push norm (nth items i)))
+                    (set! i (+ i 1)))))
+            (let ((prefix (list)))
+              (for (ly layers)
+                (let ((sl (strip-spell-ext ly)))
+                  (when (not (list/contains? norm sl))
+                    (set! prefix (push prefix sl)))))
+              (let ((full (concat prefix norm)))
+                (if (> (len full) 0)
+                  (str/join full " -> ")
+                  (strip-spell-ext (or spawn-name ""))))))))
+
+      (defn strip-keys-prefix (line)
+        (let ((t (str/trim line))
+              (rest nil))
+          (cond
+            ((str/starts-with? t "#!") (set! rest (str/trim (str/slice t 2))))
+            ((str/starts-with? t "/*")
+             (let ((inner (str/slice t 2)))
+               (let ((ce (str/index-of inner "*/")))
+                 (set! rest (str/trim (if (>= ce 0) (str/slice inner 0 ce) inner))))))
+            ((str/starts-with? t "//") (set! rest (str/trim (str/slice t 2))))
+            ((str/starts-with? t "--") (set! rest (str/trim (str/slice t 2))))
+            ((str/starts-with? t ";")  (set! rest (str/trim (str/slice t 1))))
+            ((str/starts-with? t "#")  (set! rest (str/trim (str/slice t 1))))
+            (else nil))
+          (if (and (str? rest) (str/starts-with? (str/lower rest) "keys:"))
+            (str/trim (str/slice rest 5))
+            nil)))
+
+      (defn extract-keys-hint (src)
+        (if (not (str? src))
+          ""
+          (let ((cur src) (n 0) (found "") (done false))
+            (while (and (not done) (< n 12) (= (str/len found) 0))
+              (let ((nl (str/index-of cur "\n")))
+                (let ((ln (if (< nl 0) cur (str/slice cur 0 nl))))
+                  (let ((got (strip-keys-prefix ln)))
+                    (when (and (str? got) (> (str/len got) 0))
+                      (set! found (if (> (str/len got) 127) (str/slice got 0 127) got)))))
+                (if (< nl 0)
+                  (set! done true)
+                  (set! cur (str/slice cur (+ nl 1)))))
+              (set! n (+ n 1)))
+            found)))
+
+      (defn build-layered-src (layers base-src)
+        (let ((pfx ""))
+          (for (ly layers)
+            (set! pfx (str pfx "#! " ly "\n")))
+          (str pfx base-src)))
 
       (defn push-wasm-ev! (slot kind payload)
         (when (not (nil? parent-wid))
@@ -260,9 +432,10 @@
 
       (defn fail-slot! (slot emsg)
         (close-slot-resources! slot)
+        (reset-sync! slot)
         (let ((prev (or (get-slot slot) (map))))
           (set-slot! slot (assoc prev
-            "pid" nil "surf" nil "stat" 3 "err" (to-str emsg) "frames" (get prev "frames" 0)))
+            "pid" nil "surf" nil "stat" 3 "err" (non-empty-err emsg "spawn failed") "frames" (get prev "frames" 0)))
           (set! stepped (dissoc stepped (sk slot)))))
 
       (defn build-child-pins (caps)
@@ -317,44 +490,61 @@
                           (else nil)))))
                   (set-slot! slot cur)))))))
 
-      (defn finish-spawn! (slot ref spawn-name w h caps)
+      (defn finish-spawn! (slot ref raw-override spawn-name w h caps)
         (let ((s (or (get-slot slot) (map))))
-          (let ((surf (get s "surf" nil))
-                (placed (get s "placed" nil))
-                (muted (get s "muted" false))
-                (use-amber (!= (bit/and caps 128) 0))
-                (cpins (build-child-pins caps)))
+          (let ((surf      (get s "surf" nil))
+                (placed    (get s "placed" nil))
+                (muted     (get s "muted" false))
+                (layers    (get s "layers" (list)))
+                (base-src  (get s "base_src" nil))
+                (base-name (get s "base_name" spawn-name))
+                (cpins     (build-child-pins caps)))
             (let ((init-w (if (and (map? placed) (> (get placed "cw" 0) 0)) (get placed "cw") w))
                   (init-h (if (and (map? placed) (> (get placed "ch" 0) 0)) (get placed "ch") h)))
               (when (not (fn? surf))
                 (set! surf (try
                              (orig-surf "sub" (list (map "w" init-w "h" init-h "title" spawn-name "embed" true "slot" slot)))
                              (catch e
-                               (fail-slot! slot (to-str e))
+                               (fail-slot! slot (non-empty-err e "surface sub failed"))
                                nil))))
               (when (fn? surf)
                 (when (map? placed)
                   (try (surf "place" (list (get placed "cx") (get placed "cy") (get placed "cw") (get placed "ch") (get placed "vis"))) (catch _ nil)))
-                (when use-amber
-                  (try (surf "filter" (list (map "ramp" p3-ramp))) (catch _ nil)))
                 (when muted
                   (try (surf "mute" (list true)) (catch _ nil)))
-                (let ((pid (try
-                             (orig-proc "spawn" (list (map "ref" ref "name" spawn-name "pins" cpins "surface" surf)))
-                             (catch e
-                               (try (surf "close" (list)) (catch _ nil))
-                               (fail-slot! slot (to-str e))
-                               nil))))
-                  (when (not (nil? pid))
-                    (let ((sinfo (try (surf "info" (list)) (catch _ (map)))))
-                      (let ((title (to-str (get sinfo "title" spawn-name)))
-                            (badge (to-str (get sinfo "pins_badge" "[surface]"))))
-                        (set-slot! slot (assoc s
-                          "pid" pid "surf" surf "stat" 2 "frames" 0
-                          "title" title "badge" badge "err" ""
-                          "caps" caps "ref" ref))
-                        (set! stepped (dissoc stepped (sk slot)))
-                        (poll-slot-events! slot))))))))))
+                (let ((spawn-spec (if (str? raw-override)
+                                    (map "raw" raw-override "name" spawn-name "pins" cpins "surface" surf)
+                                    (map "ref" ref "name" spawn-name "pins" cpins "surface" surf))))
+                  (let ((pid (try
+                               (orig-proc "spawn" (list spawn-spec))
+                               (catch e
+                                 (try (surf "close" (list)) (catch _ nil))
+                                 (fail-slot! slot (non-empty-err e "spawn failed"))
+                                 nil))))
+                    (when (not (nil? pid))
+                      (let ((pstat (try (orig-proc "stat" (list pid)) (catch _ nil))))
+                        (if (and (map? pstat) (not (get pstat "alive" true)))
+                          (do
+                            (try (orig-proc "kill" (list pid)) (catch _ nil))
+                            (fail-slot! slot (non-empty-err (get pstat "last_err" "") "spawn failed")))
+                          (let ((sinfo (try (surf "info" (list)) (catch _ (map)))))
+                            (let ((title (to-str (get sinfo "title" spawn-name)))
+                                  (badge (to-str (get sinfo "pins_badge" "[surface]")))
+                                  (eff-src (cond
+                                             ((str? raw-override) raw-override)
+                                             ((and (str? base-src) (> (len layers) 0)) (build-layered-src layers base-src))
+                                             ((str? base-src) base-src)
+                                             (else ""))))
+                              (let ((lin (format-lineage (if (map? pstat) (get pstat "lineage" nil) nil)
+                                                         spawn-name base-name layers eff-src))
+                                    (kstr (extract-keys-hint base-src)))
+                                (set-slot! slot (assoc s
+                                  "pid" pid "surf" surf "stat" 2 "frames" 0
+                                  "title" title "badge" badge "err" ""
+                                  "lineage" lin "keys" kstr
+                                  "caps" caps "ref" ref))
+                                (set! stepped (dissoc stepped (sk slot)))
+                                (poll-slot-events! slot))))))))))))))
 
       ; Extract /c/<64-hex> refs from top consecutive #! lines
       (defn extract-cas-shebangs (src)
@@ -397,7 +587,7 @@
               (let ((rid (try
                            (orig-net "req" (list (map "method" "GET" "url" (str "blob/" need-hex) "reply" rch)))
                            (catch e
-                             (fail-slot! slot (to-str e))
+                             (fail-slot! slot (non-empty-err e "net req failed"))
                              nil))))
                 (when (not (nil? rid))
                   (set! pending-fetches (assoc pending-fetches (to-str rid)
@@ -406,56 +596,197 @@
 
       (defn continue-cas-spawn! (slot gen root-ref hops w h caps)
         (when (= gen (cur-gen slot))
-          (let ((need-hex (find-missing-cas-hex root-ref)))
-            (if (nil? need-hex)
-              (finish-spawn! slot root-ref (str "win" slot ":" (str/slice root-ref 0 (min 15 (str/len root-ref)))) w h caps)
-              (queue-cas-fetch! slot gen root-ref need-hex hops w h caps)))))
+          (let ((s (get-slot slot))
+                (eff-ref root-ref))
+            (when (and (map? s) (nil? (get s "base_src" nil)) (str? (get s "base_ref" nil)) (fn? orig-cas))
+              (let ((bsrc (try (orig-cas "get" (list (get s "base_ref"))) (catch _ nil))))
+                (when (str? bsrc)
+                  (let ((ns (assoc s "base_src" bsrc "keys" (extract-keys-hint bsrc) "src_ver" (next-src-ver!))))
+                    (set-slot! slot ns)
+                    (set! s ns)))))
+            (when (and (map? s) (> (len (get s "layers" (list))) 0)
+                       (str? (get s "base_src" nil)) (= eff-ref (get s "base_ref" "")) (fn? orig-cas))
+              (let ((wrapped (build-layered-src (get s "layers") (get s "base_src"))))
+                (let ((wref (try (orig-cas "put" (list wrapped))
+                              (catch e (fail-slot! slot (non-empty-err e "cas put failed")) nil))))
+                  (when (not (nil? wref))
+                    (set! eff-ref wref)))))
+            (let ((s-now (get-slot slot)))
+              (when (and (map? s-now) (!= (get s-now "stat" 0) 3))
+                (let ((need-hex (find-missing-cas-hex eff-ref))
+                      (eff-caps (get s-now "caps" caps)))
+                  (if (nil? need-hex)
+                    (let ((bname (let ((bn (to-str (get s-now "base_name" ""))))
+                                   (if (> (str/len bn) 0) bn (str "win" slot ":" (str/slice eff-ref 0 (min 15 (str/len eff-ref))))))))
+                      (finish-spawn! slot eff-ref nil bname w h eff-caps))
+                    (queue-cas-fetch! slot gen eff-ref need-hex hops w h eff-caps))))))))
+
+      (defn spawn-composed! (slot)
+        (let ((s (get-slot slot)))
+          (when (and (map? s) (str? (get s "base_ref" nil)) (> (str/len (get s "base_ref")) 0))
+            (let ((gen       (bump-gen! slot))
+                  (base-ref  (get s "base_ref"))
+                  (base-src  (get s "base_src" nil))
+                  (base-name (get s "base_name" base-ref))
+                  (layers    (get s "layers" (list)))
+                  (cw        (get s "w" 640))
+                  (ch        (get s "h" 400))
+                  (caps      (get s "caps" 0))
+                  (placed    (get s "placed" nil))
+                  (muted     (get s "muted" false))
+                  (src-ver   (get s "src_ver" 0))
+                  (kstr      (get s "keys" "")))
+              (close-slot-resources! slot)
+              (reset-sync! slot)
+              (set! stepped (dissoc stepped (sk slot)))
+              (set-slot! slot (map "slot" slot "gen" gen "pid" nil "surf" nil "stat" 1 "frames" 0
+                                   "title" "" "badge" "" "err" "" "lineage" "" "keys" kstr
+                                   "caps" caps "muted" muted "placed" placed "w" cw "h" ch
+                                   "base_ref" base-ref "base_src" base-src "base_name" base-name
+                                   "layers" layers "src_ver" src-ver "ref" base-ref))
+              (if (and (> (len layers) 0) (str? base-src))
+                (let ((wrapped-src (build-layered-src layers base-src)))
+                  (if (fn? orig-cas)
+                    (let ((cref (try (orig-cas "put" (list wrapped-src))
+                                  (catch e (fail-slot! slot (non-empty-err e "cas put failed")) nil))))
+                      (when (not (nil? cref))
+                        (continue-cas-spawn! slot gen cref 0 cw ch caps)))
+                    (finish-spawn! slot base-ref wrapped-src base-name cw ch caps)))
+                (if (str/starts-with? base-ref "/c/")
+                  (let ((hex (boot/cas-hex base-ref)))
+                    (if (nil? hex)
+                      (fail-slot! slot (str "E_BAD_HEADER: malformed /c/ ref '" base-ref "'"))
+                      (let ((hit (if (fn? orig-cas) (try (orig-cas "get" (list base-ref)) (catch _ nil)) nil)))
+                        (if (not (nil? hit))
+                          (continue-cas-spawn! slot gen base-ref 0 cw ch caps)
+                          (do
+                            ; Open placeholder embedded surface during WIN_LOADING so portal pixels stay sanitized
+                            (let ((ph-surf (try
+                                             (orig-surf "sub" (list (map "w" cw "h" ch "title" (str "win" slot) "embed" true "slot" slot)))
+                                             (catch _ nil))))
+                              (when (fn? ph-surf)
+                                (set-slot! slot (assoc (get-slot slot) "surf" ph-surf))
+                                (when (map? placed)
+                                  (try (ph-surf "place" (list (get placed "cx") (get placed "cy")
+                                                              (get placed "cw") (get placed "ch") (get placed "vis"))) (catch _ nil)))))
+                            (queue-cas-fetch! slot gen base-ref hex 0 cw ch caps))))))
+                  (finish-spawn! slot base-ref nil base-name cw ch caps)))))))
 
       (defn handle-spawn! (slot target w h caps)
-        ; Preserve any prior placement geometry for this slot if already placed before spawn?
-        ; On explicit respawn of a slot, kill old pid + close old surface BEFORE opening new surface!
+        ; Preserve any prior placement geometry for this slot if already placed before spawn;
+        ; on explicit respawn of a slot, kill old pid + close old surface BEFORE opening new surface!
         (let ((prev (get-slot slot))
-              (prev-placed (if (map? (get-slot slot)) (get (get-slot slot) "placed" nil) nil)))
-          (let ((gen (bump-gen! slot)))
-            (close-slot-resources! slot)
-            (reset-sync! slot)
-            (set! stepped (dissoc stepped (sk slot)))
-            (let ((cw (max 64 (min 1280 (if (> w 0) w 640))))
-                  (ch (max 64 (min 800  (if (> h 0) h 400)))))
-              (set-slot! slot (map "slot" slot "gen" gen "pid" nil "surf" nil "stat" 1 "frames" 0
-                                   "title" "" "badge" "" "err" "" "caps" caps "muted" false
-                                   "placed" prev-placed))
-              (cond
-                ; 1. Inline `#!` source -> seal immediately in CAS & spawn!
-                ((str/starts-with? target "#!")
-                 (if (not (fn? orig-cas))
-                   (fail-slot! slot "E_NO_PIN: inline win_spawn requires pin 'cas'")
-                   (let ((cref (try (orig-cas "put" (list target))
-                                 (catch e (fail-slot! slot (to-str e)) nil))))
-                     (when (not (nil? cref))
-                       (continue-cas-spawn! slot gen cref 0 cw ch caps)))))
-                ; 2. Content-addressed `/c/<sha256>` -> CAS hit or async `blob/<sha>` fetch + SHA-256 verify
-                ((str/starts-with? target "/c/")
-                 (let ((hex (boot/cas-hex target)))
-                   (if (nil? hex)
-                     (fail-slot! slot (str "E_BAD_HEADER: malformed /c/ ref '" target "'"))
-                     (let ((hit (if (fn? orig-cas) (try (orig-cas "get" (list target)) (catch _ nil)) nil)))
-                       (if (not (nil? hit))
-                         (continue-cas-spawn! slot gen target 0 cw ch caps)
-                         (do
-                           ; Open placeholder embedded surface during WIN_LOADING so portal pixels stay sanitized
-                           (let ((ph-surf (try
-                                            (orig-surf "sub" (list (map "w" cw "h" ch "title" (str "win" slot) "embed" true "slot" slot)))
-                                            (catch _ nil))))
-                             (when (fn? ph-surf)
-                               (set-slot! slot (assoc (get-slot slot) "surf" ph-surf))
-                               (when (map? prev-placed)
-                                 (try (ph-surf "place" (list (get prev-placed "cx") (get prev-placed "cy")
-                                                             (get prev-placed "cw") (get prev-placed "ch") (get prev-placed "vis"))) (catch _ nil)))))
-                           (queue-cas-fetch! slot gen target hex 0 cw ch caps)))))))
-                ; 3. Symbolic spell name (e.g. "mandelbrot_hd.c.spell", "coral-room", "tracker", "md")
-                (else
-                 (finish-spawn! slot target target cw ch caps)))))))
+              (prev-placed (if (map? (get-slot slot)) (get (get-slot slot) "placed" nil) nil))
+              (cw (max 64 (min 1280 (if (> w 0) w 640))))
+              (ch (max 64 (min 800  (if (> h 0) h 400))))
+              (init-layers (if (!= (bit/and caps 128) 0) (list "amber-crt") (list))))
+          (cond
+            ; 1. Inline `#!` source -> seal immediately in CAS & spawn!
+            ((str/starts-with? target "#!")
+             (if (not (fn? orig-cas))
+               (do
+                 (bump-gen! slot)
+                 (close-slot-resources! slot)
+                 (set-slot! slot (map "slot" slot "stat" 1 "frames" 0 "title" "" "badge" "" "err" ""
+                                      "lineage" "" "keys" (extract-keys-hint target) "caps" caps "muted" false
+                                      "placed" prev-placed "w" cw "h" ch "base_src" target "src_ver" (next-src-ver!)
+                                      "layers" init-layers))
+                 (fail-slot! slot "E_NO_PIN: inline win_spawn requires pin 'cas'"))
+               (let ((cref (try (orig-cas "put" (list target))
+                             (catch e
+                               (bump-gen! slot)
+                               (close-slot-resources! slot)
+                               (set-slot! slot (map "slot" slot "stat" 1 "frames" 0 "placed" prev-placed "w" cw "h" ch
+                                                    "base_src" target "src_ver" (next-src-ver!) "keys" (extract-keys-hint target)))
+                               (fail-slot! slot (non-empty-err e "cas put failed"))
+                               nil))))
+                 (when (not (nil? cref))
+                   (let ((bname (str "win" slot ":" (str/slice cref 0 (min 15 (str/len cref))))))
+                     (set-slot! slot (assoc (or (get-slot slot) (map))
+                       "slot" slot "w" cw "h" ch "caps" caps "muted" false "placed" prev-placed
+                       "base_ref" cref "base_src" target "base_name" bname
+                       "layers" init-layers "keys" (extract-keys-hint target) "src_ver" (next-src-ver!)))
+                     (spawn-composed! slot))))))
+            ; 2. Content-addressed `/c/<sha256>` -> CAS hit or async `blob/<sha>` fetch + SHA-256 verify
+            ((str/starts-with? target "/c/")
+             (let ((hex (boot/cas-hex target)))
+               (if (nil? hex)
+                 (do
+                   (bump-gen! slot)
+                   (close-slot-resources! slot)
+                   (set-slot! slot (map "slot" slot "stat" 1 "frames" 0 "placed" prev-placed "w" cw "h" ch))
+                   (fail-slot! slot (str "E_BAD_HEADER: malformed /c/ ref '" target "'")))
+                 (let ((hit (if (fn? orig-cas) (try (orig-cas "get" (list target)) (catch _ nil)) nil))
+                       (bname (str "win" slot ":" (str/slice target 0 (min 15 (str/len target))))))
+                   (let ((bsrc (if (str? hit) hit nil)))
+                     (set-slot! slot (assoc (or (get-slot slot) (map))
+                       "slot" slot "w" cw "h" ch "caps" caps "muted" false "placed" prev-placed
+                       "base_ref" target "base_src" bsrc "base_name" bname
+                       "layers" init-layers "keys" (extract-keys-hint bsrc) "src_ver" (next-src-ver!)))
+                     (spawn-composed! slot))))))
+            ; 3. Symbolic spell name (e.g. "mandelbrot_hd.c.spell", "coral-room", "tracker", "md")
+            (else
+             (let ((pr (if (fn? ctx-resolve) (try (ctx-resolve target) (catch _ nil)) nil)))
+               (let ((bsrc (if (and (list? pr) (>= (len pr) 2) (str? (nth pr 1))) (nth pr 1) nil)))
+                 (set-slot! slot (assoc (or (get-slot slot) (map))
+                   "slot" slot "w" cw "h" ch "caps" caps "muted" false "placed" prev-placed
+                   "base_ref" target "base_src" bsrc "base_name" target
+                   "layers" init-layers "keys" (extract-keys-hint bsrc) "src_ver" (next-src-ver!)))
+                 (spawn-composed! slot)))))))
+
+      (defn filter-out-layer (layers target)
+        (let ((out (list)))
+          (for (ly layers)
+            (when (!= ly target) (set! out (push out ly))))
+          out))
+
+      (defn clear-amber-bit (caps)
+        (if (!= (bit/and caps 128) 0) (- caps 128) caps))
+
+      (defn handle-wrap! (slot raw-layer)
+        (let ((s (get-slot slot)))
+          (when (and (map? s) (str? (get s "base_ref" nil)) (> (str/len (get s "base_ref")) 0))
+            (let ((ly (norm-layer-name raw-layer))
+                  (cur-layers (get s "layers" (list)))
+                  (cur-caps   (get s "caps" 0)))
+              (when (and (not (str/contains? ly "\n")) (not (str/contains? ly "\r")))
+                (let ((next-layers cur-layers)
+                      (next-caps   cur-caps)
+                      (changed     true))
+                  (cond
+                    ((= (str/len ly) 0)
+                     (set! next-layers (list))
+                     (set! next-caps (clear-amber-bit cur-caps)))
+                    ((list/contains? cur-layers ly)
+                     (set! next-layers (filter-out-layer cur-layers ly))
+                     (when (= ly "amber-crt") (set! next-caps (clear-amber-bit cur-caps))))
+                    ((< (len cur-layers) 4)
+                     (set! next-layers (concat (list ly) cur-layers)))
+                    (else (set! changed false)))
+                  (when changed
+                    (set-slot! slot (assoc s "layers" next-layers "caps" next-caps))
+                    (when (not (and (= (get s "stat" 0) 1) (nil? (get s "base_src" nil))))
+                      (spawn-composed! slot)))))))))
+
+      (defn handle-set-caps! (slot new-caps)
+        (let ((s (get-slot slot)))
+          (when (and (map? s) (str? (get s "base_ref" nil)) (> (str/len (get s "base_ref")) 0))
+            (let ((old-caps   (get s "caps" 0))
+                  (cur-layers (get s "layers" (list)))
+                  (old-amb    (!= (bit/and (get s "caps" 0) 128) 0))
+                  (new-amb    (!= (bit/and new-caps 128) 0)))
+              (let ((next-layers
+                      (cond
+                        ((and (not old-amb) new-amb)
+                         (if (and (not (list/contains? cur-layers "amber-crt")) (< (len cur-layers) 4))
+                           (concat (list "amber-crt") cur-layers)
+                           cur-layers))
+                        ((and old-amb (not new-amb))
+                         (filter-out-layer cur-layers "amber-crt"))
+                        (else cur-layers))))
+                (set-slot! slot (assoc s "caps" new-caps "layers" next-layers))
+                (when (not (and (= (get s "stat" 0) 1) (nil? (get s "base_src" nil))))
+                  (spawn-composed! slot)))))))
 
       (defn drain-rio-net! ()
         (when (and (not (nil? rio-net-ch)) (> (len (keys pending-fetches)) 0))
@@ -528,11 +859,11 @@
             (let ((act-s (if (= act 1) "down" "up"))
                   (k (if (> code 0) (code->key code) (special-ch->key ch)))
                   (txt (if (and (>= ch 32) (<= ch 126)) (str/from-bytes (list ch)) "")))
-              (let ((ok (orig-proc "event" (list (get s "pid") (map "type" "key" "key" k "action" act-s "text" txt)))))
+              (let ((ok (orig-proc "event" (list (get s "pid") (map "type" "key" "key" k "action" act-s "text" txt "mods" last-key-mods)))))
                 (if ok
                   (poll-slot-events! slot)
                   (let ((st (try (orig-proc "stat" (list (get s "pid"))) (catch _ nil))))
-                    (set-slot! slot (assoc s "stat" 3 "err" (if (map? st) (get st "last_err" "key error") "key error"))))))))))
+                    (set-slot! slot (assoc s "stat" 3 "err" (non-empty-err (if (map? st) (get st "last_err" "") "") "key error"))))))))))
 
       (defn drain-rio-cmds! ()
         (when (not (nil? parent-wid))
@@ -549,12 +880,19 @@
                         (a2   (orig-comp "call" (list parent-wid "rio_cmd_val" i 4)))
                         (a3   (orig-comp "call" (list parent-wid "rio_cmd_val" i 5)))
                         (a4   (orig-comp "call" (list parent-wid "rio_cmd_val" i 6))))
-                    (if (= op 1)
-                      (let ((str-val (if (> a4 0)
-                                       (orig-comp "read" (list parent-wid (+ sp-base a3) a4 "utf8"))
-                                       "")))
-                        (set! cmds (push cmds (list 1 slot a0 a1 a2 str-val))))
-                      (set! cmds (push cmds (list op slot a0 a1 a2 a3 a4)))))
+                    (cond
+                      ((= op 1)
+                       (let ((str-val (if (> a4 0)
+                                        (orig-comp "read" (list parent-wid (+ sp-base a3) a4 "utf8"))
+                                        "")))
+                         (set! cmds (push cmds (list 1 slot a0 a1 a2 str-val)))))
+                      ((= op 8)
+                       (let ((str-val (if (> a1 0)
+                                        (orig-comp "read" (list parent-wid (+ sp-base a0) a1 "utf8"))
+                                        "")))
+                         (set! cmds (push cmds (list 8 slot str-val)))))
+                      (else
+                       (set! cmds (push cmds (list op slot a0 a1 a2 a3 a4))))))
                   (set! i (+ i 1)))
                 (orig-comp "call" (list parent-wid "rio_cmd_clear"))
 
@@ -583,7 +921,7 @@
                                            (if (orig-proc "event" (list pid (map "type" "resize" "w" nw "h" nh)))
                                              (poll-slot-events! slot)
                                              (let ((st (try (orig-proc "stat" (list pid)) (catch _ nil))))
-                                               (set-slot! slot (assoc (get-slot slot) "stat" 3 "err" (if (map? st) (get st "last_err" "resize error") "resize error"))))))))))))))
+                                               (set-slot! slot (assoc (get-slot slot) "stat" 3 "err" (non-empty-err (if (map? st) (get st "last_err" "") "") "resize error"))))))))))))))
                           ; 3: MOUSE (act, btn, lx, ly)
                           ((= op 3)
                            (let ((s (get-slot slot)))
@@ -597,7 +935,7 @@
                                        (if ok
                                          (poll-slot-events! slot)
                                          (let ((st (try (orig-proc "stat" (list (get s "pid"))) (catch _ nil))))
-                                           (set-slot! slot (assoc s "stat" 3 "err" (if (map? st) (get st "last_err" "mouse error") "mouse error"))))))))))))
+                                           (set-slot! slot (assoc s "stat" 3 "err" (non-empty-err (if (map? st) (get st "last_err" "") "") "mouse error"))))))))))))
                           ; 4: KEY (code, act, ch)
                           ((= op 4)
                            (let ((code (nth c 2)) (act (nth c 3)) (ch (nth c 4)))
@@ -624,6 +962,12 @@
                                (set-slot! slot (assoc s "muted" fl))
                                (when (fn? (get s "surf" nil))
                                  (try ((get s "surf") "mute" (list fl)) (catch _ nil))))))
+                          ; 8: WRAP (layer_ref)
+                          ((= op 8)
+                           (handle-wrap! slot (nth c 2)))
+                          ; 9: SET_CAPS (new_caps)
+                          ((= op 9)
+                           (handle-set-caps! slot (nth c 2)))
                           (else nil))))
                     (set! ci (+ ci 1)))))))))
 
@@ -631,15 +975,24 @@
         (let ((s (get-slot slot)))
           (when (and (map? s) (= (get s "stat" 0) 2) (not (nil? (get s "pid" nil))))
             (let ((pid (get s "pid")))
-              (let ((ok (orig-proc "step" (list pid do-tick))))
+              (let ((ok (try (orig-proc "step" (list pid do-tick))
+                          (catch e
+                            (set-slot! slot (assoc s "stat" 3 "err" (non-empty-err e "child step failed")))
+                            (reset-sync! slot)
+                            nil))))
                 (set! stepped (assoc stepped (sk slot) true))
-                (if ok
-                  (let ((st (try (orig-proc "stat" (list pid)) (catch _ nil))))
-                    (let ((fr (if (map? st) (get st "frames" (+ (get s "frames" 0) 1)) (+ (get s "frames" 0) 1))))
-                      (set-slot! slot (assoc s "frames" fr))
-                      (poll-slot-events! slot)))
-                  (let ((st (try (orig-proc "stat" (list pid)) (catch _ nil))))
-                    (set-slot! slot (assoc s "stat" 3 "err" (if (map? st) (get st "last_err" "child crashed") "child crashed"))))))))))
+                (cond
+                  ((= ok true)
+                   (let ((st (try (orig-proc "stat" (list pid)) (catch _ nil))))
+                     (let ((fr (if (map? st) (get st "frames" (+ (get s "frames" 0) 1)) (+ (get s "frames" 0) 1))))
+                       (set-slot! slot (assoc s "frames" fr))
+                       (poll-slot-events! slot))))
+                  ((= ok false)
+                   (let ((st (try (orig-proc "stat" (list pid)) (catch _ nil))))
+                     (let ((emsg (non-empty-err (if (map? st) (get st "last_err" "") "") "child crashed")))
+                       (set-slot! slot (assoc s "stat" 3 "err" emsg))
+                       (reset-sync! slot))))
+                  (else nil)))))))
 
       (defn step-all-children! (do-tick only-unstepped)
         (let ((slot 1))
@@ -656,16 +1009,22 @@
             (while (<= slot 7)
               (let ((s (get-slot slot))
                     (prev (get slot-sync (sk slot) nil)))
-                (let ((st     (if (map? s) (get s "stat" 0) 0))
-                      (frames (if (map? s) (get s "frames" 0) 0))
-                      (title  (if (map? s) (to-str (get s "title" "")) ""))
-                      (badge  (if (map? s) (to-str (get s "badge" "")) ""))
-                      (err    (if (map? s) (to-str (get s "err" "")) "")))
+                (let ((st      (if (map? s) (get s "stat" 0) 0))
+                      (frames  (if (map? s) (get s "frames" 0) 0))
+                      (title   (if (map? s) (to-str (get s "title" "")) ""))
+                      (badge   (if (map? s) (to-str (get s "badge" "")) ""))
+                      (err     (if (map? s) (to-str (get s "err" "")) ""))
+                      (lin     (if (map? s) (to-str (get s "lineage" "")) ""))
+                      (kstr    (if (map? s) (to-str (get s "keys" "")) ""))
+                      (src-ver (if (map? s) (get s "src_ver" 0) 0)))
                   (let ((p-st    (if (map? prev) (get prev "stat" -1) -1))
                         (p-fr    (if (map? prev) (get prev "frames" -1) -1))
                         (p-title (if (map? prev) (get prev "title" nil) nil))
                         (p-badge (if (map? prev) (get prev "badge" nil) nil))
-                        (p-err   (if (map? prev) (get prev "err" nil) nil)))
+                        (p-err   (if (map? prev) (get prev "err" nil) nil))
+                        (p-lin   (if (map? prev) (get prev "lineage" nil) nil))
+                        (p-keys  (if (map? prev) (get prev "keys" nil) nil))
+                        (p-sver  (if (map? prev) (get prev "src_ver" -1) -1)))
                     (when (or (!= st p-st) (!= frames p-fr))
                       (try (orig-comp "call" (list parent-wid "rio_set_meta" slot st frames)) (catch _ nil)))
                     (when (!= title p-title)
@@ -674,9 +1033,17 @@
                       (write-cstr! (orig-comp "call" (list parent-wid "rio_badge_ptr" slot)) badge 64))
                     (when (!= err p-err)
                       (write-cstr! (orig-comp "call" (list parent-wid "rio_err_ptr" slot)) err 256))
-                    (when (or (!= st p-st) (!= frames p-fr) (!= title p-title) (!= badge p-badge) (!= err p-err))
+                    (when (!= lin p-lin)
+                      (write-cstr! (orig-comp "call" (list parent-wid "rio_lin_ptr" slot)) lin 256))
+                    (when (!= kstr p-keys)
+                      (write-cstr! (orig-comp "call" (list parent-wid "rio_keys_ptr" slot)) kstr 128))
+                    (when (!= src-ver p-sver)
+                      (write-src-buf! slot (if (map? s) (get s "base_src" "") "")))
+                    (when (or (!= st p-st) (!= frames p-fr) (!= title p-title) (!= badge p-badge)
+                              (!= err p-err) (!= lin p-lin) (!= kstr p-keys) (!= src-ver p-sver))
                       (set! slot-sync (assoc slot-sync (sk slot)
-                        (map "stat" st "frames" frames "title" title "badge" badge "err" err)))))))
+                        (map "stat" st "frames" frames "title" title "badge" badge
+                             "err" err "lineage" lin "keys" kstr "src_ver" src-ver)))))))
               (set! slot (+ slot 1))))))
 
       ; ---- Wrapped OCap Pins for Desktop Parent ONLY ----
@@ -730,7 +1097,7 @@
                   "clocks"    (str (get inst "clocks" "event-driven") " [rio]")
                   "lineage"   (fn () (concat (list "rio.spell") (orig-lin)))
                   "dispose!"  dispose-rio!
-                  "has-hook?" (fn (h) (if (= h "draw") true (orig-has? h)))
+                  "has-hook?" (fn (h) (if (or (= h "draw") (= h "sync_store")) true (orig-has? h)))
                   "hook!"     (fn (h args)
                                 (cond
                                   ((= h "tick")
@@ -746,8 +1113,23 @@
                                    (drain-rio-net!)
                                    (sync-rio-state!)
                                    (orig-hook h args))
-                                  ((or (= h "mouse") (= h "key") (= h "resize"))
+                                  ((= h "key")
+                                   (set! last-key-mods (if (>= (len args) 4) (to-int (nth args 3)) 0))
+                                   (orig-hook h args)
+                                   (drain-rio-cmds!)
+                                   (set! last-key-mods 0)
+                                   (sync-rio-state!))
+                                  ((or (= h "mouse") (= h "resize"))
                                    (orig-hook h args)
                                    (drain-rio-cmds!)
                                    (sync-rio-state!))
+                                  ((= h "sync_store")
+                                   (let ((slot 1))
+                                     (while (<= slot 7)
+                                       (let ((s (get-slot slot)))
+                                         (when (and (map? s) (= (get s "stat" 0) 2) (not (nil? (get s "pid" nil)))
+                                                    (!= (bit/and (get s "caps" 0) 32) 0))
+                                           (try (orig-proc "event" (list (get s "pid") (map "type" "sync_store"))) (catch _ nil))))
+                                       (set! slot (+ slot 1))))
+                                   (orig-hook h args))
                                   (else (orig-hook h args)))))))))))))

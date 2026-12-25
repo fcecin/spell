@@ -2625,4 +2625,546 @@ int render(int t) { clear_fb(rgb(0,0,0)); fill_rect(10, 10, 120, 80, win_portal(
   }
 }
 
-console.log(`host/test_host.mjs: PASSED=${pass} FAILED=0 (RollingMAC/AmbientSeal/PerCastCAS/TopicChan/WatchdogM3M4/WasmCap/ChanMP/BootSrc/MultiWaveAudio/Ckit2D/SeedStoreSync/FrameLayer/NetHttpPolicy/PerfDefense/RioPortal)`);
+// ---- 21. Composable `#!` Portal Cascades (`win_wrap`, `win_set_caps`, `win_lineage`, `win_read_src`, `win_keys`, real `win_err`) ----
+{
+  const pxAt = (frame, x, y) => {
+    const u8 = new Uint8ClampedArray(frame.buf);
+    const o = (y * frame.w + x) * 4;
+    return [u8[o], u8[o + 1], u8[o + 2], u8[o + 3]];
+  };
+  const storeOpVal = (res, key) => {
+    const hits = (res.ops || []).filter((o) => o.kind === 'store_put' && o.key === key);
+    return hits.length > 0 ? hits[hits.length - 1].val : null;
+  };
+
+  // 21a: Live win_wrap("amber-crt"), win_wrap("profile"), toggle-off, win_wrap("") unwrap,
+  //      win_lineage, win_read_src (exact base readback + symbolic spell + crashed spell),
+  //      win_keys (#! keys:, /* keys: */, ; keys:, undeclared), and real non-empty win_err!
+  const origOffscreen = sandbox.OffscreenCanvas;
+  try {
+    sandbox.OffscreenCanvas = undefined; // prove profile overlay & amber ramp both render in headless draw2dSoftware too
+    const core = sandbox.__SPELL_CREATE_CORE__(() => {});
+    await core.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+
+    const colorChildSrc = [
+      '#! c-kit',
+      '#! keys: [Arrows] Move  [Space] Fire',
+      'int frame_w(void) { return 0; }',
+      'int render(int t) { clear_fb(rgb(40, 120, 255)); return 0; }',
+    ].join('\n') + '\n';
+
+    const cCommentKeysSrc = [
+      '#! c-kit',
+      '/* keys: [Click] Paint  [C] Clear */',
+      'int render(int t) { clear_fb(rgb(20, 20, 20)); return 0; }',
+    ].join('\n') + '\n';
+
+    const trackerKeysSrc = [
+      '#! tracker',
+      '; keys: [Space] Play  [R] Reset',
+      'TITLE KEYS TEST',
+      'BPM 120',
+      'CH1 C4 . E4 .',
+    ].join('\n') + '\n';
+
+    const noKeysSrc = '#! md\n# Plain Paper\nNo keys header here.\n';
+
+    const cascadeDesk = `#! rio
+#! c-kit
+int init(void) {
+  win_spawn(1, ${JSON.stringify(colorChildSrc)}, 600, 360, WIN_CAP_COMPUTE | WIN_CAP_CLOCK);
+  win_place(1, 20, 20, 600, 360, 1);
+  win_mute(1, 1);
+  win_spawn(2, "mandelbrot_hd.c.spell", 160, 120, WIN_CAP_COMPUTE);
+  win_place(2, 20, 20, 160, 120, 0);
+  win_spawn(3, ${JSON.stringify(cCommentKeysSrc)}, 160, 120, WIN_CAP_COMPUTE);
+  win_spawn(4, ${JSON.stringify(trackerKeysSrc)}, 160, 120, 0);
+  win_spawn(5, ${JSON.stringify(noKeysSrc)}, 160, 120, 0);
+  win_spawn(6, "bad_floor_val.spell", 160, 120, 0);
+  return 0;
+}
+int on_key(int c) {
+  if (c == 6) win_wrap(1, "amber-crt");          // 'r'
+  else if (c == 7) win_wrap(1, "profile");       // 'p'
+  else if (c == 8) win_wrap(1, "");              // 's': unwrap all
+  else if (c == 9) win_wrap(2, "amber-crt");     // 'g': wrap symbolic spell
+  else if (c == 10) win_wrap(1, "no_such_ly");   // 'c': broken layer -> WIN_CRASHED + real win_err
+  return 0;
+}
+int render(int t) {
+  char b[256];
+  char sb[1024];
+  win_lineage(1, b, 256); store_put("s1_lin", b);
+  win_lineage(2, b, 256); store_put("s2_lin", b);
+  if (t == 0) {
+    char k1[128]; char k3[128]; char k4[128]; char k5[128];
+    win_keys(1, k1, 128); win_keys(3, k3, 128); win_keys(4, k4, 128); win_keys(5, k5, 128);
+    store_put("s1_keys", k1);
+    store_put("s3_keys", k3);
+    store_put("s4_keys", k4);
+    store_put("s5_keys", k5);
+    if (win_read_src(2, sb, 1024) > 0) store_put("s2_src_head", sb);
+  }
+  if (win_read_src(1, sb, 1024) > 0) store_put("s1_src", sb);
+  if (win_stat(1) == WIN_CRASHED) {
+    win_err(1, b, 256);
+    store_put("s1_err", b);
+  }
+  if (win_stat(6) == WIN_CRASHED) {
+    win_err(6, b, 256);
+    store_put("s6_err", b);
+  }
+  clear_fb(rgb(0, 0, 0));
+  fill_rect(20, 20, 600, 360, win_portal(1));
+  return 0;
+}
+`;
+    const r0 = await core.handle({
+      cmd: 'boot', name: 'rio_cascade.c.spell', source: cascadeDesk,
+      extraSpells: { 'bad_floor_val.spell': '42' },
+    });
+    const r0b = await core.handle({ cmd: 'step', doTick: true });
+    const f0 = r0.frames.find((f) => f.sid === 's0');
+    const pBase = pxAt(f0, 100, 150);
+    // Expected P3 amber for rgb(40, 120, 255): lum = (40*30 + 120*59 + 255*11) / 25500 = 11085 / 25500
+    const lum = (40 * 30 + 120 * 59 + 255 * 11) / 25500;
+    const expAmb = [(12 + lum * 243) | 0, (5 + lum * 182) | 0, (0 + lum * 32) | 0];
+
+    check('win_lineage reports clean initial #! tower on frame 0 (c-kit -> c-wasm & c-wasm)',
+      storeOpVal(r0, 's1_lin') === 'c-kit -> c-wasm' &&
+      storeOpVal(r0, 's2_lin') === 'c-wasm' &&
+      pBase[0] === 40 && pBase[1] === 120 && pBase[2] === 255,
+      JSON.stringify({ s1Lin: storeOpVal(r0, 's1_lin'), s2Lin: storeOpVal(r0, 's2_lin'), pBase }));
+
+    check('win_read_src synchronously returns exact verified base UTF-8 source for inline AND symbolic spells',
+      storeOpVal(r0, 's1_src') === colorChildSrc &&
+      String(storeOpVal(r0, 's2_src_head') || '').startsWith('#! c-wasm\n'),
+      JSON.stringify({ s1Match: storeOpVal(r0, 's1_src') === colorChildSrc, s2Head: String(storeOpVal(r0, 's2_src_head') || '').slice(0, 32) }));
+
+    check('win_keys parses #! keys:, /* keys: ... */, ; keys: and returns "" when undeclared',
+      storeOpVal(r0, 's1_keys') === '[Arrows] Move  [Space] Fire' &&
+      storeOpVal(r0, 's3_keys') === '[Click] Paint  [C] Clear' &&
+      storeOpVal(r0, 's4_keys') === '[Space] Play  [R] Reset' &&
+      storeOpVal(r0, 's5_keys') === '',
+      JSON.stringify({
+        s1: storeOpVal(r0, 's1_keys'), s3: storeOpVal(r0, 's3_keys'),
+        s4: storeOpVal(r0, 's4_keys'), s5: storeOpVal(r0, 's5_keys'),
+      }));
+
+    check('non-machine floor spell transitions to WIN_CRASHED with real non-empty win_err (never "")',
+      String(storeOpVal(r0b, 's6_err') || '').includes('E_NOT_MACHINE'),
+      JSON.stringify({ s6Err: storeOpVal(r0b, 's6_err') }));
+
+    // 1. Live win_wrap(1, "amber-crt") -> exact P3 amber pixel ramp + updated lineage!
+    await core.handle({ cmd: 'key', key: 'r', action: 'down', text: 'r' });
+    const rAmb = await core.handle({ cmd: 'step', doTick: false });
+    const pAmb = pxAt(rAmb.frames.find((f) => f.sid === 's0'), 100, 150);
+    check('win_wrap(1, "amber-crt") hot-reloads slot with P3 amber ramp & updates win_lineage',
+      storeOpVal(rAmb, 's1_lin') === 'amber-crt -> c-kit -> c-wasm' &&
+      pAmb[0] === expAmb[0] && pAmb[1] === expAmb[1] && pAmb[2] === expAmb[2],
+      JSON.stringify({ lin: storeOpVal(rAmb, 's1_lin'), pAmb, expAmb }));
+
+    // 2. Stack win_wrap(1, "profile") on top of amber-crt -> 2-layer tower + profile border drawn!
+    await core.handle({ cmd: 'key', key: 'p', action: 'down', text: 'p' });
+    const rProf = await core.handle({ cmd: 'step', doTick: false });
+    const fProf = rProf.frames.find((f) => f.sid === 's0');
+    const pProfBg = pxAt(fProf, 100, 150);     // still P3 amber outside profile box!
+    const pProfBorder = pxAt(fProf, 20 + 344, 20 + 28); // profile #7bf1a8 border (123, 241, 168)
+    check('win_wrap(1, "profile") composes profile -> amber-crt -> c-kit -> c-wasm & renders live overlay',
+      storeOpVal(rProf, 's1_lin') === 'profile -> amber-crt -> c-kit -> c-wasm' &&
+      pProfBg[0] === expAmb[0] && pProfBg[1] === expAmb[1] && pProfBg[2] === expAmb[2] &&
+      pProfBorder[0] === 123 && pProfBorder[1] === 241 && pProfBorder[2] === 168,
+      JSON.stringify({ lin: storeOpVal(rProf, 's1_lin'), pProfBg, pProfBorder }));
+
+    // 3. Call win_wrap(1, "amber-crt") again -> toggles amber-crt OFF while keeping profile!
+    await core.handle({ cmd: 'key', key: 'r', action: 'down', text: 'r' });
+    const rTog = await core.handle({ cmd: 'step', doTick: false });
+    const pTog = pxAt(rTog.frames.find((f) => f.sid === 's0'), 100, 150);
+    check('win_wrap(1, "amber-crt") when already active toggles amber-crt OFF cleanly while keeping profile',
+      storeOpVal(rTog, 's1_lin') === 'profile -> c-kit -> c-wasm' &&
+      pTog[0] === 40 && pTog[1] === 120 && pTog[2] === 255,
+      JSON.stringify({ lin: storeOpVal(rTog, 's1_lin'), pTog }));
+
+    // 4. Call win_wrap(1, "") -> unwraps completely back to base!
+    await core.handle({ cmd: 'key', key: 's', action: 'down', text: 's' });
+    const rUnwrap = await core.handle({ cmd: 'step', doTick: false });
+    const fUnwrap = rUnwrap.frames.find((f) => f.sid === 's0');
+    const pUnwrapBg = pxAt(fUnwrap, 100, 150);
+    const pUnwrapNoProf = pxAt(fUnwrap, 20 + 344, 20 + 28);
+    check('win_wrap(1, "") unwraps all layers back to base spell & restores pixels',
+      storeOpVal(rUnwrap, 's1_lin') === 'c-kit -> c-wasm' &&
+      pUnwrapBg[0] === 40 && pUnwrapBg[1] === 120 && pUnwrapBg[2] === 255 &&
+      pUnwrapNoProf[0] === 40 && pUnwrapNoProf[1] === 120 && pUnwrapNoProf[2] === 255,
+      JSON.stringify({ lin: storeOpVal(rUnwrap, 's1_lin'), pUnwrapBg, pUnwrapNoProf }));
+
+    // 5. Symbolic spell wrap (slot 2 mandelbrot_hd.c.spell -> amber-crt -> c-wasm)
+    await core.handle({ cmd: 'key', key: 'g', action: 'down', text: 'g' });
+    const rSym = await core.handle({ cmd: 'step', doTick: false });
+    check('win_wrap works on symbolic spell (mandelbrot_hd.c.spell -> amber-crt -> c-wasm)',
+      storeOpVal(rSym, 's2_lin') === 'amber-crt -> c-wasm',
+      JSON.stringify({ s2Lin: storeOpVal(rSym, 's2_lin') }));
+
+    // 6. Broken layer wrap -> WIN_CRASHED with real E_NOT_FOUND in win_err, base_src still readable, & win_wrap("") recovers!
+    await core.handle({ cmd: 'key', key: 'c', action: 'down', text: 'c' });
+    const rBad = await core.handle({ cmd: 'step', doTick: false });
+    const badErr = String(storeOpVal(rBad, 's1_err') || '');
+    const srcWhileCrashed = storeOpVal(rBad, 's1_src');
+    await core.handle({ cmd: 'key', key: 's', action: 'down', text: 's' });
+    const rRec = await core.handle({ cmd: 'step', doTick: false });
+    const pRec = pxAt(rRec.frames.find((f) => f.sid === 's0'), 100, 150);
+    check('broken win_wrap captures real E_NOT_FOUND in win_err, keeps win_read_src readable, and win_wrap("") recovers slot',
+      badErr.includes('E_NOT_FOUND') &&
+      srcWhileCrashed === colorChildSrc &&
+      storeOpVal(rRec, 's1_lin') === 'c-kit -> c-wasm' &&
+      pRec[0] === 40 && pRec[1] === 120 && pRec[2] === 255,
+      JSON.stringify({ badErr, srcOk: srcWhileCrashed === colorChildSrc, recLin: storeOpVal(rRec, 's1_lin'), pRec }));
+  } finally {
+    sandbox.OffscreenCanvas = origOffscreen;
+  }
+
+  // 21b: win_set_caps(slot, new_caps) hot-attenuating pins & live Event Horizon badge update
+  {
+    const capsCore = sandbox.__SPELL_CREATE_CORE__(() => {});
+    await capsCore.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false, store: { secret_k: 'OK' } });
+
+    const capChildSrc = [
+      '#! c-kit',
+      'int has_ch = 0; int has_st = 0;',
+      'int init(void) {',
+      '  has_ch = (chan_send("probe") == 0) ? 1 : 0;',
+      '  char b[16];',
+      '  has_st = (store_get("secret_k", b, 16) == 2 && b[0] == \'O\') ? 1 : 0;',
+      '  return 0;',
+      '}',
+      'int render(int t) {',
+      '  clear_fb(rgb(has_ch ? 255 : 0, has_st ? 255 : 0, 200));',
+      '  return 0;',
+      '}',
+    ].join('\n') + '\n';
+
+    const capsDesk = `#! rio
+#! c-kit
+int init(void) {
+  win_spawn(1, ${JSON.stringify(capChildSrc)}, 240, 160, WIN_CAP_COMPUTE | WIN_CAP_CHAN | WIN_CAP_STORE);
+  win_place(1, 20, 20, 240, 160, 1);
+  return 0;
+}
+int on_key(int c) {
+  if (c == 6) win_set_caps(1, WIN_CAP_COMPUTE);                        // 'r': revoke chan + store
+  else if (c == 7) win_set_caps(1, WIN_CAP_COMPUTE | WIN_CAP_AMBER);   // 'p': add amber via caps bit 128
+  else if (c == 8) win_set_caps(1, WIN_CAP_COMPUTE);                   // 's': clear amber bit 128
+  else if (c == 9) win_set_caps(1, 0);                                 // 'g': revoke compute too!
+  return 0;
+}
+int render(int t) {
+  char b[128];
+  win_badge(1, b, 128); store_put("s1_badge", b);
+  win_lineage(1, b, 128); store_put("s1_lin", b);
+  clear_fb(rgb(0, 0, 0));
+  fill_rect(20, 20, 240, 160, win_portal(1));
+  return 0;
+}
+`;
+    const rC0 = await capsCore.handle({ cmd: 'boot', name: 'rio_caps.c.spell', source: capsDesk });
+    const pC0 = pxAt(rC0.frames.find((f) => f.sid === 's0'), 60, 60);
+    check('win_set_caps baseline: slot starts with [chan, compute, store, surface] and active chan+store',
+      storeOpVal(rC0, 's1_badge') === '[chan, compute, store, surface]' &&
+      pC0[0] === 255 && pC0[1] === 255 && pC0[2] === 200,
+      JSON.stringify({ badge: storeOpVal(rC0, 's1_badge'), pC0 }));
+
+    // Hot-revoke chan + store -> badge becomes [compute, surface], child sees chan_send==-1 & store_get==-1!
+    await capsCore.handle({ cmd: 'key', key: 'r', action: 'down', text: 'r' });
+    const rC1 = await capsCore.handle({ cmd: 'step', doTick: false });
+    const pC1 = pxAt(rC1.frames.find((f) => f.sid === 's0'), 60, 60);
+    const lastOpC1 = rC1.ops[rC1.ops.length - 1];
+    const hostBadgeTxt = (lastOpC1 && lastOpC1.kind === 'surface_draw')
+      ? lastOpC1.cmds.filter((c) => c[0] === 'text').map((c) => c[3]).join('|')
+      : '';
+    check('win_set_caps(1, WIN_CAP_COMPUTE) hot-revokes chan & store and updates host Event Horizon badge live',
+      storeOpVal(rC1, 's1_badge') === '[compute, surface]' &&
+      hostBadgeTxt.includes('[compute, surface]') &&
+      pC1[0] === 0 && pC1[1] === 0 && pC1[2] === 200,
+      JSON.stringify({ badge: storeOpVal(rC1, 's1_badge'), hostBadgeTxt, pC1 }));
+
+    // Toggle WIN_CAP_AMBER via win_set_caps -> composes amber-crt layer & clears cleanly!
+    await capsCore.handle({ cmd: 'key', key: 'p', action: 'down', text: 'p' });
+    const rC2 = await capsCore.handle({ cmd: 'step', doTick: false });
+    const pC2 = pxAt(rC2.frames.find((f) => f.sid === 's0'), 60, 60);
+    await capsCore.handle({ cmd: 'key', key: 's', action: 'down', text: 's' });
+    const rC3 = await capsCore.handle({ cmd: 'step', doTick: false });
+    const pC3 = pxAt(rC3.frames.find((f) => f.sid === 's0'), 60, 60);
+    check('win_set_caps toggles WIN_CAP_AMBER via real #! amber-crt layer on and off',
+      storeOpVal(rC2, 's1_lin') === 'amber-crt -> c-kit -> c-wasm' &&
+      pC2[2] < 40 && pC2[0] > pC2[2] &&
+      storeOpVal(rC3, 's1_lin') === 'c-kit -> c-wasm' &&
+      pC3[0] === 0 && pC3[1] === 0 && pC3[2] === 200,
+      JSON.stringify({ lin2: storeOpVal(rC2, 's1_lin'), pC2, lin3: storeOpVal(rC3, 's1_lin'), pC3 }));
+
+    // Revoke compute too -> badge becomes [surface] cleanly without crashing desktop!
+    await capsCore.handle({ cmd: 'key', key: 'g', action: 'down', text: 'g' });
+    const rC4 = await capsCore.handle({ cmd: 'step', doTick: false });
+    check('win_set_caps(1, 0) revokes compute cleanly & updates badge to [surface] without crashing desktop',
+      storeOpVal(rC4, 's1_badge') === '[surface]',
+      JSON.stringify({ badge: storeOpVal(rC4, 's1_badge') }));
+  }
+}
+
+// ---- 22. Live `store` Hot-Sync (`syncStore`), Batched `paste` (`sendPaste`) & Keyboard `mods` (`on_key_mod`) ----
+{
+  const pxAt = (frame, x, y) => {
+    const u8 = new Uint8ClampedArray(frame.buf);
+    const o = (y * frame.w + x) * 4;
+    return [u8[o], u8[o + 1], u8[o + 2], u8[o + 3]];
+  };
+
+  // 22a: Live sync_store updates store_get() inside running WASM32 spell WITHOUT rebooting (plus empty clear + rio child!)
+  {
+    const core = sandbox.__SPELL_CREATE_CORE__(() => {});
+    await core.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+
+    const liveStoreSpell = `#! c-kit
+int init_runs = 0; int tick_runs = 0;
+int init(void) { init_runs = init_runs + 1; return 0; }
+int tick(void) { tick_runs = tick_runs + 1; return 0; }
+int render(int t) {
+  char buf[64];
+  int n = store_get("foo", buf, 64);
+  int c0 = n > 0 ? (unsigned char)buf[0] : 0;
+  int c2 = n > 2 ? (unsigned char)buf[2] : 0;
+  clear_fb(rgb(0, 0, 0));
+  px_set(0, 0, rgb(n < 0 ? 255 : n, c0, c2));
+  px_set(1, 0, rgb(init_runs, tick_runs, 0));
+  return 0;
+}
+`;
+    const b0 = await core.handle({ cmd: 'boot', name: 'live_store.c.spell', source: liveStoreSpell });
+    const p0 = pxAt(b0.frames.find((f) => f.sid === 's0'), 0, 0);
+    await core.handle({ cmd: 'step', doTick: true });
+    await core.handle({ cmd: 'sync_store', store: { foo: 'bar' } });
+    const s1 = await core.handle({ cmd: 'step', doTick: true });
+    const f1 = s1.frames.find((f) => f.sid === 's0');
+    const p1 = pxAt(f1, 0, 0);
+    const m1 = pxAt(f1, 1, 0);
+
+    await core.handle({ cmd: 'sync_store', store: { foo: 'xyz99' } });
+    const s2 = await core.handle({ cmd: 'step', doTick: true });
+    const f2 = s2.frames.find((f) => f.sid === 's0');
+    const p2 = pxAt(f2, 0, 0);
+    const m2 = pxAt(f2, 1, 0);
+
+    await core.handle({ cmd: 'sync_store', store: {} });
+    const s3 = await core.handle({ cmd: 'step', doTick: true });
+    const p3 = pxAt(s3.frames.find((f) => f.sid === 's0'), 0, 0);
+
+    check('sync_store hot-updates store_get("foo") inside running WASM32 spell without rebooting (init_runs==1, tick_runs increments, empty clears)',
+      p0[0] === 255 &&
+      p1[0] === 3 && p1[1] === 98 && p1[2] === 114 && m1[0] === 1 && m1[1] === 2 &&
+      p2[0] === 5 && p2[1] === 120 && p2[2] === 122 && m2[0] === 1 && m2[1] === 3 &&
+      p3[0] === 255,
+      JSON.stringify({ p0, p1, m1, p2, m2, p3 }));
+
+    // Also verify sync_store propagates live into an embedded #! rio child with WIN_CAP_STORE!
+    const rioStoreDesk = `#! rio
+#! c-kit
+int init(void) {
+  win_spawn(1, ${JSON.stringify(liveStoreSpell)}, 120, 80, WIN_CAP_COMPUTE | WIN_CAP_STORE);
+  win_place(1, 10, 10, 120, 80, 1);
+  return 0;
+}
+int render(int t) { clear_fb(rgb(0,0,0)); fill_rect(10, 10, 120, 80, win_portal(1)); return 0; }
+`;
+    await core.handle({ cmd: 'boot', name: 'rio_sync_store.c.spell', source: rioStoreDesk });
+    await core.handle({ cmd: 'sync_store', store: { foo: 'bar' } });
+    const rs = await core.handle({ cmd: 'step', doTick: true });
+    const rp = pxAt(rs.frames.find((f) => f.sid === 's0'), 10, 10);
+    check('sync_store also propagates live into embedded #! rio child with WIN_CAP_STORE',
+      rp[0] === 3 && rp[1] === 98 && rp[2] === 114,
+      JSON.stringify(rp));
+  }
+
+  // 22b: Batched `paste` RPC delivers exact sequence + preserves case/newlines/tabs + caps <= 4096 + works inside #! rio!
+  {
+    const core = sandbox.__SPELL_CREATE_CORE__(() => {});
+    await core.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+
+    const pasteSpell = `#! c-kit
+int frame_w(void) { return 0; }
+char buf[5000]; int cnt = 0;
+int on_char(int ch) {
+  if (cnt < 5000) { buf[cnt] = (char)ch; cnt = cnt + 1; }
+  return 0;
+}
+int render(int t) {
+  clear_fb(rgb(0, 0, 0));
+  px_set(0, 0, rgb(cnt & 255, (cnt >> 8) & 255, cnt > 0 ? (unsigned char)buf[0] : 0));
+  px_set(1, 0, rgb(cnt > 5 ? (unsigned char)buf[5] : 0, cnt > 6 ? (unsigned char)buf[6] : 0, cnt > 7 ? (unsigned char)buf[7] : 0));
+  px_set(2, 0, rgb(cnt > 0 ? (unsigned char)buf[cnt - 1] : 0, 0, 0));
+  return 0;
+}
+`;
+    await core.handle({ cmd: 'boot', name: 'paste_app.c.spell', source: pasteSpell });
+    await core.handle({ cmd: 'paste', text: 'Hello\n\tZ!\r\n' });
+    const ps1 = await core.handle({ cmd: 'step', doTick: false });
+    const pf1 = ps1.frames.find((f) => f.sid === 's0');
+    const pp0 = pxAt(pf1, 0, 0); // cnt=10 ('H','e','l','l','o',13,9,'Z','!',13), buf[0]='H'(72)
+    const pp1 = pxAt(pf1, 1, 0); // buf[5]=13, buf[6]=9, buf[7]='Z'(90)
+    const pp2 = pxAt(pf1, 2, 0); // buf[9]=13
+    check('cmd=paste delivers multi-line text with case, Enter(13), Tab(9), and CRLF normalization in one RPC',
+      pp0[0] === 10 && pp0[1] === 0 && pp0[2] === 72 &&
+      pp1[0] === 13 && pp1[1] === 9 && pp1[2] === 90 &&
+      pp2[0] === 13,
+      JSON.stringify({ pp0, pp1, pp2 }));
+
+    // Cap enforcement <= 4096 chars per paste
+    await core.handle({ cmd: 'boot', name: 'paste_cap.c.spell', source: pasteSpell });
+    await core.handle({ cmd: 'paste', text: 'A'.repeat(5000) });
+    const ps2 = await core.handle({ cmd: 'step', doTick: false });
+    const capP = pxAt(ps2.frames.find((f) => f.sid === 's0'), 0, 0);
+    const gotCnt = capP[0] | (capP[1] << 8);
+    check('cmd=paste enforces strict <= 4096 char cap per paste RPC',
+      gotCnt === 4096 && capP[2] === 65,
+      JSON.stringify({ gotCnt, firstChar: capP[2] }));
+
+    // Paste into a #! rio desktop forwarding keys to focused child portal
+    const rioPasteDesk = `#! rio
+#! c-kit
+int init(void) {
+  win_spawn(1, ${JSON.stringify(pasteSpell)}, 120, 80, WIN_CAP_COMPUTE);
+  win_place(1, 10, 10, 120, 80, 1);
+  win_focus(1);
+  return 0;
+}
+int on_char(int ch) { win_key(1, 0, 1, ch); return 0; }
+int on_key(int c) { win_key(1, c, 1, 0); return 0; }
+int render(int t) { clear_fb(rgb(0,0,0)); fill_rect(10, 10, 120, 80, win_portal(1)); return 0; }
+`;
+    await core.handle({ cmd: 'boot', name: 'rio_paste.c.spell', source: rioPasteDesk });
+    await core.handle({ cmd: 'paste', text: 'hello\n' });
+    const rps = await core.handle({ cmd: 'step', doTick: false });
+    const rpf = rps.frames.find((f) => f.sid === 's0');
+    const rpp0 = pxAt(rpf, 10, 10); // cnt=6, buf[0]='h'(104)
+    const rpp1 = pxAt(rpf, 11, 10); // buf[5]=13
+    check('cmd=paste flows cleanly through #! rio win_key into focused child portal',
+      rpp0[0] === 6 && rpp0[2] === 104 && rpp1[0] === 13,
+      JSON.stringify({ rpp0, rpp1 }));
+  }
+
+  // 22c: Keyboard modifiers (`mods`: 1=Shift, 2=Ctrl, 4=Alt, 8=Meta) -> `on_key_mod(code, mods)` + `#! rio` pass-through!
+  {
+    const core = sandbox.__SPELL_CREATE_CORE__(() => {});
+    await core.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+
+    const modSpell = `#! c-kit
+int last_code = 0; int last_mods = 0; int key_cnt = 0; int mod_cnt = 0; int ch_cnt = 0;
+int on_key_mod(int code, int mods) { last_code = code; last_mods = mods; mod_cnt = mod_cnt + 1; return 0; }
+int on_key(int code) { key_cnt = key_cnt + 1; return 0; }
+int on_char(int ch) { ch_cnt = ch_cnt + 1; return 0; }
+int render(int t) {
+  clear_fb(rgb(0, 0, 0));
+  px_set(0, 0, rgb(last_code, last_mods, mod_cnt));
+  px_set(1, 0, rgb(key_cnt, ch_cnt, 0));
+  return 0;
+}
+`;
+    await core.handle({ cmd: 'boot', name: 'mod_app.c.spell', source: modSpell });
+    await core.handle({ cmd: 'key', key: 's', action: 'down', text: 's', mods: 2 });
+    const ms1 = await core.handle({ cmd: 'step', doTick: false });
+    const mf1 = ms1.frames.find((f) => f.sid === 's0');
+    const mp0 = pxAt(mf1, 0, 0); // code=8 ('s'), mods=2 (Ctrl), mod_cnt=1
+    const mp1 = pxAt(mf1, 1, 0); // key_cnt=1, ch_cnt=1
+    check('cmd=key with mods=2 invokes on_key_mod(8, 2) while keeping on_key and on_char intact',
+      mp0[0] === 8 && mp0[1] === 2 && mp0[2] === 1 && mp1[0] === 1 && mp1[1] === 1,
+      JSON.stringify({ mp0, mp1 }));
+
+    // Spell exporting ONLY on_key_mod (without on_key/on_char) still registers key hook and receives Ctrl+Shift+Enter!
+    const modOnlySpell = `#! c-kit
+int lc = 0; int lm = 0;
+int on_key_mod(int code, int mods) { lc = code; lm = mods; return 0; }
+int render(int t) { clear_fb(rgb(lc, lm, 99)); return 0; }
+`;
+    await core.handle({ cmd: 'boot', name: 'mod_only.c.spell', source: modOnlySpell });
+    await core.handle({ cmd: 'key', key: 'enter', action: 'down', text: '', mods: 3 });
+    const ms2 = await core.handle({ cmd: 'step', doTick: false });
+    const mp2 = pxAt(ms2.frames.find((f) => f.sid === 's0'), 0, 0);
+    check('c-wasm cartridge exporting ONLY on_key_mod receives Enter(14) + Shift|Ctrl(3)',
+      mp2[0] === 14 && mp2[1] === 3 && mp2[2] === 99,
+      JSON.stringify(mp2));
+
+    // Modifiers pass through #! rio win_key into focused child's on_key_mod!
+    const rioModDesk = `#! rio
+#! c-kit
+int init(void) {
+  win_spawn(1, ${JSON.stringify(modOnlySpell)}, 120, 80, WIN_CAP_COMPUTE);
+  win_place(1, 10, 10, 120, 80, 1);
+  win_focus(1);
+  return 0;
+}
+int on_key(int c) { win_key(1, c, 1, 0); return 0; }
+int render(int t) { clear_fb(rgb(0,0,0)); fill_rect(10, 10, 120, 80, win_portal(1)); return 0; }
+`;
+    await core.handle({ cmd: 'boot', name: 'rio_mod.c.spell', source: rioModDesk });
+    await core.handle({ cmd: 'key', key: 's', action: 'down', text: '', mods: 2 });
+    const rms = await core.handle({ cmd: 'step', doTick: false });
+    const rmp = pxAt(rms.frames.find((f) => f.sid === 's0'), 10, 10);
+    check('Ctrl modifier (mods=2) flows through #! rio win_key into focused child on_key_mod(8, 2)',
+      rmp[0] === 8 && rmp[1] === 2 && rmp[2] === 99,
+      JSON.stringify(rmp));
+  }
+
+  // 22d: `runtime_src.js` `host.syncStore`, `host.sendPaste`, `host.sendKey(..., mods)` & `H.keyMods`
+  {
+    check('H.keyMods encodes 1=Shift, 2=Ctrl, 4=Alt, 8=Meta bitmask',
+      H.keyMods({ shiftKey: true, ctrlKey: true, altKey: false, metaKey: true }) === 11 &&
+      H.keyMods({ shiftKey: false, ctrlKey: false, altKey: true, metaKey: false }) === 4 &&
+      H.keyMods({}) === 0);
+
+    const origWorker = sandbox.Worker;
+    const origDoc = sandbox.document;
+    const origUrlCreate = URL.createObjectURL;
+    const origUrlRevoke = URL.revokeObjectURL;
+    try {
+      const sent = [];
+      let dirtyCount = 0;
+      class ApiMockWorker {
+        constructor() { this.onmessage = null; }
+        postMessage(msg) {
+          sent.push(msg);
+          setTimeout(() => this.onmessage?.({ data: { id: msg.id, ok: true, result: { ok: true, runtime: 'wasm32', ops: [], frames: [], beeps: [] } } }), 1);
+        }
+        terminate() {}
+      }
+      sandbox.Worker = ApiMockWorker;
+      sandbox.document = { getElementById: () => ({ textContent: '' }), createElement: () => new sandbox.OffscreenCanvas(640, 400) };
+      URL.createObjectURL = () => 'blob:mock';
+      URL.revokeObjectURL = () => {};
+
+      const host = await H.createHost({
+        payload,
+        canvas: new sandbox.OffscreenCanvas(640, 400),
+        onDirty: () => { dirtyCount++; },
+      });
+      await host.syncStore({ foo: 'bar', num: 42 });
+      await host.sendPaste('hello\n');
+      await host.sendKey('s', 'down', 's', 2);
+      await host.boot('#! md\nhi', 'after_sync.spell');
+
+      const syncMsg = sent.find((m) => m.cmd === 'sync_store');
+      const pasteMsg = sent.find((m) => m.cmd === 'paste');
+      const keyMsg = sent.find((m) => m.cmd === 'key');
+      const bootMsg = sent.find((m) => m.cmd === 'boot');
+      check('runtime_src.js exposes host.syncStore, host.sendPaste, and host.sendKey(k, act, txt, mods) cleanly',
+        syncMsg?.store?.foo === 'bar' && syncMsg?.store?.num === '42' && dirtyCount >= 1 &&
+        pasteMsg?.text === 'hello\n' &&
+        keyMsg?.key === 's' && keyMsg?.mods === 2 &&
+        bootMsg?.store?.foo === 'bar',
+        JSON.stringify({ syncMsg, pasteMsg, keyMsg, bootStore: bootMsg?.store, dirtyCount }));
+    } finally {
+      sandbox.Worker = origWorker;
+      sandbox.document = origDoc;
+      URL.createObjectURL = origUrlCreate;
+      URL.revokeObjectURL = origUrlRevoke;
+    }
+  }
+}
+
+console.log(`host/test_host.mjs: PASSED=${pass} FAILED=0 (RollingMAC/AmbientSeal/PerCastCAS/TopicChan/WatchdogM3M4/WasmCap/ChanMP/BootSrc/MultiWaveAudio/Ckit2D/SeedStoreSync/FrameLayer/NetHttpPolicy/PerfDefense/RioPortal/RioCascades/LiveSyncPasteMods)`);

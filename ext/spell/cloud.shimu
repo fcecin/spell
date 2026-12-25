@@ -1080,9 +1080,13 @@
            (let ((pid (to-str (nth av 0)))
                  (do-tick (if (>= (len av) 2) (nth av 1) true)))
              (let ((p (get procs pid nil)))
-               (if (or (nil? p) (not (get p "alive" false)) (not (map? (get p "inst" nil))))
-                 false
-                 (let ((inst (get p "inst"))
+                 (if (or (nil? p) (not (get p "alive" false)))
+                   false
+                   (if (not (map? (get p "inst" nil)))
+                     (do
+                       (set! procs (assoc procs pid (assoc p "alive" false "last_err" "E_NOT_MACHINE: spell did not return a machine")))
+                       false)
+                     (let ((inst (get p "inst"))
                        (surf (get p "surface" nil))
                        (t0 (now-ms)))
                    (try
@@ -1096,11 +1100,11 @@
                        (let ((dt (max 0 (- (now-ms) t0))))
                          (set! procs (assoc procs pid (assoc p "frames" (+ (get p "frames" 0) 1) "last_ms" dt))))
                        true)
-                     (catch e
-                       ; Fault-isolate failing child so sibling windows survive (H5)!
-                       (let ((emsg (to-str e)))
-                         (set! procs (assoc procs pid (assoc p "alive" false "last_err" emsg)))
-                         false))))))))
+                       (catch e
+                         ; Fault-isolate failing child so sibling windows survive (H5)!
+                         (let ((emsg (to-str e)))
+                           (set! procs (assoc procs pid (assoc p "alive" false "last_err" (if (> (str/len emsg) 0) emsg "E_FLOOR: child step failed"))))
+                           false)))))))))
 
           ((and (= cmd "event") (>= (len av) 2))
            (when read-only?
@@ -1108,9 +1112,13 @@
            (let ((pid (to-str (nth av 0)))
                  (ev  (nth av 1)))
              (let ((p (get procs pid nil)))
-               (if (or (nil? p) (not (get p "alive" false)) (not (map? (get p "inst" nil))))
-                 false
-                 (let ((inst (get p "inst"))
+                 (if (or (nil? p) (not (get p "alive" false)))
+                   false
+                   (if (not (map? (get p "inst" nil)))
+                     (do
+                       (set! procs (assoc procs pid (assoc p "alive" false "last_err" "E_NOT_MACHINE: spell did not return a machine")))
+                       false)
+                     (let ((inst (get p "inst"))
                        (et (if (map? ev) (get ev "type" "") (nth ev 0))))
                    (try
                      (do
@@ -1145,18 +1153,22 @@
                             ((get inst "hook!") "mouse" (list/slice ev 1 (len ev)))))
                          ((= et "key")
                           (if (map? ev)
-                            ((get inst "hook!") "key" (list (get ev "key" "") (get ev "action" "down") (get ev "text" "")))
+                            ((get inst "hook!") "key" (list (get ev "key" "") (get ev "action" "down") (get ev "text" "") (to-int (get ev "mods" 0))))
                             ((get inst "hook!") "key" (list/slice ev 1 (len ev)))))
                          ((= et "resize")
                           (let ((rw (if (map? ev) (to-int (get ev "w" 640)) (to-int (nth ev 1))))
                                 (rh (if (map? ev) (to-int (get ev "h" 400)) (to-int (nth ev 2)))))
                             (when ((get inst "has-hook?") "resize")
                               ((get inst "hook!") "resize" (list rw rh)))))
+                         ((= et "sync_store")
+                          (when ((get inst "has-hook?") "sync_store")
+                            ((get inst "hook!") "sync_store" (list))))
                          (else nil))
                        true)
                      (catch e
-                       (set! procs (assoc procs pid (assoc p "alive" false "last_err" (to-str e))))
-                       false)))))))
+                       (let ((emsg (to-str e)))
+                         (set! procs (assoc procs pid (assoc p "alive" false "last_err" (if (> (str/len emsg) 0) emsg "E_FLOOR: child event failed"))))
+                         false)))))))))
 
           ((and (= cmd "kill") (> (len av) 0))
            (when read-only?

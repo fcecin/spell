@@ -518,6 +518,22 @@
     let viewport = { w: 1280, h: 800 };
     let wasmInstances = new Map();
 
+    function replaceMachineStore(rawObj) {
+      machineStore = new Map();
+      machineStoreBytes = 0;
+      if (!rawObj || typeof rawObj !== 'object') return;
+      for (const [k, v] of Object.entries(rawObj)) {
+        const ks = String(k || '').slice(0, 128);
+        const vs = String(v ?? '');
+        if (!ks || ks.indexOf('\x00') >= 0 || vs.indexOf('\x00') >= 0) continue;
+        const vb = enc.encode(vs).length;
+        if (vb > MAX_STORE_VAL_BYTES || machineStore.size >= MAX_STORE_KEYS) continue;
+        if (machineStoreBytes + vb > MAX_STORE_TOTAL_BYTES) continue;
+        machineStore.set(ks, vs);
+        machineStoreBytes += vb;
+      }
+    }
+
     function callHarness(op, argForms) {
       vmVirgin = false;
       vmCallSeq += 1;
@@ -1532,18 +1548,7 @@
           };
         }
         if (msg.store && typeof msg.store === 'object') {
-          machineStore = new Map();
-          machineStoreBytes = 0;
-          for (const [k, v] of Object.entries(msg.store)) {
-            const ks = String(k || '').slice(0, 128);
-            const vs = String(v ?? '');
-            if (!ks || ks.indexOf('\x00') >= 0 || vs.indexOf('\x00') >= 0) continue;
-            const vb = enc.encode(vs).length;
-            if (vb > MAX_STORE_VAL_BYTES || machineStore.size >= MAX_STORE_KEYS) continue;
-            if (machineStoreBytes + vb > MAX_STORE_TOTAL_BYTES) continue;
-            machineStore.set(ks, vs);
-            machineStoreBytes += vb;
-          }
+          replaceMachineStore(msg.store);
         }
         for (const [k, v] of Object.entries(payload.spells || {})) {
           if (typeof v !== 'string') throw new Error('E_BAD_PACK: non-string spell entry ' + k);
@@ -1579,18 +1584,7 @@
           };
         }
         if (msg.store && typeof msg.store === 'object') {
-          machineStore = new Map();
-          machineStoreBytes = 0;
-          for (const [k, v] of Object.entries(msg.store)) {
-            const ks = String(k || '').slice(0, 128);
-            const vs = String(v ?? '');
-            if (!ks || ks.indexOf('\x00') >= 0 || vs.indexOf('\x00') >= 0) continue;
-            const vb = enc.encode(vs).length;
-            if (vb > MAX_STORE_VAL_BYTES || machineStore.size >= MAX_STORE_KEYS) continue;
-            if (machineStoreBytes + vb > MAX_STORE_TOTAL_BYTES) continue;
-            machineStore.set(ks, vs);
-            machineStoreBytes += vb;
-          }
+          replaceMachineStore(msg.store);
         }
         const src = String(msg.source || '');
         const name = String(msg.name || 'dream.spell');
@@ -1662,7 +1656,26 @@
       }
 
       if (msg.cmd === 'key') {
-        callHarness('key', `${encodeShimuStr(msg.key || '')} ${encodeShimuStr(msg.action || 'down')} ${encodeShimuStr(msg.text || '')}`);
+        const mods = (Number(msg.mods) | 0) & 15;
+        callHarness('key', `${encodeShimuStr(msg.key || '')} ${encodeShimuStr(msg.action || 'down')} ${encodeShimuStr(msg.text || '')} ${mods}`);
+        return { ok: true, ...drainOutput() };
+      }
+
+      if (msg.cmd === 'paste') {
+        const raw = String(msg.text ?? '').replace(/\r\n?/g, '\n').slice(0, 4096);
+        if (raw.length > 0 && runJson && !vmVirgin) {
+          callHarness('paste', encodeShimuStr(raw));
+        }
+        return { ok: true, ...drainOutput() };
+      }
+
+      if (msg.cmd === 'sync_store') {
+        if (msg.store && typeof msg.store === 'object') {
+          replaceMachineStore(msg.store);
+        }
+        if (runJson && !vmVirgin) {
+          try { callHarness('sync_store', ''); } catch (_) {}
+        }
         return { ok: true, ...drainOutput() };
       }
 
