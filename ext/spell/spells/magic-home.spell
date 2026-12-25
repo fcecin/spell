@@ -728,9 +728,25 @@ int json_read_str(const char *s, int pos, int s1, char *out, int cap) {
   if (pos < 0 || pos >= s1 || s[pos] != '"') { if (cap > 0) out[0] = 0; return 0; }
   pos++; int k = 0;
   while (pos < s1 && s[pos] != '"') {
-    int ch = s[pos++];
-    if (ch == '\\' && pos < s1) { int e = s[pos++]; ch = (e == 'n' || e == 't') ? ' ' : e; }
-    if (k < cap - 1) out[k++] = (char)ch;
+    int ch = s[pos++] & 255;
+    if (ch == '\\' && pos < s1) {
+      int e = s[pos++] & 255;
+      if (e == 'u' && pos + 4 <= s1) { pos += 4; ch = '-'; }
+      else ch = (e == 'n' || e == 't' || e == 'r') ? ' ' : e;
+    } else if (ch >= 128) {
+      int b1 = (pos < s1) ? (s[pos] & 255) : 0;
+      int b2 = (pos + 1 < s1) ? (s[pos + 1] & 255) : 0;
+      if (ch == 226 && b1 == 128 && (b2 == 148 || b2 == 147)) { pos += 2; ch = '-'; }
+      else if (ch == 226 && b1 == 128 && (b2 == 152 || b2 == 153)) { pos += 2; ch = '\''; }
+      else if (ch == 226 && b1 == 128 && (b2 == 156 || b2 == 157)) { pos += 2; ch = '"'; }
+      else if (ch == 226 && b1 == 134 && b2 == 146) { pos += 2; ch = '>'; }
+      else if (ch == 195 && b1 == 151) { pos += 1; ch = 'x'; }
+      else {
+        while (pos < s1 && ((s[pos] & 192) == 128)) pos++;
+        ch = '-';
+      }
+    }
+    if (ch >= 32 && ch < 127 && k < cap - 1) out[k++] = (char)ch;
   }
   if (cap > 0) out[k] = 0; return k;
 }
