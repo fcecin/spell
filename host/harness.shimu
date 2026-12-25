@@ -181,7 +181,11 @@
       (defn active-machine () (if xray-on xray-m cur-m))
 
       (defn do-net! (reply-ch rid url status body err)
-        (raw-chan-pin "send" (_list reply-ch (map "id" rid "url" url "status" status "body" body "err" err))))
+        (try
+          (raw-chan-pin "send" (_list reply-ch (map "id" rid "url" url "status" status "body" body "err" err)))
+          (catch _
+            (let ((b2 (if (> (str/len body) 65535) (str/slice body 0 65535) "")))
+              (try (raw-chan-pin "send" (_list reply-ch (map "id" rid "url" url "status" status "body" b2 "err" err))) (catch _ nil))))))
 
       (defn do-boot! (src name)
         (when (and (map? cur-m) (_fn? (get cur-m "dispose!" nil)))
@@ -371,6 +375,7 @@
       (when (defined? audio/backends)    (set! audio/backends (_seal "audio/backends")))
       (when (defined? audio/close)       (set! audio/close (_seal "audio/close")))
       (when (defined? _VMSDK_MOD)        (set! _VMSDK_MOD nil))
+      (when (defined? _CLOUD_NET_POLICY) (set! _CLOUD_NET_POLICY nil))
       (when (defined? vmsdk/new)         (set! vmsdk/new (_seal "vmsdk/new")))
       (when (defined? vmsdk/set-mode!)   (set! vmsdk/set-mode! (_seal "vmsdk/set-mode!")))
       (when (defined? vmsdk/clear!)      (set! vmsdk/clear! (_seal "vmsdk/clear!")))

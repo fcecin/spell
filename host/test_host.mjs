@@ -1203,4 +1203,300 @@ int hud_val(void) { return clicks; }
     JSON.stringify({ lineage: fcBoot.meta?.lineage, fcBackText }));
 }
 
-console.log(`host/test_host.mjs: PASSED=${pass} FAILED=0 (RollingMAC/AmbientSeal/PerCastCAS/TopicChan/WatchdogM3M4/WasmCap/ChanMP/BootSrc/MultiWaveAudio/Ckit2D/SeedStoreSync/FrameLayer)`);
+// ---- 18. WASM32 Non-Blocking HTTP (`net_get`, `net_post`, `net_poll`) & Same-Origin Multics Policy ----
+{
+  const sha64 = 'a'.repeat(64);
+  // 18a. `resolveNetRequestUrl` same-origin route allowlist & SSRF / cross-origin POST matrix
+  for (const [label, baseHref, expectedBase] of [
+    ['ces.pubcom.org', 'https://ces.pubcom.org/service/spell/', 'https://ces.pubcom.org/service/spell/'],
+    ['localhost:4319', 'http://127.0.0.1:4319/', 'http://127.0.0.1:4319/'],
+  ]) {
+    const rSea = H.resolveNetRequestUrl('sea?latest=1', 'GET', { baseHref });
+    const rAtlas = H.resolveNetRequestUrl('atlas', 'GET', { baseHref });
+    const rBlob = H.resolveNetRequestUrl('blob/' + sha64, 'GET', { baseHref });
+    const rPub = H.resolveNetRequestUrl('publish', 'POST', { baseHref });
+    check(`resolveNetRequestUrl allows relative GET sea?latest=1 on ${label}`,
+      Boolean(rSea && rSea.sameOrigin && rSea.url === expectedBase + 'sea?latest=1'), JSON.stringify(rSea));
+    check(`resolveNetRequestUrl allows relative GET atlas on ${label}`,
+      Boolean(rAtlas && rAtlas.sameOrigin && rAtlas.url === expectedBase + 'atlas'), JSON.stringify(rAtlas));
+    check(`resolveNetRequestUrl allows relative GET blob/<64-hex> on ${label}`,
+      Boolean(rBlob && rBlob.sameOrigin && rBlob.url === expectedBase + 'blob/' + sha64), JSON.stringify(rBlob));
+    check(`resolveNetRequestUrl allows relative POST publish on ${label}`,
+      Boolean(rPub && rPub.sameOrigin && rPub.url === expectedBase + 'publish'), JSON.stringify(rPub));
+  }
+
+  const cesBase = { baseHref: 'https://ces.pubcom.org/service/spell/' };
+  const blockedNetCases = [
+    ['/m/deadbeef/cast', 'GET', cesBase],
+    ['m/deadbeef/cast', 'GET', cesBase],
+    ['https://ces.pubcom.org/service/spell/m/deadbeef/cast', 'GET', cesBase],
+    ['https://ces.pubcom.org/p/other/secret', 'GET', cesBase],
+    ['../other', 'GET', cesBase],
+    ['../etc', 'GET', cesBase],
+    ['sea/../m/deadbeef/cast', 'GET', cesBase],
+    ['//evil.com', 'GET', cesBase],
+    ['http://169.254.169.254/', 'GET', { baseHref: 'http://127.0.0.1:4319/' }],
+    ['http://127.0.0.1:9999/', 'GET', { baseHref: 'http://127.0.0.1:4319/' }],
+    ['blob/not-hex64', 'GET', cesBase],
+    ['sea?latest=1', 'POST', cesBase],
+    ['https://raw.githubusercontent.com/fcecin/spell/main/README.md', 'POST', cesBase],
+    ['https://ces.pubcom.org/service/spell/publish', 'POST', { baseHref: 'http://127.0.0.1:4319/' }],
+    ['sea?latest=1', 'GET', { baseHref: 'file:///tmp/index.html' }],
+  ];
+  for (const [u, m, o] of blockedNetCases) {
+    check(`resolveNetRequestUrl blocks ${m} ${u}`, H.resolveNetRequestUrl(u, m, o) === null);
+  }
+  check('resolveNetRequestUrl still allows external allowlisted HTTPS GET',
+    H.resolveNetRequestUrl('https://raw.githubusercontent.com/fcecin/spell/main/README.md', 'GET', cesBase)?.sameOrigin === false);
+
+  // 18b. Live WASM32 `net_get` + `net_post` + `net_poll` roundtrip, truncation, E_NET_DENIED & `chan_recv` isolation
+  const netEvents = [];
+  const core = sandbox.__SPELL_CREATE_CORE__((ev) => netEvents.push(ev));
+  await core.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+
+  const netCart = `#! c-kit
+int r_get = 0; int r_post = 0; int r_bad1 = 0; int r_bad2 = 0;
+int ok_get = 0; int ok_post = 0; int ok_denied = 0; int ok_empty = 0; int ok_chan = 0; int chan_polluted = 0;
+int init(void) {
+  int st = -1; char tmp[16];
+  if (net_poll(&st, tmp, 16) == 0) ok_empty = 1;
+  r_get = net_get("sea?latest=1&limit=24");
+  r_post = net_post("publish", "{\\"name\\":\\"hi.spell\\"}");
+  r_bad1 = net_get("../etc");
+  r_bad2 = net_post("https://ces.pubcom.org/service/spell/publish", "{}");
+  return 0;
+}
+int tick(void) {
+  int st = -1; char b1[10]; char b2[64];
+  int id = net_poll(&st, b1, 10);
+  if (id > 0) {
+    if (id == r_get && st == 200 && b1[0] == '{' && b1[8] == 'u' && b1[9] == 0) ok_get = 1;
+    else if (id == r_post && st == 200 && b1[0] == '{' && b1[1] == '"' && b1[2] == 'o') ok_post = 1;
+    else if ((id == r_bad1 || id == r_bad2) && st == 0 && b1[0] == 'E' && b1[1] == '_' && b1[2] == 'N') ok_denied++;
+  }
+  int nch = chan_recv(b2, 64);
+  if (nch >= 0) {
+    if (nch == 7 && b2[0] == 'M' && b2[6] == 'G') ok_chan = 1;
+    else chan_polluted = 1;
+  }
+  return 0;
+}
+int render(int t) {
+  clear_fb(rgb(0, 0, 0));
+  px_set(0, 0, rgb((r_get == 1 && r_post == 2 && ok_empty) ? 255 : 0, ok_get ? 255 : 0, ok_post ? 255 : 0));
+  px_set(1, 0, rgb((ok_denied == 2) ? 255 : 0, (ok_chan && !chan_polluted) ? 255 : 0, 0));
+  return 0;
+}
+`;
+  await core.handle({ cmd: 'boot', name: 'net_app.c.spell', source: netCart });
+  const reqEvs = netEvents.filter((e) => e.type === 'net_req');
+  check('WASM32 net_get & net_post emit exact net_req events (and block ../etc + cross-origin POST before host!)',
+    reqEvs.length === 2 &&
+    reqEvs[0].method === 'GET' && reqEvs[0].url === 'sea?latest=1&limit=24' &&
+    reqEvs[1].method === 'POST' && reqEvs[1].url === 'publish' &&
+    reqEvs[1].body === '{"name":"hi.spell"}' && reqEvs[1].hdrs['Content-Type'] === 'application/json',
+    JSON.stringify(reqEvs));
+
+  const ep = core.getEpoch();
+  await core.handle({
+    cmd: 'deliver_net', epoch: ep, replyCh: reqEvs[0].replyCh, rid: reqEvs[0].rid,
+    url: reqEvs[0].url, status: 200, body: '{"ok":true,"items":[1,2,3]}', err: null,
+  });
+  await core.handle({
+    cmd: 'deliver_net', epoch: ep, replyCh: reqEvs[1].replyCh, rid: reqEvs[1].rid,
+    url: reqEvs[1].url, status: 200, body: '{"ok":true,"sha":"abcd"}', err: null,
+  });
+
+  // Step 4 ticks (2 denied + 2 delivered) plus 1 multiplayer chan message
+  await core.handle({ cmd: 'step', doTick: true, bcastMsgs: [{ topic: '', msg: 'MP_PING' }] });
+  await core.handle({ cmd: 'step', doTick: true });
+  await core.handle({ cmd: 'step', doTick: true });
+  const netFinal = await core.handle({ cmd: 'step', doTick: true });
+  const nfb = new Uint8ClampedArray(netFinal.frames.find((f) => f.sid === 's0').buf);
+  check('WASM32 net_poll matches rid, writes status, clamps body to cap-1 + NUL, surfaces E_NET_DENIED, and never pollutes chan_recv',
+    nfb[0] === 255 && nfb[1] === 255 && nfb[2] === 255 && nfb[4] === 255 && nfb[5] === 255,
+    `px0=${nfb[0]},${nfb[1]},${nfb[2]} px1=${nfb[4]},${nfb[5]}`);
+
+  // 18c. Absent `net` pin returns -1 / 0 gracefully (no crash!)
+  const noNetSea = `#! sea\nwindow nonet 320x200 "NoNet" -> nonet.c.spell [compute]\n`;
+  const noNetC = `#! c-kit
+int frame_w(void) { return 320; }
+int frame_h(void) { return 200; }
+int ok = 0;
+int init(void) {
+  int st = 99; char b[16];
+  if (net_get("sea?latest=1") == -1 && net_post("publish", "{}") == -1 && net_poll(&st, b, 16) == 0 && st == 99) ok = 1;
+  return 0;
+}
+int render(int t) { px_set(0, 0, ok ? rgb(0, 230, 90) : rgb(230, 0, 0)); return 0; }
+`;
+  const nnBoot = await core.handle({
+    cmd: 'boot', name: 'nonet.sea', source: noNetSea, extraSpells: { 'nonet.c.spell': noNetC },
+  });
+  const nnStep = await core.handle({ cmd: 'step', doTick: true });
+  const nnFrame = nnStep.frames.find((f) => f.sid !== 's0') || nnBoot.frames.find((f) => f.sid !== 's0');
+  const nnPx = nnFrame ? new Uint8ClampedArray(nnFrame.buf) : null;
+  check('WASM32 net_get/net_post/net_poll return -1/0 gracefully when net pin is absent',
+    Boolean(nnPx && nnPx[0] === 0 && nnPx[1] === 230 && nnPx[2] === 90),
+    nnPx ? `rgb=${nnPx[0]},${nnPx[1]},${nnPx[2]}` : 'no sub-surface frame');
+
+  // 18d. Floor-tape shadowing of `cloud/net-url-allowed?` & `cloud/safe-rel-url?` CANNOT bypass closure-captured net policy!
+  netEvents.length = 0;
+  const shadowProbe = `(fn (ctx)
+    (set! cloud/net-url-allowed? (fn (& _) true))
+    (set! cloud/safe-rel-url? (fn (& _) true))
+    (let ((np (get (get ctx "pins") "net"))
+          (s  (get (get ctx "pins") "surface")))
+      (let ((ich (np "new-inbox" (list))))
+        (np "req" (list (map "method" "GET" "url" "../other" "reply" ich)))
+        (np "req" (list (map "method" "GET" "url" "http://169.254.169.254/" "reply" ich)))
+        (let ((ms (np "poll" (list ich 8))))
+          (s "title" (list (str "DENIED=" (len ms) ":" (get (nth ms 0) "err" "")))))
+        (map "has-hook?" (fn (_) false) "hook!" (fn (_ _) nil)
+             "lineage" (fn () (list "sh")) "pins" (fn () (list "net"))
+             "readers" (fn () (list)) "user_ops" (fn () (list))))))`;
+  const shRes = await core.handle({
+    cmd: 'boot', name: 'shadow_net.spell', source: '#! shnet\n', extraSpells: { 'shnet.spell': shadowProbe },
+  });
+  const shTitle = shRes.ops.find((o) => o.kind === 'surface_title');
+  check('cloud.shimu closure-captured net policy blocks ../other & 169.254.169.254 even when globals are shadowed',
+    Boolean(shTitle && shTitle.title.includes('DENIED=2:') && shTitle.title.includes('E_NET_DENIED')) &&
+    netEvents.filter((e) => e.type === 'net_req').length === 0,
+    JSON.stringify({ shTitle, netEvents }));
+
+  // 18e. Full JS Host `createHost` enforcement: `credentials: 'omit'`, same-origin route allowlist,
+  //      POST /publish gesture + cooldown gates, concurrent cap <= 4, and 256 KiB response cap!
+  const origWorker = sandbox.Worker;
+  const origDoc = sandbox.document;
+  const origUrlCreate = URL.createObjectURL;
+  const origUrlRevoke = URL.revokeObjectURL;
+  const origFetch = sandbox.fetch;
+  const origLocation = sandbox.location;
+  try {
+    const fetchCalls = [];
+    const delivered = [];
+    const pendingFetches = [];
+    let activeWorker = null;
+
+    class NetPolicyMockWorker {
+      constructor() { this.onmessage = null; activeWorker = this; }
+      postMessage(msg) {
+        if (msg.cmd === 'init') {
+          setTimeout(() => this.onmessage?.({ data: { id: msg.id, ok: true, result: { runtime: 'wasm32', ops: [], frames: [], beeps: [] } } }), 1);
+        } else if (msg.cmd === 'deliver_net') {
+          delivered.push({ rid: msg.rid, url: msg.url, status: msg.status, body: msg.body, err: msg.err });
+          setTimeout(() => this.onmessage?.({ data: { id: msg.id, ok: true, result: { ok: true, ops: [], frames: [], beeps: [] } } }), 1);
+        } else {
+          setTimeout(() => this.onmessage?.({ data: { id: msg.id, ok: true, result: { ok: true, meta: {}, ops: [], frames: [], beeps: [] } } }), 1);
+        }
+      }
+      terminate() {}
+    }
+
+    sandbox.Worker = NetPolicyMockWorker;
+    sandbox.document = { getElementById: () => ({ textContent: '' }), createElement: () => new sandbox.OffscreenCanvas(640, 400) };
+    sandbox.location = new URL('https://ces.pubcom.org/service/spell/?m=aaaaaaaaaaaaaaaaaaaaaaaa');
+    URL.createObjectURL = () => 'blob:mock';
+    URL.revokeObjectURL = () => {};
+
+    let holdFetch = false;
+    let oversizedResp = false;
+    sandbox.fetch = (url, init) => {
+      fetchCalls.push({ url: String(url), init });
+      const makeResp = () => ({
+        ok: true, status: 200,
+        headers: { get: (k) => (k.toLowerCase() === 'content-length' && oversizedResp ? String(300000) : null) },
+        body: null,
+        arrayBuffer: async () => new TextEncoder().encode(oversizedResp ? 'x'.repeat(300000) : '{"ok":true}').buffer,
+      });
+      if (holdFetch) {
+        return new Promise((resolve) => pendingFetches.push(() => resolve(makeResp())));
+      }
+      return Promise.resolve(makeResp());
+    };
+
+    const host = await H.createHost({
+      payload,
+      canvas: new sandbox.OffscreenCanvas(640, 400),
+      netPostCooldownMs: 2500,
+    });
+
+    const emitNet = (rid, method, url, body = '') => {
+      activeWorker.onmessage({
+        data: { type: 'net_req', epoch: 1, rid, method, url, hdrs: {}, body, replyCh: 'ch1' },
+      });
+    };
+
+    // Allowed same-origin GETs + rejected /m/*, ../other, cross-origin POST, and ungated POST /publish
+    emitNet('r1', 'GET', 'sea?latest=1');
+    emitNet('r2', 'GET', 'atlas');
+    emitNet('r3', 'GET', 'blob/' + sha64);
+    emitNet('r4', 'GET', '/m/deadbeef/cast');
+    emitNet('r5', 'GET', 'm/deadbeef/cast');
+    emitNet('r6', 'GET', '../other');
+    emitNet('r7', 'POST', 'publish', '{"source":"#! md\\nhi"}'); // NO gesture yet!
+    emitNet('r8', 'POST', 'https://raw.githubusercontent.com/fcecin/spell/main/README.md', '{}');
+    await new Promise((r) => setTimeout(r, 40));
+
+    const byRid = (id) => delivered.find((d) => d.rid === id);
+    check('JS host allows GET sea?latest=1, atlas, blob/<64-hex> with credentials:omit & redirect:error',
+      byRid('r1')?.status === 200 && byRid('r2')?.status === 200 && byRid('r3')?.status === 200 &&
+      fetchCalls.length === 3 &&
+      fetchCalls[0].url === 'https://ces.pubcom.org/service/spell/sea?latest=1' &&
+      fetchCalls.every((c) => c.init.credentials === 'omit' && c.init.redirect === 'error'),
+      JSON.stringify({ fetchCalls: fetchCalls.map((c) => ({ u: c.url, cred: c.init.credentials, redir: c.init.redirect })), delivered }));
+
+    check('JS host rejects /m/deadbeef/cast, m/deadbeef/cast, ../other, ungated POST /publish & cross-origin POST with E_NET_DENIED',
+      ['r4', 'r5', 'r6', 'r7', 'r8'].every((id) => byRid(id)?.status === 0 && String(byRid(id)?.err || '').includes('E_NET_DENIED')),
+      JSON.stringify(['r4', 'r5', 'r6', 'r7', 'r8'].map(byRid)));
+
+    // User gesture unlocks POST /publish with Content-Type: application/json, then cooldown blocks immediate spam!
+    await host.sendMouse('down', 1, 20, 20);
+    emitNet('r9', 'POST', 'publish', '{"source":"#! md\\n# OK"}');
+    await new Promise((r) => setTimeout(r, 25));
+    emitNet('r10', 'POST', 'publish', '{"source":"#! md\\n# SPAM"}');
+    await new Promise((r) => setTimeout(r, 25));
+
+    const postCall = fetchCalls[3];
+    check('JS host allows POST /publish after user gesture (credentials:omit + application/json) and blocks immediate cooldown spam',
+      byRid('r9')?.status === 200 &&
+      postCall?.url === 'https://ces.pubcom.org/service/spell/publish' &&
+      postCall?.init?.method === 'POST' &&
+      postCall?.init?.credentials === 'omit' &&
+      postCall?.init?.headers?.['Content-Type'] === 'application/json' &&
+      byRid('r10')?.status === 0 && String(byRid('r10')?.err || '').includes('E_NET_DENIED'),
+      JSON.stringify({ r9: byRid('r9'), r10: byRid('r10'), postCall }));
+
+    // Concurrency cap <= 4 in-flight requests
+    holdFetch = true;
+    emitNet('c1', 'GET', 'sea?latest=1');
+    emitNet('c2', 'GET', 'atlas');
+    emitNet('c3', 'GET', 'blob/' + sha64);
+    emitNet('c4', 'GET', 'sea?limit=4');
+    emitNet('c5', 'GET', 'atlas?overflow=1');
+    await new Promise((r) => setTimeout(r, 25));
+    check('JS host caps concurrent in-flight net_req at 4 (5th fails closed with E_FUEL)',
+      pendingFetches.length === 4 && byRid('c5')?.status === 0 && String(byRid('c5')?.err || '').includes('E_FUEL'),
+      JSON.stringify({ inFlight: pendingFetches.length, c5: byRid('c5') }));
+    while (pendingFetches.length) pendingFetches.shift()();
+    holdFetch = false;
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Response cap <= 256 KiB
+    oversizedResp = true;
+    emitNet('big1', 'GET', 'atlas');
+    await new Promise((r) => setTimeout(r, 25));
+    check('JS host enforces 256 KiB response body cap on net_req with E_FUEL',
+      byRid('big1')?.status === 0 && String(byRid('big1')?.err || '').includes('E_FUEL'),
+      JSON.stringify(byRid('big1')));
+  } finally {
+    sandbox.Worker = origWorker;
+    sandbox.document = origDoc;
+    sandbox.location = origLocation;
+    URL.createObjectURL = origUrlCreate;
+    URL.revokeObjectURL = origUrlRevoke;
+    sandbox.fetch = origFetch;
+  }
+}
+
+console.log(`host/test_host.mjs: PASSED=${pass} FAILED=0 (RollingMAC/AmbientSeal/PerCastCAS/TopicChan/WatchdogM3M4/WasmCap/ChanMP/BootSrc/MultiWaveAudio/Ckit2D/SeedStoreSync/FrameLayer/NetHttpPolicy)`);

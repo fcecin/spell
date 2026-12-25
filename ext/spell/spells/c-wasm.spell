@@ -16,7 +16,8 @@
 ;   snd_play(hz, ms, wave, vol) / snd_beep(hz, ms)
 ;   store_get / store_put / store_del
 ;   chan_send(msg) / chan_recv(out, cap)
-;   sys_boot(ref) / sys_boot_src(src, name) / sys_copy(s)
+;   net_get(url) / net_post(url, body) / net_poll(status_out, body_out, cap)
+;   sys_boot(ref) / sys_boot_src(src, name) / sys_back() / sys_copy(s)
 ; ============================================================================
 
 (fn (ctx)
@@ -26,6 +27,7 @@
         (comp    (get pins "compute" nil))
         (store   (get pins "store" nil))
         (chan    (get pins "chan" nil))
+        (net     (get pins "net" nil))
         (clock   (get pins "clock" nil))
         (body    (get ctx "body"))
         (name    (get ctx "name"))
@@ -60,26 +62,36 @@
               "int fb[1048576];\n"
               "int get_fb(void) { return (int)fb; }\n"
               "int fb_bytes(void) { return 4194304; }\n"
+              "int _cw_cpy(char *d, const char *s, int lim) {\n"
+              "  int i = 0;\n"
+              "  if (s) { while (s[i] && i < lim) { d[i] = s[i]; i++; } }\n"
+              "  d[i] = 0;\n"
+              "  return i;\n"
+              "}\n"
+              "int _cw_out(char *out, int cap, const char *src, int len) {\n"
+              "  if (!out || cap <= 0) return 0;\n"
+              "  if (len >= cap) len = cap - 1;\n"
+              "  for (int i = 0; i < len; i++) out[i] = src[i];\n"
+              "  out[len] = 0;\n"
+              "  return len;\n"
+              "}\n"
               "int _snd_q[64]; int _snd_n = 0;\n"
               "int snd_play(int hz, int ms, int wave, int vol) {\n"
               "  if (_snd_n < 16 && hz >= 30 && hz <= 8000 && ms > 0) {\n"
-              "    if (ms < 5) ms = 5;\n"
-              "    if (ms > 1000) ms = 1000;\n"
+              "    if (ms < 5) ms = 5; if (ms > 1000) ms = 1000;\n"
               "    if (wave < 0 || wave > 4) wave = 0;\n"
-              "    if (vol < 1) vol = 1;\n"
-              "    if (vol > 100) vol = 100;\n"
-              "    int b = _snd_n * 4;\n"
+              "    if (vol < 1) vol = 1; if (vol > 100) vol = 100;\n"
+              "    int b = _snd_n++ << 2;\n"
               "    _snd_q[b] = hz; _snd_q[b + 1] = ms; _snd_q[b + 2] = wave; _snd_q[b + 3] = vol;\n"
-              "    _snd_n++;\n"
               "  }\n"
               "  return 0;\n"
               "}\n"
               "int snd_beep(int hz, int ms) { return snd_play(hz, ms, 0, 50); }\n"
               "int snd_drain_count(void) { int n = _snd_n; _snd_n = 0; return n; }\n"
-              "int snd_drain_hz(int i) { return _snd_q[i * 4]; }\n"
-              "int snd_drain_ms(int i) { return _snd_q[i * 4 + 1]; }\n"
-              "int snd_drain_wave(int i) { return _snd_q[i * 4 + 2]; }\n"
-              "int snd_drain_vol(int i) { return _snd_q[i * 4 + 3]; }\n"
+              "int snd_drain_hz(int i) { return _snd_q[i << 2]; }\n"
+              "int snd_drain_ms(int i) { return _snd_q[(i << 2) + 1]; }\n"
+              "int snd_drain_wave(int i) { return _snd_q[(i << 2) + 2]; }\n"
+              "int snd_drain_vol(int i) { return _snd_q[(i << 2) + 3]; }\n"
               "unsigned char _st_buf[65536]; int _st_len = 0;\n"
               "int st_buf_ptr(void) { return (int)_st_buf; }\n"
               "int st_set_len(int n) { _st_len = (n >= 0 && n <= 65536) ? n : 0; return 0; }\n"
@@ -97,11 +109,11 @@
               "  int pos = 0; int found = -1; int flen = 0;\n"
               "  while (pos < _st_len) {\n"
               "    int k0 = pos;\n"
-              "    while (pos < _st_len && _st_buf[pos] != 0) pos++;\n"
+              "    while (pos < _st_len && _st_buf[pos]) pos++;\n"
               "    if (pos >= _st_len) break;\n"
               "    pos++;\n"
               "    int v0 = pos;\n"
-              "    while (pos < _st_len && _st_buf[pos] != 0) pos++;\n"
+              "    while (pos < _st_len && _st_buf[pos]) pos++;\n"
               "    int vl = pos - v0;\n"
               "    if (pos < _st_len) pos++;\n"
               "    if (_st_eq(key, k0)) {\n"
@@ -110,31 +122,23 @@
               "    }\n"
               "  }\n"
               "  if (found < 0) return -1;\n"
-              "  int n = (cap > 0 && flen >= cap) ? (cap - 1) : flen;\n"
-              "  for (int i = 0; i < n; i++) out[i] = (char)_st_buf[found + i];\n"
-              "  if (cap > 0) out[n] = 0;\n"
-              "  return n;\n"
+              "  return _cw_out(out, cap, (const char *)(_st_buf + found), flen);\n"
               "}\n"
               "unsigned char _st_q[33800]; int _st_qn = 0;\n"
               "int _st_append(const char *key, const char *val, int is_del) {\n"
               "  int kl = 0; while (key[kl] && kl < 127) kl++;\n"
-              "  int vl = is_del ? 1 : 0;\n"
-              "  if (!is_del) { while (val[vl] && vl < 4095) vl++; }\n"
+              "  int vl = 1;\n"
+              "  if (!is_del) { vl = 0; while (val[vl] && vl < 4095) vl++; }\n"
               "  if (_st_len + kl + vl + 2 <= 65536) {\n"
-              "    for (int i = 0; i < kl; i++) _st_buf[_st_len++] = (unsigned char)key[i];\n"
-              "    _st_buf[_st_len++] = 0;\n"
-              "    if (is_del) _st_buf[_st_len++] = 1;\n"
-              "    else { for (int i = 0; i < vl; i++) _st_buf[_st_len++] = (unsigned char)val[i]; }\n"
-              "    _st_buf[_st_len++] = 0;\n"
+              "    _cw_cpy((char *)(_st_buf + _st_len), key, kl); _st_len += kl + 1;\n"
+              "    if (is_del) { _st_buf[_st_len++] = 1; _st_buf[_st_len++] = 0; }\n"
+              "    else { _cw_cpy((char *)(_st_buf + _st_len), val, vl); _st_len += vl + 1; }\n"
               "  }\n"
               "  if (_st_qn < 8) {\n"
-              "    int b = _st_qn * 4225;\n"
-              "    _st_q[b] = is_del ? 2 : 1;\n"
-              "    for (int i = 0; i < kl; i++) _st_q[b + 1 + i] = (unsigned char)key[i];\n"
-              "    _st_q[b + 1 + kl] = 0;\n"
-              "    if (!is_del) { for (int i = 0; i < vl; i++) _st_q[b + 129 + i] = (unsigned char)val[i]; }\n"
-              "    _st_q[b + 129 + (is_del ? 0 : vl)] = 0;\n"
-              "    _st_qn++;\n"
+              "    int b = _st_qn++ * 4225;\n"
+              "    _st_q[b] = is_del + 1;\n"
+              "    _cw_cpy((char *)(_st_q + b + 1), key, kl);\n"
+              "    _cw_cpy((char *)(_st_q + b + 129), val, is_del ? 0 : vl);\n"
               "  }\n"
               "  return 0;\n"
               "}\n"
@@ -145,26 +149,14 @@
               "int st_q_key_ptr(int i) { return (int)(_st_q + i * 4225 + 1); }\n"
               "int st_q_val_ptr(int i) { return (int)(_st_q + i * 4225 + 129); }\n"
               "char _sys_boot_ref[256]; int _sys_boot_p = 0;\n"
-              "int sys_boot(const char *ref) {\n"
-              "  int i = 0; while (ref[i] && i < 255) { _sys_boot_ref[i] = ref[i]; i++; }\n"
-              "  _sys_boot_ref[i] = 0; _sys_boot_p = 1; return 0;\n"
-              "}\n"
+              "int sys_boot(const char *ref) { _cw_cpy(_sys_boot_ref, ref, 255); _sys_boot_p = 1; return 0; }\n"
               "int sys_boot_pending(void) { int p = _sys_boot_p; _sys_boot_p = 0; return p; }\n"
               "int sys_boot_ptr(void) { return (int)_sys_boot_ref; }\n"
               "char _sys_src_buf[65536]; char _sys_src_name[64]; int _sys_src_p = 0;\n"
               "int sys_boot_src(const char *src, const char *name) {\n"
-              "  if ((int)src == 0) return -1;\n"
-              "  int i = 0; while (src[i] && i < 65535) { _sys_src_buf[i] = src[i]; i++; }\n"
-              "  _sys_src_buf[i] = 0;\n"
-              "  int j = 0;\n"
-              "  if ((int)name != 0 && name[0] != 0) {\n"
-              "    while (name[j] && j < 63) { _sys_src_name[j] = name[j]; j++; }\n"
-              "    _sys_src_name[j] = 0;\n"
-              "  } else {\n"
-              "    const char *def = \"sketch.spell\";\n"
-              "    while (def[j] && j < 63) { _sys_src_name[j] = def[j]; j++; }\n"
-              "    _sys_src_name[j] = 0;\n"
-              "  }\n"
+              "  if (!src) return -1;\n"
+              "  _cw_cpy(_sys_src_buf, src, 65535);\n"
+              "  _cw_cpy(_sys_src_name, (name && name[0]) ? name : \"sketch.spell\", 63);\n"
               "  _sys_src_p = 1; return 0;\n"
               "}\n"
               "int sys_boot_src_pending(void) { int p = _sys_src_p; _sys_src_p = 0; return p; }\n"
@@ -174,46 +166,75 @@
               "int sys_back(void) { _sys_back_p = 1; return 0; }\n"
               "int sys_back_pending(void) { int p = _sys_back_p; _sys_back_p = 0; return p; }\n"
               "char _sys_copy_txt[256]; int _sys_copy_p = 0;\n"
-              "int sys_copy(const char *s) {\n"
-              "  int i = 0; while (s[i] && i < 255) { _sys_copy_txt[i] = s[i]; i++; }\n"
-              "  _sys_copy_txt[i] = 0; _sys_copy_p = 1; return 0;\n"
-              "}\n"
+              "int sys_copy(const char *s) { _cw_cpy(_sys_copy_txt, s, 255); _sys_copy_p = 1; return 0; }\n"
               "int sys_copy_pending(void) { int p = _sys_copy_p; _sys_copy_p = 0; return p; }\n"
               "int sys_copy_ptr(void) { return (int)_sys_copy_txt; }\n"
               "char _ch_out[8192]; int _ch_out_n = 0; int _ch_avail = 0;\n"
-              "int ch_set_avail(int v) { _ch_avail = v ? 1 : 0; return 0; }\n"
+              "int ch_set_avail(int v) { _ch_avail = v != 0; return 0; }\n"
               "int chan_send(const char *msg) {\n"
-              "  if (_ch_avail == 0 || (int)msg == 0 || _ch_out_n >= 16) return -1;\n"
-              "  int b = _ch_out_n * 512; int i = 0;\n"
-              "  while (msg[i] && i < 511) { _ch_out[b + i] = msg[i]; i++; }\n"
-              "  _ch_out[b + i] = 0; _ch_out_n++;\n"
+              "  if (!_ch_avail || !msg || _ch_out_n >= 16) return -1;\n"
+              "  _cw_cpy(_ch_out + (_ch_out_n++ << 9), msg, 511);\n"
               "  return 0;\n"
               "}\n"
               "int ch_out_count(void) { int n = _ch_out_n; _ch_out_n = 0; return n; }\n"
-              "int ch_out_ptr(int i) { if (i < 0 || i >= 16) return (int)_ch_out; return (int)(_ch_out + i * 512); }\n"
+              "int ch_out_ptr(int i) { return (int)(_ch_out + ((i & 15) << 9)); }\n"
               "char _ch_in[16384]; int _ch_in_len[32]; int _ch_in_head = 0; int _ch_in_tail = 0; int _ch_in_cnt = 0;\n"
               "int ch_in_cap(void) { return 511; }\n"
               "int ch_in_free(void) { return 32 - _ch_in_cnt; }\n"
-              "int ch_in_ptr(void) { return (int)(_ch_in + _ch_in_tail * 512); }\n"
+              "int ch_in_ptr(void) { return (int)(_ch_in + (_ch_in_tail << 9)); }\n"
               "int ch_in_push(int len) {\n"
               "  if (_ch_in_cnt >= 32) return -1;\n"
               "  if (len < 0) len = 0; if (len > 511) len = 511;\n"
-              "  _ch_in[_ch_in_tail * 512 + len] = 0;\n"
+              "  _ch_in[(_ch_in_tail << 9) + len] = 0;\n"
               "  _ch_in_len[_ch_in_tail] = len;\n"
-              "  _ch_in_tail = (_ch_in_tail + 1) & 31;\n"
-              "  _ch_in_cnt++;\n"
+              "  _ch_in_tail = (_ch_in_tail + 1) & 31; _ch_in_cnt++;\n"
               "  return 0;\n"
               "}\n"
               "int chan_recv(char *out, int cap) {\n"
               "  if (_ch_in_cnt <= 0) return -1;\n"
-              "  int slot = _ch_in_head; int len = _ch_in_len[slot];\n"
-              "  _ch_in_head = (_ch_in_head + 1) & 31; _ch_in_cnt--;\n"
-              "  if ((int)out == 0 || cap <= 0) return 0;\n"
-              "  int n = (len >= cap) ? (cap - 1) : len;\n"
-              "  int b = slot * 512;\n"
-              "  for (int i = 0; i < n; i++) out[i] = _ch_in[b + i];\n"
-              "  out[n] = 0;\n"
-              "  return n;\n"
+              "  int s = _ch_in_head;\n"
+              "  _ch_in_head = (s + 1) & 31; _ch_in_cnt--;\n"
+              "  return _cw_out(out, cap, _ch_in + (s << 9), _ch_in_len[s]);\n"
+              "}\n"
+              "char _net_ou[4096]; char _net_ob[262144]; int _net_or[8]; int _net_op[8];\n"
+              "int _net_on = 0; int _net_avail = 0; int _net_seq = 1;\n"
+              "int net_set_avail(int v) { _net_avail = v != 0; return 0; }\n"
+              "int _net_q(const char *url, const char *body, int post) {\n"
+              "  if (!_net_avail || !url || _net_on >= 8) return -1;\n"
+              "  int s = _net_on++;\n"
+              "  _cw_cpy(_net_ou + (s << 9), url, 511);\n"
+              "  _cw_cpy(_net_ob + (s << 15), body, 32767);\n"
+              "  _net_op[s] = post;\n"
+              "  _net_or[s] = _net_seq++;\n"
+              "  if (_net_seq <= 0) _net_seq = 1;\n"
+              "  return _net_or[s];\n"
+              "}\n"
+              "int net_get(const char *url) { return _net_q(url, (const char *)0, 0); }\n"
+              "int net_post(const char *url, const char *body) { return _net_q(url, body, 1); }\n"
+              "int net_out_count(void) { int n = _net_on; _net_on = 0; return n; }\n"
+              "int net_out_rid(int i) { return _net_or[i & 7]; }\n"
+              "int net_out_is_post(int i) { return _net_op[i & 7]; }\n"
+              "int net_out_url_ptr(int i) { return (int)(_net_ou + ((i & 7) << 9)); }\n"
+              "int net_out_body_ptr(int i) { return (int)(_net_ob + ((i & 7) << 15)); }\n"
+              "char _net_ib[262144]; int _net_ir[8]; int _net_is[8]; int _net_il[8];\n"
+              "int _net_ih = 0; int _net_it = 0; int _net_ic = 0;\n"
+              "int net_in_free(void) { return 8 - _net_ic; }\n"
+              "int net_in_ptr(void) { return (int)(_net_ib + (_net_it << 15)); }\n"
+              "int net_in_push(int rid, int status, int len) {\n"
+              "  if (_net_ic >= 8) return -1;\n"
+              "  if (len < 0) len = 0; if (len > 32767) len = 32767;\n"
+              "  _net_ib[(_net_it << 15) + len] = 0;\n"
+              "  _net_ir[_net_it] = rid; _net_is[_net_it] = status; _net_il[_net_it] = len;\n"
+              "  _net_it = (_net_it + 1) & 7; _net_ic++;\n"
+              "  return 0;\n"
+              "}\n"
+              "int net_poll(int *status_out, char *body_out, int cap) {\n"
+              "  if (_net_ic <= 0) return 0;\n"
+              "  int s = _net_ih;\n"
+              "  _net_ih = (s + 1) & 7; _net_ic--;\n"
+              "  if (status_out) *status_out = _net_is[s];\n"
+              "  _cw_out(body_out, cap, _net_ib + (s << 15), _net_il[s]);\n"
+              "  return _net_ir[s];\n"
               "}\n"
               body
               (if (str/contains? body "int main(") "" "\nint main(void) { return 0; }\n")))
@@ -247,6 +268,10 @@
             (has-sys-back false)
             (has-sys-copy false)
             (has-ch false)
+            (has-net false)
+            (net-ch nil)
+            (net-owned false)
+            (net-inflight (map))
             (has-hud-val false)
             (ticks 0)
             (last-hud-v 0))
@@ -273,6 +298,37 @@
                                       (try (do (comp "write-bytes" (list wid dst slice)) true) (catch _ false)))
                                     true)))
                           (when ok (comp "call" (list wid "ch_in_push" n))))))))))))
+
+        (defn pump-net-in! ()
+          (when (and (not (nil? wid)) has-net (fn? net) (not (nil? net-ch)))
+            (let ((free (comp "call" (list wid "net_in_free"))))
+              (when (> free 0)
+                (let ((msgs (if net-owned
+                              (try (net "poll" (list net-ch free)) (catch _ (list)))
+                              (if (fn? chan) (try (chan "recv" (list net-ch free)) (catch _ (list))) (list)))))
+                  (when (and (list? msgs) (> (len msgs) 0))
+                    (for (m msgs)
+                      (when (and (map? m) (> (comp "call" (list wid "net_in_free")) 0))
+                        (let ((hrid (to-str (get m "id" ""))))
+                          (when (has? net-inflight hrid)
+                            (let ((wrid (get net-inflight hrid 0))
+                                  (st   (to-int (get m "status" 0)))
+                                  (rawb (to-str (get m "body" "")))
+                                  (emsg (get m "err" nil)))
+                              (set! net-inflight (dissoc net-inflight hrid))
+                              (let ((txt (if (and (= st 0) (= (str/len rawb) 0) (not (nil? emsg)))
+                                           (to-str emsg)
+                                           rawb)))
+                                (let ((bstr (if (> (str/len txt) 32767) (str/slice txt 0 32767) txt))
+                                      (dst  (comp "call" (list wid "net_in_ptr"))))
+                                  (let ((n (if (> (str/len bstr) 0)
+                                             (try
+                                               (let ((wb (comp "write-bytes" (list wid dst bstr 32767))))
+                                                 (if (int? wb) wb (min 32767 (len (str/to-bytes bstr)))))
+                                               (catch _ -1))
+                                             0)))
+                                    (when (>= n 0)
+                                      (comp "call" (list wid "net_in_push" wrid st n)))))))))))))))))
 
         (defn drain-side-effects! ()
           (when (not (nil? wid))
@@ -306,6 +362,28 @@
                   (let ((mp (comp "call" (list wid "ch_out_ptr" i))))
                     (let ((msg (comp "read" (list wid mp 512 "cstr"))))
                       (try (chan "send" (list msg)) (catch _ nil))))
+                  (set! i (+ i 1)))))
+            (when (and has-net (fn? net) (not (nil? net-ch)))
+              (let ((nn (comp "call" (list wid "net_out_count"))) (i 0))
+                (while (< i nn)
+                  (let ((wrid (comp "call" (list wid "net_out_rid" i)))
+                        (post (!= (comp "call" (list wid "net_out_is_post" i)) 0))
+                        (up   (comp "call" (list wid "net_out_url_ptr" i)))
+                        (bp   (comp "call" (list wid "net_out_body_ptr" i))))
+                    (let ((url  (comp "read" (list wid up 512 "cstr")))
+                          (body (if post (comp "read" (list wid bp 32768 "cstr")) ""))
+                          (hdrs (if post (map "Content-Type" "application/json") (map))))
+                      (let ((hrid (try
+                                    (net "req" (list (map "method" (if post "POST" "GET")
+                                                          "url" url
+                                                          "headers" hdrs
+                                                          "body" body
+                                                          "reply" net-ch)))
+                                    (catch _ nil))))
+                        (if (not (nil? hrid))
+                          (set! net-inflight (assoc net-inflight (to-str hrid) wrid))
+                          (when (> (comp "call" (list wid "net_in_free")) 0)
+                            (comp "call" (list wid "net_in_push" wrid 0 0)))))))
                   (set! i (+ i 1)))))
             (when (and has-sys-copy (fn? surf) (> (comp "call" (list wid "sys_copy_pending")) 0))
               (let ((cp (comp "call" (list wid "sys_copy_ptr"))))
@@ -355,6 +433,7 @@
               (set! has-sys-back     (exp? "sys_back_pending"))
               (set! has-sys-copy     (exp? "sys_copy_pending"))
               (set! has-ch           (and (exp? "ch_out_count") (exp? "ch_in_push") (exp? "ch_in_free")))
+              (set! has-net          (and (exp? "net_out_count") (exp? "net_in_push") (exp? "net_in_free")))
               (set! has-hud-val      (exp? "hud_val"))
               (set! fb-ptr (comp "call" (list wid "get_fb")))
               (when (exp? "fb_bytes") (set! fb-cap (comp "call" (list wid "fb_bytes"))))
@@ -387,6 +466,15 @@
               (when (and has-ch (fn? chan))
                 (when (exp? "ch_set_avail") (comp "call" (list wid "ch_set_avail" 1)))
                 (try (chan "join" (list)) (catch _ nil)))
+              (when (and has-net (fn? net))
+                (let ((ich (try (net "new-inbox" (list)) (catch _ nil))))
+                  (if (not (nil? ich))
+                    (do (set! net-ch ich) (set! net-owned true))
+                    (when (fn? chan)
+                      (let ((fch (try (chan "new" (list (map "cap" 32))) (catch _ nil))))
+                        (when (not (nil? fch)) (set! net-ch fch))))))
+                (when (and (not (nil? net-ch)) (exp? "net_set_avail"))
+                  (comp "call" (list wid "net_set_avail" 1))))
               (when has-ckit-dim (comp "call" (list wid "ckit_set_dim" fw fh)))
               (when (exp? "ckit_seed")
                 (let ((sd (if (fn? clock) (try (clock "seed" (list)) (catch _ (now-ms))) (now-ms))))
@@ -424,6 +512,7 @@
               (c "text" (list 16 16 (str "C-WASM COMPILED: " (len wasm-bytes) " B \\x00asm in " cc-ms " ms (headless)") "#7bf1a8" 1 "8x8")))
             (do
               (pump-chan-in!)
+              (pump-net-in!)
               (when has-render
                 (set! last-hud-v (comp "call" (list wid "render" ticks))))
               (when has-ckit-end (comp "call" (list wid "ckit_end_frame")))
@@ -445,6 +534,7 @@
         (defn tick! ()
           (set! ticks (+ ticks 1))
           (pump-chan-in!)
+          (pump-net-in!)
           (when (and (not (nil? wid)) has-tick)
             (comp "call" (list wid "tick"))
             (drain-side-effects!)))
@@ -508,7 +598,14 @@
           "readers"   (fn () (list (list "pin:compute->wasm32" "c-wasm.spell")))
           "user_ops"  (fn () (list (list "render" name)))
           "reg_list"  (fn () (list (list "wasm_len" (len wasm-bytes) "c-wasm.spell") (list "cc_ms" cc-ms "c-wasm.spell") (list "ticks" ticks name)))
-          "dispose!"  (fn () (when (and (not (nil? wid)) (fn? comp)) (try (comp "drop" (list wid)) (catch _ nil)) (set! wid nil)) true)
+          "dispose!"  (fn ()
+                        (when (not (nil? net-ch))
+                          (if net-owned
+                            (try (net "close-inbox" (list net-ch)) (catch _ nil))
+                            (when (fn? chan) (try (chan "close" (list net-ch)) (catch _ nil))))
+                          (set! net-ch nil))
+                        (when (and (not (nil? wid)) (fn? comp)) (try (comp "drop" (list wid)) (catch _ nil)) (set! wid nil))
+                        true)
           "reg"       (fn (k)
             (cond ((= k "wasm_bytes") wasm-bytes)
                   ((= k "wasm_len")   (len wasm-bytes))

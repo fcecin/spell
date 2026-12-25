@@ -129,21 +129,137 @@
     return false;
   }
 
+  const SAFE_REL_URL_RE = /^[A-Za-z0-9][A-Za-z0-9._/?&=%-]{0,510}$/;
+  const BLOB_REL_RE = /^blob\/[0-9a-f]{64}$/;
+  const MAX_INFLIGHT_NET = 4;
+  const MAX_NET_RESP_BYTES = 262144;
+
+  function isSafeRelativeNetUrl(urlStr) {
+    if (typeof urlStr !== 'string') return false;
+    if (!SAFE_REL_URL_RE.test(urlStr)) return false;
+    if (urlStr.includes('..') || urlStr.includes('//')) return false;
+    const qIdx = urlStr.indexOf('?');
+    const pathPart = (qIdx >= 0 ? urlStr.slice(0, qIdx) : urlStr).toLowerCase();
+    if (pathPart.includes('%2e') || pathPart.includes('%2f') || pathPart.includes('%5c')) return false;
+    return true;
+  }
+
+  function deriveServiceBase(baseUrl, explicitBase) {
+    if (typeof explicitBase === 'string') {
+      const trimmed = explicitBase.trim().replace(/\/+$/, '');
+      if (!trimmed || trimmed === '/') return '';
+      return trimmed.startsWith('/') ? trimmed : ('/' + trimmed);
+    }
+    let p = String(baseUrl.pathname || '/');
+    if (p === '/' || p === '') return '';
+    if (p.endsWith('/')) {
+      p = p.replace(/\/+$/, '');
+      return p === '/' ? '' : p;
+    }
+    const lastSlash = p.lastIndexOf('/');
+    const lastSeg = lastSlash >= 0 ? p.slice(lastSlash + 1) : p;
+    if (lastSeg.includes('.')) {
+      return lastSlash > 0 ? p.slice(0, lastSlash) : '';
+    }
+    return p;
+  }
+
+  function isAllowedSameOriginRoute(resolved, method, serviceBase) {
+    const pfx = serviceBase + '/';
+    if (!resolved.pathname.startsWith(pfx)) return false;
+    const rel = resolved.pathname.slice(pfx.length);
+    if (method === 'GET' || method === 'HEAD') {
+      if (rel === 'sea' || rel === 'atlas') return true;
+      if (BLOB_REL_RE.test(rel) && !resolved.search) return true;
+      return false;
+    }
+    if (method === 'POST') {
+      return rel === 'publish' && !resolved.search;
+    }
+    return false;
+  }
+
   function isAllowedNetUrl(urlStr, opts = {}) {
     let u;
     try { u = new URL(String(urlStr)); } catch { return false; }
     if (u.username || u.password || u.protocol !== 'https:' || isPrivateOrBlockedHost(u.hostname)) return false;
+    const raw = String(urlStr);
+    const qIdx = raw.indexOf('?');
+    const rawPath = (qIdx >= 0 ? raw.slice(0, qIdx) : raw).toLowerCase();
+    if (rawPath.includes('/..') || rawPath.includes('../') || rawPath.includes('%2e%2e')) return false;
     if (opts.allowAnyHttps) return true;
     const allow = opts.allowOrigins || DEFAULT_NET_ORIGINS;
     return allow.includes(u.origin);
+  }
+
+  function resolveNetRequestUrl(urlStr, method = 'GET', opts = {}) {
+    const raw = String(urlStr ?? '');
+    const meth = String(method || 'GET').toUpperCase();
+    if (meth !== 'GET' && meth !== 'HEAD' && meth !== 'POST') return null;
+
+    const baseHref = opts.baseHref !== undefined
+      ? opts.baseHref
+      : (typeof location !== 'undefined' && location && typeof location.href === 'string' ? location.href : null);
+
+    let base = null;
+    let serviceBase = '';
+    if (baseHref) {
+      try {
+        const parsed = new URL(baseHref);
+        if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.origin && parsed.origin !== 'null') {
+          base = parsed;
+          serviceBase = deriveServiceBase(parsed, opts.serviceBase);
+        }
+      } catch {}
+    }
+
+    if (isSafeRelativeNetUrl(raw)) {
+      if (!base) return null;
+      let resolved;
+      try {
+        resolved = new URL(raw, base.origin + serviceBase + '/');
+      } catch {
+        return null;
+      }
+      if (resolved.origin !== base.origin || resolved.protocol !== base.protocol) return null;
+      if (resolved.username || resolved.password) return null;
+      if (!isAllowedSameOriginRoute(resolved, meth, serviceBase)) return null;
+      return { url: resolved.href, sameOrigin: true };
+    }
+
+    // Absolute URL: reject traversal segments unconditionally
+    const qIdx = raw.indexOf('?');
+    const rawPath = (qIdx >= 0 ? raw.slice(0, qIdx) : raw).toLowerCase();
+    if (rawPath.includes('..') || rawPath.includes('%2e') || rawPath.includes('\\')) return null;
+
+    let resolved;
+    try { resolved = new URL(raw); } catch { return null; }
+    if (resolved.username || resolved.password) return null;
+
+    // Same-origin absolute URLs are strictly confined to the active service's allowed routes!
+    if (base && resolved.origin === base.origin) {
+      if (resolved.protocol !== base.protocol) return null;
+      if (!isAllowedSameOriginRoute(resolved, meth, serviceBase)) return null;
+      return { url: resolved.href, sameOrigin: true };
+    }
+
+    // External allowlisted origins: GET/HEAD ONLY (never cross-origin POST!)
+    if (meth !== 'GET' && meth !== 'HEAD') return null;
+    if (!isAllowedNetUrl(raw, opts)) return null;
+    return { url: raw, sameOrigin: false };
   }
 
   async function fetchCappedBytes(url, init = {}, maxBytes = 1048576, timeoutMs = 10000) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(new Error('E_NET_TIMEOUT')), timeoutMs);
     try {
-      // Never blindly follow cross-origin/loopback redirects past the SSRF allowlist!
-      const resp = await fetch(url, Object.assign({}, init, { redirect: 'error', signal: ctrl.signal }));
+      // Never blindly follow cross-origin/loopback redirects past the SSRF allowlist,
+      // and NEVER transmit ambient same-origin cookies/auth from untrusted guest spells!
+      const resp = await fetch(url, Object.assign({}, init, {
+        credentials: 'omit',
+        redirect: 'error',
+        signal: ctrl.signal,
+      }));
       const cl = Number(resp.headers.get('content-length') || 0);
       if (cl > maxBytes) throw new Error('E_FUEL: HTTP body exceeds ' + maxBytes + ' byte limit');
       const u8 = resp.body
@@ -374,6 +490,10 @@
     let defaultChanTopic = '';
     const joinedTopics = new Set();
     const allowOrigins = opts.allowOrigins || DEFAULT_NET_ORIGINS;
+    const serviceBaseOpt = opts.serviceBase;
+    const netPostGestureMs = opts.netPostGestureMs !== undefined ? Number(opts.netPostGestureMs) : 5000;
+    const netPostCooldownMs = opts.netPostCooldownMs !== undefined ? Number(opts.netPostCooldownMs) : 3000;
+    const requirePostGesture = opts.requirePostGesture !== undefined ? Boolean(opts.requirePostGesture) : true;
     const bootTimeoutMs = opts.bootTimeoutMs || 3500;
     const stepTimeoutMs = opts.stepTimeoutMs || 450;
     const allowInProcessFallback = opts.allowInProcessFallback !== undefined
@@ -412,6 +532,8 @@
     const pendingWsOut = [];
     let rootRamp = null;
     let lastGestureMs = -1e9;
+    let lastNetPostMs = -1e9;
+    let inflightNetCount = 0;
     let pendingSurfEvents = [];
     let pendingBcastMsgs = [];
     let offCanvas = null, offCtx = null;
@@ -738,19 +860,36 @@
       }
       if (ev.type === 'net_req') {
         let status = 0, body = '', err = null;
-        if (!isAllowedNetUrl(ev.url, { allowOrigins })) {
-          err = 'E_NET_DENIED: JS host blocked disallowed or private URL ' + ev.url;
+        const method = String(ev.method || 'GET').toUpperCase();
+        const resolved = resolveNetRequestUrl(ev.url, method, { allowOrigins, serviceBase: serviceBaseOpt });
+        const nowMs = performance.now();
+        if (!resolved) {
+          err = 'E_NET_DENIED: JS host blocked disallowed route, cross-origin POST, or private URL ' + ev.url;
+        } else if (method === 'POST' && requirePostGesture && (nowMs - lastGestureMs) >= netPostGestureMs) {
+          err = 'E_NET_DENIED: POST /publish requires a recent user gesture';
+        } else if (method === 'POST' && (nowMs - lastNetPostMs) < netPostCooldownMs) {
+          err = 'E_NET_DENIED: POST /publish cooldown active';
+        } else if (inflightNetCount >= MAX_INFLIGHT_NET) {
+          err = 'E_FUEL: concurrent net_req limit (' + MAX_INFLIGHT_NET + ') exceeded';
         } else {
+          if (method === 'POST') lastNetPostMs = nowMs;
+          inflightNetCount++;
           try {
-            const init = { method: String(ev.method || 'GET').toUpperCase() };
-            const hdrs = filterSafeHeaders(ev.hdrs);
-            if (hdrs) init.headers = hdrs;
-            if (init.method !== 'GET' && init.method !== 'HEAD' && ev.body) init.body = String(ev.body);
-            const r = await fetchCappedBytes(ev.url, init, 1048576, 10000);
+            const init = { method };
+            const hdrs = filterSafeHeaders(ev.hdrs) || {};
+            if (method !== 'GET' && method !== 'HEAD') {
+              const hasCt = Object.keys(hdrs).some((k) => k.toLowerCase() === 'content-type');
+              if (!hasCt) hdrs['Content-Type'] = 'application/json';
+              if (ev.body !== undefined && ev.body !== null) init.body = String(ev.body);
+            }
+            if (Object.keys(hdrs).length > 0) init.headers = hdrs;
+            const r = await fetchCappedBytes(resolved.url, init, MAX_NET_RESP_BYTES, 10000);
             status = r.status;
             body = dec.decode(r.bytes);
           } catch (e) {
             err = String(e && e.message || e);
+          } finally {
+            if (gen === workerGen) inflightNetCount = Math.max(0, inflightNetCount - 1);
           }
         }
         // Drop reply if Worker was terminated/respawned while fetch was in flight (fixes M-1!)
@@ -863,6 +1002,7 @@
     async function spawnWorker() {
       terminateWorker();
       clearCloudSurfaces();
+      inflightNetCount = 0;
       fallbackCore = null;
       isolatedWorker = false;
       const myGen = ++workerGen;
@@ -1092,7 +1232,9 @@
     sha256Str,
     compressSpell,
     decompressSpell,
+    isSafeRelativeNetUrl,
     isAllowedNetUrl,
+    resolveNetRequestUrl,
     fetchCappedBytes,
     readStreamCapped,
     createAudio,

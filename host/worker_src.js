@@ -678,7 +678,11 @@
           const rec = wasmInstances.get(String(args[0]));
           if (!rec || !rec.inst.exports.memory) return false;
           const ptr = Number(args[1]) | 0;
-          const src = Array.isArray(args[2]) ? args[2] : Array.from(enc.encode(String(args[2] || '')));
+          let src = Array.isArray(args[2]) ? args[2] : enc.encode(String(args[2] || ''));
+          if (args.length >= 4) {
+            const cap = Math.max(0, Number(args[3]) | 0);
+            if (src.length > cap) src = Array.isArray(src) ? src.slice(0, cap) : src.subarray(0, cap);
+          }
           const mem = new Uint8Array(rec.inst.exports.memory.buffer);
           if (ptr < 0 || ptr + src.length > mem.length) {
             throw new Error('E_WASM_OOB: write-bytes out of bounds at ' + ptr);
