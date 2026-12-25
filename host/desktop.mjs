@@ -756,7 +756,7 @@ function createWorkerClient(workerData, onAsyncEvent) {
     worker = new Worker(WORKER_BOOTSTRAP, { eval: true, workerData });
     worker.on('message', (d) => {
       if (myGen !== workerGen || !d) return;
-      if (d.type === 'net_req' || d.type === 'chan_bcast' || d.type === 'chan_join') {
+      if (d.type === 'net_req' || d.type === 'chan_bcast' || d.type === 'chan_join' || d.type === 'chan_leave') {
         onAsyncEvent(d, myGen);
         return;
       }
@@ -946,6 +946,7 @@ export async function runDesktop(rawArgv = process.argv.slice(2)) {
   let wsConnectedEver = false;
   const pendingWsOut = [];
   const joinedTopics = new Set();
+  const explicitTopics = new Set();
   const pendingBcast = [];
   let defaultChanTopic = '';
 
@@ -984,9 +985,16 @@ export async function runDesktop(rawArgv = process.argv.slice(2)) {
         try { d = JSON.parse(ev.data); } catch (_) { return; }
         if (d && d.type === 'chan' && typeof d.msg === 'string') {
           const incoming = String(d.topic || '');
-          const localTopic = (defaultChanTopic && incoming === defaultChanTopic) ? '' : incoming;
-          if (pendingBcast.length >= 256) pendingBcast.shift();
-          pendingBcast.push({ topic: localTopic, msg: d.msg });
+          const pushMsg = (tp, msg) => {
+            if (pendingBcast.length >= 256) pendingBcast.shift();
+            pendingBcast.push({ topic: tp, msg });
+          };
+          if (defaultChanTopic && incoming === defaultChanTopic) {
+            pushMsg('', d.msg);
+            if (explicitTopics.has(incoming)) pushMsg(incoming, d.msg);
+          } else {
+            pushMsg(incoming, d.msg);
+          }
         }
       };
       const onDrop = () => {
@@ -1049,14 +1057,34 @@ export async function runDesktop(rawArgv = process.argv.slice(2)) {
   async function handleAsyncEvent(ev, gen) {
     if (!ev || gen !== workerClient.getGen()) return;
     if (ev.type === 'chan_join') {
-      const tp = String(ev.topic || '') || defaultChanTopic;
-      if (tp && !joinedTopics.has(tp) && joinedTopics.size < MAX_JOINED_TOPICS) joinedTopics.add(tp);
-      if (tp) sendWsJson({ type: 'chan_join', topic: tp });
+      const rawTp = String(ev.topic || '');
+      const tp = rawTp || defaultChanTopic;
+      if (tp) {
+        if (!joinedTopics.has(tp)) {
+          if (joinedTopics.size >= MAX_JOINED_TOPICS) return;
+          joinedTopics.add(tp);
+        }
+        if (rawTp) explicitTopics.add(rawTp);
+        sendWsJson({ type: 'chan_join', topic: tp });
+      }
+      return;
+    }
+    if (ev.type === 'chan_leave') {
+      const rawTp = String(ev.topic || '');
+      if (rawTp) {
+        explicitTopics.delete(rawTp);
+        if (rawTp !== defaultChanTopic) joinedTopics.delete(rawTp);
+      }
       return;
     }
     if (ev.type === 'chan_bcast') {
-      const tp = String(ev.topic || '') || defaultChanTopic;
-      if (tp && !joinedTopics.has(tp) && joinedTopics.size < MAX_JOINED_TOPICS) joinedTopics.add(tp);
+      const rawTp = String(ev.topic || '');
+      const tp = rawTp || defaultChanTopic;
+      if (tp && !joinedTopics.has(tp)) {
+        if (joinedTopics.size >= MAX_JOINED_TOPICS) return;
+        joinedTopics.add(tp);
+      }
+      if (rawTp) explicitTopics.add(rawTp);
       if (tp) sendWsJson({ type: 'chan', topic: tp, msg: String(ev.msg) });
       return;
     }
@@ -1227,6 +1255,7 @@ export async function runDesktop(rawArgv = process.argv.slice(2)) {
 
     defaultChanTopic = `app:${h}`;
     joinedTopics.clear();
+    explicitTopics.clear();
     joinedTopics.add(defaultChanTopic);
     sendWsJson({ type: 'chan_join', topic: defaultChanTopic });
 
