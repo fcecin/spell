@@ -165,6 +165,11 @@
 
 ; 10. SPELL/OS (`magic-home.spell` -> `#! rio` -> `#! c-kit` -> `#! c-wasm`) compiles & executes cleanly!
 (let ((h-wasm nil)
+      (mock-surf (fn (cmd args)
+                   (cond ((= cmd "viewport") (list 640 400))
+                         ((= cmd "info") (map "w" 640 "h" 400))
+                         (else nil))))
+      (mock-proc (fn (cmd args) nil))
       (exec-comp (fn (cmd args)
                    (cond ((= cmd "has-exec?") true)
                          ((= cmd "compile-c") (let ((bs (cc/compile (to-str (nth args 0)) (map "target" "wasm32" "preamble" false)))) (set! h-wasm bs) bs))
@@ -181,7 +186,7 @@
     (let ((src (str (str/slice raw 0 pos)
                     "#define MACHINE_MCP_URL \"https://ces.pubcom.org/service/spell/m/0123456789abcdef/mcp\"\n"
                     (str/slice raw pos n)))
-          (mh (boot/run src "magic-home.spell" (map "crt" (vmsdk/pin HW_REF) "compute" exec-comp "clock" CLOCK_PIN) SPELLS)))
+          (mh (boot/run src "magic-home.spell" (map "crt" (vmsdk/pin HW_REF) "surface" mock-surf "proc" mock-proc "compute" exec-comp "clock" CLOCK_PIN) SPELLS)))
       (let ((lin (to-str ((get mh "lineage")))))
         (check "magic-home compiles SPELL/OS (#! rio -> #! c-kit) to valid \\x00asm" (valid-wasm? h-wasm))
         (check "magic-home lineage includes c-wasm, c-kit, rio, magic-home"
