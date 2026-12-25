@@ -1190,9 +1190,13 @@ check("AUD11-14: GLASS_CSP drops ws://127.0.0.1:*, ws://localhost:*, wildcard ws
   bd_g:find(" wss: ", 1, true) == nil, hd_g)
 
 -- 15b. AUD11-12: Host / X-Forwarded-Host sanitization across /, /agent.json, /sea, /atlas, and atlas_http_cache
-check("AUD11-12: sanitize_host accepts valid hosts and falls back to ces.pubcom.org on bad chars",
+check("AUD11-12 / AUD11-R4: sanitize_host pins canonical host/loopback and rejects arbitrary domains, bad chars, and multi-colon ports",
   svc.sanitize_host("ces.pubcom.org") == "ces.pubcom.org" and
   svc.sanitize_host("127.0.0.1:8080") == "127.0.0.1:8080" and
+  svc.sanitize_host("localhost:4319") == "localhost:4319" and
+  svc.sanitize_host("evil.attacker.com") == "ces.pubcom.org" and
+  svc.sanitize_host("foo:bar:baz") == "ces.pubcom.org" and
+  svc.sanitize_host("ces.pubcom.org:99999") == "ces.pubcom.org" and
   svc.sanitize_host("evil.com/pwn") == "ces.pubcom.org" and
   svc.sanitize_host("evil.com?x=1") == "ces.pubcom.org" and
   svc.sanitize_host("evil.com#frag") == "ces.pubcom.org" and
@@ -1247,6 +1251,24 @@ for i = 1, 32 do if stalled[i].closed then evicted_stalled = evicted_stalled + 1
 check("AUD11-10: 32 stalled partial-body sockets cannot kill legitimate HTTP request (largest stalled buffer evicted)",
   st_legit == 200 and evicted_stalled >= 1 and bd_legit:find('"name":"spell"', 1, true) ~= nil,
   "status=" .. st_legit .. " evicted=" .. evicted_stalled)
+
+-- AUD11-R3: 64x16 KiB attacker sockets cannot cause a legitimate 48 KiB POST to self-evict!
+local small_stalled = {}
+local body16k = "POST /publish HTTP/1.1\r\nHost: ces.pubcom.org\r\nContent-Type: application/json\r\nContent-Length: 200000\r\n\r\n" .. string.rep("a", 16000)
+for i = 1, 64 do
+  local sc = new_conn()
+  active_listener.on_open(sc)
+  active_listener.on_data(sc, body16k)
+  small_stalled[i] = sc
+end
+local legit_big_src = "#! md\n" .. string.rep("x", 42000) .. "\n"
+local st_big_cast = http_req("POST", "/m/666666666666666666666666/cast", svc.json_encode({ source = legit_big_src, name = "big.spell" }), { ["Content-Type"] = "application/json" })
+local ev_small = 0
+for i = 1, 64 do if small_stalled[i].closed then ev_small = ev_small + 1 end end
+check("AUD11-R3: 64x16 KiB stalled sockets evict oldest stalled peers instead of self-evicting a legitimate 42 KiB POST",
+  st_big_cast == 200 and ev_small >= 1,
+  "status=" .. st_big_cast .. " evicted=" .. ev_small)
+for i = 1, 64 do if not small_stalled[i].closed then active_listener.on_close(small_stalled[i]) end end
 
 -- 15e. AUD11-10: 5-second strict timeout evicts stalled incomplete HTTP/WS buffers while keeping idle established WS alive!
 local ws_est = open_ws("/ws?m=777777777777777777777777")

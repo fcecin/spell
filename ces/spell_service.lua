@@ -152,14 +152,42 @@ local function sha256_hex(s)
   return tostring(raw or "")
 end
 
+local function get_public_host()
+  local cfg_h = (type(sys) == "table" and type(sys.cfg) == "function") and sys:cfg("public_host") or nil
+  if type(cfg_h) == "string" and #cfg_h > 0 and #cfg_h <= 128 and cfg_h:match("^[A-Za-z0-9.-]+$") and not cfg_h:find("..", 1, true) then
+    return cfg_h:lower()
+  end
+  return "ces.pubcom.org"
+end
+
+local function parse_host_port(raw)
+  if type(raw) ~= "string" then return nil, nil end
+  if #raw == 0 or #raw > 128 or raw:find("..", 1, true) then return nil, nil end
+  local h, p = raw:match("^([A-Za-z0-9.-]+):([0-9]+)$")
+  if h then
+    if #p > 5 then return nil, nil end
+    local pn = tonumber(p)
+    if not pn or pn < 1 or pn > 65535 then return nil, nil end
+  elseif raw:match("^[A-Za-z0-9.-]+$") then
+    h = raw
+    p = nil
+  else
+    return nil, nil
+  end
+  local first = h:byte(1)
+  local last = h:byte(#h)
+  if first == 46 or first == 45 or last == 46 or last == 45 then return nil, nil end
+  return h:lower(), p
+end
+
 local function sanitize_host(raw)
-  if type(raw) ~= "string" then return "ces.pubcom.org" end
-  if #raw == 0 or #raw > 128 then return "ces.pubcom.org" end
-  if raw:find("..", 1, true) then return "ces.pubcom.org" end
-  if not raw:match("^[A-Za-z0-9._:%-]+$") then return "ces.pubcom.org" end
-  local first = raw:byte(1)
-  if first == 46 or first == 45 or first == 58 then return "ces.pubcom.org" end
-  return raw
+  local canon = get_public_host()
+  local h, p = parse_host_port(raw)
+  if not h then return canon end
+  if h ~= canon and h ~= "127.0.0.1" and h ~= "localhost" then
+    return canon
+  end
+  return p and (h .. ":" .. p) or h
 end
 
 local function extract_origin_host(origin)
@@ -3238,23 +3266,33 @@ local function set_buf_bytes(st, n)
   end
 end
 
-local function evict_largest_buffers()
+local function evict_largest_buffers(current_st)
   while total_buf_bytes > MAX_TOTAL_BUF do
     local victim_conn = nil
+    local victim_since = math.huge
     local victim_bytes = -1
-    local victim_last = math.huge
+    -- First evict OTHER stalled sockets by oldest buf_since_us (tie-breaking on largest buffer)
+    -- so many small attacker sockets cannot self-evict a legitimate large POST.
     for _, cst in pairs(conns) do
-      if not cst.closed then
+      if cst ~= current_st and not cst.closed then
         local b = cst.buf_bytes or 0
-        local lu = cst.last_us or 0
-        if b > victim_bytes or (b == victim_bytes and lu < victim_last) then
-          victim_bytes = b
-          victim_last = lu
-          victim_conn = cst.conn
+        if b > 0 then
+          local bs = cst.buf_since_us or cst.last_us or 0
+          if bs < victim_since or (bs == victim_since and b > victim_bytes) then
+            victim_since = bs
+            victim_bytes = b
+            victim_conn = cst.conn
+          end
         end
       end
     end
-    if not victim_conn or victim_bytes <= 0 then break end
+    if not victim_conn then
+      if current_st and not current_st.closed and (current_st.buf_bytes or 0) > 0 then
+        victim_conn = current_st.conn
+      else
+        break
+      end
+    end
     close_conn(victim_conn)
   end
 end
@@ -3307,7 +3345,7 @@ local function on_http_data(st, conn, data)
   st.buf = (st.buf or "") .. data
   set_buf_bytes(st, #st.buf)
   if total_buf_bytes > MAX_TOTAL_BUF then
-    evict_largest_buffers()
+    evict_largest_buffers(st)
     if st.closed then return end
   end
   if not st.req then
@@ -3360,7 +3398,7 @@ local function on_ws_data(st, conn, data)
   st.buf = (st.buf or "") .. data
   set_buf_bytes(st, #st.buf)
   if total_buf_bytes > MAX_TOTAL_BUF then
-    evict_largest_buffers()
+    evict_largest_buffers(st)
     if st.closed then return end
   end
   local pos = 1

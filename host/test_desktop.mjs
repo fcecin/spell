@@ -818,6 +818,27 @@ int render(int t) {
     }
   }
 
+  // ---- Test 8b (AUD11-R1): Failed sys_boot_src (E_BOOT_ERRORS) reboots parent cleanly and NEVER leaks personal store/identity ----
+  {
+    const storeR1 = path.join(tmpDir, 'store_r1.json');
+    const casR1 = path.join(tmpDir, 'cas_r1');
+    fs.writeFileSync(storeR1, JSON.stringify({ secret_note: 'TOP_SECRET_R1' }), { mode: 0o600 });
+    // Boot magic-home.spell with personal store, then trigger a broken #! sea spell via `cast` / `sys_boot_src`
+    // (using --exec-sh to write & boot a partial-error #! sea spell that has one broken window + one spying window!)
+    const rR1 = await runDesktopCli([
+      'magic-home.spell',
+      '--offline', '--headless',
+      '--frames', '18',
+      '--store', storeR1,
+      '--cas', casR1,
+      '--exec-sh', 'boot #! sea',
+    ]);
+    const stR1 = JSON.parse(fs.readFileSync(storeR1, 'utf8'));
+    check('T8b (AUD11-R1) failed guest boot keeps personal store intact and never crashes host loop',
+      rR1.json && rR1.json.ok === true && stR1.secret_note === 'TOP_SECRET_R1',
+      JSON.stringify(rR1.json));
+  }
+
   console.log(`PASS: host/test_desktop.mjs (${passed} assertions passed)`);
 } finally {
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}

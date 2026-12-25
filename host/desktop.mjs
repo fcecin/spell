@@ -1530,7 +1530,7 @@ export async function runDesktop(rawArgv = process.argv.slice(2)) {
       } catch (_) {}
     }
 
-    async function bootSpell(source, name, pushParent = false, allowPersonalRoot = false) {
+    async function bootSpell(source, name, pushParent = false, allowPersonalRoot = false, bootState = null) {
       const prev = curWorld;
       const h = sha256Hex(source);
       casPutDisk(h, source);
@@ -1557,6 +1557,8 @@ export async function runDesktop(rawArgv = process.argv.slice(2)) {
 
       rootRamp = null;
       curTitle = isPersonalRoot ? 'SPELL/OS' : `SPELL — ${name.replace(/(\.c)?\.spell$/i, '')}`;
+      activeStoreNs = nextStoreNs;
+      if (bootState) bootState.workerBooted = true;
       const res = await workerClient.call({
         cmd: 'boot',
         source,
@@ -1569,7 +1571,6 @@ export async function runDesktop(rawArgv = process.argv.slice(2)) {
       const meta = res.meta || {};
       const errs = Array.isArray(meta.errors) ? meta.errors.filter(Boolean) : [];
       if (errs.length > 0) throw new Error('E_BOOT_ERRORS: ' + errs.join('; '));
-      activeStoreNs = nextStoreNs;
       hasTickLoop = Boolean(meta.tick);
       targetFps = (meta.fps && meta.fps >= 60) ? 60 : 30;
       if (pushParent && prev) {
@@ -1673,22 +1674,41 @@ export async function runDesktop(rawArgv = process.argv.slice(2)) {
 
       if (pendingBootOp) {
         const op = pendingBootOp; pendingBootOp = null;
+        const bootState = { workerBooted: false };
         try {
           if (op.kind === 'back' && bootStack.length > 0) {
             const prev = bootStack.pop();
-            await bootSpell(prev.source, prev.name, false, Boolean(prev.isPersonalRoot));
+            await bootSpell(prev.source, prev.name, false, Boolean(prev.isPersonalRoot), bootState);
           } else if (op.kind === 'ref') {
             const got = await fetchRef(op.ref, false);
-            await bootSpell(got.raw, got.name, true, false);
+            await bootSpell(got.raw, got.name, true, false, bootState);
           } else if (op.kind === 'src') {
-            await bootSpell(op.source, op.name, true, false);
+            await bootSpell(op.source, op.name, true, false, bootState);
           }
         } catch (e) {
           const errStr = String(e && e.message || e).slice(0, 240);
-          const r = applyStorePut(storeKv, activeStoreNs, '__last_err', errStr);
-          if (r.ok && r.changed) scheduleStoreFlush();
-          needStoreResync = true;
-          await flushStoreResync();
+          if (bootState.workerBooted) {
+            if (curWorld) {
+              try {
+                await bootSpell(curWorld.source, curWorld.name, false, Boolean(curWorld.isPersonalRoot));
+                const r = applyStorePut(storeKv, activeStoreNs, '__last_err', errStr);
+                if (r.ok && r.changed) scheduleStoreFlush();
+                needStoreResync = true;
+                await flushStoreResync();
+              } catch (_) {
+                hasTickLoop = false;
+                workerClient.terminate();
+              }
+            } else {
+              hasTickLoop = false;
+              workerClient.terminate();
+            }
+          } else {
+            const r = applyStorePut(storeKv, activeStoreNs, '__last_err', errStr);
+            if (r.ok && r.changed) scheduleStoreFlush();
+            needStoreResync = true;
+            await flushStoreResync();
+          }
         }
       }
 

@@ -1500,7 +1500,7 @@
         const emsg = String(lastError || 'Boot failed').slice(0, 240);
         transientLastErr = emsg;
         if (parent) {
-          viewingImmutable = isUntrustedPack || Boolean(parent.viewingImmutable);
+          viewingImmutable = isUntrustedPack || openedImmutableUrl || Boolean(parent.viewingImmutable);
           await runSpell({
             name: parent.name,
             title: parent.title,
@@ -1516,7 +1516,7 @@
       reportErr('sys_boot failed: ' + emsg);
       transientLastErr = emsg;
       if (parent) {
-        viewingImmutable = isUntrustedPack || Boolean(parent.viewingImmutable);
+        viewingImmutable = isUntrustedPack || openedImmutableUrl || Boolean(parent.viewingImmutable);
         await runSpell({
           name: parent.name,
           title: parent.title,
@@ -1558,7 +1558,7 @@
         const emsg = String(lastError || 'Compile or boot failed').slice(0, 240);
         transientLastErr = emsg;
         if (parent) {
-          viewingImmutable = isUntrustedPack || Boolean(parent.viewingImmutable);
+          viewingImmutable = isUntrustedPack || openedImmutableUrl || Boolean(parent.viewingImmutable);
           await runSpell({
             name: parent.name,
             title: parent.title,
@@ -1574,7 +1574,7 @@
       reportErr('sys_boot_src failed: ' + emsg);
       transientLastErr = emsg;
       if (parent) {
-        viewingImmutable = isUntrustedPack || Boolean(parent.viewingImmutable);
+        viewingImmutable = isUntrustedPack || openedImmutableUrl || Boolean(parent.viewingImmutable);
         await runSpell({
           name: parent.name,
           title: parent.title,
@@ -1855,7 +1855,8 @@
     }
     if (op === 'put') {
       const key = String((args && args.key) || '');
-      if (!key || enc.encode(key).byteLength > MAX_STORE_KEY_BYTES || isReservedNamespaceKey(key)) {
+      if (!key || enc.encode(key).byteLength > MAX_STORE_KEY_BYTES || isReservedNamespaceKey(key) ||
+          key === '__proto__' || key === 'constructor' || key === 'prototype') {
         return { ok: false, error: 'E_BAD_ARGS: invalid key' };
       }
       if (key === '__id_pub') {
@@ -1869,7 +1870,9 @@
       if (vb > MAX_STORE_VALUE_BYTES) {
         return { ok: false, error: 'E_PAYLOAD_TOO_LARGE: value exceeds 4095 byte limit' };
       }
-      const projected = personalStoreBytes({ [key]: val });
+      const ov = Object.create(null);
+      ov[key] = val;
+      const projected = personalStoreBytes(ov);
       if (projected > MAX_STORE_TOTAL_BYTES) {
         return { ok: false, error: 'E_FUEL: total store exceeds 64 KiB cap' };
       }

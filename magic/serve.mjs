@@ -1703,7 +1703,7 @@ function commitCast(body, actualPort, machineId = 'local') {
     source: src,
     sha256: sha,
     true_name: tref,
-    ref: srcBytes > 12288 ? ('/stage/' + sha) : ('blob/' + sha),
+    ref: srcBytes > 12288 ? ('stage/' + sha) : ('blob/' + sha),
     bytes: srcBytes,
     stack,
     extra_spells: extraSealed,
@@ -1718,7 +1718,7 @@ function commitCast(body, actualPort, machineId = 'local') {
     seq: next.seq,
     sha256: sha,
     true_name: tref,
-    ref: srcBytes > 12288 ? ('/stage/' + sha) : ('blob/' + sha),
+    ref: srcBytes > 12288 ? ('stage/' + sha) : ('blob/' + sha),
     name: next.name,
     title: next.title,
     caption: next.caption,
@@ -1729,7 +1729,7 @@ function commitCast(body, actualPort, machineId = 'local') {
     wsPayload.source = src;
     if (Buffer.byteLength(JSON.stringify(wsPayload), 'utf8') > MAX_WS_FRAME) {
       delete wsPayload.source;
-      wsPayload.ref = '/stage/' + sha;
+      wsPayload.ref = 'stage/' + sha;
     }
   }
   let notified = 0;

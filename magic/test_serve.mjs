@@ -911,7 +911,7 @@ try {
     const peekBig = JSON.parse(JSON.parse(rPeekBig.body).result.content[0].text);
     check('serve.mjs >64 KiB inline cast stages cleanly to /stage/<sha>, delivers WS cast without inline source, and clears stale machineAcks (AUD11-16)',
       rBig.status === 200 && bigJson.ok === true &&
-      Boolean(bigWsMsg && bigWsMsg.ref === '/stage/' + bigJson.sha256 && bigWsMsg.source === undefined) &&
+      Boolean(bigWsMsg && bigWsMsg.ref === 'stage/' + bigJson.sha256 && bigWsMsg.source === undefined) &&
       rStaged.status === 200 && rStaged.body === bigSrc &&
       peekBig.ok === true && peekBig.last_ack === undefined,
       JSON.stringify({ bigJson, bigWsMsg, hasAck: Boolean(peekBig.last_ack) }));

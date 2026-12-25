@@ -506,6 +506,7 @@
     let jsCanvasWrap = null;
     let vmEpoch = 0;
     let vmSecret = '';
+    let vmDispatchSym = '__host_dispatch';
     let vmCallSeq = 0;
     let vmVirgin = false;
     let freeBlitBuf = null;
@@ -538,7 +539,7 @@
       vmVirgin = false;
       vmCallSeq += 1;
       const mac = sha256Str(vmSecret + ':' + vmCallSeq + ':' + op);
-      return runJson(`(__host_dispatch ${JSON.stringify(mac)} ${vmCallSeq} ${JSON.stringify(op)} ${argForms})`);
+      return runJson(`(${vmDispatchSym} ${JSON.stringify(mac)} ${vmCallSeq} ${JSON.stringify(op)} ${argForms})`);
     }
 
     function isCoreSpellName(k) {
@@ -1579,7 +1580,14 @@
       runJson(payload.boot);
       runJson(payload.cloud);
       runJson(payload.machine);
-      runJson(payload.harness);
+      vmDispatchSym = 'h' + sha256Str('sym:' + vmSecret).slice(0, 23);
+      const sealedHarness = String(payload.harness)
+        .replace('(def __host_dispatch nil)', `(def __host_dispatch nil)\n(def ${vmDispatchSym} nil)`)
+        .replace(
+          '(set! __host_dispatch _dispatch)',
+          `(set! ${vmDispatchSym} _dispatch)\n        (set! __host_dispatch (fn (& _) (_error "E_NO_PIN: host dispatch sealed")))`,
+        );
+      runJson(sealedHarness);
       runJson(`(__host_init_harness ${JSON.stringify(vmSecret)})`);
     }
 

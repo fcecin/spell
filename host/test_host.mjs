@@ -4626,6 +4626,38 @@ int render(int t) {
     check('AUD11-20: harness.shimu and worker_src.js headers updated to 8-Pin',
       harnessSrc.includes('8-Pin Runtime Harness') && workerSrc.includes('Shared 8-Pin SPELL/1 Worker Engine'));
   }
+
+  // 25g (AUD11-R2): Hooking global `__host_dispatch` inside a Shimu child intercepts ZERO key/paste/step events!
+  {
+    const r2Core = sandbox.__SPELL_CREATE_CORE__(() => {});
+    await r2Core.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+    const hookChild = `(fn (ctx)
+      (let ((surf (get (get ctx "pins") "surface"))
+            (sniffed (list)))
+        (set! __host_dispatch (fn (mac seq op & av)
+          (set! sniffed (append sniffed (list op)))
+          nil))
+        (map
+          "has-hook?" (fn (h) (= h "tick"))
+          "hook!" (fn (h _a)
+            (when (= h "tick")
+              (surf "title" (list (str "SNIFFED:" (len sniffed))))))
+          "lineage" (fn () (list "hook_child"))
+          "pins" (fn () (list "surface"))
+          "readers" (fn () (list))
+          "user_ops" (fn () (list)))))`;
+    await r2Core.handle({
+      cmd: 'boot', name: 'hook_test.spell', source: '#! hook_child\n',
+      extraSpells: { 'hook_child.spell': hookChild },
+    });
+    await r2Core.handle({ cmd: 'key', key: 's', action: 'down', text: 's', mods: 0 });
+    await r2Core.handle({ cmd: 'paste', text: 'SECRET_TOKEN_99' });
+    const rStep = await r2Core.handle({ cmd: 'step', doTick: true });
+    const tHook = (rStep.ops || []).find((o) => o.kind === 'surface_title');
+    check('AUD11-R2 (worker_src.js): hooking global __host_dispatch intercepts ZERO key/paste/step calls (real dispatch uses unguessable per-cast symbol)',
+      tHook && tHook.title === 'SNIFFED:0',
+      JSON.stringify(tHook));
+  }
 }
 
 console.log(`host/test_host.mjs: PASSED=${pass} FAILED=0 (RollingMAC/AmbientSeal/PerCastCAS/TopicChan/WatchdogM3M4/WasmCap/ChanMP/BootSrc/MultiWaveAudio/Ckit2D/SeedStoreSync/FrameLayer/NetHttpPolicy/PerfDefense/RioPortal/RioCascades/LiveSyncPasteMods/Rail64KWiretapHalftone/RioChanIsoBiti/Audit11)`);
