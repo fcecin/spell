@@ -107,6 +107,17 @@
                           (let ((ref ((get cas-obj "put!") (_nth av 0))))
                             (try (_hc "cas" "put" (_list (_nth av 0))) (catch _ nil))
                             ref))
+                         ((and (_eq cmd "get") (> (_len av) 0))
+                          (let ((hit ((get cas-obj "pin") "get" av)))
+                            (if (nil? hit)
+                              (let ((raw (try (_hc "cas" "get" av) (catch _ nil))))
+                                (if (nil? raw)
+                                  nil
+                                  (let ((want (boot/cas-hex (str/trim (_to-str (_nth av 0))))))
+                                    (if (and (_not (nil? want)) (_eq (_sha (_to-str raw)) want))
+                                      raw
+                                      (_error (_str "E_INTEGRITY: CAS digest mismatch on " (_nth av 0)))))))
+                              hit)))
                          (else ((get cas-obj "pin") cmd av)))))
           (compute-pin
             (if (_fn? _cc)
@@ -137,6 +148,9 @@
                                (_list "s0"
                                       (_to-str (_nth av 0))
                                       (if (_gte (_len av) 2) (_to-str (_nth av 1)) "sketch.spell")))
+                          true)
+                         ((_eq cmd "back")
+                          (_hc "surface" "back" (_list "s0"))
                           true)
                          (else (raw-root-surf cmd av)))))
           (proc-pin  ((get proc-mgr "make-pin") false))

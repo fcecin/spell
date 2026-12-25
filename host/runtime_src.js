@@ -392,6 +392,7 @@
     };
     const onBootRef = opts.onBootRef || null;
     const onBootSrc = opts.onBootSrc || null;
+    const onBootBack = opts.onBootBack || null;
     const getViewport = opts.getViewport || (() => ({
       w: (typeof window !== 'undefined' && window.innerWidth) ? window.innerWidth : 1280,
       h: (typeof window !== 'undefined' && window.innerHeight) ? window.innerHeight : 800,
@@ -680,6 +681,8 @@
             setTimeout(() => onBootRef(String(op.ref)), 0);
           } else if (op.kind === 'surface_boot_src' && onBootSrc && op.source) {
             setTimeout(() => onBootSrc(String(op.source), String(op.name || 'sketch.spell')), 0);
+          } else if (op.kind === 'surface_back' && onBootBack) {
+            setTimeout(() => onBootBack(), 0);
           } else if (op.kind === 'store_put' && onStorePut) {
             onStorePut(op.key, op.val);
           } else if (op.kind === 'store_del' && onStoreDel) {

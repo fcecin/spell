@@ -469,6 +469,10 @@
           }
           return true;
         }
+        if (cmd === 'back') {
+          outOps.push({ kind: 'surface_back', sid: String(args[0] || 's0') });
+          return true;
+        }
         if (cmd === 'present') return true;
         if (cmd === 'poll' && args.length >= 1) {
           const q = surfaceEvents.get(String(args[0]));

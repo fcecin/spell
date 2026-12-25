@@ -1154,6 +1154,53 @@ int render(int t) { return 0; }
   check('boot syncs updated msg.store into Worker so __last_err is readable in init()',
     hudTxt(vErr).includes('val=1'),
     `hud=${hudTxt(vErr)}`);
+
+  // ---- 17. Pure-spell sys_back() & composable #! frame layer (zero host HTML chrome!) ----
+  const backCart = `#! c-kit
+int init(void) { sys_back(); return 0; }
+int render(int t) { clear_fb(rgb(10, 12, 16)); return 0; }
+`;
+  const backRes = await core.handle({ cmd: 'boot', source: backCart, name: 'back_test.c.spell' });
+  check('sys_back() in c-kit emits surface_back op cleanly',
+    (backRes.ops || []).some((o) => o.kind === 'surface_back'),
+    JSON.stringify(backRes.ops));
+
+  const innerApp = `#! c-kit
+int clicks = 0;
+int render(int t) {
+  clear_fb(rgb(12, 16, 22));
+  if (mclicked) clicks++;
+  return 0;
+}
+int hud_val(void) { return clicks; }
+`;
+  const innerSha = sandbox.SpellHost.sha256Str(innerApp);
+  const framedInline = `#! frame\n${innerApp}`;
+  const fBoot = await core.handle({ cmd: 'boot', source: framedInline, name: 'framed.c.spell' });
+  const hasBackText = (fBoot.ops || []).some((o) =>
+    o.kind === 'surface_draw' && (o.cmds || []).some((c) => c[0] === 'text' && String(c[3]).includes('BACK'))
+  );
+  check('#! frame wraps inline #! c-kit and draws pure-canvas <- BACK pill with 0 HTML chrome',
+    hasBackText && Array.isArray(fBoot.meta?.lineage) && fBoot.meta.lineage[0] === 'frame.spell',
+    JSON.stringify({ lineage: fBoot.meta?.lineage, hasBackText }));
+
+  // Clicking the pure-canvas <- BACK pill (bottom-right: 640-78-8 = 554..632, 400-20-6 = 374..394) emits surface_back and consumes click
+  const pillClick = await core.handle({ cmd: 'mouse', action: 'down', button: 1, x: 590, y: 384 });
+  const afterPillStep = await core.handle({ cmd: 'step', doTick: false });
+  check('#! frame clicking pure-canvas <- BACK pill emits surface_back without leaking click to child',
+    (pillClick.ops || []).some((o) => o.kind === 'surface_back') && hudTxt(afterPillStep.ops).includes('val=0'),
+    JSON.stringify({ pillOps: pillClick.ops, hud: hudTxt(afterPillStep.ops) }));
+
+  // #! frame wrapping an immutable /c/<sha256> target via cas pin
+  const casObj = { [innerSha]: innerApp };
+  const framedCas = `#! frame\n/c/${innerSha}\n`;
+  const fcBoot = await core.handle({ cmd: 'boot', source: framedCas, name: 'framed_cas.spell', cas: casObj });
+  const fcBackText = (fcBoot.ops || []).some((o) =>
+    o.kind === 'surface_draw' && (o.cmds || []).some((c) => c[0] === 'text' && String(c[3]).includes('BACK'))
+  );
+  check('#! frame wraps immutable /c/<sha256> Grimoire target via verified cas pin',
+    fcBackText && Array.isArray(fcBoot.meta?.lineage) && fcBoot.meta.lineage.includes('c-kit.spell'),
+    JSON.stringify({ lineage: fcBoot.meta?.lineage, fcBackText }));
 }
 
-console.log(`host/test_host.mjs: PASSED=${pass} FAILED=0 (RollingMAC/AmbientSeal/PerCastCAS/TopicChan/WatchdogM3M4/WasmCap/ChanMP/BootSrc/MultiWaveAudio/Ckit2D/SeedStoreSync)`);
+console.log(`host/test_host.mjs: PASSED=${pass} FAILED=0 (RollingMAC/AmbientSeal/PerCastCAS/TopicChan/WatchdogM3M4/WasmCap/ChanMP/BootSrc/MultiWaveAudio/Ckit2D/SeedStoreSync/FrameLayer)`);

@@ -369,14 +369,12 @@
 
   let bootRefHandler = null;
   let bootSrcHandler = null;
-  const BOOT_BAR_H = 26;
+  let bootBackHandler = null;
   const bootStack = [];
-  let bootBarEl = null;
   function currentViewport() {
-    const barH = bootStack.length > 0 ? BOOT_BAR_H : 0;
     return {
       w: Math.max(320, Math.floor(window.innerWidth || 1280)),
-      h: Math.max(200, Math.floor((window.innerHeight || 800) - barH)),
+      h: Math.max(200, Math.floor(window.innerHeight || 800)),
     };
   }
   const host = await H.createHost({
@@ -397,6 +395,7 @@
     onStoreDel(k) { delMachineKv(k).catch(() => {}); },
     onBootRef(ref) { if (bootRefHandler) bootRefHandler(ref); },
     onBootSrc(src, name) { if (bootSrcHandler) bootSrcHandler(src, name); },
+    onBootBack() { if (bootBackHandler) bootBackHandler(); },
     onWasmMeta(meta) { lastWasmMeta = meta; },
     onDirty() { dirty = true; },
   });
@@ -565,6 +564,13 @@
     for (let i = 0; i < 16; i++) {
       for (const ln of String(cur).split('\n')) {
         const t = ln.trim();
+        if (/^\/c\/[0-9a-f]{64}$/.test(t) && !s.has(t)) {
+          s.add(t);
+          const gotRef = await fetchRef(t, overlayMap);
+          if (neededCas) neededCas[H.sha256Str(gotRef.raw)] = gotRef.raw;
+          await warmChain(gotRef.raw, s, neededCas, overlayMap);
+          continue;
+        }
         if (!t.startsWith('window ')) continue;
         const q1 = t.indexOf('"');
         const q2 = q1 >= 0 ? t.indexOf('"', q1 + 1) : -1;
@@ -808,11 +814,6 @@
     return Promise.resolve(false);
   }
 
-  function prettyBootName(rec) {
-    const raw = String((rec && (rec.title || rec.name)) || '').trim();
-    if (!raw || /^c-[0-9a-f]{8,}(\.spell)?$/i.test(raw)) return 'previous';
-    return raw.replace(/(\.c)?\.spell$/i, '');
-  }
   function triggerBootBack() {
     if (bootStack.length === 0) return;
     if (history.state && Number(history.state.spellBootDepth) > 0) {
@@ -820,40 +821,7 @@
     }
     popBootParent().catch(handleRuntimeError);
   }
-  function syncBootBar() {
-    if (typeof document === 'undefined' || !document.body) return;
-    if (bootStack.length === 0) {
-      document.documentElement.style.removeProperty('--boot-bar-h');
-      if (bootBarEl && bootBarEl.parentNode) bootBarEl.parentNode.removeChild(bootBarEl);
-      bootBarEl = null;
-      return;
-    }
-    document.documentElement.style.setProperty('--boot-bar-h', BOOT_BAR_H + 'px');
-    const parent = bootStack[bootStack.length - 1];
-    const parentLbl = prettyBootName(parent);
-    const childLbl = prettyBootName(curWorld);
-    if (!bootBarEl) {
-      bootBarEl = document.createElement('div');
-      bootBarEl.id = 'boot-return-bar';
-      bootBarEl.className = 'boot-return-bar';
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.id = 'boot-return-btn';
-      btn.className = 'boot-return-btn';
-      btn.addEventListener('click', () => triggerBootBack());
-      const cur = document.createElement('span');
-      cur.className = 'boot-return-cur';
-      const hint = document.createElement('span');
-      hint.className = 'boot-return-hint';
-      hint.textContent = 'Shift+Esc / Back';
-      bootBarEl.appendChild(btn);
-      bootBarEl.appendChild(cur);
-      bootBarEl.appendChild(hint);
-      document.body.insertBefore(bootBarEl, document.body.firstChild);
-    }
-    bootBarEl.children[0].textContent = parentLbl === 'previous' ? '← Back' : ('← Return to ' + parentLbl);
-    bootBarEl.children[1].textContent = childLbl && childLbl !== 'previous' ? ('running ' + childLbl) : '';
-  }
+  bootBackHandler = triggerBootBack;
   function snapshotParent() {
     if (!curWorld || !curWorld.source) return null;
     return {
@@ -868,17 +836,11 @@
     if (!parent) return;
     bootStack.push(parent);
     if (bootStack.length > 16) bootStack.shift();
-    syncBootBar();
-    const vp = currentViewport();
-    if (curWorld && typeof host.sendResize === 'function') {
-      host.sendResize(vp.w, vp.h).then(() => { dirty = true; }).catch(() => {});
-    }
     try { history.pushState({ spellBootDepth: bootStack.length }, ''); } catch (_) {}
   }
   async function popBootParent() {
     if (bootStack.length === 0) return false;
     const prev = bootStack.pop();
-    syncBootBar();
     viewingImmutable = Boolean(prev.viewingImmutable);
     return runSpell({
       name: prev.name,
@@ -1028,7 +990,6 @@
     if (!source) return;
     lastCastKey = key;
     bootStack.length = 0;
-    syncBootBar();
     viewingImmutable = false;
     await runSpell(Object.assign({}, data, { source, persist: true }));
   }
@@ -1068,7 +1029,6 @@
       } else if (d.type === 'reset') {
         lastCastKey = '';
         bootStack.length = 0;
-        syncBootBar();
         await clearMachineState();
         await bootEmptyMachine();
       }

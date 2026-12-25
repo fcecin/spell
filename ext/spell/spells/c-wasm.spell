@@ -170,6 +170,9 @@
               "int sys_boot_src_pending(void) { int p = _sys_src_p; _sys_src_p = 0; return p; }\n"
               "int sys_boot_src_ptr(void) { return (int)_sys_src_buf; }\n"
               "int sys_boot_src_name_ptr(void) { return (int)_sys_src_name; }\n"
+              "int _sys_back_p = 0;\n"
+              "int sys_back(void) { _sys_back_p = 1; return 0; }\n"
+              "int sys_back_pending(void) { int p = _sys_back_p; _sys_back_p = 0; return p; }\n"
               "char _sys_copy_txt[256]; int _sys_copy_p = 0;\n"
               "int sys_copy(const char *s) {\n"
               "  int i = 0; while (s[i] && i < 255) { _sys_copy_txt[i] = s[i]; i++; }\n"
@@ -241,6 +244,7 @@
             (has-st-q false)
             (has-sys-boot false)
             (has-sys-boot-src false)
+            (has-sys-back false)
             (has-sys-copy false)
             (has-ch false)
             (has-hud-val false)
@@ -317,7 +321,9 @@
             (when (and has-sys-boot (fn? surf) (> (comp "call" (list wid "sys_boot_pending")) 0))
               (let ((bp (comp "call" (list wid "sys_boot_ptr"))))
                 (let ((ref (comp "read" (list wid bp 256 "cstr"))))
-                  (when (> (str/len ref) 0) (try (surf "boot" (list ref)) (catch _ nil))))))))
+                  (when (> (str/len ref) 0) (try (surf "boot" (list ref)) (catch _ nil))))))
+            (when (and has-sys-back (fn? surf) (> (comp "call" (list wid "sys_back_pending")) 0))
+              (try (surf "back" (list)) (catch _ nil)))))
 
         (when can-exec
           (let ((m (comp "compile" (list wasm-bytes name))))
@@ -346,6 +352,7 @@
               (set! has-st-q         (exp? "st_q_count"))
               (set! has-sys-boot     (exp? "sys_boot_pending"))
               (set! has-sys-boot-src (exp? "sys_boot_src_pending"))
+              (set! has-sys-back     (exp? "sys_back_pending"))
               (set! has-sys-copy     (exp? "sys_copy_pending"))
               (set! has-ch           (and (exp? "ch_out_count") (exp? "ch_in_push") (exp? "ch_in_free")))
               (set! has-hud-val      (exp? "hud_val"))

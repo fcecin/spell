@@ -38,6 +38,7 @@ export const MAGIC_PACK_ALLOWLIST = new Set([
   'c-wasm.spell',
   'forms.spell',
   'forth.spell',
+  'frame.spell',
   'interp.spell',
   'logo.spell',
   'lua-wasm.spell',

@@ -53,11 +53,11 @@ int render(int t) {
     int rx = CK_W / 2 - (cw * 2 + gap) / 2;
     if (draw_chip(rx, row_y, cw, ch, "Graphite OS")) {
       snd_play(520, 45, 1, 24);
-      sys_boot("/c/7f31a49e962137656f31910617bcb2ee4059c48f2775d6f4b7d1cd944213567a");
+      sys_boot_src("#! frame\n/c/7f31a49e962137656f31910617bcb2ee4059c48f2775d6f4b7d1cd944213567a\n", "graphite-os.spell");
     }
     if (draw_chip(rx + cw + gap, row_y, cw, ch, "Spell IDE")) {
       snd_play(580, 45, 1, 24);
-      sys_boot("/c/6887a21ebc8b4f4d5889905e001a3f961087ed861e54e90b37bb92495070e58d");
+      sys_boot_src("#! frame\n/c/235417158f96acc1f29f8b47ba02e97f6f23ce8c1f5b42455b876cf2d900615c\n", "spell-ide.spell");
     }
   }
   return 0;

@@ -1,0 +1,108 @@
+; ============================================================================
+; spells/frame.spell — Composable Pure-Spell Return Frame Layer (`#! frame`)
+;
+; Zero host HTML chrome — 100% inside the programmable spell world!
+; Stack `#! frame` above ANY inline spell OR immutable `/c/<sha256>` reference:
+;   #! frame
+;   #! c-kit
+;   ...
+; OR:
+;   #! frame
+;   /c/<64-hex-sha256>
+;
+; Draws a crisp pure-canvas `<- BACK` pill on `#crt-canvas` (zero DOM buttons)
+; and intercepts clicks on the pill to invoke `(surf "back")`, popping the
+; machine boot stack back to the parent IDE, OS, or launcher. Composes cleanly
+; with `#! amber-crt`, `#! profile`, `#! sea`, and nested `#! frame` layers.
+; ============================================================================
+
+(fn (ctx)
+  (let ((pins (get ctx "pins"))
+        (orig-surf (get pins "surface" nil))
+        (orig-cas  (get pins "cas" nil))
+        (body (get ctx "body"))
+        (name (get ctx "name"))
+        (sub-boot (get ctx "boot" nil))
+        (draw-w 640)
+        (draw-h 400)
+        (hov false))
+    (when (not (fn? sub-boot))
+      (error "E_FLOOR: frame.spell requires sub-boot capability"))
+    (when (nil? orig-surf)
+      (error "E_NO_PIN: frame.spell requires pin 'surface'"))
+
+    ; Resolve body: either an inline `#!` spell or a `/c/<sha256>` Grimoire ref
+    (let ((trimmed (str/trim (to-str body)))
+          (child-src body))
+      (when (str/starts-with? trimmed "/c/")
+        (when (not (fn? orig-cas))
+          (error "E_NO_PIN: frame.spell /c/ target requires pin 'cas'"))
+        (let ((nl (str/index-of trimmed "\n")))
+          (let ((ref (str/trim (if (>= nl 0) (str/slice trimmed 0 nl) trimmed))))
+            (let ((got (orig-cas "get" (list ref))))
+              (when (nil? got)
+                (error (str "E_NOT_FOUND: frame target " ref " not in CAS")))
+              (set! child-src (to-str got))))))
+
+      (defn update-dims! (fw fh)
+        (let ((w (to-int fw)) (h (to-int fh)))
+          (if (or (> w 640) (> h 400))
+            (do (set! draw-w w) (set! draw-h h))
+            (do (set! draw-w 640) (set! draw-h 400)))))
+
+      (defn pill-box ()
+        (let ((pw 78) (ph 20))
+          (list (- draw-w pw 8) (- draw-h ph 6) pw ph)))
+
+      (defn in-pill? (mx my)
+        (let ((b (pill-box)))
+          (let ((bx (nth b 0)) (by (nth b 1)) (bw (nth b 2)) (bh (nth b 3)))
+            (and (>= mx bx) (< mx (+ bx bw)) (>= my by) (< my (+ by bh))))))
+
+      (let ((wrap-surf
+              (fn (cmd args)
+                (when (and (= cmd "blit") (>= (len args) 4))
+                  (update-dims! (nth args 2) (nth args 3)))
+                (orig-surf cmd args)))
+            (next-pins (assoc pins "surface" nil)))
+        (set! next-pins (assoc next-pins "surface" wrap-surf))
+        (let ((inst (sub-boot child-src name next-pins)))
+          (if (not (map? inst))
+            inst
+            (let ((orig-hook (get inst "hook!" (fn (h a) nil)))
+                  (orig-has? (get inst "has-hook?" (fn (h) false)))
+                  (orig-lin  (get inst "lineage" (fn () (list name)))))
+
+              (defn draw-pill! ()
+                (let ((b (pill-box)))
+                  (let ((bx (nth b 0)) (by (nth b 1)) (bw (nth b 2)) (bh (nth b 3))
+                        (bg (if hov "rgba(28,36,52,0.94)" "rgba(12,15,22,0.88)"))
+                        (bd (if hov "#68d4e8" "#4a5a75"))
+                        (fg (if hov "#ffffff" "#d8e2f0")))
+                    (orig-surf "draw"
+                      (list
+                        (list
+                          (list "rect" bx by bw bh bg true)
+                          (list "rect" bx by bw bh bd false)
+                          (list "text" (+ bx 12) (+ by 5) "<- BACK" fg 1 "5x7")))))))
+
+              (assoc inst
+                "clocks" (str (get inst "clocks" "event-driven") " [frame]")
+                "lineage" (fn () (concat (list "frame.spell") (orig-lin)))
+                "has-hook?" (fn (h)
+                  (if (or (= h "draw") (= h "mouse")) true (orig-has? h)))
+                "hook!" (fn (h args)
+                  (cond
+                    ((= h "draw")
+                     (orig-hook h args)
+                     (draw-pill!))
+                    ((= h "mouse")
+                     (let ((act (if (>= (len args) 1) (nth args 0) ""))
+                           (vx  (if (>= (len args) 3) (to-int (nth args 2)) -1))
+                           (vy  (if (>= (len args) 4) (to-int (nth args 3)) -1)))
+                       (let ((hit (in-pill? vx vy)))
+                         (set! hov hit)
+                         (if (and hit (= act "down"))
+                           (try (orig-surf "back" (list)) (catch _ nil))
+                           (when (orig-has? "mouse") (orig-hook h args))))))
+                    (else (orig-hook h args))))))))))))
