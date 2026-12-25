@@ -306,7 +306,7 @@ local _, _, bd_pl = http_req("POST", "/r/arcade/mcp",
   { ["Content-Type"] = "application/json" })
 local j_pl = svc.json_decode(bd_pl)
 check("MCP resources/list, resources/read & prompts/list work cleanly (zero -32601 on chat clients)",
-  j_rl.result and #j_rl.result.resources == 6 and
+  j_rl.result and #j_rl.result.resources == 7 and
   j_rr.result and j_rr.result.contents[1].uri == "spell://guide/overview" and
   j_pl.result and #j_pl.result.prompts == 1, bd_rr)
 
@@ -388,6 +388,15 @@ local st_dos, _, bd_dos = http_req("POST", "/r/arcade/mcp",
 local dos_inner = svc.json_decode(svc.json_decode(bd_dos).result.content[1].text)
 check("MCP atlas_search bounds huge 100 KiB token-storm query safely",
   st_dos == 200 and dos_inner.ok == true)
+
+-- Unlimited-size `/c/<sha256>` ref-cast (0 LuaJIT RAM / 0 KV blob rent)
+local ref_h = string.rep("b", 64)
+local st_ref, _, bd_ref = http_req("POST", "/r/arcade/cast",
+  svc.json_encode({ ref = "/c/" .. ref_h, name = "huge.spell", title = "Huge CAS App" }),
+  { ["Content-Type"] = "application/json" })
+local j_ref = svc.json_decode(bd_ref)
+check("POST /r/arcade/cast supports unlimited-size /c/<sha256> ref-cast",
+  st_ref == 200 and j_ref.ok == true and j_ref.sha256 == ref_h and j_ref.ref == "/c/" .. ref_h, bd_ref)
 
 -- 10. O(1) persisted room LRU eviction (70 random rooms -> <= 64 persisted in ces.kv, oldest evicted!)
 for i = 1, 70 do

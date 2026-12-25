@@ -52,6 +52,17 @@
               "int fb[256000];\n"
               "int get_fb(void) { return (int)fb; }\n"
               "int fb_bytes(void) { return 1024000; }\n"
+              "int _snd_q[32]; int _snd_n = 0;\n"
+              "int snd_beep(int hz, int ms) {\n"
+              "  if (_snd_n < 16 && hz >= 30 && hz <= 8000 && ms > 0) {\n"
+              "    if (ms > 1000) ms = 1000;\n"
+              "    _snd_q[_snd_n * 2] = hz; _snd_q[_snd_n * 2 + 1] = ms; _snd_n++;\n"
+              "  }\n"
+              "  return 0;\n"
+              "}\n"
+              "int _snd_count(void) { int n = _snd_n; _snd_n = 0; return n; }\n"
+              "int _snd_hz(int i) { return _snd_q[i * 2]; }\n"
+              "int _snd_ms(int i) { return _snd_q[i * 2 + 1]; }\n"
               body
               (if (str/contains? body "int main(") "" "\nint main(void) { return 0; }\n")))
             (t0 (now-ms))
@@ -68,10 +79,25 @@
             (has-tick false)
             (has-render false)
             (has-key false)
+            (has-char false)
             (has-mouse false)
+            (has-mouse-btn false)
+            (has-ckit-mouse false)
+            (has-ckit-end false)
+            (has-ckit-dim false)
+            (has-snd false)
             (has-hud-val false)
             (ticks 0)
             (last-hud-v 0))
+
+        (defn drain-snd! ()
+          (when (and has-snd (not (nil? wid)) (fn? crt))
+            (let ((n (comp "call" (list wid "_snd_count"))) (i 0))
+              (while (< i n)
+                (let ((hz (comp "call" (list wid "_snd_hz" i)))
+                      (ms (comp "call" (list wid "_snd_ms" i))))
+                  (try (crt "beep" (list hz ms)) (catch _ nil)))
+                (set! i (+ i 1))))))
 
         (when can-exec
           (let ((m (comp "compile" (list wasm-bytes name))))
@@ -82,14 +108,20 @@
                 (let ((ok false))
                   (for (e exps) (when (= e s) (set! ok true)))
                   ok))
-              (set! has-init    (exp? "init"))
-              (set! has-tick    (exp? "tick"))
-              (set! has-render  (exp? "render"))
+              (set! has-init       (exp? "init"))
+              (set! has-tick       (exp? "tick"))
+              (set! has-render     (exp? "render"))
               (when (not has-render)
                 (error "E_FLOOR: c-wasm cartridge must export `int render(int tick)`"))
-              (set! has-key     (exp? "on_key"))
-              (set! has-mouse   (exp? "on_mouse"))
-              (set! has-hud-val (exp? "hud_val"))
+              (set! has-key        (exp? "on_key"))
+              (set! has-char       (exp? "on_char"))
+              (set! has-mouse      (exp? "on_mouse"))
+              (set! has-mouse-btn  (exp? "on_mouse_btn"))
+              (set! has-ckit-mouse (exp? "_ckit_mouse"))
+              (set! has-ckit-end   (exp? "_ckit_end_frame"))
+              (set! has-ckit-dim   (exp? "_ckit_set_dim"))
+              (set! has-snd        (exp? "_snd_count"))
+              (set! has-hud-val    (exp? "hud_val"))
               (set! fb-ptr (comp "call" (list wid "get_fb")))
               (when (exp? "fb_bytes") (set! fb-cap (comp "call" (list wid "fb_bytes"))))
               (when (exp? "frame_w")  (set! fw (comp "call" (list wid "frame_w"))))
@@ -97,13 +129,30 @@
               ; Enforce strict framebuffer bounds against `fb[]` capacity (P03-12)!
               (when (or (<= fw 0) (<= fh 0) (> (* fw fh 4) fb-cap))
                 (error (str "E_WASM_OOB: frame " fw "x" fh " exceeds fb_bytes (" fb-cap ")")))
-              (when has-init (comp "call" (list wid "init"))))))
+              (when has-ckit-dim (comp "call" (list wid "_ckit_set_dim" fw fh)))
+              (when has-init (do (comp "call" (list wid "init")) (drain-snd!))))))
 
         (defn key->code (k)
           (cond
             ((= k "up") 1) ((= k "down") 2) ((= k "left") 3) ((= k "right") 4)
             ((= k "space") 5) ((= k "r") 6) ((= k "p") 7) ((= k "s") 8)
             ((= k "g") 9) ((= k "c") 10) ((= k "w") 11) ((= k "a") 12) ((= k "d") 13)
+            ((= k "enter") 14) ((= k "backspace") 15) ((= k "tab") 16) ((= k "escape") 17)
+            ((= k "home") 18) ((= k "end") 19) ((= k "pageup") 20) ((= k "pagedown") 21) ((= k "delete") 22)
+            ((= (str/len k) 1) (str/byte-at k 0))
+            (else 0)))
+
+        (defn key->char (k txt)
+          (cond
+            ((and (str? txt) (>= (str/len txt) 1))
+             (let ((b (str/byte-at txt 0)))
+               (if (and (>= b 32) (<= b 126)) b 0)))
+            ((= k "enter") 13)
+            ((= k "backspace") 8)
+            ((= k "tab") 9)
+            ((= k "escape") 27)
+            ((= k "delete") 127)
+            ((= k "space") 32)
             (else 0)))
 
         (defn draw! ()
@@ -115,6 +164,8 @@
             (do
               (when has-render
                 (set! last-hud-v (comp "call" (list wid "render" ticks))))
+              (when has-ckit-end (comp "call" (list wid "_ckit_end_frame")))
+              (drain-snd!)
               (if (fn? surf)
                 (surf "blit" (list wid fb-ptr fw fh))
                 ((disp-crt) "blit" (list wid fb-ptr fw fh)))
@@ -132,22 +183,33 @@
         (defn tick! ()
           (set! ticks (+ ticks 1))
           (when (and (not (nil? wid)) has-tick)
-            (comp "call" (list wid "tick"))))
+            (comp "call" (list wid "tick"))
+            (drain-snd!)))
 
         (defn on-key! (args)
-          (when (and (not (nil? wid)) has-key (= (nth args 1) "down"))
-            (let ((code (key->code (nth args 0))))
-              (when (> code 0)
-                (comp "call" (list wid "on_key" code))))))
+          (when (and (not (nil? wid)) (= (nth args 1) "down"))
+            (let ((k (nth args 0))
+                  (txt (if (>= (len args) 3) (nth args 2) "")))
+              (when has-char
+                (let ((ch (key->char k txt)))
+                  (when (> ch 0) (comp "call" (list wid "on_char" ch)))))
+              (when has-key
+                (let ((code (key->code k)))
+                  (when (> code 0) (comp "call" (list wid "on_key" code)))))
+              (drain-snd!))))
 
         (defn on-mouse! (args)
-          (when (and (not (nil? wid)) has-mouse)
+          (when (not (nil? wid))
             (let ((act (nth args 0))
+                  (btn (to-int (nth args 1)))
                   (vx (to-int (nth args 2)))
                   (vy (to-int (nth args 3)))
                   (ac (cond ((= act "down") 1) ((= act "move") 2) ((= act "up") 3) (else 0))))
               (when (> ac 0)
-                (comp "call" (list wid "on_mouse" ac vx vy))))))
+                (when has-ckit-mouse (comp "call" (list wid "_ckit_mouse" ac btn vx vy)))
+                (when has-mouse-btn  (comp "call" (list wid "on_mouse_btn" ac btn vx vy)))
+                (when has-mouse      (comp "call" (list wid "on_mouse" ac vx vy)))
+                (drain-snd!)))))
 
         (map
           "clocks" "C->WASM32 (60 Hz)"
@@ -155,8 +217,8 @@
           "has-hook?" (fn (h)
             (cond ((= h "draw") true)
                   ((= h "tick") (or has-tick has-render))
-                  ((= h "key") has-key)
-                  ((= h "mouse") has-mouse)
+                  ((= h "key") (or has-key has-char))
+                  ((= h "mouse") (or has-mouse has-mouse-btn has-ckit-mouse))
                   (else false)))
           "hook!" (fn (h args)
             (cond ((= h "tick")  (tick!))

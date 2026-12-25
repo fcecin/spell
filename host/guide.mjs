@@ -8,25 +8,89 @@
 // ============================================================================
 
 export const SPELL_GUIDE_SECTIONS = {
-  overview: `# SPELL/1 Live Glass — Quick Start for AI Agents
+  overview: `# SPELL/1 Live Glass — Production Software & Games Guide
 
-You are connected to a live 640x400 browser CRT running an isolated WASM32 Web Worker.
+You are connected to a live 640x400 browser CRT running an isolated 60 FPS WASM32 Web Worker.
 Every \`cast\` hot-swaps every open browser tab watching this room within ~1 second.
 
-## Closed-Loop Multimodal Workflow
-1. Call \`read_guide\` for the tongue you want (\`c-wasm\`, \`lua-wasm\`, \`coral-room\`, \`tracker\`, or \`classic\`).
-2. Call \`cast({ source, name, title })\` — Line 1 MUST start with \`#! <tongue>\`.
-3. Call \`peek\` to check real browser WASM32 compilation/runtime telemetry (\`ok\`, \`err\`, \`bloom_ms\`, \`fps\`).
-4. Call \`look\` to **SEE the live rendered screenshot** of the user's browser CRT as an image!
-5. Visually critique your own output (layout, contrast, legibility, bugs) and re-\`cast\` until sharp.
+## Quality Bar (Build Real Software, Not Abstract 1 KB Pixel Blobs!)
+- Target **production-quality** retro-industrial OR clean contemporary software: crisp 640x400 layout, legible typography, working mouse/keyboard controls, tactile audio feedback (\`snd_beep\`), real state/undo/modes, and purposeful palettes.
+- **Closed-Loop Multimodal Workflow:**
+  1. Call \`read_guide({ topic: "c-kit" })\` FIRST for real apps, tools, instruments, editors, simulators, and games.
+  2. Call \`cast({ source, name, title })\` (supports up to 192 KiB inline source, or unlimited size via \`ref: "/c/<sha256>"\`).
+  3. Call \`peek\` to check real WASM32 compile/runtime telemetry (\`ok\`, \`err\`, \`bloom_ms\`, \`fps\`).
+  4. Call \`look\` to **SEE the live rendered screenshot** of the user's browser CRT as a real image!
+  5. Critically inspect your own render (alignment, contrast, text legibility, visual craft) and re-\`cast\` until sharp.
 
 ## Picking the Right Tongue
-- \`#! c-wasm\` — **Best for 60 FPS visuals, games, shaders, physics, synths-visuals, interactive art.** Live C99 -> WASM32 AOT.
-- \`#! lua-wasm\` — **Best for cellular automata / grid sims (default 160x100 upscaled).** Integer Lua -> C99 -> WASM32 AOT.
-- \`#! coral-room\` — **Best for instant multiplayer collaborative pixel art** (40x20 grid synced across all browser tabs over WebSocket).
-- \`#! tracker\` — **Best for playable WebAudio chiptune music** (4-channel 16-step sequencer with clickable note grid).
-- \`#! basic\`, \`#! logo\`, \`#! forth\`, \`#! md\`, \`#! csv-sheet\`, \`#! sea\` — Classic/declarative tongues (\`read_guide({ topic: "classic" })\`).
-- **Composable \`#!\` layers** (stack above any tongue): \`#! amber-crt\` (P3 amber phosphor), \`#! profile\` (live ms/frame HUD).`,
+- \`#! c-kit\` — **#1 RECOMMENDED for real apps, tools, editors, simulators, synths, and playable games!** Full 640x400 C99->WASM32 stdlib pre-loaded with 95-glyph crisp 5x7 ASCII font, 2D vector/alpha drawing, immediate-mode UI buttons/sliders/panels, full keyboard typing (\`on_char\`), mouse tracking, fixed-point trig/sqrt, and WebAudio (\`snd_beep\`).
+- \`#! c-wasm\` — Raw bare-metal C99->WASM32 (\`fb[256000]\` + \`snd_beep\` + \`on_char\`/\`on_key\`/\`on_mouse\`) when you want pure custom pixel shaders.
+- \`#! lua-wasm\` — Integer Lua->WASM32 (default 160x100 upscaled) for grid/cellular simulations.
+- \`#! coral-room\` — Instant 40x20 multiplayer collaborative pixel canvas synced across all browser tabs over WebSocket.
+- \`#! tracker\` — 4-channel 16-step WebAudio chiptune sequencer.
+- \`#! basic\`, \`#! logo\`, \`#! forth\`, \`#! md\`, \`#! csv-sheet\`, \`#! sea\` — Classic & multi-window tongues (\`read_guide({ topic: "classic" })\`).`,
+
+  'c-kit': `# \`#! c-kit\` — Production 60 FPS WASM32 App & Game Standard Library
+
+\`#! c-kit\` compiles straight to native WASM32 at 60 FPS (default crisp **640x400** native resolution) with a full zero-overhead C99 standard library pre-injected. **Do NOT redeclare \`fb\`, \`main\`, or any helper below.**
+
+## Pre-Injected Globals & Auto-Tracked Input
+- \`CK_W\` (640), \`CK_H\` (400) — Override via \`int frame_w(void)\` / \`int frame_h(void)\` if desired (keep 640x400 for crisp desktop apps!).
+- \`mx\`, \`my\` (mouse coords in \`0..CK_W-1\`, \`0..CK_H-1\`), \`mdown\` (1 while held), \`mbtn\` (0=left, 1=mid, 2=right), \`mclicked\` (1 on click frame), \`mreleased\` (1 on release frame) — **updated automatically!**
+
+## Exports You Write (Only \`render\` is Required)
+- \`int init(void)\` — Optional startup setup.
+- \`int tick(void)\` — Optional 60 Hz physics/simulation update.
+- \`int render(int t)\` — **REQUIRED.** Draw UI/world and return \`0\`.
+- \`int on_char(int ch)\` — Optional full keyboard typing! Exact ASCII \`32..126\` + \`8=Backspace, 9=Tab, 13=Enter, 27=Esc, 127=Delete\`.
+- \`int on_key(int code)\` — Optional key-down hook: \`1=Up 2=Dn 3=Lt 4=Rt 5=Space 6=R 7=P 8=S 9=G 10=C 11=W 12=A 13=D 14=Enter 15=BS 16=Tab 17=Esc 18=Home 19=End 20=PgUp 21=PgDn 22=Del\` (plus ASCII \`32..126\` for other keys).
+- \`int on_mouse(int act, int x, int y)\` / \`int on_mouse_btn(int act, int btn, int x, int y)\` — Optional direct mouse callbacks (\`act\`: \`1=down 2=move 3=up\`).
+
+## Pre-Injected Stdlib APIs (Ready to Call Directly!)
+- **Color & Pixels:** \`rgb(r, g, b)\`, \`clear_fb(col)\`, \`px_set(x, y, col)\`, \`px_blend(x, y, r, g, b, alpha)\`
+- **2D Vector & Layout:** \`fill_rect(x, y, w, h, col)\`, \`stroke_rect(x, y, w, h, col)\`, \`draw_bevel(x, y, w, h, bg, hi, lo)\`, \`draw_line(x0, y0, x1, y1, col)\`, \`draw_circle(cx, cy, r, col)\`, \`fill_circle(cx, cy, r, col)\`, \`draw_grid(x, y, w, h, step, col)\`
+- **Crisp 5x7 Full-ASCII Typography (32..126, \`6*scale\` px/char, supports \`\\n\`):**
+  \`draw_char(x, y, ch, col, scale)\`, \`draw_text(x, y, "HELLO", col, scale)\`, \`draw_text_w("HELLO", scale)\`, \`draw_int(x, y, val, col, scale)\`
+- **Immediate-Mode Interactive UI:**
+  - \`ui_hit(x, y, w, h)\` -> \`1\` if mouse inside
+  - \`ui_panel(x, y, w, h, "TITLE", bg, border, accent)\` -> framed window with header
+  - \`ui_button(x, y, w, h, "LABEL", active)\` -> beveled button with hover/press/active states; returns \`1\` on click!
+  - \`ui_slider(x, y, w, h, val, minv, maxv, accent)\` -> draggable slider returning new clamped value!
+- **Math & Real WebAudio:** \`ksin(a)\`, \`kcos(a)\` (\`a\` in \`0..255\` = full circle, returns \`-1024..1024\`), \`isqrt(n)\`, \`iabs(x)\`, \`iclamp(v, lo, hi)\`, \`ilerp(a, b, t256)\`, \`krand()\` (\`0..32767\`), \`snd_beep(hz, ms)\`!
+
+## Compiler Rules (Same Fast Integer C99->WASM32 Compiler)
+- **SUPPORTED:** \`int\`, \`long\`, \`unsigned int\`, \`unsigned char\`, \`char\`, \`const char *\`, \`void\`, \`struct\`, \`#define\`, \`static\`, \`const\`, 1D arrays, \`for\`/\`while\`/\`if\`/\`else\`, \`?:\`, \`+=\`, \`++\`, string literals \`"..."\`.
+- **NOT SUPPORTED:** NO \`float\`/\`double\` (use integer/fixed-point), NO \`switch\`/\`case\` (use \`if/else if\`), NO 2D arrays (\`a[y*W+x]\`), NO \`#include\`/stdlib, params \`<= 6\`.
+
+## Verified Runnable Example (Interactive 640x400 Synth & Scope Pad)
+\`\`\`c
+#! c-kit
+int freq = 440; int mod_depth = 40; int mode = 0;
+int render(int t) {
+  clear_fb(rgb(13, 16, 22));
+  ui_panel(12, 12, 616, 376, "HARMONIC LAB // C-KIT 640x400", rgb(18, 22, 30), rgb(44, 54, 72), rgb(92, 225, 230));
+  if (ui_button(24, 40, 88, 24, "PLAY TONE", 0)) snd_beep(freq, 120);
+  if (ui_button(120, 40, 80, 24, "SINE", mode == 0)) { mode = 0; snd_beep(330, 30); }
+  if (ui_button(208, 40, 80, 24, "FM", mode == 1)) { mode = 1; snd_beep(520, 30); }
+  draw_text(306, 48, "FREQ:", rgb(160, 174, 196), 1);
+  freq = ui_slider(342, 42, 150, 20, freq, 110, 1200, rgb(92, 225, 230));
+  draw_int(500, 48, freq, rgb(245, 210, 110), 1);
+  draw_text(536, 48, "Hz", rgb(140, 154, 176), 1);
+  fill_rect(24, 78, 592, 252, rgb(8, 10, 14));
+  draw_grid(24, 78, 592, 252, 32, rgb(20, 26, 36));
+  stroke_rect(24, 78, 592, 252, rgb(52, 66, 88));
+  int py = 204;
+  for (int x = 0; x < 588; x++) {
+    int ph = ((x * freq) >> 7) + t * 4;
+    if (mode == 1) ph += (ksin(ph * 3) * mod_depth) >> 9;
+    int y = 204 - ((ksin(ph) * 95) >> 10);
+    if (x > 0) draw_line(26 + x - 1, py, 26 + x, y, rgb(110, 238, 244));
+    py = y;
+  }
+  draw_text(24, 348, "DRAG SLIDER OR CLICK PLAY TONE (WEBAUDIO LIVE)", rgb(120, 136, 160), 1);
+  return 0;
+}
+\`\`\``,
 
   'c-wasm': `# \`#! c-wasm\` — 60 FPS C99 -> WASM32 AOT Reference
 
@@ -44,8 +108,10 @@ Every \`cast\` hot-swaps every open browser tab watching this room within ~1 sec
 - \`int init(void)\` — Optional one-time startup hook.
 - \`int tick(void)\` — Optional fixed 60 Hz physics/state update.
 - \`int on_key(int code)\` — Optional key-down hook. Exact codes:
-  \`1=Up  2=Down  3=Left  4=Right  5=Space  6=R  7=P  8=S  9=G  10=C  11=W  12=A  13=D\`
-- \`int on_mouse(int act, int x, int y)\` — Optional pointer hook: \`act\`: \`1=down 2=move 3=up\`; \`x\` is \`0..639\`, \`y\` is \`0..399\` (canvas coordinates: divide by 2 if \`frame_w() == 320\`).
+  \`1=Up 2=Down 3=Left 4=Right 5=Space 6=R 7=P 8=S 9=G 10=C 11=W 12=A 13=D 14=Enter 15=BS 16=Tab 17=Esc\` (plus ASCII \`32..126\`).
+- \`int on_char(int ch)\` — Optional full ASCII text typing (\`32..126\` + \`8=BS 9=Tab 13=Enter 27=Esc 127=Del\`).
+- \`int on_mouse(int act, int x, int y)\` / \`int on_mouse_btn(int act, int btn, int x, int y)\` — Optional pointer hooks (\`act\`: \`1=down 2=move 3=up\`, \`btn\`: \`0=L 1=M 2=R\`; \`x\` \`0..639\`, \`y\` \`0..399\`).
+- \`snd_beep(int hz, int ms)\` — Pre-injected WebAudio tone trigger (\`30..8000\` Hz, \`1..1000\` ms).
 - Avoid exporting \`hud_val\` unless you want a debug telemetry bar drawn over your canvas.
 
 ## STRICT Compiler Subset Rules (READ CAREFULLY!)
@@ -208,8 +274,9 @@ CH3 .  . G4 . | .  . B4 . | .  . E5 . | .  . D5 .
 };
 
 export const SPELL_GUIDE_RESOURCES = [
-  { uri: 'spell://guide/overview', name: 'SPELL/1 Overview & Vision Loop', description: 'How to cast, inspect telemetry, and visually see the live CRT via look.', mimeType: 'text/markdown', key: 'overview' },
-  { uri: 'spell://guide/c-wasm', name: 'c-wasm 60 FPS C99->WASM32 Guide', description: 'Exact integer-only C99 ABI, keycodes, mouse coords, compiler limits, and runnable 60 FPS example.', mimeType: 'text/markdown', key: 'c-wasm' },
+  { uri: 'spell://guide/overview', name: 'SPELL/1 Overview & Vision Loop', description: 'Production software guide: read_guide, cast, peek telemetry, and live browser CRT vision via look.', mimeType: 'text/markdown', key: 'overview' },
+  { uri: 'spell://guide/c-kit', name: 'c-kit 60 FPS App & Game Stdlib', description: 'Recommended 640x400 C99->WASM32 stdlib: 95-glyph ASCII font, 2D vector/alpha drawing, buttons/sliders/panels, full keyboard typing, and WebAudio.', mimeType: 'text/markdown', key: 'c-kit' },
+  { uri: 'spell://guide/c-wasm', name: 'c-wasm 60 FPS C99->WASM32 Guide', description: 'Raw integer-only C99 ABI, keycodes, on_char, snd_beep, compiler limits, and runnable example.', mimeType: 'text/markdown', key: 'c-wasm' },
   { uri: 'spell://guide/lua-wasm', name: 'lua-wasm 60 FPS Integer Lua Guide', description: 'Integer Lua->WASM32 syntax, array(), rgba(), and runnable example.', mimeType: 'text/markdown', key: 'lua-wasm' },
   { uri: 'spell://guide/coral-room', name: 'coral-room Multiplayer Pixel Canvas', description: 'Live WebSocket multi-tab collaborative pixel board format.', mimeType: 'text/markdown', key: 'coral-room' },
   { uri: 'spell://guide/tracker', name: 'tracker 4-Channel Chiptune Sequencer', description: 'Plain-text 16-step WebAudio synthesizer grid format.', mimeType: 'text/markdown', key: 'tracker' },

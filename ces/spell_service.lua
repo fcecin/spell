@@ -24,8 +24,8 @@ local bit = bit
 local MAX_CONNS           = 128
 local MAX_TOTAL_BUF       = 2 * 1024 * 1024
 local MAX_HEAD_BYTES      = 16384
-local MAX_BODY_BYTES      = 131072      -- 128 KiB max HTTP body
-local MAX_SPELL_BYTES     = 65536       -- 64 KiB max single spell source
+local MAX_BODY_BYTES      = 262144      -- 256 KiB max inline HTTP body (unlimited via /c/<sha256> ref cast)
+local MAX_SPELL_BYTES     = 196608      -- 192 KiB max single inline spell source (unlimited via /c/<sha256> ref)
 local MAX_EXTRA_SPELLS    = 8
 local MAX_WS_FRAME        = 32768       -- 32 KiB max WS message (supports 320x200 JPEG vision snap)
 local MAX_SNAP_B64        = 26000       -- ~19.5 KiB max decoded JPEG/WebP live browser snapshot
@@ -359,7 +359,7 @@ local function validate_spell(src)
     return nil, "E_BAD_HEADER: spell source must be a non-empty string"
   end
   if #src > MAX_SPELL_BYTES then
-    return nil, "E_FUEL: spell source exceeds 64 KiB cap"
+    return nil, "E_FUEL: spell source exceeds 192 KiB inline cap (seal to /c/<sha256> and pass ref for unlimited size)"
   end
   if src:find("\0", 1, true) then
     return nil, "E_BAD_HEADER: spell source contains NUL byte"
@@ -594,6 +594,61 @@ local function perform_cast(room, body, is_owner_call)
   if type(body) ~= "table" then
     return nil, 400, "E_BAD_JSON: expected JSON object"
   end
+
+  -- Support unlimited-size immutable `/c/<sha256>` ref-casting (0 LuaJIT RAM / 0 KV blob rent!)
+  local cas_ref = (type(body.ref) == "string" and (body.source == nil or body.source == "")) and trim(body.ref) or ""
+  if #cas_ref > 0 then
+    local sha_ref = cas_ref:gsub("^/c/", "")
+    if not is_hex64(sha_ref) then
+      return nil, 400, "E_BAD_HEADER: ref must be /c/<64-hex-sha256>"
+    end
+    local rm = load_room_meta(room) or { seq = 0 }
+    local next_seq = (rm.seq or 0) + 1
+    local name = tostring(body.name or ("c-" .. sha_ref:sub(1, 10) .. ".spell")):sub(1, 64)
+    local title = tostring(body.title or name):sub(1, 96)
+    local caption = tostring(body.caption or ""):sub(1, 200)
+    local ts_ms = now_ms()
+    local meta = {
+      room = room,
+      seq = next_seq,
+      updated_ms = ts_ms,
+      name = name,
+      title = title,
+      caption = caption,
+      sha256 = sha_ref,
+      true_name = "/c/" .. sha_ref,
+      ref = "/c/" .. sha_ref,
+      bytes = 0,
+      stack = { _empty_array = true },
+      extra_spells = {},
+    }
+    state.rooms[room] = { seq = next_seq, current = meta }
+    state.snaps[room] = nil
+    kv_put_safe("r:" .. room, json_encode(meta), KEY_DEPOSIT_RAW)
+    touch_persisted_room(room)
+    state.stats.casts = state.stats.casts + 1
+    local notified = room_broadcast(room, {
+      type = "cast",
+      room = room,
+      seq = next_seq,
+      sha256 = sha_ref,
+      true_name = "/c/" .. sha_ref,
+      ref = "/c/" .. sha_ref,
+      name = name,
+      title = title,
+      caption = caption,
+    }, nil)
+    return {
+      ok = true,
+      room = room,
+      seq = next_seq,
+      sha256 = sha_ref,
+      true_name = "/c/" .. sha_ref,
+      ref = "/c/" .. sha_ref,
+      notified_peers = notified,
+    }, 200
+  end
+
   local src = body.source
   local ok_v, err_v = validate_spell(src)
   if not ok_v then return nil, 400, err_v end
@@ -1157,10 +1212,11 @@ local function get_guide_map()
   return GUIDE_CACHE
 end
 
-local GUIDE_ORDER = { "overview", "c-wasm", "lua-wasm", "coral-room", "tracker", "classic" }
+local GUIDE_ORDER = { "overview", "c-kit", "c-wasm", "lua-wasm", "coral-room", "tracker", "classic" }
 local MCP_RESOURCES = {
-  { uri = "spell://guide/overview", name = "SPELL/1 Overview & Vision Loop", description = "How to read_guide, cast, peek telemetry, and visually see the live CRT with look.", mimeType = "text/markdown" },
-  { uri = "spell://guide/c-wasm", name = "c-wasm 60 FPS C99->WASM32 Guide", description = "Exact integer-only C99 ABI, keycodes, mouse coords, unsupported traps, and verified example.", mimeType = "text/markdown" },
+  { uri = "spell://guide/overview", name = "SPELL/1 Overview & Vision Loop", description = "Production software guide: read_guide, cast, peek telemetry, and live browser CRT vision via look.", mimeType = "text/markdown" },
+  { uri = "spell://guide/c-kit", name = "c-kit 60 FPS App & Game Stdlib", description = "Recommended 640x400 C99->WASM32 stdlib: 95-glyph ASCII font, 2D drawing, buttons/sliders/panels, keyboard typing, and WebAudio.", mimeType = "text/markdown" },
+  { uri = "spell://guide/c-wasm", name = "c-wasm 60 FPS C99->WASM32 Guide", description = "Raw integer-only C99 ABI, keycodes, on_char, snd_beep, unsupported traps, and verified example.", mimeType = "text/markdown" },
   { uri = "spell://guide/lua-wasm", name = "lua-wasm 60 FPS Integer Lua Guide", description = "Integer Lua->WASM32 syntax, array(), rgba(), and verified example.", mimeType = "text/markdown" },
   { uri = "spell://guide/coral-room", name = "coral-room Multiplayer Pixel Canvas", description = "Live multi-tab collaborative 40x20 pixel board format.", mimeType = "text/markdown" },
   { uri = "spell://guide/tracker", name = "tracker 4-Channel Chiptune Sequencer", description = "Plain-text 16-step WebAudio synthesizer grid format.", mimeType = "text/markdown" },
@@ -1196,28 +1252,28 @@ end
 local MCP_TOOLS = {
   {
     name = "read_guide",
-    description = "Read the exact SPELL/1 dialect ABI, compiler subset rules, keycodes, and verified runnable examples BEFORE your first cast. Topics: overview, c-wasm, lua-wasm, coral-room, tracker, classic, or all.",
+    description = "Read exact SPELL/1 dialect ABIs, compiler rules, and verified runnable examples BEFORE your first cast. Start with topic='c-kit' for production 640x400 apps/tools/games (font, 2D, UI buttons/sliders, keyboard typing, WebAudio). Topics: overview, c-kit, c-wasm, lua-wasm, coral-room, tracker, classic, all.",
     inputSchema = {
       type = "object",
       properties = {
-        topic = { type = "string", description = "Topic: overview (default), c-wasm, lua-wasm, coral-room, tracker, classic, or all" },
+        topic = { type = "string", description = "Topic: c-kit (recommended!), overview, c-wasm, lua-wasm, coral-room, tracker, classic, or all" },
       },
     },
   },
   {
     name = "cast",
-    description = "Validate a SPELL/1 file (#! <tongue>), store it in the room, and broadcast it live over WebSocket to every open browser tab watching this room.",
+    description = "Validate a SPELL/1 file (#! <tongue>, up to 192 KiB inline) OR point a room at an unlimited-size immutable /c/<sha256> via ref, and broadcast live over WebSocket to every open browser tab.",
     inputSchema = {
       type = "object",
       properties = {
-        source = { type = "string", description = "Plain-text .spell file starting with #! <tongue> (max 64 KiB)" },
-        name = { type = "string", description = "Short filename, e.g. wave.c.spell" },
+        source = { type = "string", description = "Plain-text .spell file starting with #! <tongue> (max 192 KiB; omit if using ref)" },
+        ref = { type = "string", description = "Optional immutable /c/<64-hex-sha256> reference for unlimited-size sealed spells" },
+        name = { type = "string", description = "Short filename, e.g. studio.c.spell" },
         title = { type = "string", description = "Short label for this file" },
         caption = { type = "string", description = "Optional 1-line note" },
         room = { type = "string", description = "Optional room slug ^[a-z0-9-]{1,32}$ (defaults to this MCP URL's room)" },
         extra_spells = { type = "object", description = "Optional map of helper filename -> source text (max 8)" },
       },
-      required = { "source" },
     },
   },
   {
@@ -1384,7 +1440,7 @@ local function handle_mcp_request(req, default_room, origin_base, cas_origin)
           prompts = { listChanged = false },
         },
         serverInfo = { name = "spell", version = "0.3.0" },
-        instructions = "Zero-VPS SPELL/1 live 640x400 WASM32 CRT room '" .. default_room .. "' (" .. origin_base .. "/r/" .. default_room .. "). ALWAYS call read_guide (e.g. topic='c-wasm' or 'overview') before your first cast so you follow exact integer-only C99/Lua/coral-room/tracker ABIs. After cast, call peek to check real browser compile/runtime telemetry, and call look to SEE the live rendered screenshot of the user's browser CRT as an image so you can visually critique and iterate!",
+        instructions = "Zero-VPS SPELL/1 live 640x400 WASM32 CRT room '" .. default_room .. "' (" .. origin_base .. "/r/" .. default_room .. "). Aim for PRODUCTION-QUALITY interactive software/tools/games (never blurry 1 KB abstract pixel blobs). ALWAYS call read_guide({topic:'c-kit'}) before your first cast to use the pre-loaded 640x400 font, 2D graphics, buttons/sliders/panels, full keyboard typing (on_char), and WebAudio (snd_beep). After cast, verify with peek and call look to SEE the live rendered screenshot and visually polish.",
       },
     })
   elseif m == "ping" then
@@ -1554,7 +1610,7 @@ local function handle_mcp_request(req, default_room, origin_base, cas_origin)
         mcp_url = origin_base .. "/r/" .. default_room .. "/mcp",
         atlas_url = origin_base .. "/atlas",
         pack_url = (#pack_h == 64) and (cas_origin .. "/c/" .. pack_h) or "",
-        fast_aot_tongues = { "c-wasm", "lua-wasm", "bf-wasm" },
+        fast_aot_tongues = { "c-kit", "c-wasm", "lua-wasm", "bf-wasm" },
         multiplayer_tongues = { "coral-room", "sea" },
         composable_layers = { "amber-crt", "profile", "wasm-jit", "interp", "alias", "sea" },
         pins = { "surface", "compute", "chan", "cas", "net", "clock", "proc" },

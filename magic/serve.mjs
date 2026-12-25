@@ -112,7 +112,7 @@ const MCP_PROMPTS = [
 const MCP_TOOLS = [
   {
     name: 'read_guide',
-    description: 'Read exact SPELL/1 tongue ABIs, integer-only C99/Lua compiler limits, keycodes, and verified runnable examples. Topics: overview, c-wasm, lua-wasm, coral-room, tracker, classic, or all.',
+    description: 'Read exact SPELL/1 tongue ABIs and verified runnable examples. Start with topic="c-kit" for production 640x400 apps/tools/games (95-glyph font, 2D, buttons/sliders, keyboard typing, WebAudio). Topics: c-kit, overview, c-wasm, lua-wasm, coral-room, tracker, classic, all.',
     inputSchema: { type: 'object', properties: { topic: { type: 'string' } } },
   },
   {
@@ -354,7 +354,7 @@ function handleMcpHttp(req, res, defaultRoom, port) {
           mcp_url: `${baseUrl}/r/${defaultRoom}/mcp`,
           atlas_url: `${baseUrl}/atlas`,
           pack_ref: b.magicPack.ref,
-          fast_aot_tongues: ['c-wasm', 'lua-wasm', 'bf-wasm'],
+          fast_aot_tongues: ['c-kit', 'c-wasm', 'lua-wasm', 'bf-wasm'],
           multiplayer_tongues: ['coral-room', 'sea'],
           composable_layers: ['amber-crt', 'profile', 'wasm-jit', 'interp', 'alias', 'sea'],
           pins: ['surface', 'compute', 'chan', 'cas', 'net', 'clock', 'proc'],

@@ -374,8 +374,8 @@ try {
     headers: { Host: validHost, 'Content-Type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'resources/list', params: {} }),
   });
-  check('MCP resources/list returns all 6 spell://guide/* manuals',
-    JSON.parse(rRes.body).result.resources.length === 6);
+  check('MCP resources/list returns all 7 spell://guide/* manuals',
+    JSON.parse(rRes.body).result.resources.length === 7);
 
   const fakeSnapB64 = 'LzlqLzRBQVFTS1pKUmdBQkFRQUFBUUFCQUFELzJnPT0=';
   peerA.ws.send(JSON.stringify({ type: 'snap', seq: rcJson.seq, mime: 'image/jpeg', w: 320, h: 200, data: fakeSnapB64 }));
