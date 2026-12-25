@@ -44,4 +44,4 @@ All three remaining split-brains (`crt` vs `wasm`, JS `preResolveSea` vs `sea.sh
 5. **`cas`** — synchronous local host-verified Content-Addressed Store (`get`, `put`, `has?`, `list`).
 6. **`net`** — origin-allowlisted async HTTP (`req` delivering replies onto a `chan`), killing `preResolveSea` without requiring browser JSPI.
 
-*(Full ABI specification and Event Horizon contract recorded in `docs/architecture/16-LOCAL-CLOUD-6PIN-ABI.md`.)*
+*(Full ABI specification and Event Horizon contract recorded in `docs/architecture/16-LOCAL-CLOUD-7PIN-ABI.md`; see `docs/CURRENT.md` for the live 8-pin runtime.)*

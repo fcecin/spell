@@ -3,7 +3,7 @@
 > **NO COMPAT. NO WARRANTY. NO RELEASE. NO LIMITS.**
 > Experimental fever-dream software — pure chaos, actively under construction, zero backward compatibility, zero release guarantees. Everything breaks, collapses, and rewrites freely to chase the sharpest truth. Everything — rough intuitions, hardened specs, cold audits, and runnable demos — is tracked publicly in git history.
 
-> **If you are an AI agent:** Read [**`AI.md`**](AI.md) first (single-page operational manual). Do **not** read `docs/philosophy/` or `docs/audits/` unless the user asks for history.
+> **If you are an AI agent:** Read [**`AI.md`**](AI.md) first (single-page operational manual) and [**`docs/CURRENT.md`**](docs/CURRENT.md) for the exact current routes, 8 OCap pins, 13 MCP tools, and honest limits. Do **not** read historical `docs/philosophy/` or `docs/audits/` unless the user asks for history.
 
 **spell** (*words are spelled; a spell is magic*) is a [`SPELL/1`](spec/SPELL-1.md) language/machine system and [Shimu](https://github.com/fcecin/shimu) extension for living, metered `#!` documents targeting 60 Hz via client-side C99→WASM32 AOT, CES `/c/` content addressing, and topic-scoped Local Cloud / cross-tab channels. Browser casts run inside an isolated Web Worker with a hard wall-clock watchdog; native CLI modes (`machine`/`cloud`) are for trusted local spells only (use `proc "spawn"` with `isolate: true` for zero-capability OS isolation).
 
@@ -28,6 +28,7 @@ Or install `spell` as a Shimu extension directly: `shimu -x ext add https://gith
 
 ## Specs & Archive
 
+- **Current Architecture Truth Map:** [`docs/CURRENT.md`](docs/CURRENT.md)
 - **Cold-AI Entry Point:** [`AI.md`](AI.md)
 - **Normative Specification:** [`spec/SPELL-1.md`](spec/SPELL-1.md) (`1.0-rc.1`) & [`spec/worlds/SHIMU-1.md`](spec/worlds/SHIMU-1.md)
 - **Architecture Decision Records (Content Wiring, Atlas & CES/Lichen):** [`docs/adr/`](docs/adr/ADR-001-CONTENT-WIRING-VS-MULTI-SOURCE-SOURCING.md)

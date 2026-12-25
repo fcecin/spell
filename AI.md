@@ -1,6 +1,6 @@
 # AI.md — Cold-Start Operational Manual for `spell`
 
-> **STOP:** Do **NOT** read `docs/philosophy/`, `docs/audits/`, or `lab/` unless the user explicitly asks for history. Everything you need to connect, discover, build, inspect, and publish live 60 FPS `.spell` browser programs is on this page.
+> **STOP:** Do **NOT** read `docs/philosophy/`, `docs/audits/`, or `lab/` unless the user explicitly asks for history. Everything you need to connect, discover, build, inspect, and publish live 60 FPS `.spell` browser programs is on this page (canonical architecture map: [`docs/CURRENT.md`](docs/CURRENT.md)).
 
 ---
 
@@ -83,7 +83,7 @@ Streamable HTTP (`/m/<machine-id>/mcp`) implements MCP `2025-03-26` (`tools/*`, 
 Local CLI tools: `./dev.sh atlas [build|search|inspect|closure|verify|pack|merge]` builds, searches, merges, and verifies `spell-atlas/1` catalogs and deterministic `spell-pack/1` bundles offline.
 
 Browser terminal invariants:
-- **Sovereign Ed25519 Identity:** On `/`, the browser mints a persistent keypair in `IndexedDB` (`spell_id_v1`, private key never leaves IDB) and injects read-only `__id_pub` (64-hex) and default `__id_handle` (`id-<first4hex>`, preserving any customized `__id_handle` in `IDB_KV`) into `store_*`. Immutable links (`#c=`, `#play=`, `#gh=`) isolate `store_*` under `app:<sha256>:` and never see personal keys or `__id_pub`.
+- **Sovereign Ed25519 Identity:** On `/`, the browser mints a persistent keypair in `IndexedDB` (`spell_id_v1`, private key never leaves IDB) and injects read-only `__id_pub` (64-hex) and default `__id_handle` (`<pigment>-<first4hex>`, e.g. `cobalt-a1b2`, preserving any customized `__id_handle` in `IDB_KV`) into `store_*`. Immutable links (`#c=`, `#play=`, `#gh=`) isolate `store_*` under `app:<sha256>:` and never see personal keys or `__id_pub`.
 - **3-Slot Atomic LKG Unbrickability (`active` / `previous` / `factory`):** Before booting any non-default persisted root on `/`, the browser writes `lkg_booting: <sha256>` and clears it on first `ack(ok:true)`. If a reload finds `lkg_booting` still set, it falls back automatically to `previous` then `factory` (`magic-home.spell`), writes `"LKG recovered from crashed root <sha12>"` into `__last_err`, and reports `lkg.recovered_from` in the Case File.
 - **Clipboard Paste, IME & Modifiers:** `Ctrl+V`/`Cmd+V` paste and `compositionend` (Unicode/Portuguese IME) route straight to the canvas (never hijacking `#spell-nav-url`), and key events carry modifier bits (`1=Shift, 2=Ctrl, 4=Alt, 8=Meta`).
 - **Optional URL parameters:** `?pack=/c/<sha256>` swaps the mounted `spell-pack/1` bundle; `?atlas=<url>` and `?mirror=<https-origin>` add opt-in SHA-256-verified sourcing mirrors (cached persistently in browser `IndexedDB` `spell-cas-v1`).
@@ -121,7 +121,7 @@ Browser terminal invariants:
    - `#! coral-room` body lines: `x y #rrggbb` (`0..39`, `0..19`), auto-synced across peers by app SHA-256 over WebSocket `chan`.
    - `#! tracker`: 4-channel 16-step WebAudio chiptune sequencer.
 5. **Composable `#!` Layers:**
-   - `#! frame` (pure-canvas `<- BACK` return frame layer stackable above any inline spell or `/c/<sha256>` ref), `#! amber-crt`, `#! profile`, `#! wasm-jit`, `#! interp`, `#! alias`, `#! sea` (multi-window Local Cloud).
+   - `#! frame` (pure-canvas `<- BACK` return frame layer stackable above any inline spell or `/c/<sha256>` ref), `#! rio` (Plan-9 spatial portal compositor with attenuated capabilities), `#! wiretap` (live transparent OCap/FPS/chan HUD overlay), `#! halftone` (real-time serigraph halftone/edge filter), `#! amber-crt`, `#! profile`, `#! wasm-jit`, `#! interp`, `#! alias`, `#! sea` (multi-window Local Cloud).
 
 For exact `SPELL/1` syntax & error rules, read [`spec/SPELL-1.md`](spec/SPELL-1.md) only if needed.
 

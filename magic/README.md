@@ -2,8 +2,8 @@
 
 **Words are spelled (`spell`). What manifests on the glass without ever seeing the code is `magic`.**
 
-- **For humans:** Pure full-bleed `640×400` canvas — zero buttons, zero hover docks, zero HTML overlays. Every pixel on screen belongs to the running `.spell` program.
-- **For AIs:** Read [**`../AI.md`**](../AI.md) (or connect directly via Streamable HTTP MCP at `/r/<room>/mcp`).
+- **For humans:** Dynamic native-viewport canvas (`1280×684` default, up to `2048×1600`) with only a slim collapsible 28 px bottom Navigator Bar (MCP URL, Copy, Back, Reset, collapse) — zero sidebars, zero hover docks, zero DOM tile overlays. Every pixel above the bar belongs to the running `.spell` program.
+- **For AIs:** Read [**`../AI.md`**](../AI.md) and [**`../docs/CURRENT.md`**](../docs/CURRENT.md) (or connect directly via Streamable HTTP MCP at `/m/<machine-id>/mcp`).
 
 ## Quick Start
 

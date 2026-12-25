@@ -2,7 +2,7 @@
 
 - **Status:** Living Audit (Build-On-Top First; Upstream Improvements Tracked Here)
 - **Date:** 2026-12-24
-- **Scope:** Observed friction while keeping `spell` 100% outside `~/shimu` (`base/lib/lichen/`, `base/lib/ces/`) and `~/pc/ces` (`ces`, `cesh`, `cesweb`)
+- **Scope:** Observed friction while keeping `spell` 100% outside external Shimu (`base/lib/lichen/`, `base/lib/ces/`) and CES (`ces`, `cesh`, `cesweb`) repositories
 
 ---
 
