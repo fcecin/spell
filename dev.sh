@@ -6,7 +6,7 @@ set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 DEPS_SHIMU="$ROOT/.deps/shimu"
-SHIMU_COMMIT="${SHIMU_COMMIT:-c4326bfebeb69d8d3c2ef7cdf3080d1767917c23}"
+SHIMU_COMMIT="${SHIMU_COMMIT:-8d068bea431eb68dab026448d3fcdbf593fe171a}"
 
 find_shimu() {
   if [ -n "${SHIMU_BIN:-}" ] && [ -x "${SHIMU_BIN}" ]; then
