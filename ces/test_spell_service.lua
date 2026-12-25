@@ -237,8 +237,8 @@ check("GET / returns 200 zero-chrome HTML shell < 4.5 KiB (0 buttons, 0 rooms, 0
 
 local st_ag, _, bd_ag = http_req("GET", "/agent.json")
 local ag = svc.json_decode(bd_ag)
-check("GET /agent.json advertises machine_mcp_template, publish_url, machine_ws, and sea_url with prefix",
-  st_ag == 200 and ag.machine_mcp_template == "https://ces.pubcom.org/@demo/spell/m/<machine-id>/mcp" and ag.publish_url == "https://ces.pubcom.org/@demo/spell/publish" and ag.machine_ws:find("wss://ces.pubcom.org/@demo/spell/ws?m=", 1, true) ~= nil,
+check("GET /agent.json advertises machine_mcp_template, publish_url, machine_ws, sea_url, and peers_url with prefix",
+  st_ag == 200 and ag.machine_mcp_template == "https://ces.pubcom.org/@demo/spell/m/<machine-id>/mcp" and ag.publish_url == "https://ces.pubcom.org/@demo/spell/publish" and ag.peers_url == "https://ces.pubcom.org/@demo/spell/peers" and ag.machine_ws:find("wss://ces.pubcom.org/@demo/spell/ws?m=", 1, true) ~= nil,
   bd_ag)
 
 -- 3. Two independent machines (`m=aaaa...` and `m=bbbb...`) + orthogonal topic-scoped `chan` fan-out (zero self-echo!)
@@ -342,13 +342,14 @@ local _, _, bd_list = http_req("POST", "/m/" .. MID_A .. "/mcp",
   svc.json_encode({ jsonrpc = "2.0", id = 2, method = "tools/list", params = {} }),
   { ["Content-Type"] = "application/json" })
 local j_list = svc.json_decode(bd_list)
-check("MCP tools/list exposes 13 tools (read_guide..atlas_packs, machine_state, machine_drive)",
-  j_list.result and #j_list.result.tools == 13 and
+check("MCP tools/list exposes 14 tools (read_guide..atlas_packs, machine_state, machine_drive, discover_peers)",
+  j_list.result and #j_list.result.tools == 14 and
   j_list.result.tools[1].name == "read_guide" and
   j_list.result.tools[3].name == "publish" and
   j_list.result.tools[4].name == "look" and
   j_list.result.tools[12].name == "machine_state" and
-  j_list.result.tools[13].name == "machine_drive", bd_list)
+  j_list.result.tools[13].name == "machine_drive" and
+  j_list.result.tools[14].name == "discover_peers", bd_list)
 
 local st_opt = http_req("OPTIONS", "/m/" .. MID_A .. "/mcp")
 local st_del = http_req("DELETE", "/m/" .. MID_A .. "/mcp")
@@ -448,8 +449,8 @@ check("MCP look preserves HD 1:1 native-pixel crop metadata on returned snap",
 -- 9.6 Live `GET /atlas` + MCP `atlas_search`, `atlas_inspect`, `atlas_packs`
 local st_atl, _, bd_atl = http_req("GET", "/atlas")
 local atl = svc.json_decode(bd_atl)
-check("GET /atlas returns spell-atlas/1 containing published node",
-  st_atl == 200 and atl.format == "spell-atlas/1" and atl.nodes[mcast_inner.sha256] ~= nil, bd_atl)
+check("GET /atlas returns spell-atlas/1 containing published node and peers_url",
+  st_atl == 200 and atl.format == "spell-atlas/1" and atl.peers_url == "https://ces.pubcom.org/@demo/spell/peers" and atl.nodes[mcast_inner.sha256] ~= nil, bd_atl)
 
 local _, _, bd_as = http_req("POST", "/m/" .. MID_A .. "/mcp",
   svc.json_encode({ jsonrpc = "2.0", id = 5, method = "tools/call",
@@ -1407,6 +1408,258 @@ active_listener.on_close(ws_pinged)
 active_listener.on_close(ws_new)
 active_listener.on_close(ws_new2)
 for i = 4, 64 do active_listener.on_close(others[i]) end
+end)()
+
+-- 16. Bounded O(1) Decentralized Peer/Archive/Wind Registry (GET/POST /peers + MCP discover_peers)
+;(function()
+mock_now_us = mock_now_us + 600 * 1000000
+svc.state.kv_dep_count = 0
+
+local st_empty, _, bd_empty = http_req("GET", "/peers")
+local j_empty = svc.json_decode(bd_empty)
+check("GET /peers initially returns empty array with max_peers == 32",
+  st_empty == 200 and j_empty.ok == true and j_empty.count == 0 and j_empty.max_peers == 32 and #j_empty.peers == 0, bd_empty)
+
+local pub_hex = string.rep("c", 64)
+local wind_inv = "lichen:r1:eyJ2IjoxLCJwIjoicm9vbSIsImMiOiJhYmNkZWYxMjM0NTYifQ"
+
+-- Valid announces: service, archive, wind
+local st_s, _, bd_s = http_req("POST", "/peers", svc.json_encode({
+  kind = "service", ref = "https://rock2.pubcom.org/service/spell/", label = "Rock Two", by = "cobalt-1111",
+}), { ["Content-Type"] = "application/json" })
+local j_s = svc.json_decode(bd_s)
+check("POST /peers accepts valid HTTPS public service URL and normalizes trailing slash",
+  st_s == 200 and j_s.ok == true and j_s.peer.ref == "https://rock2.pubcom.org/service/spell" and j_s.count == 1, bd_s)
+
+local st_a, _, bd_a = http_req("POST", "/peers", svc.json_encode({
+  kind = "archive", ref = "/k/" .. pub_hex .. "/archive-spells", label = "Field Spells", by = "ochre-2222",
+}), { ["Content-Type"] = "application/json" })
+local j_a = svc.json_decode(bd_a)
+check("POST /peers accepts valid /k/<64-hex>/<label> Lichen archive head",
+  st_a == 200 and j_a.ok == true and j_a.peer.kind == "archive" and j_a.count == 2, bd_a)
+
+local st_w, _, bd_w = http_req("POST", "/peers", svc.json_encode({
+  kind = "wind", ref = wind_inv, label = "Evening Wind", by = "indigo-3333",
+}), { ["Content-Type"] = "application/json" })
+local j_w = svc.json_decode(bd_w)
+check("POST /peers accepts valid opaque lichen:r1:... wind room invite",
+  st_w == 200 and j_w.ok == true and j_w.peer.kind == "wind" and j_w.count == 3, bd_w)
+
+-- Exact duplicate charges 0 KV writes / returns duplicate=true
+local puts_before = kv_put_calls
+local st_dup, _, bd_dup = http_req("POST", "/peers", svc.json_encode({
+  kind = "wind", ref = wind_inv, label = "Evening Wind", by = "indigo-3333",
+}), { ["Content-Type"] = "application/json" })
+local j_dup = svc.json_decode(bd_dup)
+check("POST /peers exact duplicate deduplicates cleanly with 0 KV writes",
+  st_dup == 200 and j_dup.duplicate == true and j_dup.count == 3 and kv_put_calls == puts_before, bd_dup)
+
+-- Ref update deduplicates by ref (count stays 3)
+local st_upd, _, bd_upd = http_req("POST", "/peers", svc.json_encode({
+  kind = "wind", ref = wind_inv, label = "Night Wind", by = "indigo-3333",
+}), { ["Content-Type"] = "application/json" })
+local j_upd = svc.json_decode(bd_upd)
+check("POST /peers updates existing ref in place without growing count",
+  st_upd == 200 and j_upd.ok == true and j_upd.count == 3 and j_upd.peer.label == "Night Wind", bd_upd)
+
+-- SSRF, bad scheme, traversal, and oversized field rejections (validate-before-consume!)
+local bad_peers = {
+  { kind = "service", ref = "http://rock2.pubcom.org/service/spell" },
+  { kind = "service", ref = "javascript:alert(1)" },
+  { kind = "service", ref = "https://127.0.0.1/service/spell" },
+  { kind = "service", ref = "https://10.0.0.1/service/spell" },
+  { kind = "service", ref = "https://169.254.169.254/latest/meta-data" },
+  { kind = "service", ref = "https://172.16.5.1/service/spell" },
+  { kind = "service", ref = "https://192.168.1.10/service/spell" },
+  { kind = "service", ref = "https://100.64.0.1/service/spell" },
+  { kind = "service", ref = "https://localhost/service/spell" },
+  { kind = "service", ref = "https://foo.local/service/spell" },
+  { kind = "service", ref = "https://[::1]/service/spell" },
+  { kind = "service", ref = "https://2130706433/service/spell" },
+  { kind = "service", ref = "https://0177.0.0.1/service/spell" },
+  { kind = "service", ref = "https://user:pass@rock2.pubcom.org/spell" },
+  { kind = "service", ref = "https://rock2.pubcom.org/a/../b" },
+  { kind = "service", ref = "https://rock2.pubcom.org/%252e%252e/x" },
+  { kind = "service", ref = "https://rock2.pubcom.org/service/%20spell" },
+  { kind = "service", ref = "https://rock2.pubcom.org/spell?x=1" },
+  { kind = "archive", ref = "/k/short/archive-spells" },
+  { kind = "archive", ref = "/k/" .. pub_hex .. "/../escape" },
+  { kind = "archive", ref = "/k/" .. pub_hex .. "/%2e%2e/escape" },
+  { kind = "archive", ref = "/k/" .. pub_hex .. "/." },
+  { kind = "archive", ref = "/k/" .. pub_hex .. "/" .. string.rep("a", 65) },
+  { kind = "wind", ref = "lichen:f1:eyJ2IjoxfQ1234567890" },
+  { kind = "wind", ref = "lichen:r1:short" },
+  { kind = "wind", ref = "lichen:r1:has space inside token!" },
+  { kind = "service", ref = "https://rock2.pubcom.org/" .. string.rep("x", 240) },
+  { kind = "wind", ref = wind_inv, label = string.rep("L", 65) },
+  { kind = "unknown", ref = wind_inv },
+}
+local all_rejected = true
+for i = 1, #bad_peers do
+  local rst = http_req("POST", "/peers", svc.json_encode(bad_peers[i]), { ["Content-Type"] = "application/json" })
+  if rst ~= 400 then all_rejected = false; io.stderr:write("bad_peer #" .. i .. " got " .. tostring(rst) .. "\n") end
+end
+check("POST /peers rejects all 29 SSRF, bad-scheme, traversal, double-encoded %, bad-archive, bad-wind & oversized payloads (400)", all_rejected)
+
+-- GET /peers?kind=archive filters cleanly
+local st_flt, _, bd_flt = http_req("GET", "/peers?kind=archive")
+local j_flt = svc.json_decode(bd_flt)
+check("GET /peers?kind=archive returns only archive peers",
+  st_flt == 200 and j_flt.count == 1 and j_flt.peers[1].kind == "archive", bd_flt)
+
+-- MCP discover_peers (all + filtered)
+local _, _, bd_dp_all = http_req("POST", "/m/" .. MID_A .. "/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 901, method = "tools/call",
+    params = { name = "discover_peers", arguments = {} } }),
+  { ["Content-Type"] = "application/json" })
+local dp_all = svc.json_decode(svc.json_decode(bd_dp_all).result.content[1].text)
+local _, _, bd_dp_wind = http_req("POST", "/m/" .. MID_A .. "/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 902, method = "tools/call",
+    params = { name = "discover_peers", arguments = { kind = "wind" } } }),
+  { ["Content-Type"] = "application/json" })
+local dp_wind = svc.json_decode(svc.json_decode(bd_dp_wind).result.content[1].text)
+check("MCP discover_peers returns federated peers and honors kind filter",
+  dp_all.ok == true and dp_all.count == 3 and dp_all.peers_url == "https://ces.pubcom.org/@demo/spell/peers" and
+  dp_wind.ok == true and dp_wind.count == 1 and dp_wind.peers[1].ref == wind_inv, bd_dp_all)
+
+-- FIFO bounded at MAX_PEERS = 32 (announce 35 distinct services -> count == 32, oldest evicted)
+for i = 1, 35 do
+  mock_now_us = mock_now_us + 10 * 1000000
+  local rst = http_req("POST", "/peers", svc.json_encode({
+    kind = "service",
+    ref = "https://rock" .. i .. ".example.org/service/spell",
+    label = "Rock " .. i,
+    by = "peer-" .. i,
+  }), { ["Content-Type"] = "application/json" })
+  assert(rst == 200, "peer FIFO #" .. i .. " failed: " .. tostring(rst))
+end
+local st_fifo, _, bd_fifo = http_req("GET", "/peers")
+local j_fifo = svc.json_decode(bd_fifo)
+local has_rock35, has_rock1 = false, false
+for i = 1, #j_fifo.peers do
+  if j_fifo.peers[i].ref == "https://rock35.example.org/service/spell" then has_rock35 = true end
+  if j_fifo.peers[i].ref == "https://rock1.example.org/service/spell" then has_rock1 = true end
+end
+check("POST /peers FIFO bounds registry at MAX_PEERS == 32 (retains rock35, evicts oldest rock1)",
+  st_fifo == 200 and j_fifo.count == 32 and #j_fifo.peers == 32 and has_rock35 and not has_rock1,
+  "count=" .. tostring(j_fifo.count))
+
+-- Rate limit on POST /peers uses its own independent PEER bucket (decoupled from PUBLISH!)
+local got_peer_429 = false
+for i = 1, 20 do
+  local r = http_req("POST", "/peers", svc.json_encode({
+    kind = "service", ref = "https://rl" .. i .. ".example.org/spell", label = "RL " .. i,
+  }), { ["Content-Type"] = "application/json" })
+  if r == 429 then got_peer_429 = true; break end
+end
+check("POST /peers enforces independent PEER token bucket rate limit (429)", got_peer_429)
+
+-- AUD12 #18: Exhausting POST /peers rate-limit does NOT consume /publish tokens, AND updating existing peers:idx spends 0 daily KV deposits!
+-- Reset sea to non-full so /publish can succeed cleanly when testing bucket independence
+svc.on_l2call("sea_prune " .. svc.json_encode({ before_ms = 9999999999999, erase_blobs = true }), { payer = OWNER_PK })
+local st_pub_while_peers_429 = http_req("POST", "/publish", svc.json_encode({
+  source = "#! md\n# Publish Succeeds While Peers Rate-Limited\n", name = "decoupled.spell",
+}), { ["Content-Type"] = "application/json" })
+check("AUD12 #18: POST /publish succeeds (200) even when POST /peers bucket is exhausted (429)",
+  st_pub_while_peers_429 == 200, "status=" .. tostring(st_pub_while_peers_429))
+
+-- Updating existing peers:idx 15 times must NOT increment state.kv_dep_count (0 KV deposit spent on update!)
+local dep_count_before = svc.state.kv_dep_count
+local dep_raw_before = kv_dep_total
+for i = 1, 15 do
+  mock_now_us = mock_now_us + 15 * 1000000
+  local rst = http_req("POST", "/peers", svc.json_encode({
+    kind = "service", ref = "https://upd" .. i .. ".example.org/service/spell", label = "Upd " .. i,
+  }), { ["Content-Type"] = "application/json" })
+  assert(rst == 200, "peer update #" .. i .. " failed: " .. tostring(rst))
+end
+check("AUD12 #18: updating existing peers:idx spends 0 KV deposit and does NOT increment daily kv_dep_count",
+  svc.state.kv_dep_count == dep_count_before and kv_dep_total == dep_raw_before,
+  "dep_cnt=" .. tostring(dep_count_before) .. "->" .. tostring(svc.state.kv_dep_count) .. " raw=" .. tostring(dep_raw_before) .. "->" .. tostring(kv_dep_total))
+
+-- AUD12 #19: Owner peer_announce marks pinned=true, blocks anonymous overwrite (403 E_FORBIDDEN), survives FIFO eviction, & 32 pinned -> 503 E_PEERS_FULL!
+local own_peer_ref = "https://flagship-rock.pubcom.org/service/spell"
+local own_peer = svc.json_decode(svc.on_l2call("peer_announce " .. svc.json_encode({
+  kind = "service", ref = own_peer_ref, label = "Owner Flagship Rock", by = "owner",
+}), { payer = OWNER_PK }))
+check("AUD12 #19: owner on_l2call peer_announce sets pinned=true",
+  own_peer.ok == true and own_peer.peer and own_peer.peer.pinned == true, svc.json_encode(own_peer))
+
+mock_now_us = mock_now_us + 60 * 1000000
+local st_ow, _, bd_ow = http_req("POST", "/peers", svc.json_encode({
+  kind = "service", ref = own_peer_ref, label = "Hijacked Label", by = "attacker",
+}), { ["Content-Type"] = "application/json" })
+check("AUD12 #19: anonymous POST /peers overwrite of owner-pinned ref returns 403 E_FORBIDDEN",
+  st_ow == 403 and bd_ow:find("E_FORBIDDEN", 1, true) ~= nil, "status=" .. tostring(st_ow) .. " body=" .. bd_ow)
+
+-- Flood 35 anonymous peers -> owner-pinned peer MUST survive FIFO eviction intact!
+for i = 1, 35 do
+  mock_now_us = mock_now_us + 15 * 1000000
+  local rst = http_req("POST", "/peers", svc.json_encode({
+    kind = "service", ref = "https://flood" .. i .. ".example.org/spell", label = "Flood " .. i,
+  }), { ["Content-Type"] = "application/json" })
+  assert(rst == 200, "peer flood #" .. i .. " failed: " .. tostring(rst))
+end
+local _, _, bd_surv = http_req("GET", "/peers")
+local j_surv = svc.json_decode(bd_surv)
+local found_pinned = nil
+for i = 1, #j_surv.peers do
+  if j_surv.peers[i].ref == own_peer_ref then found_pinned = j_surv.peers[i] end
+end
+check("AUD12 #19: owner-pinned peer survives 35 anonymous peer announcements with original label intact",
+  found_pinned ~= nil and found_pinned.label == "Owner Flagship Rock" and found_pinned.pinned == true,
+  svc.json_encode(found_pinned))
+
+-- Pin all 32 slots via owner -> anonymous POST /peers returns 503 E_PEERS_FULL without evicting any pinned peer!
+for i = 1, 32 do
+  local op = svc.json_decode(svc.on_l2call("peer_announce " .. svc.json_encode({
+    kind = "service", ref = "https://pinned" .. i .. ".pubcom.org/spell", label = "Pinned " .. i,
+  }), { payer = OWNER_PK }))
+  assert(op.ok == true and op.peer.pinned == true)
+end
+mock_now_us = mock_now_us + 60 * 1000000
+local st_pfull, _, bd_pfull = http_req("POST", "/peers", svc.json_encode({
+  kind = "service", ref = "https://anon-overflow.example.org/spell", label = "Overflow",
+}), { ["Content-Type"] = "application/json" })
+check("AUD12 #19: when all 32 peer slots are owner-pinned, anonymous POST /peers returns 503 E_PEERS_FULL",
+  st_pfull == 503 and bd_pfull:find("E_PEERS_FULL", 1, true) ~= nil, "status=" .. tostring(st_pfull) .. " body=" .. bd_pfull)
+
+-- Free 0-feeQuery live CES topology (`ces.server_info()` + `ces.peers()`) cached 30s in RAM
+local rock_peer_calls = 0
+local mock_rock_pk = string.rep("\xab", 32)
+local mock_self_pk = string.rep("\xcd", 32)
+_G.ces.server_info = function()
+  return { server_name = "ces.pubcom.org", rpc_port = 53830, pubkey = mock_self_pk }
+end
+_G.ces.peers = function()
+  rock_peer_calls = rock_peer_calls + 1
+  return {
+    { address = "ces.pubcom.org:55000", pubkey = mock_rock_pk, reachable = true, verified = true },
+    { address = "ces.pubcom.org:57000", pubkey = string.rep("\xef", 32), reachable = false, verified = false },
+  }
+end
+mock_now_us = mock_now_us + 60 * 1000000
+local st_rp1, _, bd_rp1 = http_req("GET", "/peers")
+local j_rp1 = svc.json_decode(bd_rp1)
+local st_rp2, _, bd_rp2 = http_req("GET", "/peers")
+local j_rp2 = svc.json_decode(bd_rp2)
+local calls_within_30s = rock_peer_calls
+mock_now_us = mock_now_us + 31 * 1000000
+local _, _, bd_dp_rp = http_req("POST", "/m/" .. MID_A .. "/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 903, method = "tools/call",
+    params = { name = "discover_peers", arguments = {} } }),
+  { ["Content-Type"] = "application/json" })
+local dp_rp = svc.json_decode(svc.json_decode(bd_dp_rp).result.content[1].text)
+_G.ces.server_info = nil
+_G.ces.peers = nil
+check("GET /peers & MCP discover_peers expose 0-feeQuery ces.server_info() + ces.peers() cached 30s in RAM",
+  st_rp1 == 200 and st_rp2 == 200 and calls_within_30s == 1 and rock_peer_calls == 2 and
+  j_rp1.rock_self and j_rp1.rock_self.server_name == "ces.pubcom.org" and
+  j_rp1.rock_peers and #j_rp1.rock_peers == 2 and j_rp1.rock_peers[1].address == "ces.pubcom.org:55000" and
+  j_rp1.rock_peers[1].pubkey == string.rep("ab", 32) and j_rp1.rock_peers[1].reachable == true and
+  j_rp2.rock_peers and #j_rp2.rock_peers == 2 and
+  dp_rp.rock_peers and #dp_rp.rock_peers == 2 and dp_rp.rock_self and dp_rp.rock_self.rpc_port == 53830,
+  "calls=" .. calls_within_30s .. "," .. rock_peer_calls .. " body=" .. bd_rp1)
 end)()
 
 print(string.format("ces/test_spell_service.lua: PASSED=%d FAILED=%d (LuaJIT micro-tier CES service)", pass, fail))

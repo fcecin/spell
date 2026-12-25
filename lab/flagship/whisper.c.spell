@@ -1,0 +1,594 @@
+#! c-kit
+/* whisper.c.spell — Whisper in the Wind (Ephemeral Ambient Chat & Spell Slips)
+ * 60 FPS integer-C99 WASM32 (`frame_w()==0`, integer-only, flat 1D arrays).
+ * Live `chan` (`W|who|text`, `S|who|ref|title`) + boot breeze (`/sea`, `/peers`). */
+
+int MAX_IT = 16; int MAX_CAT = 24; int MAX_FIL = 36; int MAX_STARS = 32;
+int theme = 0; int muted = 0; int ticks = 0;
+int hover_idx = -1; int hover_btn = 0; int boot_count = 0;
+char last_boot[160]; char my_handle[24]; char inp[160]; int inp_len = 0;
+int it_kind[16]; int it_xfp[16]; int it_y[16]; int it_vxfp[16];
+int it_age[16]; int it_max_age[16]; int it_phase[16]; int it_w[16]; int it_h[16];
+char it_who[384]; char it_text[2048]; char it_ref[2560];
+int cat_cnt = 0; int cat_cur = 0;
+char cat_ref[3840]; char cat_title[1536]; char cat_by[576];
+int fil_xfp[36]; int fil_y[36]; int fil_len[36]; int fil_spd[36]; int fil_ph[36]; int fil_a[36];
+int star_x[32]; int star_y[32]; int star_ph[32];
+int rid_sea = 0; int rid_peers = 0; int next_breeze_tk = 90;
+int lane_cursor = 0; int chime_idx = 0;
+int pent_hz[6] = { 587, 659, 784, 880, 988, 1175 };
+char net_buf[16384]; char ch_buf[512]; char wire_buf[512];
+
+int slen(const char *s) { int n = 0; while (s[n]) n++; return n; }
+int scpy(char *d, const char *s, int cap) {
+  int i = 0; if (cap <= 0) return 0;
+  while (s[i] && i < cap - 1) { d[i] = s[i]; i++; }
+  d[i] = 0; return i;
+}
+int sstarts(const char *s, const char *p) { int i = 0; while (p[i]) { if (s[i] != p[i]) return 0; i++; } return 1; }
+int seq_str(const char *a, const char *b) { int i = 0; while (a[i] || b[i]) { if (a[i] != b[i]) return 0; i++; } return 1; }
+int is_lhex(int c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }
+int is_lbl(int c) { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '.' || c == '_' || c == '-'; }
+
+int is_valid_ref(const char *s) {
+  int n = slen(s);
+  if (n == 67 && s[0] == '/' && s[1] == 'c' && s[2] == '/') {
+    for (int i = 3; i < 67; i++) if (!is_lhex(s[i])) return 0;
+    return 1;
+  }
+  if (n >= 69 && n <= 132 && s[0] == '/' && s[1] == 'k' && s[2] == '/' && s[67] == '/') {
+    for (int i = 3; i < 67; i++) if (!is_lhex(s[i])) return 0;
+    if (n == 69 && s[68] == '.') return 0;
+    for (int i = 68; i < n; i++) {
+      if (!is_lbl(s[i]) || (s[i] == '.' && i + 1 < n && s[i + 1] == '.')) return 0;
+    }
+    return 1;
+  }
+  return 0;
+}
+
+int blend_rgb(int c0, int c1, int t) {
+  if (t <= 0) return c0;
+  if (t >= 256) return c1;
+  int r0 = c0 & 255; int g0 = (c0 >> 8) & 255; int b0 = (c0 >> 16) & 255;
+  return rgb(r0 + ((((c1 & 255) - r0) * t) >> 8), g0 + (((((c1 >> 8) & 255) - g0) * t) >> 8), b0 + (((((c1 >> 16) & 255) - b0) * t) >> 8));
+}
+
+int sky_col_at(int y) {
+  int h = CK_H > 1 ? (CK_H - 1) : 1;
+  int t = (iclamp(y, 0, h) * 256) / h;
+  return theme == 0 ? blend_rgb(rgb(12, 17, 32), rgb(24, 31, 52), t) : blend_rgb(rgb(244, 239, 227), rgb(233, 225, 209), t);
+}
+
+int play_chime(int kind) {
+  if (muted) return 0;
+  int p = pent_hz[chime_idx++ % 6];
+  if (kind == 2) { snd_play(440, 110, 2, 18); snd_play(p, 130, 1, 20); }
+  else if (kind == 3) { snd_play(523, 70, 1, 22); snd_play(784, 95, 1, 18); }
+  else snd_play(p, 105, 1, 18);
+  return 0;
+}
+
+int cat_add(const char *ref, const char *title, const char *by, int is_arch) {
+  if (!is_valid_ref(ref) || cat_cnt >= MAX_CAT) return 0;
+  for (int i = 0; i < cat_cnt; i++) if (seq_str(cat_ref + i * 160, ref)) return 0;
+  int idx = cat_cnt++;
+  scpy(cat_ref + idx * 160, ref, 160);
+  scpy(cat_title + idx * 64, (title && title[0]) ? title : (is_arch ? "lichen archive" : "spell slip"), 64);
+  scpy(cat_by + idx * 24, (by && by[0]) ? by : (is_arch ? "lichen" : "sea"), 24);
+  return 1;
+}
+
+int pick_free_slot(void) {
+  int oldest = 0; int max_a = -1;
+  for (int i = 0; i < MAX_IT; i = i + 1) {
+    if (it_kind[i] == 0) return i;
+    if (it_age[i] > max_a) { max_a = it_age[i]; oldest = i; }
+  }
+  return oldest;
+}
+
+int pick_lane_y(int is_slip) {
+  int top = 52; int bot = CK_H - (is_slip ? 108 : 96);
+  if (bot <= top + 24) return top;
+  int lanes = iclamp((bot - top) / 58, 2, 8);
+  int step = (bot - top) / lanes;
+  int best_y = top + (step >> 1);
+  int best_d = -1;
+  for (int l = 0; l < lanes; l = l + 1) {
+    int idx = (lane_cursor + l) % lanes;
+    int cy = top + idx * step + (step >> 1);
+    int mind = 9999;
+    for (int i = 0; i < MAX_IT; i = i + 1) {
+      if (it_kind[i] == 0) continue;
+      int d = iabs(cy - it_y[i]);
+      if (d < mind) mind = d;
+    }
+    if (mind > best_d) { best_d = mind; best_y = cy; }
+  }
+  lane_cursor = lane_cursor + 1;
+  return iclamp(best_y + (krand() % 9) - 4, top, bot);
+}
+
+int fmt_ref_short(char *sr, const char *ref) {
+  int n = slen(ref);
+  if (n > 24 && ref[1] == 'c') {
+    for (int i = 0; i < 15; i = i + 1) sr[i] = ref[i];
+    sr[15] = '.'; sr[16] = '.'; sr[17] = 0;
+    return 17;
+  }
+  if (n > 68 && ref[1] == 'k') {
+    sr[0] = '/'; sr[1] = 'k'; sr[2] = '/';
+    for (int i = 0; i < 6; i = i + 1) sr[3 + i] = ref[3 + i];
+    sr[9] = '/';
+    int tail = scpy(sr + 10, ref + 68, 19);
+    if (n - 68 > 18) { sr[26] = '.'; sr[27] = '.'; sr[28] = 0; return 28; }
+    return 10 + tail;
+  }
+  return scpy(sr, ref, 29);
+}
+
+int spawn_whisper(const char *who, const char *text, int from_local) {
+  if (!text || !text[0]) return -1;
+  int s = pick_free_slot();
+  int sc = (CK_W >= 780) ? 2 : 1;
+  int tlen = slen(text); if (tlen > 96) tlen = 96;
+  int w = tlen * 6 * sc + 16;
+  int dir = (krand() & 1) ? 1 : -1;
+  int x0 = 24;
+  if (from_local) { x0 = iclamp((CK_W - w) / 2, 28, CK_W > 160 ? (CK_W - 120) : 28); dir = 1; }
+  else if (dir > 0) x0 = 18 + (krand() % 44);
+  else { x0 = CK_W - w - 18 - (krand() % 44); if (x0 < 24) x0 = 24; }
+  it_kind[s] = 1; it_xfp[s] = x0 << 8; it_y[s] = pick_lane_y(0);
+  it_vxfp[s] = dir * (88 + (krand() % 76));
+  it_age[s] = 0; it_max_age[s] = 1080 + (krand() % 360);
+  it_phase[s] = krand() & 255; it_w[s] = w; it_h[s] = (sc == 2) ? 32 : 22;
+  scpy(it_who + s * 24, (who && who[0]) ? who : "wind", 24);
+  scpy(it_text + s * 128, text, 128);
+  it_ref[s * 160] = 0;
+  play_chime(1);
+  return s;
+}
+
+int spawn_slip(const char *who, const char *ref, const char *title, int stagger_x) {
+  if (!is_valid_ref(ref)) return -1;
+  for (int i = 0; i < MAX_IT; i = i + 1) {
+    if (it_kind[i] == 2 && seq_str(it_ref + i * 160, ref)) return i;
+  }
+  int s = pick_free_slot();
+  const char *ttl = (title && title[0]) ? title : "spell slip";
+  int tlen = slen(ttl); if (tlen > 30) tlen = 30;
+  char sr[32]; int rlen = fmt_ref_short(sr, ref);
+  int maxc = tlen > rlen ? tlen : rlen;
+  int w = iclamp(maxc * 6 + 76, 196, 320);
+  int dir = (krand() & 1) ? 1 : -1;
+  int x0 = 24;
+  if (stagger_x > 0) { x0 = stagger_x; dir = 1; }
+  else if (dir > 0) x0 = 24 + (krand() % 64);
+  else { x0 = CK_W - w - 24 - (krand() % 64); if (x0 < 24) x0 = 24; }
+  it_kind[s] = 2; it_xfp[s] = x0 << 8; it_y[s] = pick_lane_y(1);
+  it_vxfp[s] = dir * (74 + (krand() % 58));
+  it_age[s] = 0; it_max_age[s] = 1140 + (krand() % 300);
+  it_phase[s] = krand() & 255; it_w[s] = w; it_h[s] = 44;
+  scpy(it_who + s * 24, (who && who[0]) ? who : "wind", 24);
+  scpy(it_text + s * 128, ttl, 128);
+  scpy(it_ref + s * 160, ref, 160);
+  play_chime(2);
+  return s;
+}
+
+int sanitize_pipe(char *dst, const char *src, int cap) {
+  int i = 0; int o = 0;
+  while (src[i] && o < cap - 1) {
+    int c = (unsigned char)src[i];
+    if (c == '|') c = '/';
+    if (c >= 32 && c <= 126) { dst[o] = (char)c; o = o + 1; }
+    i = i + 1;
+  }
+  dst[o] = 0; return o;
+}
+
+int w_cat(int p, const char *s, int lim) {
+  int i = 0; while (s[i] && p < lim) wire_buf[p++] = s[i++];
+  wire_buf[p] = 0; return p;
+}
+
+int send_whisper(const char *text) {
+  char clean[128];
+  if (sanitize_pipe(clean, text, 128) <= 0) return 0;
+  int p = w_cat(0, "W|", 8); p = w_cat(p, my_handle, 40); p = w_cat(p, "|", 42); w_cat(p, clean, 500);
+  chan_send(wire_buf); spawn_whisper(my_handle, clean, 1); return 1;
+}
+
+int send_slip(const char *ref, const char *title) {
+  if (!is_valid_ref(ref)) return 0;
+  char cttl[64];
+  if (!title || !title[0]) scpy(cttl, (ref[1] == 'k') ? "lichen archive" : "spell slip", 64);
+  else sanitize_pipe(cttl, title, 64);
+  int p = w_cat(0, "S|", 8); p = w_cat(p, my_handle, 40); p = w_cat(p, "|", 42);
+  p = w_cat(p, ref, 220); p = w_cat(p, "|", 222); w_cat(p, cttl, 500);
+  chan_send(wire_buf); spawn_slip(my_handle, ref, cttl, 0); return 1;
+}
+
+int ingest_chan_msg(const char *msg) {
+  if (!msg || !msg[0]) return 0;
+  if (msg[0] == 'W' && msg[1] == '|') {
+    char who[24]; char body[128]; int i = 2; int w = 0;
+    while (msg[i] && msg[i] != '|' && w < 23) who[w++] = msg[i++];
+    who[w] = 0; if (msg[i] != '|') return 0;
+    scpy(body, msg + i + 1, 128);
+    if (body[0]) spawn_whisper(who[0] ? who : "wind", body, 0);
+    return 1;
+  }
+  if (msg[0] == 'S' && msg[1] == '|') {
+    char who[24]; char ref[160]; char ttl[64]; int i = 2; int w = 0;
+    while (msg[i] && msg[i] != '|' && w < 23) who[w++] = msg[i++];
+    who[w] = 0; if (msg[i] != '|') return 0;
+    i = i + 1; int r = 0;
+    while (msg[i] && msg[i] != '|' && r < 159) ref[r++] = msg[i++];
+    ref[r] = 0; ttl[0] = 0;
+    if (msg[i] == '|') scpy(ttl, msg + i + 1, 64);
+    if (is_valid_ref(ref)) spawn_slip(who[0] ? who : "wind", ref, ttl, 0);
+    return 1;
+  }
+  char plain[128];
+  if (sanitize_pipe(plain, msg, 128) > 0) spawn_whisper("lichen", plain, 0);
+  return 1;
+}
+
+int json_find_key_str(const char *buf, int start, int limit, const char *key, char *out, int cap) {
+  int klen = slen(key); int i = start;
+  while (i < limit && buf[i]) {
+    if (buf[i] == '"') {
+      int ok = 1;
+      for (int k = 0; k < klen; k = k + 1) {
+        if (i + 1 + k >= limit || buf[i + 1 + k] != key[k]) { ok = 0; break; }
+      }
+      if (ok && i + 1 + klen < limit && buf[i + 1 + klen] == '"') {
+        int j = i + 2 + klen;
+        while (j < limit && (buf[j] == ' ' || buf[j] == '\t' || buf[j] == ':')) j = j + 1;
+        if (j < limit && buf[j] == '"') {
+          j = j + 1; int o = 0;
+          while (j < limit && buf[j] && buf[j] != '"') {
+            if (buf[j] == '\\' && j + 1 < limit) j = j + 1;
+            if (o < cap - 1) out[o++] = buf[j];
+            j = j + 1;
+          }
+          out[o] = 0; return j + 1;
+        }
+      }
+    }
+    i = i + 1;
+  }
+  out[0] = 0; return -1;
+}
+
+int parse_sea_json(const char *buf) {
+  int n = slen(buf); int pos = 0; int added = 0;
+  char sha[80]; char ttl[64]; char nm[64]; char ref[80];
+  while (pos < n && added < 16) {
+    int nxt = json_find_key_str(buf, pos, n, "sha256", sha, 80);
+    if (nxt < 0) break;
+    int o0 = nxt; while (o0 > 0 && buf[o0] != '{') o0 = o0 - 1;
+    int o1 = nxt; while (o1 < n && buf[o1] != '}') o1 = o1 + 1;
+    if (slen(sha) == 64) {
+      ref[0] = '/'; ref[1] = 'c'; ref[2] = '/'; scpy(ref + 3, sha, 68);
+      if (json_find_key_str(buf, o0, o1, "title", ttl, 64) < 0 || !ttl[0]) {
+        json_find_key_str(buf, o0, o1, "name", nm, 64);
+        scpy(ttl, nm[0] ? nm : "sea spell", 64);
+      }
+      if (cat_add(ref, ttl, "sea", 0)) added = added + 1;
+    }
+    pos = (o1 > nxt) ? (o1 + 1) : nxt;
+  }
+  return added;
+}
+
+int parse_peers_json(const char *buf) {
+  int n = slen(buf); int pos = 0; int added = 0;
+  char knd[24]; char ref[160]; char lbl[64]; char by[24];
+  while (pos < n && added < 16) {
+    int nxt = json_find_key_str(buf, pos, n, "kind", knd, 24);
+    if (nxt < 0) break;
+    int o0 = nxt; while (o0 > 0 && buf[o0] != '{') o0 = o0 - 1;
+    int o1 = nxt; while (o1 < n && buf[o1] != '}') o1 = o1 + 1;
+    if (seq_str(knd, "archive") && json_find_key_str(buf, o0, o1, "ref", ref, 160) >= 0 && is_valid_ref(ref)) {
+      json_find_key_str(buf, o0, o1, "label", lbl, 64);
+      json_find_key_str(buf, o0, o1, "by", by, 24);
+      if (cat_add(ref, lbl[0] ? lbl : "lichen archive", by[0] ? by : "lichen", 1)) added = added + 1;
+    }
+    pos = (o1 > nxt) ? (o1 + 1) : nxt;
+  }
+  return added;
+}
+
+int toss_next_catalog(int broadcast) {
+  if (cat_cnt <= 0) return 0;
+  int idx = cat_cur % cat_cnt; cat_cur = cat_cur + 1;
+  const char *r = cat_ref + idx * 160;
+  const char *t = cat_title + idx * 64;
+  const char *b = cat_by + idx * 24;
+  if (broadcast) return send_slip(r, t);
+  spawn_slip(b, r, t, 0); return 1;
+}
+
+int submit_input(void) {
+  int s = 0; while (s < inp_len && inp[s] == ' ') s = s + 1;
+  int e = inp_len; while (e > s && inp[e - 1] == ' ') e = e - 1;
+  if (e <= s) { inp_len = 0; inp[0] = 0; return 0; }
+  inp[e] = 0; const char *txt = inp + s;
+  if (sstarts(txt, "/c/") || sstarts(txt, "/k/")) {
+    char ref[160]; char ttl[64]; int i = 0;
+    while (txt[i] && txt[i] != ' ' && i < 159) { ref[i] = txt[i]; i = i + 1; }
+    ref[i] = 0; while (txt[i] == ' ') i = i + 1;
+    scpy(ttl, txt + i, 64);
+    if (is_valid_ref(ref)) { send_slip(ref, ttl); inp_len = 0; inp[0] = 0; return 2; }
+  }
+  send_whisper(txt); inp_len = 0; inp[0] = 0; return 1;
+}
+
+int init_filaments(void) {
+  int w = CK_W > 64 ? CK_W : 640; int h = CK_H > 64 ? CK_H : 400;
+  for (int i = 0; i < MAX_FIL; i = i + 1) {
+    fil_xfp[i] = (krand() % w) << 8;
+    fil_y[i] = 18 + (krand() % (h > 80 ? (h - 68) : 200));
+    fil_len[i] = 56 + (krand() % 110); fil_spd[i] = 48 + (krand() % 118);
+    fil_ph[i] = krand() & 255; fil_a[i] = 34 + (krand() % 38);
+  }
+  for (int i = 0; i < MAX_STARS; i = i + 1) {
+    star_x[i] = krand() % w; star_y[i] = 10 + (krand() % (h > 80 ? (h - 60) : 200));
+    star_ph[i] = krand() & 255;
+  }
+  return 0;
+}
+
+int frame_w(void) { return 0; }
+
+int init(void) {
+  ticks = 0; inp_len = 0; inp[0] = 0; last_boot[0] = 0; boot_count = 0;
+  cat_cnt = 0; cat_cur = 0;
+  for (int i = 0; i < MAX_IT; i = i + 1) it_kind[i] = 0;
+  if (store_get("__id_handle", my_handle, 24) <= 0 || !my_handle[0]) {
+    int n = krand() & 4095;
+    const char *hex = "0123456789abcdef";
+    scpy(my_handle, "breeze-000", 24);
+    my_handle[7] = hex[(n >> 8) & 15];
+    my_handle[8] = hex[(n >> 4) & 15];
+    my_handle[9] = hex[n & 15];
+    my_handle[10] = 0;
+  }
+  init_filaments();
+  rid_sea = net_get("sea?latest=1&limit=16");
+  rid_peers = net_get("peers");
+  return 0;
+}
+
+int on_resize(int w, int h) {
+  init_filaments();
+  for (int i = 0; i < MAX_IT; i = i + 1) {
+    if (it_kind[i] != 0 && it_y[i] > h - 88) it_y[i] = iclamp(it_y[i], 44, h > 140 ? (h - 92) : 44);
+  }
+  return 0;
+}
+
+int on_char(int ch) {
+  if (ch == 13) { submit_input(); return 0; }
+  if (ch == 8 || ch == 127) { if (inp_len > 0) { inp_len = inp_len - 1; inp[inp_len] = 0; } return 0; }
+  if (ch == 27) { inp_len = 0; inp[0] = 0; return 0; }
+  if (ch >= 32 && ch <= 126 && inp_len < 155) { inp[inp_len] = (char)ch; inp_len = inp_len + 1; inp[inp_len] = 0; }
+  return 0;
+}
+
+int on_key_mod(int code, int mods) {
+  if (code == 8 && (mods & 2)) {
+    if (inp_len > 3 && (sstarts(inp, "/c/") || sstarts(inp, "/k/"))) submit_input();
+    else toss_next_catalog(1);
+    return 0;
+  }
+  if (code == 116 && (mods & 6)) { theme = 1 - theme; return 0; }
+  if (code == 109 && (mods & 6)) { muted = 1 - muted; return 0; }
+  return 0;
+}
+
+int tick(void) {
+  ticks = ticks + 1;
+  while (chan_recv(ch_buf, 512) > 0) ingest_chan_msg(ch_buf);
+
+  int st = 0; int rid = net_poll(&st, net_buf, 16384);
+  while (rid > 0) {
+    if (st >= 200 && st < 300) {
+      int added = (rid == rid_sea) ? parse_sea_json(net_buf) : ((rid == rid_peers) ? parse_peers_json(net_buf) : 0);
+      if (added > 0) {
+        int live = 0; for (int i = 0; i < MAX_IT; i = i + 1) { if (it_kind[i] == 2) live = live + 1; }
+        int want = live < 2 ? (2 - live) : 0;
+        for (int k = 0; k < want && cat_cnt > 0; k = k + 1) {
+          int idx = cat_cur % cat_cnt; cat_cur = cat_cur + 1;
+          spawn_slip(cat_by + idx * 24, cat_ref + idx * 160, cat_title + idx * 64, 90 + k * (CK_W > 600 ? 260 : 140));
+        }
+      }
+    }
+    rid = net_poll(&st, net_buf, 16384);
+  }
+
+  if (cat_cnt > 0 && ticks >= next_breeze_tk) {
+    int slips = 0; for (int i = 0; i < MAX_IT; i = i + 1) { if (it_kind[i] == 2) slips = slips + 1; }
+    if (slips < 3) { toss_next_catalog(0); next_breeze_tk = ticks + 240 + (krand() % 180); }
+    else next_breeze_tk = ticks + 120;
+  }
+
+  int w = CK_W > 64 ? CK_W : 640;
+  for (int i = 0; i < MAX_FIL; i = i + 1) {
+    fil_xfp[i] = fil_xfp[i] + fil_spd[i];
+    if ((fil_xfp[i] >> 8) > w + 24) {
+      fil_xfp[i] = (-(fil_len[i] + 16)) << 8;
+      fil_y[i] = 18 + (krand() % (CK_H > 80 ? (CK_H - 68) : 200));
+    }
+  }
+  for (int i = 0; i < MAX_IT; i = i + 1) {
+    if (it_kind[i] == 0) continue;
+    if (!(it_kind[i] == 2 && hover_idx == i)) {
+      it_xfp[i] = it_xfp[i] + it_vxfp[i];
+      it_age[i] = it_age[i] + 1;
+    }
+    int x = it_xfp[i] >> 8;
+    if (it_age[i] >= it_max_age[i] || x > CK_W + 48 || x + it_w[i] < -48) it_kind[i] = 0;
+  }
+  return 0;
+}
+
+int draw_filament(int idx) {
+  int x0 = fil_xfp[idx] >> 8; int y0 = fil_y[idx]; int len = fil_len[idx];
+  int ph = fil_ph[idx]; int a_max = theme == 0 ? fil_a[idx] : (fil_a[idx] + 18);
+  int r = theme == 0 ? 156 : 146; int g = theme == 0 ? 174 : 136; int b = theme == 0 ? 218 : 118;
+  int seg = len >> 2; if (seg < 8) seg = 8;
+  int px = x0; int py = y0 + (ksin((ticks >> 2) + ph) >> 8);
+  for (int s = 1; s <= 4; s = s + 1) {
+    int nx = x0 + s * seg; int ny = y0 + (ksin((ticks >> 2) + ph + s * 22) >> 8);
+    int a = (s == 1 || s == 4) ? (a_max >> 1) : a_max;
+    int steps = (nx - px) > 0 ? (nx - px) : 1;
+    for (int k = 0; k < steps; k = k + 1) px_blend(px + k, py + ((ny - py) * k) / steps, r, g, b, a);
+    px = nx; py = ny;
+  }
+  return 0;
+}
+
+int item_alpha(int i) {
+  if (it_age[i] < 40) return (it_age[i] * 256) / 40;
+  int rem = it_max_age[i] - it_age[i];
+  if (rem < 180) return (rem * 256) / 180;
+  return 256;
+}
+
+int draw_ref_short(int x, int y, const char *ref, int col) {
+  char sr[32]; fmt_ref_short(sr, ref);
+  return draw_text(x, y, sr, col, 1);
+}
+
+int render(int t) {
+  int w = CK_W; int h = CK_H; int sc = (w >= 780) ? 2 : 1;
+  if (theme == 0) fill_grad_v(0, 0, w, h, rgb(12, 17, 32), rgb(24, 31, 52));
+  else fill_grad_v(0, 0, w, h, rgb(244, 239, 227), rgb(233, 225, 209));
+
+  for (int i = 0; i < MAX_STARS; i = i + 1) {
+    int tw = (ksin((ticks >> 2) + star_ph[i]) + 1024) >> 5;
+    if (theme == 0) px_blend(star_x[i], star_y[i], 216, 222, 240, 18 + tw);
+    else px_blend(star_x[i], star_y[i], 150, 140, 122, 12 + (tw >> 2));
+  }
+  for (int i = 0; i < MAX_FIL; i = i + 1) draw_filament(i);
+
+  hover_idx = -1;
+  for (int i = MAX_IT - 1; i >= 0; i = i - 1) {
+    if (it_kind[i] != 2) continue;
+    int sx = it_xfp[i] >> 8;
+    int sy = it_y[i] + (ksin((ticks >> 2) + it_phase[i]) >> 8);
+    if (ui_hit(sx - 4, sy - 4, it_w[i] + 8, it_h[i] + 8)) { hover_idx = i; break; }
+  }
+
+  int bar_y = h - 42; int bx_m = w - 34; int bx_t = w - 66; int bx_toss = w - 122;
+  hover_btn = 0;
+  if (ui_hit(bx_toss, bar_y + 10, 50, 22)) hover_btn = 1;
+  else if (ui_hit(bx_t, bar_y + 10, 26, 22)) hover_btn = 2;
+  else if (ui_hit(bx_m, bar_y + 10, 26, 22)) hover_btn = 3;
+
+  if (mclicked) {
+    if (hover_btn == 1) {
+      if (inp_len > 3 && (sstarts(inp, "/c/") || sstarts(inp, "/k/"))) submit_input();
+      else toss_next_catalog(1);
+    } else if (hover_btn == 2) theme = 1 - theme;
+    else if (hover_btn == 3) muted = 1 - muted;
+    else if (hover_idx >= 0) {
+      const char *ref = it_ref + hover_idx * 160;
+      if (is_valid_ref(ref)) { scpy(last_boot, ref, 160); boot_count = boot_count + 1; play_chime(3); sys_boot(ref); }
+    }
+  }
+
+  int slips_live = 0;
+  for (int i = 0; i < MAX_IT; i = i + 1) {
+    if (it_kind[i] == 0) continue;
+    int a = item_alpha(i); if (a <= 4) continue;
+    int x = it_xfp[i] >> 8;
+    int y = it_y[i] + (ksin((ticks >> 2) + it_phase[i]) >> 8);
+    int bg = sky_col_at(y);
+
+    if (it_kind[i] == 1) {
+      int fg = blend_rgb(bg, theme == 0 ? rgb(238, 232, 218) : rgb(32, 36, 48), a);
+      int wh = blend_rgb(bg, theme == 0 ? rgb(146, 160, 190) : rgb(124, 114, 98), a);
+      int ln = blend_rgb(bg, theme == 0 ? rgb(74, 88, 124) : rgb(196, 186, 168), a >> 1);
+      draw_text(x, y - 12, it_who + i * 24, wh, 1);
+      draw_text(x, y, it_text + i * 128, fg, sc);
+      fill_rect(x, y + (sc == 2 ? 22 : 12), iclamp(it_w[i] - 24, 16, 180), 1, ln);
+    } else {
+      slips_live = slips_live + 1;
+      int hov = (hover_idx == i) ? 1 : 0;
+      int sy = hov ? (y - 2) : y; int sw = it_w[i]; int sh = it_h[i];
+      int p0 = theme == 0 ? (hov ? rgb(250, 244, 230) : rgb(239, 232, 216)) : (hov ? rgb(255, 253, 248) : rgb(250, 246, 237));
+      int b0 = hov ? rgb(206, 58, 44) : (theme == 0 ? rgb(164, 154, 136) : rgb(186, 176, 158));
+      int s0 = hov ? rgb(224, 62, 46) : rgb(198, 52, 40);
+      int shd = blend_rgb(bg, theme == 0 ? rgb(6, 9, 18) : rgb(182, 173, 156), (a * 150) >> 8);
+      int seal = blend_rgb(bg, s0, a);
+      fill_rect(x + 3, sy + 3, sw, sh, shd);
+      fill_rect(x, sy, sw, sh, blend_rgb(bg, p0, a));
+      stroke_rect(x, sy, sw, sh, blend_rgb(bg, b0, a));
+      fill_circle(x + 15, sy + (sh >> 1), 5, seal);
+      if (a > 160) px_set(x + 13, sy + (sh >> 1) - 2, blend_rgb(seal, rgb(255, 224, 210), 140));
+      draw_text(x + 28, sy + 9, it_text + i * 128, blend_rgb(bg, rgb(30, 34, 46), a), 1);
+      draw_ref_short(x + 28, sy + 24, it_ref + i * 160, blend_rgb(bg, rgb(104, 96, 84), a));
+      if (hov) draw_text(x + sw - 30, sy + 18, "OPEN", seal, 1);
+    }
+  }
+
+  int mut_fg = theme == 0 ? rgb(118, 132, 164) : rgb(134, 124, 108);
+  const char *mode_s = theme == 0 ? "dusk" : "paper";
+  int mw = draw_text_w(mode_s, 1);
+  draw_text(w - 16 - mw, 14, mode_s, mut_fg, 1);
+  if (slips_live > 0) {
+    int slw = draw_text_w("slips", 1);
+    draw_text(w - 16 - mw - slw - 16, 14, "slips", mut_fg, 1);
+    draw_int(w - 16 - mw - slw - 30, 14, slips_live, mut_fg, 1);
+  }
+
+  int line_col = theme == 0 ? rgb(56, 68, 98) : rgb(186, 176, 158);
+  int bar_bg = theme == 0 ? rgb(15, 21, 37) : rgb(238, 232, 218);
+  int txt_fg = theme == 0 ? rgb(236, 231, 218) : rgb(30, 34, 46);
+  int hnt_fg = theme == 0 ? rgb(98, 112, 144) : rgb(146, 136, 120);
+  int acc = rgb(206, 58, 44);
+  fill_rect(0, bar_y, w, 42, bar_bg);
+  fill_rect(0, bar_y, w, 1, line_col);
+
+  int hw = draw_text(14, bar_y + 17, my_handle, mut_fg, 1);
+  fill_rect(24 + hw, bar_y + 13, 1, 15, line_col);
+  int ix = 34 + hw;
+  int max_vis = (bx_toss - ix - 16) / 6; if (max_vis < 8) max_vis = 8;
+  if (inp_len == 0) {
+    draw_text(ix, bar_y + 17, "whisper or paste /c/... /k/...  [enter]", hnt_fg, 1);
+    if ((ticks / 30) % 2 == 0) fill_rect(ix - 2, bar_y + 15, 1, 11, acc);
+  } else {
+    int off = inp_len > max_vis ? (inp_len - max_vis) : 0;
+    int tw = draw_text(ix, bar_y + 17, inp + off, txt_fg, 1);
+    if ((ticks / 24) % 2 == 0) fill_rect(ix + tw + 1, bar_y + 15, 1, 11, acc);
+  }
+
+  stroke_rect(bx_toss, bar_y + 10, 50, 22, hover_btn == 1 ? acc : line_col);
+  draw_text(bx_toss + 13, bar_y + 17, "TOSS", hover_btn == 1 ? acc : mut_fg, 1);
+  stroke_rect(bx_t, bar_y + 10, 26, 22, hover_btn == 2 ? acc : line_col);
+  draw_text(bx_t + 10, bar_y + 17, "T", hover_btn == 2 ? acc : mut_fg, 1);
+  stroke_rect(bx_m, bar_y + 10, 26, 22, (hover_btn == 3 || muted) ? acc : line_col);
+  draw_text(bx_m + 10, bar_y + 17, "M", (hover_btn == 3 || muted) ? acc : mut_fg, 1);
+  return 0;
+}
+
+int stat_items(void) { int c = 0; for (int i = 0; i < MAX_IT; i = i + 1) { if (it_kind[i]) c = c + 1; } return c; }
+int stat_whispers(void) { int c = 0; for (int i = 0; i < MAX_IT; i = i + 1) { if (it_kind[i] == 1) c = c + 1; } return c; }
+int stat_slips(void) { int c = 0; for (int i = 0; i < MAX_IT; i = i + 1) { if (it_kind[i] == 2) c = c + 1; } return c; }
+int stat_catalog(void) { return cat_cnt; }
+int stat_theme(void) { return theme; }
+int stat_muted(void) { return muted; }
+int stat_boot_count(void) { return boot_count; }
+int stat_last_boot_ptr(void) { return (int)last_boot; }
+int stat_item_kind(int i) { return (i >= 0 && i < MAX_IT) ? it_kind[i] : 0; }
+int stat_item_x(int i) { return (i >= 0 && i < MAX_IT) ? (it_xfp[i] >> 8) : 0; }
+int stat_item_y(int i) { return (i >= 0 && i < MAX_IT) ? it_y[i] : 0; }
+int stat_item_w(int i) { return (i >= 0 && i < MAX_IT) ? it_w[i] : 0; }
+int stat_item_h(int i) { return (i >= 0 && i < MAX_IT) ? it_h[i] : 0; }
+int stat_item_ref_ptr(int i) { return (i >= 0 && i < MAX_IT) ? (int)(it_ref + i * 160) : 0; }
+int stat_item_text_ptr(int i) { return (i >= 0 && i < MAX_IT) ? (int)(it_text + i * 128) : 0; }

@@ -44,6 +44,7 @@ export const MAGIC_PACK_ALLOWLIST = new Set([
   'interp.spell',
   'logo.spell',
   'lua-wasm.spell',
+  'machine05.spell',
   'magic-home.spell',
   'magic-room.spell',
   'md.spell',
@@ -95,6 +96,7 @@ const TONGUE_NAMES = new Set([
   'forth.spell',
   'logo.spell',
   'lua-wasm.spell',
+  'machine05.spell',
   'magic-room.spell',
   'md.spell',
   'mini-lua-aot.spell',
@@ -177,9 +179,12 @@ export function parseSpellMeta(source, opts = {}) {
     const re = new RegExp(`(?:get\\s+pins\\s+"${p}"|\\bpin\\s+"${p}"|\\bmount\\s+${p}\\b|with\\s+[^\\n]*\\b${p}\\b)`, 'm');
     if (re.test(src)) pinSet.add(p);
   }
-  if (stack.includes('c-kit') || stack.includes('c-wasm') || stack.includes('lua-wasm') || stack.includes('bf-wasm')) {
+  if (stack.includes('c-kit') || stack.includes('c-wasm') || stack.includes('lua-wasm') || stack.includes('bf-wasm') || stack.includes('machine05')) {
     pinSet.add('compute');
     pinSet.add('surface');
+  }
+  if (stack.includes('machine05')) {
+    pinSet.add('cas');
   }
   if (stack.includes('rio') || /\bwin_(?:spawn|portal|place)\b/.test(src)) {
     pinSet.add('proc');

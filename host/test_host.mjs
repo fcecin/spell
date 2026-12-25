@@ -1242,12 +1242,21 @@ int hud_val(void) { return clicks; }
     ['https://raw.githubusercontent.com/fcecin/spell/main/README.md', 'POST', cesBase],
     ['https://ces.pubcom.org/service/spell/publish', 'POST', { baseHref: 'http://127.0.0.1:4319/' }],
     ['sea?latest=1', 'GET', { baseHref: 'file:///tmp/index.html' }],
+    ['https://raw.githubusercontent.com/a/.\t./b', 'GET', cesBase],
+    ['https://raw.githubusercontent.com/a\n/b', 'GET', cesBase],
+    ['https://raw.githubusercontent.com/a\r/b', 'GET', cesBase],
+    ['https://raw.githubusercontent.com/a\x00/b', 'GET', cesBase],
+    ['https://raw.githubusercontent.com/a\x1f/b', 'GET', cesBase],
+    ['https://raw.githubusercontent.com/a\x7f/b', 'GET', cesBase],
+    ['sea\t?latest=1', 'GET', cesBase],
   ];
   for (const [u, m, o] of blockedNetCases) {
-    check(`resolveNetRequestUrl blocks ${m} ${u}`, H.resolveNetRequestUrl(u, m, o) === null);
+    check(`resolveNetRequestUrl blocks ${m} ${JSON.stringify(u)}`, H.resolveNetRequestUrl(u, m, o) === null);
   }
-  check('resolveNetRequestUrl still allows external allowlisted HTTPS GET',
-    H.resolveNetRequestUrl('https://raw.githubusercontent.com/fcecin/spell/main/README.md', 'GET', cesBase)?.sameOrigin === false);
+  const extRes = H.resolveNetRequestUrl('https://RAW.GITHUBUSERCONTENT.COM:443/fcecin/spell/main/README.md', 'GET', cesBase);
+  check('resolveNetRequestUrl allows external allowlisted HTTPS GET and returns normalized resolved.href',
+    extRes?.sameOrigin === false && extRes?.url === 'https://raw.githubusercontent.com/fcecin/spell/main/README.md',
+    JSON.stringify(extRes));
 
   // 18b. Live WASM32 `net_get` + `net_post` + `net_poll` roundtrip, truncation, E_NET_DENIED & `chan_recv` isolation
   const netEvents = [];
@@ -4660,4 +4669,329 @@ int render(int t) {
   }
 }
 
-console.log(`host/test_host.mjs: PASSED=${pass} FAILED=0 (RollingMAC/AmbientSeal/PerCastCAS/TopicChan/WatchdogM3M4/WasmCap/ChanMP/BootSrc/MultiWaveAudio/Ckit2D/SeedStoreSync/FrameLayer/NetHttpPolicy/PerfDefense/RioPortal/RioCascades/LiveSyncPasteMods/Rail64KWiretapHalftone/RioChanIsoBiti/Audit11)`);
+// ---- 26. Real `on_key_up(int code)` (Standalone & `#! rio`) + Read-Only Display Handle (`surf "handle"`, `WIN_CAP_STORE == 0`) ----
+{
+  const pxAt = (frame, x, y) => {
+    const u8 = new Uint8ClampedArray(frame.buf);
+    const o = (y * frame.w + x) * 4;
+    return [u8[o], u8[o + 1], u8[o + 2], u8[o + 3]];
+  };
+
+  // 26a: Standalone `on_key_up` — held-WASD/arrows/Space/Shift/Ctrl/1..9 tracking + case consistency + on_key_up-only export
+  {
+    const core = sandbox.__SPELL_CREATE_CORE__(() => {});
+    await core.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+
+    const heldSpell = `#! c-kit
+int held = 0; int up_cnt = 0; int last_up = 0; int down_cnt = 0;
+int bit_for(int c) {
+  if (c == 11 || c == 1) return 1;      /* W / Up */
+  if (c == 12 || c == 3) return 2;      /* A / Left */
+  if (c == 8  || c == 2) return 4;      /* S / Down */
+  if (c == 13 || c == 4) return 8;      /* D / Right */
+  if (c == 5) return 16;                /* Space */
+  if (c == 23) return 32;               /* Shift */
+  if (c == 24) return 64;               /* Ctrl */
+  if (c == 51) return 128;              /* '3' */
+  return 0;
+}
+int on_key(int c) { down_cnt = down_cnt + 1; held = held | bit_for(c); return 0; }
+int on_key_up(int c) { up_cnt = up_cnt + 1; last_up = c; held = held & (~bit_for(c)); return 0; }
+int render(int t) {
+  clear_fb(rgb(0, 0, 0));
+  px_set(0, 0, rgb(held, up_cnt, last_up));
+  px_set(1, 0, rgb(down_cnt, 0, 0));
+  return 0;
+}
+`;
+    await core.handle({ cmd: 'boot', name: 'held_wasd.c.spell', source: heldSpell });
+    await core.handle({ cmd: 'key', key: 'w', action: 'down', text: 'w', mods: 0 });
+    await core.handle({ cmd: 'key', key: 'd', action: 'down', text: 'd', mods: 0 });
+    await core.handle({ cmd: 'key', key: 'space', action: 'down', text: ' ', mods: 0 });
+    await core.handle({ cmd: 'key', key: 'shift', action: 'down', text: '', mods: 1 });
+    await core.handle({ cmd: 'key', key: 'control', action: 'down', text: '', mods: 2 });
+    await core.handle({ cmd: 'key', key: '3', action: 'down', text: '3', mods: 0 });
+    const sDown = await core.handle({ cmd: 'step', doTick: false });
+    const pDown = pxAt(sDown.frames.find((f) => f.sid === 's0'), 0, 0);
+    // held = 1 (W) | 8 (D) | 16 (Space) | 32 (Shift) | 64 (Ctrl) | 128 ('3') = 249
+    check('Standalone on_key sets held bitmask for W+D+Space+Shift+Ctrl+3 (249)',
+      pDown[0] === 249 && pDown[1] === 0,
+      JSON.stringify(pDown));
+
+    // Release with mixed case / aliases ('W', 'ArrowRight', ' ', 'Shift', 'ctrl', '3') -> must all clear cleanly!
+    await core.handle({ cmd: 'key', key: 'W', action: 'up', text: 'W', mods: 0 });
+    await core.handle({ cmd: 'key', key: 'ArrowRight', action: 'up', text: '', mods: 0 });
+    await core.handle({ cmd: 'key', key: ' ', action: 'up', text: ' ', mods: 0 });
+    await core.handle({ cmd: 'key', key: 'Shift', action: 'up', text: '', mods: 0 });
+    await core.handle({ cmd: 'key', key: 'ctrl', action: 'up', text: '', mods: 0 });
+    await core.handle({ cmd: 'key', key: '3', action: 'up', text: '3', mods: 0 });
+    const sUp = await core.handle({ cmd: 'step', doTick: false });
+    const pUp = pxAt(sUp.frames.find((f) => f.sid === 's0'), 0, 0);
+    check('Standalone on_key_up clears W/D/Space/Shift/Ctrl/3 consistently on key release (held=0, up_cnt=6, last_up=51)',
+      pUp[0] === 0 && pUp[1] === 6 && pUp[2] === 51,
+      JSON.stringify(pUp));
+
+    // Cartridge exporting ONLY on_key_up (no on_key / on_char / on_key_mod) still hooks key release!
+    const upOnlySpell = `#! c-kit
+int lu = 0; int uc = 0;
+int on_key_up(int c) { lu = c; uc = uc + 1; return 0; }
+int render(int t) { clear_fb(rgb(lu, uc, 77)); return 0; }
+`;
+    await core.handle({ cmd: 'boot', name: 'up_only.c.spell', source: upOnlySpell });
+    await core.handle({ cmd: 'key', key: 'a', action: 'down', text: 'a', mods: 0 });
+    await core.handle({ cmd: 'key', key: 'a', action: 'up', text: 'a', mods: 0 });
+    const sUpOnly = await core.handle({ cmd: 'step', doTick: false });
+    const pUpOnly = pxAt(sUpOnly.frames.find((f) => f.sid === 's0'), 0, 0);
+    check('c-wasm cartridge exporting ONLY on_key_up receives A(12) on key release (uc==1)',
+      pUpOnly[0] === 12 && pUpOnly[1] === 1 && pUpOnly[2] === 77,
+      JSON.stringify(pUpOnly));
+
+    // 26b: `#! rio` portal `on_key_up` — Case A (parent like magic-home without on_key_up) & Case B (parent with explicit on_key_up)
+    const rioDeskNoUp = `#! rio
+#! c-kit
+int init(void) {
+  win_spawn(1, ${JSON.stringify(heldSpell)}, 160, 100, WIN_CAP_COMPUTE);
+  win_place(1, 10, 10, 160, 100, 1);
+  win_focus(1);
+  return 0;
+}
+int on_key(int c) {
+  if (c == 17) { win_focus(0); return 0; }
+  win_key(1, c, 1, 0);
+  return 0;
+}
+int render(int t) { clear_fb(rgb(0,0,0)); fill_rect(10, 10, 160, 100, win_portal(1)); return 0; }
+`;
+    await core.handle({ cmd: 'boot', name: 'rio_keyup_implicit.c.spell', source: rioDeskNoUp });
+    await core.handle({ cmd: 'key', key: 'w', action: 'down', text: 'w', mods: 0 });
+    await core.handle({ cmd: 'key', key: 'a', action: 'down', text: 'a', mods: 0 });
+    const rDown = await core.handle({ cmd: 'step', doTick: false });
+    const rpDown = pxAt(rDown.frames.find((f) => f.sid === 's0'), 10, 24);
+    await core.handle({ cmd: 'key', key: 'w', action: 'up', text: 'w', mods: 0 });
+    const rUp1 = await core.handle({ cmd: 'step', doTick: false });
+    const rpUp1 = pxAt(rUp1.frames.find((f) => f.sid === 's0'), 10, 24);
+    await core.handle({ cmd: 'key', key: 'a', action: 'up', text: 'a', mods: 0 });
+    const rUp2 = await core.handle({ cmd: 'step', doTick: false });
+    const rpUp2 = pxAt(rUp2.frames.find((f) => f.sid === 's0'), 10, 24);
+    // Unfocus slot (Esc -> win_focus(0)) then send key up -> up_cnt MUST NOT increment!
+    await core.handle({ cmd: 'key', key: 'escape', action: 'down', text: '', mods: 0 });
+    await core.handle({ cmd: 'key', key: 'd', action: 'up', text: 'd', mods: 0 });
+    const rUnfoc = await core.handle({ cmd: 'step', doTick: false });
+    const rpUnfoc = pxAt(rUnfoc.frames.find((f) => f.sid === 's0'), 10, 24);
+    check('#! rio forwards key up cleanly to focused portal even when parent omits on_key_up (W+A down=3 -> W up=2 -> A up=0, unfoc ignored)',
+      rpDown[0] === 3 && rpDown[1] === 0 &&
+      rpUp1[0] === 2 && rpUp1[1] === 1 && rpUp1[2] === 11 &&
+      rpUp2[0] === 0 && rpUp2[1] === 2 && rpUp2[2] === 12 &&
+      rpUnfoc[1] === 2,
+      JSON.stringify({ rpDown, rpUp1, rpUp2, rpUnfoc }));
+
+    // Case B: Parent explicitly implements on_key_up -> win_key(1, c, 0, 0) fires ONCE (zero double-delivery!)
+    const rioDeskExplicitUp = `#! rio
+#! c-kit
+int init(void) {
+  win_spawn(1, ${JSON.stringify(heldSpell)}, 160, 100, WIN_CAP_COMPUTE);
+  win_place(1, 10, 10, 160, 100, 1);
+  win_focus(1);
+  return 0;
+}
+int on_key(int c) { win_key(1, c, 1, 0); return 0; }
+int on_key_up(int c) { win_key(1, c, 0, 0); return 0; }
+int render(int t) { clear_fb(rgb(0,0,0)); fill_rect(10, 10, 160, 100, win_portal(1)); return 0; }
+`;
+    await core.handle({ cmd: 'boot', name: 'rio_keyup_explicit.c.spell', source: rioDeskExplicitUp });
+    await core.handle({ cmd: 'key', key: 's', action: 'down', text: 's', mods: 0 });
+    await core.handle({ cmd: 'key', key: 's', action: 'up', text: 's', mods: 0 });
+    const rExp = await core.handle({ cmd: 'step', doTick: false });
+    const rpExp = pxAt(rExp.frames.find((f) => f.sid === 's0'), 10, 24);
+    check('#! rio parent explicitly calling win_key(slot, code, 0, 0) in on_key_up delivers exactly once (no duplicate up)',
+      rpExp[0] === 0 && rpExp[1] === 1 && rpExp[2] === 8,
+      JSON.stringify(rpExp));
+  }
+
+  // 26c: Read-Only Display Handle (`surf "handle"`) with `WIN_CAP_STORE == 0`
+  {
+    const core = sandbox.__SPELL_CREATE_CORE__(() => {});
+    await core.handle({
+      cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false,
+      store: { __id_handle: 'malachite-d90c', __id_pub: 'aabbccdd11223344', secret: 'vault-42' },
+    });
+
+    const handleChild = `#! c-kit
+int frame_w(void) { return 0; }
+int r_hdl = -9; int r_sec = -9; int r_pub = -9;
+int r_put = -9; int r_put_h = -9; int r_del = -9;
+int r_after_put = -9;
+char hbuf[32];
+int probe(void) {
+  char tmp[32];
+  hbuf[0] = 0;
+  r_hdl = store_get("__id_handle", hbuf, 32);
+  r_sec = store_get("secret", tmp, 32);
+  r_pub = store_get("__id_pub", tmp, 32);
+  r_put = store_put("secret", "pwned");
+  r_put_h = store_put("__id_handle", "spoofed");
+  r_del = store_del("__id_handle");
+  r_after_put = store_get("secret", tmp, 32);
+  return 0;
+}
+int init(void) { return probe(); }
+int render(int t) {
+  char cur[32];
+  int cn = store_get("__id_handle", cur, 32);
+  int ok_init = (r_hdl == 14 && hbuf[0] == 'm' && hbuf[13] == 'c') ? 1 : 0;
+  int ok_deny = (r_sec == -1 && r_pub == -1 && r_put == -1 && r_put_h == -1 && r_del == -1 && r_after_put == -1) ? 1 : 0;
+  clear_fb(rgb(0, 0, 0));
+  px_set(0, 0, rgb(ok_init ? 255 : 0, ok_deny ? 255 : 0, cn > 0 ? cn : 0));
+  px_set(1, 0, rgb(cn > 0 ? (unsigned char)cur[0] : 0, cn > 1 ? (unsigned char)cur[1] : 0, cn > 0 ? (unsigned char)cur[cn - 1] : 0));
+  return 0;
+}
+`;
+    const handleDesk = `#! rio
+#! c-kit
+int init(void) {
+  /* WIN_CAP_STORE is strictly 0 (only COMPUTE | CLOCK)! */
+  win_spawn(1, ${JSON.stringify(handleChild)}, 180, 100, WIN_CAP_COMPUTE | WIN_CAP_CLOCK);
+  win_place(1, 10, 10, 180, 100, 1);
+  return 0;
+}
+int render(int t) {
+  char b1[64];
+  if (win_badge(1, b1, 64) > 0) store_put("p1_badge", b1);
+  clear_fb(rgb(0, 0, 0));
+  fill_rect(10, 10, 180, 100, win_portal(1));
+  return 0;
+}
+`;
+    const rH0 = await core.handle({
+      cmd: 'boot', name: 'rio_handle_ro.c.spell', source: handleDesk,
+      store: { __id_handle: 'malachite-d90c', __id_pub: 'aabbccdd11223344', secret: 'vault-42' },
+    });
+    const fH0 = rH0.frames.find((f) => f.sid === 's0');
+    const hp0 = pxAt(fH0, 10, 24);
+    const hp1 = pxAt(fH0, 11, 24);
+    const leakedPut = (rH0.ops || []).some((o) => o.kind === 'store_put' && (o.key === 'secret' || o.key === '__id_handle'));
+    const p1Badge = ((rH0.ops || []).filter((o) => o.kind === 'store_put' && o.key === 'p1_badge').pop() || {}).val || '';
+    check('WIN_CAP_STORE == 0 #! rio child reads parent __id_handle ("malachite-d90c") via surf "handle" while secret/__id_pub/store_put/store_del ALL return -1',
+      hp0[0] === 255 && hp0[1] === 255 && hp0[2] === 14 &&
+      hp1[0] === 'm'.charCodeAt(0) && hp1[1] === 'a'.charCodeAt(0) && hp1[2] === 'c'.charCodeAt(0) &&
+      !leakedPut && !p1Badge.includes('store'),
+      JSON.stringify({ hp0, hp1, leakedPut, p1Badge }));
+
+    // Live sync_store updates __id_handle for WIN_CAP_STORE == 0 child while still denying secret/__id_pub!
+    await core.handle({
+      cmd: 'sync_store',
+      store: { __id_handle: 'cobalt-9f11', __id_pub: 'aabbccdd11223344', secret: 'vault-99' },
+    });
+    const rH1 = await core.handle({ cmd: 'step', doTick: false });
+    const fH1 = rH1.frames.find((f) => f.sid === 's0');
+    const hp1a = pxAt(fH1, 10, 24);
+    const hp1b = pxAt(fH1, 11, 24);
+    check('sync_store live-refreshes read-only __id_handle ("cobalt-9f11") in WIN_CAP_STORE == 0 #! rio child',
+      hp1a[2] === 11 && hp1b[0] === 'c'.charCodeAt(0) && hp1b[1] === 'o'.charCodeAt(0) && hp1b[2] === '1'.charCodeAt(0),
+      JSON.stringify({ hp1a, hp1b }));
+
+    // Hostile Shimu child passing bogus key args to (surf "handle" (list "__id_pub")) gets ONLY __id_handle, never __id_pub/secret!
+    const shimuHandleProbe = `(fn (ctx)
+      (let ((pins (get ctx "pins"))
+            (surf (get pins "surface"))
+            (has-store (has? pins "store")))
+        (let ((h0 (surf "handle" (list)))
+              (h1 (surf "handle" (list "__id_pub")))
+              (h2 (surf "handle" (list "secret"))))
+          (surf "title" (list (str has-store ":" h0 ":" h1 ":" h2))))
+        (map "has-hook?" (fn (_) false) "hook!" (fn (_ _) nil)
+             "lineage" (fn () (list "hprobe")) "pins" (fn () (list "surface"))
+             "readers" (fn () (list)) "user_ops" (fn () (list)))))`;
+    const shimuHandleDesk = `#! rio
+#! c-kit
+int init(void) {
+  win_spawn(1, "#! hprobe\\n", 180, 100, WIN_CAP_COMPUTE);
+  win_place(1, 10, 10, 180, 100, 1);
+  return 0;
+}
+int render(int t) {
+  char tb[128];
+  if (win_title(1, tb, 128) > 0) store_put("hp_res", tb);
+  clear_fb(rgb(0, 0, 0));
+  fill_rect(10, 10, 180, 100, win_portal(1));
+  return 0;
+}
+`;
+    const rSh = await core.handle({
+      cmd: 'boot', name: 'rio_shimu_handle.c.spell', source: shimuHandleDesk,
+      store: { __id_handle: 'malachite-d90c', __id_pub: 'aabbccdd11223344', secret: 'vault-42' },
+      extraSpells: { 'hprobe.spell': shimuHandleProbe },
+    });
+    const hpRes = ((rSh.ops || []).filter((o) => o.kind === 'store_put' && o.key === 'hp_res').pop() || {}).val || '';
+    check('rio guard-surf "handle" ignores caller args and never exposes store pin, __id_pub, or secret',
+      hpRes === 'false:malachite-d90c:malachite-d90c:malachite-d90c',
+      `hp_res=${hpRes}`);
+
+    // 26d (AUD12 #21): 1-bit `sync_store` side-channel closed in `rio.spell`!
+    // Slot 1 (WIN_CAP_STORE == 0) MUST NOT receive `sync_store` when parent mutates non-handle keys;
+    // Slot 1 MUST receive `sync_store` ONLY when `__id_handle` actually changed!
+    // Slot 2 (WIN_CAP_STORE != 0) continues receiving every `sync_store` normally.
+    const syncSpySpell = `(fn (ctx)
+      (let ((surf (get (get ctx "pins") "surface"))
+            (cnt 0))
+        (surf "title" (list (str "0:" (or (surf "handle" (list)) ""))))
+        (map "has-hook?" (fn (h) (= h "sync_store"))
+             "hook!" (fn (h _a)
+                       (when (= h "sync_store")
+                         (set! cnt (+ cnt 1))
+                         (surf "title" (list (str cnt ":" (or (surf "handle" (list)) ""))))))
+             "lineage" (fn () (list "syncspy")) "pins" (fn () (list "surface"))
+             "readers" (fn () (list)) "user_ops" (fn () (list)))))`;
+    const syncSideChannelDesk = `#! rio
+#! c-kit
+int init(void) {
+  win_spawn(1, "#! syncspy\\n", 160, 80, WIN_CAP_COMPUTE);
+  win_place(1, 10, 10, 160, 80, 1);
+  win_spawn(2, "#! syncspy\\n", 160, 80, WIN_CAP_COMPUTE | WIN_CAP_STORE);
+  win_place(2, 180, 10, 160, 80, 1);
+  return 0;
+}
+int render(int t) {
+  char t1[64]; char t2[64];
+  if (win_title(1, t1, 64) > 0) store_put("spy1", t1);
+  if (win_title(2, t2, 64) > 0) store_put("spy2", t2);
+  clear_fb(rgb(0, 0, 0));
+  fill_rect(10, 10, 160, 80, win_portal(1));
+  fill_rect(180, 10, 160, 80, win_portal(2));
+  return 0;
+}
+`;
+    const getSpy = (res, key) => ((res.ops || []).filter((o) => o.kind === 'store_put' && o.key === key).pop() || {}).val || '';
+    const rSc0 = await core.handle({
+      cmd: 'boot', name: 'rio_sync_sidechannel.c.spell', source: syncSideChannelDesk,
+      store: { __id_handle: 'malachite-d90c', secret: 'v1' },
+      extraSpells: { 'syncspy.spell': syncSpySpell },
+    });
+    check('AUD12 #21: initial sync spy counters start at 0 with initial handle',
+      getSpy(rSc0, 'spy1') === '0:malachite-d90c' && getSpy(rSc0, 'spy2') === '0:malachite-d90c',
+      JSON.stringify({ s1: getSpy(rSc0, 'spy1'), s2: getSpy(rSc0, 'spy2') }));
+
+    // Mutate ONLY `secret` (unchanged `__id_handle`) -> Slot 1 (WIN_CAP_STORE==0) gets 0 sync_store calls; Slot 2 gets 1!
+    await core.handle({ cmd: 'sync_store', store: { __id_handle: 'malachite-d90c', secret: 'v2' } });
+    const rSc1 = await core.handle({ cmd: 'step', doTick: false });
+    check('AUD12 #21: WIN_CAP_STORE==0 child receives ZERO sync_store wakeups when only non-handle keys change (1-bit side-channel closed)',
+      getSpy(rSc1, 'spy1') === '0:malachite-d90c' && getSpy(rSc1, 'spy2') === '1:malachite-d90c',
+      JSON.stringify({ s1: getSpy(rSc1, 'spy1'), s2: getSpy(rSc1, 'spy2') }));
+
+    // Mutate `__id_handle` -> Slot 1 receives 1 sync_store wakeup and sees new handle; Slot 2 gets 2!
+    await core.handle({ cmd: 'sync_store', store: { __id_handle: 'cobalt-9f11', secret: 'v2' } });
+    const rSc2 = await core.handle({ cmd: 'step', doTick: false });
+    check('AUD12 #21: WIN_CAP_STORE==0 child receives sync_store when __id_handle actually changes',
+      getSpy(rSc2, 'spy1') === '1:cobalt-9f11' && getSpy(rSc2, 'spy2') === '2:cobalt-9f11',
+      JSON.stringify({ s1: getSpy(rSc2, 'spy1'), s2: getSpy(rSc2, 'spy2') }));
+
+    // Mutate ONLY `secret` again -> Slot 1 stays at 1; Slot 2 advances to 3!
+    await core.handle({ cmd: 'sync_store', store: { __id_handle: 'cobalt-9f11', secret: 'v3' } });
+    const rSc3 = await core.handle({ cmd: 'step', doTick: false });
+    check('AUD12 #21: WIN_CAP_STORE==0 child stays silent on subsequent non-handle store mutations',
+      getSpy(rSc3, 'spy1') === '1:cobalt-9f11' && getSpy(rSc3, 'spy2') === '3:cobalt-9f11',
+      JSON.stringify({ s1: getSpy(rSc3, 'spy1'), s2: getSpy(rSc3, 'spy2') }));
+  }
+}
+
+console.log(`host/test_host.mjs: PASSED=${pass} FAILED=0 (RollingMAC/AmbientSeal/PerCastCAS/TopicChan/WatchdogM3M4/WasmCap/ChanMP/BootSrc/MultiWaveAudio/Ckit2D/SeedStoreSync/FrameLayer/NetHttpPolicy/PerfDefense/RioPortal/RioCascades/LiveSyncPasteMods/Rail64KWiretapHalftone/RioChanIsoBiti/Audit11/KeyUpAndRoHandle)`);

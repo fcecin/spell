@@ -46,6 +46,12 @@ local MAX_TOPICS            = 64          -- max active orthogonal multiplayer `
 local MAX_TOPICS_PER_WS     = 4           -- per-socket LRU topic cap
 local MAX_PEERS_PER_TOPIC   = 32
 local MAX_SEA_RING          = 64          -- Bounded O(1) rent ring in ces.kv for published programs
+local MAX_PEERS             = 32          -- Bounded O(1) RAM+KV federated peer/archive/wind registry
+local MAX_ROCK_PEERS        = 32          -- Bounded live ces.peers() snapshot cap (0 feeQuery)
+local ROCK_PEERS_TTL_US     = 30 * 1000000
+local MAX_PEER_REF_BYTES    = 256
+local MAX_PEER_LABEL_BYTES  = 64
+local MAX_PEER_BY_BYTES     = 64
 local HTTP_IDLE_US          = 30 * 1000000
 local PARTIAL_BUF_IDLE_US   = 5 * 1000000 -- Strict 5s cap for incomplete HTTP heads/bodies & partial WS frames
 local WS_IDLE_US            = 180 * 1000000
@@ -58,6 +64,8 @@ local MACH_CAST_RATE_PER_MIN = 60         -- Generous per-machine ephemeral RAM 
 local MACH_CAST_BURST       = 24
 local PUBLISH_RATE_PER_MIN  = 15          -- Separate persistent KV publish bucket
 local PUBLISH_BURST         = 12
+local PEER_RATE_PER_MIN     = 6           -- Independent peer-announce bucket (decoupled from /publish)
+local PEER_BURST            = 6
 local MAX_DAILY_KV_DEPOSITS = 256         -- Daily KV-deposit circuit breaker
 local WS_MSG_PER_SEC        = 30
 local CHAN_MSG_PER_SEC      = 20
@@ -552,6 +560,7 @@ local state = {
   assets          = {},
   assets_rev      = DEFAULT_ASSETS_REV,
   sea             = {},          -- newest-first array of published Sea entry tables (<= MAX_SEA_RING)
+  peers           = {},          -- newest-first bounded federated peer/archive/wind registry (<= MAX_PEERS)
   sea_rev         = 0,           -- bumped on every publish / purge / prune / asset change for O(1) /atlas cache
   machines        = {},          -- RAM-only machine_id -> { seq, current = meta, last_ack?, cast_tokens, cast_last_us }
   machine_order   = {},          -- newest-first LRU of RAM machine states (<= MAX_MACHINES)
@@ -565,6 +574,8 @@ local state = {
   cast_last_us    = now_us(),
   publish_tokens  = PUBLISH_BURST,
   publish_last_us = now_us(),
+  peer_tokens     = PEER_BURST,
+  peer_last_us    = now_us(),
   kv_dep_day      = math.floor(now_us() / (86400 * 1000000)),
   kv_dep_count    = 0,
   stats           = { http = 0, casts = 0, publishes = 0, ws_opens = 0, ws_msgs = 0, atlas_cache_hits = 0 },
@@ -580,8 +591,15 @@ local function kv_get_json(key)
   return val
 end
 
+local function key_needs_deposit(key)
+  if not kv then return false end
+  local st = kv:stat(key)
+  if (not st) or (not st.exists) then return true end
+  return (st.ttl_s ~= nil and st.ttl_s < 3 * 86400)
+end
+
 local function kv_put_safe(key, val_str, deposit)
-  if not kv then return true end
+  if not kv then return true, nil, 0 end
   local st = kv:stat(key)
   local dep = 0
   if (not st) or (not st.exists) then
@@ -590,15 +608,19 @@ local function kv_put_safe(key, val_str, deposit)
     dep = deposit or KEY_DEPOSIT_RAW
   end
   local ok, err
+  local spent_dep = 0
   if dep > 0 then
     ok, err = kv:put(key, val_str, dep)
-    if not ok then
+    if ok then
+      spent_dep = dep
+    else
       ok, err = kv:put(key, val_str, 0)
+      spent_dep = 0
     end
   else
     ok, err = kv:put(key, val_str)
   end
-  return ok, err
+  return ok, err, spent_dep
 end
 
 local function load_state()
@@ -620,6 +642,15 @@ local function load_state()
   if type(idx) == "table" then
     state.sea = idx
   end
+  local pidx = kv_get_json("peers:idx")
+  if type(pidx) == "table" then
+    state.peers = {}
+    for i = 1, math.min(#pidx, MAX_PEERS) do
+      if type(pidx[i]) == "table" and type(pidx[i].ref) == "string" and type(pidx[i].kind) == "string" then
+        state.peers[#state.peers + 1] = pidx[i]
+      end
+    end
+  end
   state.sea_rev = state.sea_rev + 1
 end
 
@@ -633,6 +664,228 @@ end
 local function save_sea_index()
   local payload = (#state.sea > 0) and state.sea or { _empty_array = true }
   return kv_put_safe("sea:idx", json_encode(payload), KEY_DEPOSIT_RAW)
+end
+
+local function save_peers_index()
+  local payload = (#state.peers > 0) and state.peers or { _empty_array = true }
+  return kv_put_safe("peers:idx", json_encode(payload), KEY_DEPOSIT_RAW)
+end
+
+local function has_ctrl_bytes(s)
+  for i = 1, #s do
+    local b = s:byte(i)
+    if b < 32 or b == 127 then return true end
+  end
+  return false
+end
+
+local function is_public_peer_host(host)
+  if type(host) ~= "string" or #host == 0 or #host > 128 then return false end
+  local h = host:lower()
+  if h:find(":", 1, true) or h:find("[", 1, true) or h:find("]", 1, true) then return false end
+  if h:find("..", 1, true) or not h:find(".", 1, true) then return false end
+  if not h:match("^[a-z0-9.-]+$") then return false end
+  local b1, bn = h:byte(1), h:byte(#h)
+  if b1 == 46 or b1 == 45 or bn == 46 or bn == 45 then return false end
+  if h == "localhost" or h:sub(-10) == ".localhost" or h:sub(-6) == ".local"
+     or h:sub(-9) == ".internal" or h:sub(-10) == ".home.arpa" then
+    return false
+  end
+  -- Reject pure numeric / hex / octal IP notations (e.g. 2130706433, 0x7f000001, 0177.0.0.1)
+  local all_num = true
+  local segs = {}
+  local pos = 1
+  while pos <= #h do
+    local dot = h:find(".", pos, true)
+    local seg = dot and h:sub(pos, dot - 1) or h:sub(pos)
+    segs[#segs + 1] = seg
+    if not (seg:match("^[0-9]+$") or seg:match("^0x[0-9a-f]+$")) then
+      all_num = false
+    end
+    if not dot then break end
+    pos = dot + 1
+  end
+  if all_num then
+    if #segs ~= 4 then return false end
+    local oct = {}
+    for i = 1, 4 do
+      local sg = segs[i]
+      if not sg:match("^[0-9]+$") then return false end
+      if #sg > 1 and sg:byte(1) == 48 then return false end -- reject octal
+      local n = tonumber(sg)
+      if not n or n < 0 or n > 255 then return false end
+      oct[i] = n
+    end
+    local a, b, c = oct[1], oct[2], oct[3]
+    if a == 0 or a == 10 or a == 127 or a >= 224 then return false end
+    if a == 169 and b == 254 then return false end
+    if a == 172 and b >= 16 and b <= 31 then return false end
+    if a == 192 and b == 168 then return false end
+    if a == 100 and b >= 64 and b <= 127 then return false end
+    if a == 192 and b == 0 and (c == 0 or c == 2) then return false end
+    if a == 198 and (b == 18 or b == 19 or (b == 51 and c == 100)) then return false end
+    if a == 203 and b == 0 and c == 113 then return false end
+  end
+  return true
+end
+
+local function validate_peer_entry(body)
+  if type(body) ~= "table" then return nil, "E_BAD_JSON: expected JSON object" end
+  local kind = trim(tostring(body.kind or "")):lower()
+  if kind ~= "service" and kind ~= "archive" and kind ~= "wind" then
+    return nil, "E_BAD_PEER: kind must be service, archive, or wind"
+  end
+  if type(body.ref) ~= "string" then
+    return nil, "E_BAD_PEER: ref must be a string"
+  end
+  local ref = trim(body.ref)
+  if #ref == 0 or #ref > MAX_PEER_REF_BYTES then
+    return nil, "E_BAD_PEER: ref must be 1..256 bytes"
+  end
+  if has_ctrl_bytes(ref) or ref:find("[ \t\r\n]") or ref:find("\\", 1, true) then
+    return nil, "E_BAD_PEER: illegal whitespace or control bytes in ref"
+  end
+  local ref_lo = ref:lower()
+  if ref_lo:find("..", 1, true) or ref_lo:find("%2e", 1, true)
+     or ref_lo:find("%2f", 1, true) or ref_lo:find("%5c", 1, true) then
+    return nil, "E_BAD_PEER: path traversal rejected"
+  end
+
+  if kind == "service" then
+    if ref:sub(1, 8) ~= "https://" then
+      return nil, "E_BAD_PEER: service ref must use https://"
+    end
+    local rest = ref:sub(9)
+    if rest:find("?", 1, true) or rest:find("#", 1, true) or rest:find("@", 1, true) then
+      return nil, "E_BAD_PEER: service ref must not contain credentials, query, or fragment"
+    end
+    local slash = rest:find("/", 1, true)
+    local authority = slash and rest:sub(1, slash - 1) or rest
+    local path_part = slash and rest:sub(slash) or ""
+    local host, port = parse_host_port(authority)
+    if not host or not is_public_peer_host(host) then
+      return nil, "E_BAD_PEER: service host must be a public domain or public IPv4"
+    end
+    if #path_part > 0 then
+      if path_part:find("//", 1, true) or path_part:find("%", 1, true) or not path_part:match("^[A-Za-z0-9/._~@%-]+$") then
+        return nil, "E_BAD_PEER: invalid service URL path"
+      end
+      while #path_part > 1 and path_part:byte(#path_part) == 47 do
+        path_part = path_part:sub(1, #path_part - 1)
+      end
+      if path_part == "/" then path_part = "" end
+    end
+    ref = "https://" .. host .. (port and (":" .. port) or "") .. path_part
+  elseif kind == "archive" then
+    if ref:sub(1, 3) ~= "/k/" then
+      return nil, "E_BAD_PEER: archive ref must be /k/<64-hex>/<label>"
+    end
+    local pub = ref:sub(4, 67)
+    if not is_hex64(pub) or ref:byte(68) ~= 47 then
+      return nil, "E_BAD_PEER: archive ref must be /k/<64-hex>/<label>"
+    end
+    local lbl = ref:sub(69)
+    if #lbl < 1 or #lbl > 64 or lbl == "." or lbl == ".." or not lbl:match("^[A-Za-z0-9._-]+$") then
+      return nil, "E_BAD_PEER: invalid archive head label"
+    end
+  elseif kind == "wind" then
+    if ref:sub(1, 10) ~= "lichen:r1:" then
+      return nil, "E_BAD_PEER: wind ref must be a lichen:r1:... invite"
+    end
+    local tok = ref:sub(11)
+    if #tok < 16 or not tok:match("^[A-Za-z0-9_-]+$") then
+      return nil, "E_BAD_PEER: malformed lichen:r1 invite token"
+    end
+  end
+
+  local label = ""
+  if body.label ~= nil then
+    if type(body.label) ~= "string" then return nil, "E_BAD_PEER: label must be a string" end
+    label = trim(body.label)
+    if #label > MAX_PEER_LABEL_BYTES or has_ctrl_bytes(label) then
+      return nil, "E_BAD_PEER: label must be <= 64 printable bytes"
+    end
+  end
+
+  local by = ""
+  if body.by ~= nil then
+    if type(body.by) ~= "string" then return nil, "E_BAD_PEER: by must be a string" end
+    by = trim(body.by)
+    if #by > MAX_PEER_BY_BYTES or has_ctrl_bytes(by) then
+      return nil, "E_BAD_PEER: by must be <= 64 printable bytes"
+    end
+  end
+
+  return { kind = kind, ref = ref, label = label, by = by }, nil
+end
+
+local function list_peers(kind_filter)
+  local kf = (type(kind_filter) == "string" and #kind_filter > 0) and kind_filter:lower() or nil
+  local out = {}
+  for i = 1, #state.peers do
+    local p = state.peers[i]
+    if not kf or p.kind == kf then
+      out[#out + 1] = {
+        kind = p.kind,
+        ref = p.ref,
+        label = p.label or "",
+        by = p.by or "",
+        ts = tonumber(p.ts) or 0,
+        pinned = p.pinned == true or nil,
+      }
+    end
+  end
+  return out
+end
+
+local rock_peers_cache = { ts_us = -1, rock_self = nil, rock_peers = {} }
+
+local function get_live_rock_topology()
+  local now = now_us()
+  if rock_peers_cache.ts_us >= 0 and (now - rock_peers_cache.ts_us) < ROCK_PEERS_TTL_US then
+    return rock_peers_cache.rock_self, rock_peers_cache.rock_peers
+  end
+  local self_info = nil
+  if type(ces) == "table" and type(ces.server_info) == "function" then
+    local ok_s, si = pcall(ces.server_info)
+    if ok_s and type(si) == "table" then
+      local spk = si.pubkey or si.server_pubkey or ""
+      if type(spk) == "string" and #spk == 32 then spk = tohex(spk) end
+      local sname = trim(tostring(si.server_name or ""))
+      if #sname > 128 or has_ctrl_bytes(sname) then sname = "" end
+      self_info = {
+        server_name = sname,
+        rpc_port = tonumber(si.rpc_port) or 0,
+        pubkey = (type(spk) == "string" and is_hex64(spk:lower())) and spk:lower() or "",
+      }
+    end
+  end
+  local rp = {}
+  if type(ces) == "table" and type(ces.peers) == "function" then
+    local ok_p, raw_p = pcall(ces.peers)
+    if ok_p and type(raw_p) == "table" then
+      for i = 1, math.min(#raw_p, MAX_ROCK_PEERS) do
+        local p = raw_p[i]
+        if type(p) == "table" then
+          local addr = trim(tostring(p.address or p.endpoint or ""))
+          if #addr > 0 and #addr <= 128 and not has_ctrl_bytes(addr) then
+            local pk = p.pubkey or ""
+            if type(pk) == "string" and #pk == 32 then pk = tohex(pk) end
+            rp[#rp + 1] = {
+              address = addr,
+              pubkey = (type(pk) == "string" and is_hex64(pk:lower())) and pk:lower() or "",
+              reachable = (p.reachable == true),
+              verified = (p.verified == true),
+            }
+          end
+        end
+      end
+    end
+  end
+  rock_peers_cache.ts_us = now
+  rock_peers_cache.rock_self = self_info
+  rock_peers_cache.rock_peers = rp
+  return self_info, rp
 end
 
 local function stage_put(sha, src)
@@ -667,6 +920,23 @@ local function consume_publish_token()
   return true
 end
 
+local function consume_peer_token()
+  local now = now_us()
+  local elapsed_s = math.max(0, (now - state.peer_last_us) / 1000000)
+  state.peer_last_us = now
+  state.peer_tokens = math.min(PEER_BURST, state.peer_tokens + (elapsed_s * PEER_RATE_PER_MIN) / 60)
+  if state.peer_tokens < 1 then return false end
+  state.peer_tokens = state.peer_tokens - 1
+  return true
+end
+
+local function find_oldest_unpinned_peer_idx()
+  for i = #state.peers, 1, -1 do
+    if state.peers[i].pinned ~= true then return i end
+  end
+  return nil
+end
+
 local function check_daily_kv_deposit(is_owner_call)
   local day = math.floor(now_us() / (86400 * 1000000))
   if day ~= state.kv_dep_day then
@@ -684,6 +954,82 @@ local function record_daily_kv_deposit()
     state.kv_dep_count = 0
   end
   state.kv_dep_count = state.kv_dep_count + 1
+end
+
+local function perform_peer_announce(body, is_owner_call)
+  local clean, verr = validate_peer_entry(body)
+  if not clean then return nil, 400, verr end
+  if state.public_paused and not is_owner_call then
+    return nil, 503, "E_PAUSED: public publishing is paused by service owner"
+  end
+
+  -- Exact duplicate & pinned-overwrite check (0 tokens, 0 KV writes when denied/unchanged)
+  local existing_idx = nil
+  for i = 1, #state.peers do
+    if state.peers[i].ref == clean.ref then
+      existing_idx = i
+      break
+    end
+  end
+  if existing_idx then
+    local ex = state.peers[existing_idx]
+    if ex.pinned == true and not is_owner_call then
+      return nil, 403, "E_FORBIDDEN: peer entry is pinned by service owner"
+    end
+    local want_pinned = is_owner_call and (body.pinned ~= false) or (ex.pinned == true)
+    if ex.kind == clean.kind and (ex.label or "") == clean.label and (ex.by or "") == clean.by
+       and (ex.pinned == true) == want_pinned then
+      return { ok = true, duplicate = true, peer = ex, count = #state.peers }, 200, nil
+    end
+  end
+
+  if not is_owner_call and not existing_idx and #state.peers >= MAX_PEERS and not find_oldest_unpinned_peer_idx() then
+    return nil, 503, "E_PEERS_FULL: all 32 peer slots are pinned"
+  end
+
+  if not is_owner_call then
+    if key_needs_deposit("peers:idx") and not check_daily_kv_deposit(false) then
+      return nil, 429, "E_DAILY_LIMIT: daily public publish deposit budget reached"
+    end
+    if not consume_peer_token() then
+      return nil, 429, "E_RATE_LIMIT: peer announce rate limit exceeded; retry shortly"
+    end
+  end
+
+  local prev_peers = {}
+  for i = 1, #state.peers do prev_peers[i] = state.peers[i] end
+
+  local is_pinned = is_owner_call and (body.pinned ~= false)
+  local entry = {
+    kind = clean.kind,
+    ref = clean.ref,
+    label = clean.label,
+    by = clean.by,
+    ts = now_ms(),
+    pinned = is_pinned and true or nil,
+  }
+  if existing_idx then
+    table.remove(state.peers, existing_idx)
+  end
+  table.insert(state.peers, 1, entry)
+  while #state.peers > MAX_PEERS do
+    local vidx = find_oldest_unpinned_peer_idx()
+    if vidx then
+      table.remove(state.peers, vidx)
+    else
+      table.remove(state.peers)
+    end
+  end
+
+  local ok_kv, err_kv, spent_dep = save_peers_index()
+  if not ok_kv then
+    state.peers = prev_peers
+    return nil, 503, "E_STORAGE_UNAVAILABLE: " .. tostring(err_kv or "kv put failed")
+  end
+  if not is_owner_call and (spent_dep or 0) > 0 then
+    record_daily_kv_deposit()
+  end
+  return { ok = true, peer = entry, count = #state.peers }, 200, nil
 end
 
 -- ---- Live WebSocket Ephemeral Machine Cables + Orthogonal Multiplayer `chan` Topics ----
@@ -1350,6 +1696,7 @@ local function render_glass_shell(prefix, origin_base, proto, host)
     publish_url = origin_base .. "/publish",
     atlas_url = origin_base .. "/atlas",
     sea_url = origin_base .. "/sea",
+    peers_url = origin_base .. "/peers",
     agent_url = origin_base .. "/agent.json",
     pack = "/c/" .. tostring(state.assets.pack or ""),
   }):gsub("<", "\\u003c")
@@ -1627,6 +1974,7 @@ local function build_live_atlas(origin_base, cas_origin)
 
   return {
     format = "spell-atlas/1",
+    peers_url = origin_base .. "/peers",
     packs = to_json_arr(packs),
     mirrors = {
       { kind = "ces", base = cas_origin },
@@ -2112,6 +2460,20 @@ local MCP_TOOLS = {
         include_image = { type = "boolean", description = "If true, capture and attach a fresh JPEG screenshot after executing actions." },
       },
       required = { "actions" },
+    },
+  },
+  {
+    name = "discover_peers",
+    description = "List federated peer spell services, signed Lichen /k/<pub>/archive-* catalogs, and opaque lichen:r1:... wind rooms registered on this rock (read-only).",
+    inputSchema = {
+      type = "object",
+      properties = {
+        kind = {
+          type = "string",
+          enum = { "service", "archive", "wind" },
+          description = "Optional filter by peer kind (service, archive, or wind).",
+        },
+      },
     },
   },
 }
@@ -2806,6 +3168,23 @@ local function handle_mcp_request(req, machine_id, origin_base, cas_origin)
         out.has_image = img_snap ~= nil
       end
       return mcp_tool_result(id, out, false, img_snap)
+    elseif tname == "discover_peers" then
+      local kf = trim(tostring(args.kind or "")):lower()
+      if #kf > 0 and kf ~= "service" and kf ~= "archive" and kf ~= "wind" then
+        return mcp_tool_result(id, { ok = false, err = "E_BAD_ARGS: kind must be service, archive, or wind" }, true)
+      end
+      local list = list_peers(kf)
+      local rock_self, rock_peers = get_live_rock_topology()
+      local out = {
+        ok = true,
+        peers_url = origin_base .. "/peers",
+        count = #list,
+        max_peers = MAX_PEERS,
+        peers = to_json_arr(list),
+        rock_peers = to_json_arr(rock_peers),
+      }
+      if rock_self then out.rock_self = rock_self end
+      return mcp_tool_result(id, out, false)
     end
     return mcp_error(id, -32601, "Unknown tool: " .. tname)
   end
@@ -2872,6 +3251,7 @@ local function handle_http_request(req)
       machine_ws = (proto == "https" and "wss://" or "ws://") .. host .. prefix .. "/ws?m=<machine-id>",
       sea_url = origin_base .. "/sea",
       atlas_url = origin_base .. "/atlas",
+      peers_url = origin_base .. "/peers",
       pack_url = (#pack_h == 64) and (cas_origin .. "/c/" .. pack_h) or "",
       blob_prefix = origin_base .. "/blob/",
       cas_prefix = cas_origin .. "/c/",
@@ -2880,6 +3260,7 @@ local function handle_http_request(req)
       active_machines = ws_machine_count,
       active_topics = ws_topic_count,
       sea_entries = #state.sea,
+      peer_count = #state.peers,
       honest_scope = "Zero-VPS phantom-localhost WASM32 SPELL/1 machine + ephemeral private MCP cable (/m/<id>/mcp) + immutable content-addressed publishing (/#c=<sha256> & spell-atlas/1) + orthogonal multiplayer chan.",
     }, { ["Cache-Control"] = "no-store" })
   end
@@ -2938,6 +3319,41 @@ local function handle_http_request(req)
     return make_resp(200, "text/plain; charset=utf-8", raw, {
       ["Cache-Control"] = "no-store",
     })
+  end
+
+  if (method == "GET" or method == "HEAD") and path == "/peers" then
+    local q = parse_query(req.query)
+    local kf = trim(tostring(q.kind or "")):lower()
+    if #kf > 0 and kf ~= "service" and kf ~= "archive" and kf ~= "wind" then
+      return json_resp(400, { ok = false, err = "E_BAD_ARGS: kind must be service, archive, or wind" })
+    end
+    local list = list_peers(kf)
+    local rock_self, rock_peers = get_live_rock_topology()
+    local payload = {
+      ok = true,
+      count = #list,
+      max_peers = MAX_PEERS,
+      peers = to_json_arr(list),
+      rock_peers = to_json_arr(rock_peers),
+    }
+    if rock_self then payload.rock_self = rock_self end
+    return json_resp(200, payload, { ["Cache-Control"] = "no-store" })
+  end
+
+  if method == "POST" and path == "/peers" then
+    local ct = (req.headers["content-type"] or ""):lower()
+    if not ct:find("application/json", 1, true) then
+      return json_resp(415, { ok = false, err = "E_UNSUPPORTED_MEDIA: require Content-Type: application/json" })
+    end
+    local parsed, perr = json_decode(req.body or "")
+    if not parsed then
+      return json_resp(400, { ok = false, err = "E_BAD_JSON: " .. tostring(perr) })
+    end
+    local res, status, err = perform_peer_announce(parsed, false)
+    if not res then
+      return json_resp(status or 400, { ok = false, err = err })
+    end
+    return json_resp(200, res)
   end
 
   if method == "POST" and path == "/publish" then
@@ -3454,6 +3870,7 @@ local function handle_l2call(memo, info)
       active_topics = ws_topic_count,
       conns = conn_count,
       sea_entries = #state.sea,
+      peer_count = #state.peers,
       assets_pinned = (is_hex64(state.assets.wasm) and is_hex64(state.assets.host) and is_hex64(state.assets.pack)),
       assets = state.assets,
       stats = state.stats,
@@ -3627,6 +4044,12 @@ local function handle_l2call(memo, info)
     state.public_paused = (trim(rest) == "1" or trim(rest) == "true")
     kv_put_safe("sys:cfg", json_encode({ public_paused = state.public_paused }), KEY_DEPOSIT_RAW)
     return json_encode({ ok = true, public_paused = state.public_paused })
+  elseif cmd == "peer_announce" then
+    local parsed, perr = json_decode(rest)
+    if not parsed then return json_encode({ ok = false, err = "E_BAD_JSON: " .. tostring(perr) }) end
+    local res, _, cerr = perform_peer_announce(parsed, true)
+    if not res then return json_encode({ ok = false, err = cerr }) end
+    return json_encode(res)
   end
 
   return json_encode({ ok = false, err = "unknown_cmd" })
@@ -3635,7 +4058,7 @@ end
 -- ---- Periodic + On-Wake Rent Upkeep (Per CES store.md: timers reset on 10m idle sleep!) ----
 local function keep_keys()
   if not kv then return end
-  local watch = { "sys:assets", "sys:cfg", "sea:idx" }
+  local watch = { "sys:assets", "sys:cfg", "sea:idx", "peers:idx" }
   for i = 1, #watch do
     local st = kv:stat(watch[i])
     if st and st.exists and st.ttl_s and st.ttl_s < 5 * 86400 then
@@ -3704,6 +4127,7 @@ end
 
 function on_sleep()
   save_sea_index()
+  save_peers_index()
 end
 
 if _G._SPELL_TEST_MODE then

@@ -131,6 +131,8 @@
 
   const SAFE_REL_URL_RE = /^[A-Za-z0-9][A-Za-z0-9._/?&=%-]{0,510}$/;
   const BLOB_REL_RE = /^blob\/[0-9a-f]{64}$/;
+  const CAS_ROOT_RE = /^\/c\/[0-9a-f]{64}$/;
+  const KEY_HEAD_ROOT_RE = /^\/k\/[0-9a-f]{64}\/[A-Za-z0-9._-]{1,64}$/;
   const MAX_INFLIGHT_NET = 4;
   const MAX_NET_RESP_BYTES = 262144;
 
@@ -142,6 +144,17 @@
     const pathPart = (qIdx >= 0 ? urlStr.slice(0, qIdx) : urlStr).toLowerCase();
     if (pathPart.includes('%2e') || pathPart.includes('%2f') || pathPart.includes('%5c')) return false;
     return true;
+  }
+
+  function isAllowedCasOrKeyHead(resolved, rawStr = '') {
+    const raw = String(rawStr || '');
+    const rawLo = raw.toLowerCase();
+    if (resolved.search || resolved.hash || raw.includes('?') || raw.includes('#') || raw.includes('\\')) return false;
+    if (rawLo.includes('..') || rawLo.includes('%2e') || rawLo.includes('%2f') || rawLo.includes('%5c')) return false;
+    const p = resolved.pathname;
+    if (CAS_ROOT_RE.test(p)) return true;
+    if (KEY_HEAD_ROOT_RE.test(p) && !p.includes('..') && !p.endsWith('/.')) return true;
+    return false;
   }
 
   function deriveServiceBase(baseUrl, explicitBase) {
@@ -164,26 +177,30 @@
     return p;
   }
 
-  function isAllowedSameOriginRoute(resolved, method, serviceBase) {
+  function isAllowedSameOriginRoute(resolved, method, serviceBase, rawStr = '') {
+    if (method === 'GET' || method === 'HEAD') {
+      if (isAllowedCasOrKeyHead(resolved, rawStr)) return true;
+    }
     const pfx = serviceBase + '/';
     if (!resolved.pathname.startsWith(pfx)) return false;
     const rel = resolved.pathname.slice(pfx.length);
     if (method === 'GET' || method === 'HEAD') {
-      if (rel === 'sea' || rel === 'atlas') return true;
-      if (BLOB_REL_RE.test(rel) && !resolved.search) return true;
+      if (rel === 'sea' || rel === 'atlas' || rel === 'peers') return true;
+      if (BLOB_REL_RE.test(rel) && !resolved.search && !String(rawStr || '').includes('?')) return true;
       return false;
     }
     if (method === 'POST') {
-      return rel === 'publish' && !resolved.search;
+      return rel === 'publish' && !resolved.search && !String(rawStr || '').includes('?');
     }
     return false;
   }
 
   function isAllowedNetUrl(urlStr, opts = {}) {
+    const raw = String(urlStr ?? '');
+    if (/[\x00-\x1f\x7f]/.test(raw)) return false;
     let u;
-    try { u = new URL(String(urlStr)); } catch { return false; }
+    try { u = new URL(raw); } catch { return false; }
     if (u.username || u.password || u.protocol !== 'https:' || isPrivateOrBlockedHost(u.hostname)) return false;
-    const raw = String(urlStr);
     const qIdx = raw.indexOf('?');
     const rawPath = (qIdx >= 0 ? raw.slice(0, qIdx) : raw).toLowerCase();
     if (rawPath.includes('/..') || rawPath.includes('../') || rawPath.includes('%2e%2e')) return false;
@@ -194,6 +211,7 @@
 
   function resolveNetRequestUrl(urlStr, method = 'GET', opts = {}) {
     const raw = String(urlStr ?? '');
+    if (/[\x00-\x1f\x7f]/.test(raw)) return null;
     const meth = String(method || 'GET').toUpperCase();
     if (meth !== 'GET' && meth !== 'HEAD' && meth !== 'POST') return null;
 
@@ -213,6 +231,25 @@
       } catch {}
     }
 
+    if (raw.startsWith('/') && !raw.startsWith('//')) {
+      if (!base) return null;
+      const rawLo = raw.toLowerCase();
+      if (raw.includes('?') || raw.includes('#') || raw.includes('\\') || raw.slice(1).includes('//') ||
+          rawLo.includes('..') || rawLo.includes('%2e') || rawLo.includes('%2f') || rawLo.includes('%5c')) {
+        return null;
+      }
+      let resolved;
+      try {
+        resolved = new URL(raw, base.origin);
+      } catch {
+        return null;
+      }
+      if (resolved.origin !== base.origin || resolved.protocol !== base.protocol) return null;
+      if (resolved.username || resolved.password) return null;
+      if (!isAllowedSameOriginRoute(resolved, meth, serviceBase, raw)) return null;
+      return { url: resolved.href, sameOrigin: true };
+    }
+
     if (isSafeRelativeNetUrl(raw)) {
       if (!base) return null;
       let resolved;
@@ -223,7 +260,7 @@
       }
       if (resolved.origin !== base.origin || resolved.protocol !== base.protocol) return null;
       if (resolved.username || resolved.password) return null;
-      if (!isAllowedSameOriginRoute(resolved, meth, serviceBase)) return null;
+      if (!isAllowedSameOriginRoute(resolved, meth, serviceBase, raw)) return null;
       return { url: resolved.href, sameOrigin: true };
     }
 
@@ -239,14 +276,14 @@
     // Same-origin absolute URLs are strictly confined to the active service's allowed routes!
     if (base && resolved.origin === base.origin) {
       if (resolved.protocol !== base.protocol) return null;
-      if (!isAllowedSameOriginRoute(resolved, meth, serviceBase)) return null;
+      if (!isAllowedSameOriginRoute(resolved, meth, serviceBase, raw)) return null;
       return { url: resolved.href, sameOrigin: true };
     }
 
     // External allowlisted origins: GET/HEAD ONLY (never cross-origin POST!)
     if (meth !== 'GET' && meth !== 'HEAD') return null;
     if (!isAllowedNetUrl(raw, opts)) return null;
-    return { url: raw, sameOrigin: false };
+    return { url: resolved.href, sameOrigin: false };
   }
 
   async function fetchCappedBytes(url, init = {}, maxBytes = 1048576, timeoutMs = 10000) {

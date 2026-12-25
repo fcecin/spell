@@ -1,0 +1,4 @@
+spell-native
+spell-native-asan
+*.o
+*.d

@@ -9,7 +9,8 @@
 ;   int init(void)                            -> called once after instantiation
 ;   int tick(void)                            -> called at fixed 60 Hz
 ;   int render(int tick)                      -> writes RGBA32 pixels into `fb[]`
-;   int on_key(int code)                      -> 1=Up 2=Dn 3=Lt 4=Rt 5=Space 6=R 7=P 8=S 9=G 10=C
+;   int on_key(int code)                      -> 1=Up 2=Dn 3=Lt 4=Rt 5=Space 6=R 7=P 8=S 9=G 10=C 11=W 12=A 13=D ... 23=Shift 24=Ctrl 25=Alt
+;   int on_key_up(int code)                   -> optional key-release hook with identical key->code mapping
 ;   int on_mouse(int act, int x, int y)       -> act: 1=down 2=move 3=up
 ;
 ; Pre-injected zero-import C99 helpers:
@@ -91,9 +92,10 @@
               "int snd_drain_ms(int i) { return _snd_q[(i << 2) + 1]; }\n"
               "int snd_drain_wave(int i) { return _snd_q[(i << 2) + 2]; }\n"
               "int snd_drain_vol(int i) { return _snd_q[(i << 2) + 3]; }\n"
-              "unsigned char _st_buf[65536]; int _st_len = 0;\n"
+              "unsigned char _st_buf[65536]; int _st_len = 0; int _st_avail = 1;\n"
               "int st_buf_ptr(void) { return (int)_st_buf; }\n"
               "int st_set_len(int n) { _st_len = (n >= 0 && n <= 65536) ? n : 0; return 0; }\n"
+              "int st_set_avail(int v) { _st_avail = v != 0; return 0; }\n"
               "int _st_eq(const char *a, int off) {\n"
               "  int i = 0; int lim = _st_len - off; unsigned char *p = _st_buf + off;\n"
               "  while (1) {\n"
@@ -123,6 +125,7 @@
               "}\n"
               "unsigned char _st_q[33800]; int _st_qn = 0;\n"
               "int _st_append(const char *key, const char *val, int is_del) {\n"
+              "  if (!_st_avail) return -1;\n"
               "  int p = _st_len;\n"
               "  if (p <= 61310) {\n"
               "    char *d = (char *)_st_buf + p;\n"
@@ -256,6 +259,7 @@
             (has-render false)
             (has-resize false)
             (has-key false)
+            (has-key-up false)
             (has-key-mod false)
             (has-char false)
             (has-mouse false)
@@ -339,10 +343,35 @@
                                     (when (>= n 0)
                                       (comp "call" (list wid "net_in_push" wrid st n)))))))))))))))))
 
+        (defn pack-handle-entry (h)
+          (if (and (str? h) (> (str/len h) 0))
+            (let ((kb (str/to-bytes "__id_handle"))
+                  (vb (str/to-bytes h)))
+              (concat (push kb 0) (push vb 0)))
+            (list)))
+
+        (defn fallback-handle ()
+          (if (fn? surf)
+            (let ((h (try (surf "handle" (list)) (catch _ nil))))
+              (if (and (str? h) (> (str/len h) 0)) h nil))
+            nil))
+
         (defn load-store! ()
-          (when (and (not (nil? wid)) (fn? store) has-st-buf)
-            (let ((packed (try (store "pack" (list)) (catch _ (list)))))
-              (if (and (list? packed) (> (len packed) 0))
+          (when (and (not (nil? wid)) has-st-buf)
+            (let ((packed (if (fn? store)
+                            (try (store "pack" (list)) (catch _ (list)))
+                            (list))))
+              (when (not (list? packed)) (set! packed (list)))
+              (let ((has-hdl (and (fn? store)
+                                  (let ((v (try (store "get" (list "__id_handle")) (catch _ nil))))
+                                    (and (str? v) (> (str/len v) 0))))))
+                (when (not has-hdl)
+                  (let ((fh (fallback-handle)))
+                    (when (not (nil? fh))
+                      (let ((extra (pack-handle-entry fh)))
+                        (when (<= (+ (len packed) (len extra)) 65536)
+                          (set! packed (concat packed extra))))))))
+              (if (> (len packed) 0)
                 (let ((sptr (comp "call" (list wid "st_buf_ptr"))))
                   (try
                     (do (comp "write-bytes" (list wid sptr packed))
@@ -441,6 +470,7 @@
               (when (not has-render)
                 (error "E_FLOOR: c-wasm cartridge must export `int render(int tick)`"))
               (set! has-key        (exp? "on_key"))
+              (set! has-key-up     (exp? "on_key_up"))
               (set! has-key-mod    (exp? "on_key_mod"))
               (set! has-char       (exp? "on_char"))
               (set! has-mouse      (exp? "on_mouse"))
@@ -481,7 +511,8 @@
               ; Enforce strict framebuffer bounds against `fb[]` capacity (P03-12)!
               (when (or (<= fw 0) (<= fh 0) (> (* fw fh 4) fb-cap))
                 (error (str "E_WASM_OOB: frame " fw "x" fh " exceeds fb_bytes (" fb-cap ")")))
-              ; Pre-load persistent local machine disk into `_st_buf` before `init()`!
+              ; Pre-load persistent local machine disk (or read-only surf "handle" fallback) before `init()`!
+              (when (exp? "st_set_avail") (comp "call" (list wid "st_set_avail" (if (fn? store) 1 0))))
               (load-store!)
               (when (and has-ch (fn? chan))
                 (when (exp? "ch_set_avail") (comp "call" (list wid "ch_set_avail" 1)))
@@ -502,14 +533,20 @@
               (when has-init (do (comp "call" (list wid "init")) (drain-side-effects!))))))
 
         (defn key->code (k)
-          (cond
-            ((= k "up") 1) ((= k "down") 2) ((= k "left") 3) ((= k "right") 4)
-            ((= k "space") 5) ((= k "r") 6) ((= k "p") 7) ((= k "s") 8)
-            ((= k "g") 9) ((= k "c") 10) ((= k "w") 11) ((= k "a") 12) ((= k "d") 13)
-            ((= k "enter") 14) ((= k "backspace") 15) ((= k "tab") 16) ((= k "escape") 17)
-            ((= k "home") 18) ((= k "end") 19) ((= k "pageup") 20) ((= k "pagedown") 21) ((= k "delete") 22)
-            ((= (str/len k) 1) (str/byte-at k 0))
-            (else 0)))
+          (let ((kl (str/lower (to-str k))))
+            (cond
+              ((or (= kl "up") (= kl "arrowup")) 1)
+              ((or (= kl "down") (= kl "arrowdown")) 2)
+              ((or (= kl "left") (= kl "arrowleft")) 3)
+              ((or (= kl "right") (= kl "arrowright")) 4)
+              ((or (= kl "space") (= kl " ")) 5)
+              ((= kl "r") 6) ((= kl "p") 7) ((= kl "s") 8)
+              ((= kl "g") 9) ((= kl "c") 10) ((= kl "w") 11) ((= kl "a") 12) ((= kl "d") 13)
+              ((= kl "enter") 14) ((= kl "backspace") 15) ((= kl "tab") 16) ((= kl "escape") 17)
+              ((= kl "home") 18) ((= kl "end") 19) ((= kl "pageup") 20) ((= kl "pagedown") 21) ((= kl "delete") 22)
+              ((= kl "shift") 23) ((or (= kl "control") (= kl "ctrl")) 24) ((= kl "alt") 25)
+              ((= (str/len kl) 1) (str/byte-at kl 0))
+              (else 0))))
 
         (defn key->char (k txt)
           (cond
@@ -573,20 +610,29 @@
               (drain-side-effects!))))
 
         (defn on-key! (args)
-          (when (and (not (nil? wid)) (= (nth args 1) "down"))
+          (when (not (nil? wid))
             (let ((k (nth args 0))
-                  (txt (if (>= (len args) 3) (nth args 2) ""))
-                  (mods (if (>= (len args) 4) (to-int (nth args 3)) 0)))
-              (let ((is-mod-chord (and has-key-mod (> (bit/and mods 14) 0))))
-                (when (and has-char (not is-mod-chord))
-                  (let ((ch (key->char k txt)))
-                    (when (> ch 0) (comp "call" (list wid "on_char" ch)))))
-                (let ((code (if (or has-key has-key-mod) (key->code k) 0)))
-                  (when (and has-key-mod (> code 0))
-                    (comp "call" (list wid "on_key_mod" code mods)))
-                  (when (and has-key (> code 0))
-                    (comp "call" (list wid "on_key" code)))))
-              (drain-side-effects!))))
+                  (act (nth args 1)))
+              (cond
+                ((= act "down")
+                 (let ((txt (if (>= (len args) 3) (nth args 2) ""))
+                       (mods (if (>= (len args) 4) (to-int (nth args 3)) 0)))
+                   (let ((is-mod-chord (and has-key-mod (> (bit/and mods 14) 0))))
+                     (when (and has-char (not is-mod-chord))
+                       (let ((ch (key->char k txt)))
+                         (when (> ch 0) (comp "call" (list wid "on_char" ch)))))
+                     (let ((code (if (or has-key has-key-mod) (key->code k) 0)))
+                       (when (and has-key-mod (> code 0))
+                         (comp "call" (list wid "on_key_mod" code mods)))
+                       (when (and has-key (> code 0))
+                         (comp "call" (list wid "on_key" code)))))
+                   (drain-side-effects!)))
+                ((and (= act "up") has-key-up)
+                 (let ((code (key->code k)))
+                   (when (> code 0)
+                     (comp "call" (list wid "on_key_up" code))
+                     (drain-side-effects!))))
+                (else nil)))))
 
         (defn on-mouse! (args)
           (when (not (nil? wid))
@@ -612,10 +658,10 @@
           "has-hook?" (fn (h)
             (cond ((= h "draw") true)
                   ((= h "tick") (or has-tick has-render))
-                  ((= h "key") (or has-key has-char has-key-mod))
+                  ((= h "key") (or has-key has-key-up has-char has-key-mod))
                   ((= h "mouse") (or has-mouse has-mouse-btn has-ckit-mouse))
                   ((= h "resize") auto-vp)
-                  ((= h "sync_store") (and (fn? store) has-st-buf))
+                  ((= h "sync_store") (and (or (fn? store) (fn? surf)) has-st-buf))
                   (else false)))
           "hook!" (fn (h args)
             (cond ((= h "tick")       (tick!))

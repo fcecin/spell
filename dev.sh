@@ -72,6 +72,15 @@ case "$cmd" in
     export SHIMU_BIN="$SHIMU"
     exec node "$ROOT/host/desktop.mjs" "$@"
     ;;
+  native)
+    if [ ! -x "$ROOT/native/spell-native" ] || \
+       [ "$ROOT/native/spell_native.c" -nt "$ROOT/native/spell-native" ] || \
+       [ "$ROOT/native/wasm_vm.c" -nt "$ROOT/native/spell-native" ] || \
+       [ "$ROOT/native/ws_client.c" -nt "$ROOT/native/spell-native" ]; then
+      make -C "$ROOT/native" spell-native
+    fi
+    exec "$ROOT/native/spell-native" "$@"
+    ;;
   web)
     node "$ROOT/web/build.mjs" "$@"
     echo "Built: $ROOT/web/index.html (serve over http://127.0.0.1 for Web Worker isolation; file:// uses in-process fallback)"
@@ -107,6 +116,21 @@ case "$cmd" in
     ;;
   atlas)
     exec node "$ROOT/host/atlas.mjs" "$@"
+    ;;
+  discover)
+    require_shimu
+    export SHIMU_BIN="$SHIMU"
+    exec node "$ROOT/host/lichen_net.mjs" discover "$@"
+    ;;
+  archive)
+    require_shimu
+    export SHIMU_BIN="$SHIMU"
+    exec node "$ROOT/host/lichen_net.mjs" archive "$@"
+    ;;
+  wind)
+    require_shimu
+    export SHIMU_BIN="$SHIMU"
+    exec node "$ROOT/host/lichen_net.mjs" wind "$@"
     ;;
   deploy-ces)
     exec node "$ROOT/ces/deploy.mjs" "$@"
@@ -160,8 +184,8 @@ case "$cmd" in
     "$SHIMU" "$ROOT/lab/exp19_local_cloud.shimu"
     echo "=== Running Native MCP JSON-RPC 2.0 Suite for magic (exp20) ==="
     SPELL_NO_EXTERNAL_PUBLISH=1 "$SHIMU" "$ROOT/lab/exp20_magic_mcp.shimu"
-    echo "=== Checking JS syntax across host/, web/, magic/, ces/ & lab/ ==="
-    for f in "$ROOT"/host/*.mjs "$ROOT"/host/*.js "$ROOT"/web/*.mjs "$ROOT"/web/*.js "$ROOT"/magic/*.mjs "$ROOT"/magic/*.js "$ROOT"/ces/*.mjs "$ROOT"/lab/*.mjs "$ROOT"/lab/r0_ref/*.js "$ROOT"/lab/scratch_01_engine_v2.js; do
+    echo "=== Checking JS syntax across host/, web/, magic/, ces/, native/ & lab/ ==="
+    for f in "$ROOT"/host/*.mjs "$ROOT"/host/*.js "$ROOT"/web/*.mjs "$ROOT"/web/*.js "$ROOT"/magic/*.mjs "$ROOT"/magic/*.js "$ROOT"/ces/*.mjs "$ROOT"/native/*.mjs "$ROOT"/lab/*.mjs "$ROOT"/lab/flagship/*.mjs "$ROOT"/lab/r0_ref/*.js "$ROOT"/lab/scratch_01_engine_v2.js; do
       [ -f "$f" ] && node --check "$f"
     done
     if [ -f "$ROOT/host/test_host.mjs" ]; then
@@ -176,9 +200,21 @@ case "$cmd" in
       echo "=== Running host/ Native Desktop Host suite ==="
       node "$ROOT/host/test_desktop.mjs"
     fi
+    if [ -f "$ROOT/host/test_lichen_net.mjs" ]; then
+      echo "=== Running host/ Decentralized CES + Lichen Plane & /c/ /k/ Policy suite ==="
+      node "$ROOT/host/test_lichen_net.mjs"
+    fi
+    if [ -f "$ROOT/lab/flagship/test_whisper.mjs" ]; then
+      echo "=== Running lab/flagship/ Whisper in the Wind WASM32 suite ==="
+      node "$ROOT/lab/flagship/test_whisper.mjs"
+    fi
     if [ -f "$ROOT/magic/test_serve.mjs" ]; then
       echo "=== Running magic/serve.mjs security & closed-loop suite ==="
       node "$ROOT/magic/test_serve.mjs"
+    fi
+    if [ -f "$ROOT/native/test_native.mjs" ] && command -v cc >/dev/null 2>&1; then
+      echo "=== Running native/ Pure-C99 SPELL Runtime, ASan/UBSan Fuzz & WS suite ==="
+      node "$ROOT/native/test_native.mjs"
     fi
     echo "=== Running Node lab suite (exp14) ==="
     node "$ROOT/lab/exp14_ai_resident_and_cli_inspect.mjs" >/dev/null
@@ -200,8 +236,12 @@ spell self-contained dev & demo harness (./dev.sh)
 
 Usage:
   ./dev.sh desktop [args]   Launch zero-chrome native Linux desktop host (Wayland/X11/Headless)
+  ./dev.sh native [args]    Build & run zero-Node/zero-V8 pure-C99 standalone SPELL runtime
   ./dev.sh magic            Start zero-chrome Magic Glass (http://127.0.0.1:4319/) + live WS rooms & MCP
   ./dev.sh atlas <cmd>      Build, search, inspect, verify, pack, or merge spell-atlas/1 catalogs
+  ./dev.sh discover [opts]  Walk CES rocks, Lichen archives & federated /peers into spell-discovery/1
+  ./dev.sh archive <cmd>    Publish, ls, verify, get, fund signed Lichen spell archives & commons tithe
+  ./dev.sh wind <cmd>       Mint opaque lichen:r1:... rooms & bridge live whispers to CES WS chan
   ./dev.sh deploy-ces       Package /c/ runtime blobs & deploy zero-VPS CES service (default: --build-only)
   ./dev.sh e2e-ces          Run full real-stack CES + cesweb + 2-tab headless Chrome multiplayer E2E
   ./dev.sh magic-build      Rebuild standalone magic/index.html

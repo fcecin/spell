@@ -1,0 +1,925 @@
+#! c-kit
+/* keys: WASD/Arrows move | Mouse+Click/Space fire | Shift dash | T team | R reset */
+/* Outgun/SPELL — 60 FPS Deterministic 3v3 Tactical CTF Arena (Stage-0 C99->WASM32)
+ * Wire (app:<sha256>): S|id|hdl|team|x|y|ang|hp|flag  F|id|x|y|vx|vy  E|id|kind|arg */
+
+#define FP 256
+#define MAP_W 1200
+#define MAP_H 620
+#define PLAY_PAD 10
+#define PL_R 13
+#define PL_R_Q 3328
+#define BLT_R_Q 768
+#define BLT_SPD_Q 3200
+#define MAX_SPD_Q 980
+#define ACCEL_Q 220
+#define DASH_SPD_Q 2350
+#define DASH_CD 90
+#define FIRE_CD 9
+#define RESPAWN_T 110
+#define FLAG_RET_T 720
+#define WIN_CAPS 5
+#define REM_TTL 240
+#define MAX_WALLS 16
+#define MAX_PADS 4
+#define MAX_PL 6
+#define MAX_BOLTS 48
+#define MAX_SPARKS 96
+#define MAX_FEED 3
+
+int C_SURR,C_FLOOR,C_GRID,C_GRID2,C_SHAD,C_WBG,C_WIN,C_WHI,C_WLO;
+int C_CDK,C_CMD,C_CHI,C_CFLR,C_VDK,C_VMD,C_VHI,C_VFLR;
+int C_FLG,C_FLGHI,C_FLGDK,C_HBG,C_HBD,C_THI,C_TMD,C_TLO,C_GOOD,C_PAD1,C_PAD0;
+
+int vp_w=1280,vp_h=684,top_h=32,bot_h=22,ar_x=40,ar_y=36,ar_w=1200,ar_h=620;
+int wx0[MAX_WALLS],wy0[MAX_WALLS],ww[MAX_WALLS],wh[MAX_WALLS],wtm[MAX_WALLS];
+int pad_x[MAX_PADS],pad_y[MAX_PADS],pad_cd[MAX_PADS];
+
+int pl_team[MAX_PL],pl_role[MAX_PL],pl_ctrl[MAX_PL]; /* 0=bot 1=local 2=remote */
+int pl_x[MAX_PL],pl_y[MAX_PL],pl_vx[MAX_PL],pl_vy[MAX_PL],pl_tx[MAX_PL],pl_ty[MAX_PL];
+int pl_ang[MAX_PL],pl_hp[MAX_PL],pl_alive[MAX_PL],pl_resp[MAX_PL];
+int pl_fcd[MAX_PL],pl_dcd[MAX_PL],pl_dt[MAX_PL],pl_muz[MAX_PL],pl_hit[MAX_PL];
+int pl_kills[MAX_PL],pl_deaths[MAX_PL],pl_rseen[MAX_PL],pl_rfire[MAX_PL],pl_revt[MAX_PL],pl_revn[MAX_PL];
+int pl_lane[MAX_PL],pl_strf[MAX_PL],pl_st[MAX_PL],pl_lx[MAX_PL],pl_ly[MAX_PL],pl_stk[MAX_PL];
+char pl_rid[MAX_PL*12],pl_name[MAX_PL*20];
+
+int fl_hx[2],fl_hy[2],fl_x[2],fl_y[2],fl_st[2],fl_car[2],fl_ret[2];
+int bl_u[MAX_BOLTS],bl_tm[MAX_BOLTS],bl_own[MAX_BOLTS],bl_rem[MAX_BOLTS];
+int bl_x[MAX_BOLTS],bl_y[MAX_BOLTS],bl_vx[MAX_BOLTS],bl_vy[MAX_BOLTS];
+int bl_px[MAX_BOLTS],bl_py[MAX_BOLTS],bl_lf[MAX_BOLTS],bl_bn[MAX_BOLTS];
+int sp_u[MAX_SPARKS],sp_x[MAX_SPARKS],sp_y[MAX_SPARKS],sp_vx[MAX_SPARKS],sp_vy[MAX_SPARKS],sp_lf[MAX_SPARKS],sp_c[MAX_SPARKS];
+char fd_a[MAX_FEED*20],fd_op[MAX_FEED*16],fd_b[MAX_FEED*20];
+int fd_ca[MAX_FEED],fd_cb[MAX_FEED],fd_ttl[MAX_FEED];
+
+int score[2],tick_cnt=0,hitstop=0,shake_t=0,dmg_fl=0,cap_fl=0,cap_tm=0,win_tm=-1,win_cd=0;
+int og_rng=135792468;
+unsigned int replay_hash=0;
+int my_slot=0,man_tm=0,auto_done=0,auto_wait=-1,p2p_seen=0,tx_cd=0;
+char my_id[12],my_handle[20],sb[256],wire_buf[512];
+int sbl=0,key_mask=0,use_mouse=0;
+int tot_pick=0,tot_cap=0,tot_kill=0,tot_hit=0,tot_bnc=0;
+
+/* -- 1. Fixed-Point, String & FNV-1a Helpers -- */
+int og_rand(void){og_rng=(og_rng*1103515245+12345)&2147483647;return(og_rng>>16)&32767;}
+unsigned int fnv_mix(unsigned int h,int v){
+  unsigned int u=(unsigned int)v;
+  h=(h^(u&255U))*16777619U; h=(h^((u>>8)&255U))*16777619U;
+  h=(h^((u>>16)&255U))*16777619U; h=(h^((u>>24)&255U))*16777619U;
+  return h;
+}
+int s_len(const char *s){int n=0;while(s[n])n++;return n;}
+int s_cpy(char *d,int cap,const char *s){int i=0;if(s&&cap>0){while(s[i]&&i<cap-1){d[i]=s[i];i++;}}if(cap>0)d[i]=0;return i;}
+int s_eq(const char *a,const char *b){int i=0;while(a[i]&&b[i]){if(a[i]!=b[i])return 0;i++;}return a[i]==b[i];}
+int s_cmp(const char *a,const char *b){int i=0;while(a[i]&&b[i]&&a[i]==b[i])i++;return((unsigned char)a[i])-((unsigned char)b[i]);}
+int s_low(int c){return(c>=65&&c<=90)?(c+32):c;}
+int sb_rst(void){sbl=0;sb[0]=0;return 0;}
+int sb_c(int c){if(sbl<254){sb[sbl++]=(char)c;sb[sbl]=0;}return 0;}
+int sb_s(const char *s){if(!s)return 0;for(int i=0;s[i]&&sbl<254;i++)sb[sbl++]=s[i];sb[sbl]=0;return 0;}
+int sb_i(int v){
+  char t[16];int n=0;if(v==0)return sb_c('0');if(v<0){sb_c('-');v=-v;}
+  while(v>0&&n<14){t[n++]=(char)('0'+(v%10));v/=10;}while(n>0)sb_c(t[--n]);return 0;
+}
+int sb_hex8(unsigned int v){const char *h="0123456789abcdef";for(int s=28;s>=0;s-=4)sb_c(h[(v>>s)&15U]);return 0;}
+int p_tok(const char *src,int *pos,char *out,int cap){
+  int p=*pos,n=0;while(src[p]&&src[p]!='|'){if(n<cap-1)out[n++]=src[p];p++;}
+  out[n]=0;if(src[p]=='|')p++;*pos=p;return n;
+}
+int p_int(const char *s,int defv){
+  if(!s||!s[0])return defv;int i=0,neg=0,v=0,any=0;
+  if(s[0]=='-'){neg=1;i=1;}
+  while(s[i]>='0'&&s[i]<='9'){if(v<200000000)v=v*10+(s[i]-'0');any=1;i++;}
+  return any?(neg?-v:v):defv;
+}
+int iatan2(int dy,int dx){
+  int ax=iabs(dx),ay=iabs(dy);if(ax==0&&ay==0)return 0;int a=0;
+  if(ax>=ay){int r=(ay*32)/ax;a=r+((r*(32-r))>>6);}
+  else{int r=(ax*32)/ay;a=64-(r+((r*(32-r))>>6));}
+  if(dx<0)a=128-a;if(dy<0)a=256-a;return a&255;
+}
+
+/* -- 2. Palette, Symmetric Map & Viewport Projection -- */
+int init_pal(void){
+  C_SURR=rgb(15,17,21); C_FLOOR=rgb(23,27,33); C_GRID=rgb(30,35,43); C_GRID2=rgb(38,45,56); C_SHAD=rgb(11,13,17);
+  C_WBG=rgb(52,58,69); C_WIN=rgb(41,47,57); C_WHI=rgb(96,108,124); C_WLO=rgb(24,28,35);
+  C_CDK=rgb(29,78,137); C_CMD=rgb(45,122,206); C_CHI=rgb(77,166,255); C_CFLR=rgb(20,32,46);
+  C_VDK=rgb(201,58,39); C_VMD=rgb(228,82,60); C_VHI=rgb(255,107,82); C_VFLR=rgb(43,24,24);
+  C_FLG=rgb(240,176,52); C_FLGHI=rgb(255,224,136); C_FLGDK=rgb(156,104,22);
+  C_HBG=rgb(19,22,28); C_HBD=rgb(48,55,68); C_THI=rgb(238,242,248); C_TMD=rgb(172,182,198); C_TLO=rgb(112,122,138);
+  C_GOOD=rgb(88,216,148); C_PAD1=rgb(64,196,142); C_PAD0=rgb(44,58,54);
+  return 0;
+}
+int add_w(int i,int x,int y,int w,int h,int tm){wx0[i]=x;wy0[i]=y;ww[i]=w;wh[i]=h;wtm[i]=tm;return 0;}
+int init_map(void){
+  add_w(0,168,158,26,96,0);   add_w(1,168,366,26,96,0);   add_w(2,70,110,80,22,0);   add_w(3,70,488,80,22,0);
+  add_w(4,322,120,32,110,-1); add_w(5,322,390,32,110,-1); add_w(6,442,248,28,124,-1);
+  add_w(7,572,106,56,46,-1);  add_w(8,572,468,56,46,-1);
+  add_w(9,730,248,28,124,-1); add_w(10,846,120,32,110,-1); add_w(11,846,390,32,110,-1);
+  add_w(12,1006,158,26,96,1); add_w(13,1006,366,26,96,1); add_w(14,1050,110,80,22,1); add_w(15,1050,488,80,22,1);
+  pad_x[0]=600;pad_y[0]=56; pad_x[1]=600;pad_y[1]=564; pad_x[2]=256;pad_y[2]=310; pad_x[3]=944;pad_y[3]=310;
+  fl_hx[0]=106*FP;fl_hy[0]=310*FP; fl_hx[1]=1094*FP;fl_hy[1]=310*FP;
+  return 0;
+}
+int layout_vp(int w,int h){
+  vp_w=w>64?w:64; vp_h=h>64?h:64;
+  top_h=vp_h<440?24:32; bot_h=vp_h<440?18:22;
+  int pad=vp_w<700?6:12,aw=vp_w-pad*2,ah=vp_h-top_h-bot_h-pad;
+  if(aw<64)aw=64; if(ah<64)ah=64;
+  if(aw*MAP_H>ah*MAP_W){ar_h=ah;ar_w=(ah*MAP_W)/MAP_H;}else{ar_w=aw;ar_h=(aw*MAP_H)/MAP_W;}
+  ar_x=(vp_w-ar_w)/2; ar_y=top_h+(vp_h-top_h-bot_h-ar_h)/2;
+  return 0;
+}
+int w2sx(int q){return ar_x+((q>>4)*ar_w)/(MAP_W<<4);}
+int w2sy(int q){return ar_y+((q>>4)*ar_h)/(MAP_H<<4);}
+int w2sw(int p){int v=(p*ar_w+MAP_W/2)/MAP_W;return v<1?1:v;}
+int w2sh(int p){int v=(p*ar_h+MAP_H/2)/MAP_H;return v<1?1:v;}
+int s2wx_q(int sx){return((iclamp(sx-ar_x,0,ar_w)*MAP_W)/ar_w)*FP;}
+int s2wy_q(int sy){return((iclamp(sy-ar_y,0,ar_h)*MAP_H)/ar_h)*FP;}
+
+int hash_s(const char *s){int h=5381;for(int i=0;s[i];i++)h=((h*33)^(unsigned char)s[i])&2147483647;return h;}
+int san_hdl(char *h){for(int i=0;h[i];i++)if(h[i]=='|'||h[i]<33||h[i]>126)h[i]='-';return 0;}
+int init_id(void){
+  const char *hx="0123456789abcdef"; char pub[72]; pub[0]=0; my_handle[0]=0;
+  store_get("__id_pub",pub,72);
+  if(s_len(pub)>=8){for(int i=0;i<8;i++)my_id[i]=(char)s_low(pub[i]);my_id[8]=0;}
+  else{int r0=krand(),r1=krand();
+    my_id[0]=hx[(r0>>12)&15];my_id[1]=hx[(r0>>8)&15];my_id[2]=hx[(r0>>4)&15];my_id[3]=hx[r0&15];
+    my_id[4]=hx[(r1>>12)&15];my_id[5]=hx[(r1>>8)&15];my_id[6]=hx[(r1>>4)&15];my_id[7]=hx[r1&15];my_id[8]=0;}
+  if(store_get("__id_handle",my_handle,20)<=0||!my_handle[0]){
+    int h=hash_s(my_id)&7; const char *p="cobalt";
+    if(h==1)p="ochre";else if(h==2)p="saffron";else if(h==3)p="cinnabar";else if(h==4)p="viridian";
+    else if(h==5)p="indigo";else if(h==6)p="malachite";else if(h==7)p="verdigris";
+    sb_rst();sb_s(p);sb_c('-');for(int i=0;i<4;i++)sb_c(my_id[i]);s_cpy(my_handle,20,sb);
+  }
+  return san_hdl(my_handle);
+}
+int sync_hdl(void){
+  char ht[20];ht[0]=0;
+  if(store_get("__id_handle",ht,20)>0&&ht[0]){san_hdl(ht);s_cpy(my_handle,20,ht);s_cpy(pl_name+my_slot*20,20,my_handle);}
+  return 0;
+}
+
+/* -- 3. Per-Token Colored Feed, Sparks & Audio -- */
+int short_nm(char *out,int cap,const char *src){
+  s_cpy(out,cap,src);
+  for(int k=0;out[k];k++)if(out[k]=='-'&&k>=3&&!(out[k+1]>='1'&&out[k+1]<='3'&&out[k+2]==0)){out[k]=0;break;}
+  return 0;
+}
+int feed_push3(const char *a,int ca,const char *op,const char *b,int cb){
+  for(int i=MAX_FEED-1;i>0;i--){
+    s_cpy(fd_a+i*20,20,fd_a+(i-1)*20); s_cpy(fd_op+i*16,16,fd_op+(i-1)*16); s_cpy(fd_b+i*20,20,fd_b+(i-1)*20);
+    fd_ca[i]=fd_ca[i-1]; fd_cb[i]=fd_cb[i-1]; fd_ttl[i]=fd_ttl[i-1];
+  }
+  short_nm(fd_a,20,a); s_cpy(fd_op,16,op); short_nm(fd_b,20,b);
+  fd_ca[0]=ca; fd_cb[0]=cb; fd_ttl[0]=240; return 0;
+}
+int spawn_sp(int qx,int qy,int cnt,int col,int spd){
+  for(int k=0;k<cnt;k++){
+    int sl=-1;for(int i=0;i<MAX_SPARKS;i++)if(!sp_u[i]){sl=i;break;}
+    if(sl<0)sl=og_rand()%MAX_SPARKS;
+    int a=og_rand()&255,s=(spd>>1)+(og_rand()%(spd>2?spd:2));
+    sp_u[sl]=1;sp_x[sl]=qx;sp_y[sl]=qy;sp_vx[sl]=(kcos(a)*s)>>10;sp_vy[sl]=(ksin(a)*s)>>10;
+    sp_lf[sl]=10+(og_rand()%14);sp_c[sl]=col;
+  }
+  return 0;
+}
+int sfx_fire(void){snd_play(720,28,0,22);return snd_play(310,42,4,18);}
+int sfx_bnc(void){return snd_play(1380,24,1,14);}
+int sfx_hit(int loc){return snd_play(loc?190:520,48,2,loc?30:18);}
+int sfx_kill(void){snd_play(240,75,2,26);return snd_play(130,110,4,24);}
+int sfx_take(void){snd_play(523,70,0,26);return snd_play(784,110,0,26);}
+int sfx_ret(void){return snd_play(659,95,1,22);}
+int sfx_cap(void){snd_play(523,85,0,30);snd_play(659,85,0,30);return snd_play(1046,190,1,32);}
+int sfx_dash(void){return snd_play(440,55,4,20);}
+int sfx_pad(void){snd_play(587,55,1,18);return snd_play(880,75,1,18);}
+
+/* -- 4. Collision, Wall-Sliding & Line-of-Sight -- */
+int hits_wall(int qx,int qy,int rq){
+  if(qx<PLAY_PAD*FP+rq||qx>(MAP_W-PLAY_PAD)*FP-rq||qy<PLAY_PAD*FP+rq||qy>(MAP_H-PLAY_PAD)*FP-rq)return 1;
+  for(int i=0;i<MAX_WALLS;i++){
+    if(qx>wx0[i]*FP-rq&&qx<(wx0[i]+ww[i])*FP+rq&&qy>wy0[i]*FP-rq&&qy<(wy0[i]+wh[i])*FP+rq)return 1;
+  }
+  return 0;
+}
+int move_slide(int i,int dx,int dy){
+  if(!hits_wall(pl_x[i]+dx,pl_y[i],PL_R_Q))pl_x[i]+=dx; else pl_vx[i]=0;
+  if(!hits_wall(pl_x[i],pl_y[i]+dy,PL_R_Q))pl_y[i]+=dy; else pl_vy[i]=0;
+  return 0;
+}
+int los_r(int x0,int y0,int x1,int y1,int rq){
+  int dx=x1-x0,dy=y1-y0,d=isqrt(((dx>>8)*(dx>>8))+((dy>>8)*(dy>>8)));
+  int st=iclamp(d/16,2,54);
+  for(int s=1;s<st;s++)if(hits_wall(x0+(dx/st)*s,y0+(dy/st)*s,rq))return 0;
+  return 1;
+}
+int los_ok(int x0,int y0,int x1,int y1){return los_r(x0,y0,x1,y1,256);}
+
+/* -- 5. Spawning, Flags & Match Lifecycle -- */
+int bot_name(int s,char *o){sb_rst();sb_s(pl_team[s]==0?"COB-":"VER-");sb_i((s%3)+1);return s_cpy(o,20,sb);}
+int spawn_pl(int i){
+  int t=pl_team[i],sub=i%3,sx=142,sy=310;
+  if(sub==0){sx=t==0?142:(MAP_W-142);sy=310;}
+  else if(sub==1){sx=t==0?218:(MAP_W-218);sy=192;}
+  else{sx=t==0?218:(MAP_W-218);sy=428;}
+  pl_x[i]=sx*FP;pl_y[i]=sy*FP;pl_tx[i]=pl_x[i];pl_ty[i]=pl_y[i];pl_lx[i]=pl_x[i];pl_ly[i]=pl_y[i];
+  pl_vx[i]=0;pl_vy[i]=0;pl_ang[i]=t==0?0:128;pl_hp[i]=100;pl_alive[i]=1;pl_resp[i]=0;
+  pl_fcd[i]=0;pl_dcd[i]=0;pl_dt[i]=0;pl_muz[i]=0;pl_hit[i]=0;pl_stk[i]=0;
+  return 0;
+}
+int fl_reset(int t){fl_st[t]=0;fl_car[t]=-1;fl_x[t]=fl_hx[t];fl_y[t]=fl_hy[t];fl_ret[t]=0;return 0;}
+int reset_match(int keep_rem){
+  og_rng=135792468;score[0]=0;score[1]=0;win_tm=-1;win_cd=0;hitstop=0;shake_t=0;dmg_fl=0;cap_fl=0;
+  for(int i=0;i<MAX_BOLTS;i++)bl_u[i]=0;
+  for(int i=0;i<MAX_SPARKS;i++)sp_u[i]=0;
+  for(int i=0;i<MAX_PADS;i++)pad_cd[i]=0;
+  for(int i=0;i<MAX_FEED;i++){fd_a[i*20]=0;fd_op[i*16]=0;fd_b[i*20]=0;fd_ttl[i]=0;}
+  fl_reset(0);fl_reset(1);
+  for(int i=0;i<MAX_PL;i++){
+    pl_team[i]=i<3?0:1;pl_role[i]=i%3;pl_kills[i]=0;pl_deaths[i]=0;
+    pl_lane[i]=(i%3==1)?0:((i%3==0)?2:1);pl_strf[i]=(i&1)?1:-1;pl_st[i]=22+i*7;
+    if(!keep_rem||pl_ctrl[i]!=2){
+      pl_ctrl[i]=(i==my_slot)?1:0;pl_rid[i*12]=0;
+      if(i==my_slot)s_cpy(pl_name+i*20,20,my_handle);else bot_name(i,pl_name+i*20);
+    }
+    spawn_pl(i);
+  }
+  return 0;
+}
+
+/* -- 6. P2P Wire Protocol (`chan_send` / `chan_recv`) -- */
+int has_flag(int s){int e=1-pl_team[s];return(fl_st[e]==1&&fl_car[e]==s)?1:0;}
+int send_state(void){
+  sb_rst();sb_s("S|");sb_s(my_id);sb_c('|');sb_s(my_handle);sb_c('|');
+  sb_i(pl_team[my_slot]);sb_c('|');sb_i(pl_x[my_slot]);sb_c('|');sb_i(pl_y[my_slot]);sb_c('|');
+  sb_i(pl_ang[my_slot]);sb_c('|');sb_i(pl_alive[my_slot]?pl_hp[my_slot]:0);sb_c('|');sb_i(has_flag(my_slot));
+  return chan_send(sb);
+}
+int send_fire(int x,int y,int vx,int vy){
+  sb_rst();sb_s("F|");sb_s(my_id);sb_c('|');sb_i(x);sb_c('|');sb_i(y);sb_c('|');sb_i(vx);sb_c('|');sb_i(vy);
+  return chan_send(sb);
+}
+int send_ev(int k,int a){sb_rst();sb_s("E|");sb_s(my_id);sb_c('|');sb_i(k);sb_c('|');sb_i(a);return chan_send(sb);}
+
+int switch_team(int nt,int man){
+  nt&=1;if(man)man_tm=1;auto_done=1;if(pl_team[my_slot]==nt)return 0;
+  int et=1-pl_team[my_slot];
+  if(fl_st[et]==1&&fl_car[et]==my_slot){fl_st[et]=2;fl_car[et]=-1;fl_x[et]=pl_x[my_slot];fl_y[et]=pl_y[my_slot];fl_ret[et]=FLAG_RET_T;}
+  int base=nt*3,dst=-1;
+  for(int k=0;k<3;k++)if(pl_ctrl[base+k]==0){dst=base+k;break;}
+  if(dst<0)dst=base;
+  pl_ctrl[my_slot]=0;pl_rid[my_slot*12]=0;bot_name(my_slot,pl_name+my_slot*20);
+  my_slot=dst;pl_ctrl[my_slot]=1;pl_rid[my_slot*12]=0;s_cpy(pl_name+my_slot*20,20,my_handle);
+  spawn_pl(my_slot);
+  feed_push3(my_handle,nt==0?C_CHI:C_VHI," -> ",nt==0?"COBALT":"VERMILION",nt==0?C_CHI:C_VHI);
+  return send_state();
+}
+int find_rem(const char *rid){for(int i=0;i<MAX_PL;i++)if(pl_ctrl[i]==2&&s_eq(pl_rid+i*12,rid))return i;return -1;}
+int alloc_rem(const char *rid,int tm){
+  int cur=find_rem(rid);
+  if(cur>=0){if(pl_team[cur]==tm)return cur;pl_ctrl[cur]=0;pl_rid[cur*12]=0;bot_name(cur,pl_name+cur*20);}
+  int base=(tm&1)*3;
+  for(int k=0;k<3;k++){int s=base+k;if(pl_ctrl[s]==0){
+    pl_ctrl[s]=2;s_cpy(pl_rid+s*12,12,rid);pl_rseen[s]=tick_cnt;pl_rfire[s]=-999;pl_revt[s]=tick_cnt;pl_revn[s]=0;return s;
+  }}
+  return -1;
+}
+
+int fire_bolt(int own,int x,int y,int vx,int vy,int is_rem){
+  if(is_rem){int c=0;for(int i=0;i<MAX_BOLTS;i++)if(bl_u[i]&&bl_rem[i]&&bl_own[i]==own)c++;if(c>=6)return -1;}
+  int sl=-1;for(int i=0;i<MAX_BOLTS;i++)if(!bl_u[i]){sl=i;break;}
+  if(sl<0)return -1;
+  bl_u[sl]=1;bl_own[sl]=own;bl_tm[sl]=pl_team[own];bl_rem[sl]=is_rem?1:0;
+  bl_x[sl]=x;bl_y[sl]=y;bl_px[sl]=x;bl_py[sl]=y;bl_vx[sl]=vx;bl_vy[sl]=vy;bl_lf[sl]=58;bl_bn[sl]=1;
+  pl_muz[own]=4;return sl;
+}
+int fire_pl(int i){
+  if(!pl_alive[i]||pl_fcd[i]>0)return 0;
+  int a=pl_ang[i]&255,ca=kcos(a),sa=ksin(a);
+  int bx=pl_x[i]+((ca*(PL_R+5))>>2),by=pl_y[i]+((sa*(PL_R+5))>>2);
+  int vx=(ca*BLT_SPD_Q)>>10,vy=(sa*BLT_SPD_Q)>>10;
+  pl_vx[i]-=(vx>>5);pl_vy[i]-=(vy>>5);pl_fcd[i]=FIRE_CD;
+  if(fire_bolt(i,bx,by,vx,vy,0)>=0){
+    spawn_sp(bx,by,3,pl_team[i]==0?C_CHI:C_VHI,480);
+    if(i==my_slot){sfx_fire();send_fire(bx,by,vx,vy);}
+  }
+  return 1;
+}
+int do_take(int car,int ft,int bc){
+  if(fl_st[ft]==1)return 0;
+  fl_st[ft]=1;fl_car[ft]=car;fl_ret[ft]=0;tot_pick++;
+  feed_push3(pl_name+car*20,pl_team[car]==0?C_CHI:C_VHI," TOOK ",ft==0?"COB FLAG":"VER FLAG",C_FLG);
+  spawn_sp(pl_x[car],pl_y[car],10,C_FLGHI,720);sfx_take();
+  if(bc&&car==my_slot)send_ev(1,ft);return 1;
+}
+int do_drop(int ft,int qx,int qy,int bc){
+  fl_st[ft]=2;fl_car[ft]=-1;
+  fl_x[ft]=iclamp(qx,(PLAY_PAD+16)*FP,(MAP_W-PLAY_PAD-16)*FP);
+  fl_y[ft]=iclamp(qy,(PLAY_PAD+16)*FP,(MAP_H-PLAY_PAD-16)*FP);
+  fl_ret[ft]=FLAG_RET_T;spawn_sp(fl_x[ft],fl_y[ft],8,C_FLG,540);
+  if(bc)send_ev(2,ft);return 1;
+}
+int do_ret(int ft,const char *who,int bc){
+  fl_reset(ft);
+  feed_push3((who&&who[0])?who:"BASE",ft==0?C_CHI:C_VHI," RET ",ft==0?"COB FLAG":"VER FLAG",C_FLG);
+  sfx_ret();
+  if(bc)send_ev(5,ft);return 1;
+}
+int do_cap(int sc,int tm,int bc){
+  fl_reset(1-tm);score[tm]++;tot_cap++;cap_fl=36;cap_tm=tm;hitstop=3;shake_t=12;
+  feed_push3(pl_name+sc*20,tm==0?C_CHI:C_VHI," SCORED ",tm==0?"COBALT":"VERMILION",C_FLGHI);
+  spawn_sp(fl_hx[tm],fl_hy[tm],22,C_FLGHI,1100);sfx_cap();
+  if(score[tm]>=WIN_CAPS&&win_tm<0){win_tm=tm;win_cd=180;}
+  if(bc&&sc==my_slot)send_ev(3,tm);return 1;
+}
+int kill_pl(int vic,int kil,int bc){
+  if(!pl_alive[vic])return 0;
+  pl_alive[vic]=0;pl_hp[vic]=0;pl_resp[vic]=RESPAWN_T;pl_deaths[vic]++;tot_kill++;
+  if(kil>=0&&kil<MAX_PL&&kil!=vic)pl_kills[kil]++;
+  int et=1-pl_team[vic];
+  if(fl_st[et]==1&&fl_car[et]==vic)do_drop(et,pl_x[vic],pl_y[vic],vic==my_slot);
+  spawn_sp(pl_x[vic],pl_y[vic],16,pl_team[vic]==0?C_CHI:C_VHI,960);
+  if(kil==my_slot||vic==my_slot){hitstop=3;shake_t=10;sfx_kill();}
+  int kcol=(kil>=0&&kil<MAX_PL)?(pl_team[kil]==0?C_CHI:C_VHI):C_TMD;
+  feed_push3((kil>=0&&kil<MAX_PL)?(pl_name+kil*20):"ARENA",kcol," > ",pl_name+vic*20,pl_team[vic]==0?C_CHI:C_VHI);
+  if(bc&&kil==my_slot)send_ev(4,vic);return 1;
+}
+int handle_wire(const char *msg){
+  if(!msg||!msg[0]||msg[1]!='|')return 0;
+  char kd=msg[0];int pos=2;char rid[16];
+  if(p_tok(msg,&pos,rid,16)<=0||s_eq(rid,my_id))return 0;
+  if(kd=='S'){
+    char hdl[20],ts[8],xs[16],ys[16],as[8],hs[8],fs[8];
+    p_tok(msg,&pos,hdl,20);p_tok(msg,&pos,ts,8);p_tok(msg,&pos,xs,16);p_tok(msg,&pos,ys,16);
+    p_tok(msg,&pos,as,8);p_tok(msg,&pos,hs,8);p_tok(msg,&pos,fs,8);
+    int rt=p_int(ts,0)&1;
+    if(!man_tm&&!auto_done&&rt==pl_team[my_slot]){
+      if(s_cmp(my_id,rid)>0)switch_team(1-rt,0);else if(auto_wait<0)auto_wait=14;
+    }else if(!auto_done&&rt!=pl_team[my_slot]){auto_done=1;auto_wait=-1;}
+    int sl=alloc_rem(rid,rt);if(sl<0)return 0;
+    p2p_seen=1;pl_rseen[sl]=tick_cnt;if(hdl[0])s_cpy(pl_name+sl*20,20,hdl);
+    int rx=iclamp(p_int(xs,pl_x[sl]),PLAY_PAD*FP+PL_R_Q,(MAP_W-PLAY_PAD)*FP-PL_R_Q);
+    int ry=iclamp(p_int(ys,pl_y[sl]),PLAY_PAD*FP+PL_R_Q,(MAP_H-PLAY_PAD)*FP-PL_R_Q);
+    if(iabs(rx-pl_x[sl])>96*FP||iabs(ry-pl_y[sl])>96*FP){pl_x[sl]=rx;pl_y[sl]=ry;}
+    pl_tx[sl]=rx;pl_ty[sl]=ry;pl_ang[sl]=p_int(as,0)&255;
+    pl_hp[sl]=iclamp(p_int(hs,100),0,100);pl_alive[sl]=pl_hp[sl]>0?1:0;
+    int rf=p_int(fs,0)?1:0,et=1-rt;
+    if(rf&&fl_st[et]!=1){fl_st[et]=1;fl_car[et]=sl;fl_x[et]=rx;fl_y[et]=ry;}
+    else if(!rf&&fl_st[et]==1&&fl_car[et]==sl)fl_reset(et);
+    return 1;
+  }
+  int sl=find_rem(rid);if(sl<0)return 0;pl_rseen[sl]=tick_cnt;
+  if(kd=='F'){
+    if(tick_cnt-pl_rfire[sl]<6)return 0;pl_rfire[sl]=tick_cnt;
+    char xs[16],ys[16],vxs[16],vys[16];
+    p_tok(msg,&pos,xs,16);p_tok(msg,&pos,ys,16);p_tok(msg,&pos,vxs,16);p_tok(msg,&pos,vys,16);
+    int bx=iclamp(p_int(xs,pl_x[sl]),PLAY_PAD*FP,(MAP_W-PLAY_PAD)*FP);
+    int by=iclamp(p_int(ys,pl_y[sl]),PLAY_PAD*FP,(MAP_H-PLAY_PAD)*FP);
+    int vx=iclamp(p_int(vxs,0),-BLT_SPD_Q-64,BLT_SPD_Q+64);
+    int vy=iclamp(p_int(vys,0),-BLT_SPD_Q-64,BLT_SPD_Q+64);
+    if(iabs(vx)+iabs(vy)<256)return 0;
+    fire_bolt(sl,bx,by,vx,vy,1);return 1;
+  }
+  if(kd=='E'){
+    if(tick_cnt-pl_revt[sl]>30){pl_revt[sl]=tick_cnt;pl_revn[sl]=0;}
+    if(pl_revn[sl]>=4)return 0;pl_revn[sl]++;
+    char ks[8],as[8];p_tok(msg,&pos,ks,8);p_tok(msg,&pos,as,8);
+    int ek=p_int(ks,0),ea=p_int(as,0);
+    if(ek==1&&(ea==0||ea==1)&&ea!=pl_team[sl])do_take(sl,ea,0);
+    else if(ek==2&&(ea==0||ea==1)&&fl_st[ea]==1&&fl_car[ea]==sl)do_drop(ea,pl_x[sl],pl_y[sl],0);
+    else if(ek==3&&(ea==0||ea==1)&&ea==pl_team[sl])do_cap(sl,ea,0);
+    else if(ek==4&&ea>=0&&ea<MAX_PL&&pl_team[ea]!=pl_team[sl])kill_pl(ea,sl,0);
+    else if(ek==5&&(ea==0||ea==1)&&ea==pl_team[sl]&&fl_st[ea]==2)do_ret(ea,pl_name+sl*20,0);
+    return 1;
+  }
+  return 0;
+}
+int pump_chan(void){for(int i=0;i<24;i++){if(chan_recv(wire_buf,512)<=0)break;handle_wire(wire_buf);}return 0;}
+
+/* -- 7. Wall-Aware 3v3 Bot AI (High/Mid/Low Lane Routing + Stuck Escape + Lead Aim) -- */
+int bot_goal(int i,int *gx,int *gy){
+  int t=pl_team[i],et=1-t,role=pl_role[i];
+  if(fl_st[et]==1&&fl_car[et]==i){*gx=fl_hx[t];*gy=fl_hy[t];return 1;}
+  if(pl_hp[i]<50){
+    int bp=-1,bd=280*280;
+    for(int p=0;p<MAX_PADS;p++){
+      if(pad_cd[p]>0)continue;
+      int dx=(pad_x[p]*FP-pl_x[i])>>8,dy=(pad_y[p]*FP-pl_y[i])>>8,d2=dx*dx+dy*dy;
+      if(d2<bd){bd=d2;bp=p;}
+    }
+    if(bp>=0){*gx=pad_x[bp]*FP;*gy=pad_y[bp]*FP;return 1;}
+  }
+  if(fl_st[t]==2){*gx=fl_x[t];*gy=fl_y[t];return 1;}
+  if(fl_st[t]==1&&fl_car[t]>=0&&(role>=1||(og_rand()&1))){*gx=pl_x[fl_car[t]];*gy=pl_y[fl_car[t]];return 1;}
+  if(role==2){int ox=t==0?236:(MAP_W-236),oy=310+((tick_cnt/95)&1?-92:92);*gx=ox*FP;*gy=oy*FP;return 1;}
+  if(role==1&&fl_st[et]==1&&fl_car[et]>=0){*gx=pl_x[fl_car[et]];*gy=pl_y[fl_car[et]];return 1;}
+  *gx=fl_x[et];*gy=fl_y[et];return 1;
+}
+int bot_wp(int i,int gx,int gy,int *tx,int *ty){
+  if(los_r(pl_x[i],pl_y[i],gx,gy,PL_R_Q)){*tx=gx;*ty=gy;return 0;}
+  int px=pl_x[i]>>8,py=pl_y[i]>>8,lane=pl_lane[i],gor=gx>pl_x[i]?1:0;
+  int wx=600,wy=64;
+  if(lane==0){
+    /* Unobstructed North Highway (y=64) -> backdoor flank (x=1158 / x=42) into flag vault */
+    if(gor&&px>=1125){wx=gx>>8;wy=gy>>8;}
+    else if(!gor&&px<=75){wx=gx>>8;wy=gy>>8;}
+    else if(py>106){wx=px<600?252:948;wy=64;}
+    else{wx=gor?1158:42;wy=64;}
+  }else if(lane==2){
+    /* Unobstructed South Highway (y=556) -> backdoor flank (x=1158 / x=42) into flag vault */
+    if(gor&&px>=1125){wx=gx>>8;wy=gy>>8;}
+    else if(!gor&&px<=75){wx=gx>>8;wy=gy>>8;}
+    else if(py<514){wx=px<600?252:948;wy=556;}
+    else{wx=gor?1158:42;wy=556;}
+  }else{
+    /* Mid S-Curve bypassing central choke blocks cleanly */
+    if(gor){
+      if(px<250){wx=256;wy=310;}else if(px<490){wx=492;wy=204;}
+      else if(px<650){wx=660;wy=310;}else if(px<910){wx=940;wy=310;}else{wx=gx>>8;wy=gy>>8;}
+    }else{
+      if(px>950){wx=944;wy=310;}else if(px>710){wx=708;wy=416;}
+      else if(px>550){wx=540;wy=310;}else if(px>290){wx=260;wy=310;}else{wx=gx>>8;wy=gy>>8;}
+    }
+  }
+  *tx=wx*FP;*ty=wy*FP;
+  if(iabs(*tx-pl_x[i])<28*FP&&iabs(*ty-pl_y[i])<28*FP){*tx=gx;*ty=gy;}
+  return 0;
+}
+int tick_bot(int i){
+  int gx=fl_hx[1-pl_team[i]],gy=fl_hy[1-pl_team[i]],tx=gx,ty=gy;
+  bot_goal(i,&gx,&gy);bot_wp(i,gx,gy,&tx,&ty);
+  if(pl_st[i]>0)pl_st[i]--;else{pl_st[i]=26+(og_rand()%30);pl_strf[i]=-pl_strf[i];}
+  /* Stuck escape: if moved < 8px over 18 ticks, cycle lane & dodge */
+  pl_stk[i]++;
+  if(pl_stk[i]>=18){
+    if(iabs(pl_x[i]-pl_lx[i])+iabs(pl_y[i]-pl_ly[i])<8*FP){pl_lane[i]=(pl_lane[i]+1)%3;pl_strf[i]=-pl_strf[i];}
+    pl_lx[i]=pl_x[i];pl_ly[i]=pl_y[i];pl_stk[i]=0;
+  }
+  int ma=iatan2(ty-pl_y[i],tx-pl_x[i]);
+  int pxa=pl_x[i]+((kcos(ma)*26)>>2),pya=pl_y[i]+((ksin(ma)*26)>>2);
+  if(hits_wall(pxa,pya,PL_R_Q+512)){
+    int a1=(ma+52)&255,a2=(ma+204)&255;
+    ma=!hits_wall(pl_x[i]+((kcos(a1)*26)>>2),pl_y[i]+((ksin(a1)*26)>>2),PL_R_Q+256)?a1:a2;
+  }
+  int en=-1,bd2=520*520;
+  for(int j=0;j<MAX_PL;j++){
+    if(!pl_alive[j]||pl_team[j]==pl_team[i])continue;
+    int ex=(pl_x[j]-pl_x[i])>>8,ey=(pl_y[j]-pl_y[i])>>8,d2=ex*ex+ey*ey;
+    if(d2<bd2&&los_ok(pl_x[i],pl_y[i],pl_x[j],pl_y[j])){bd2=d2;en=j;}
+  }
+  int ax=(kcos(ma)*(ACCEL_Q-24))>>10,ay=(ksin(ma)*(ACCEL_Q-24))>>10;
+  if(en>=0&&bd2<240*240){int sa=(ma+pl_strf[i]*64)&255;ax+=(kcos(sa)*72)>>10;ay+=(ksin(sa)*72)>>10;}
+  pl_vx[i]=((pl_vx[i]*204)>>8)+ax; pl_vy[i]=((pl_vy[i]*204)>>8)+ay;
+  /* Bots dash when carrying flag under fire OR making final sprint for enemy flag */
+  int gdx=(gx-pl_x[i])>>8,gdy=(gy-pl_y[i])>>8;
+  if(pl_dcd[i]<=0&&((has_flag(i)&&en>=0)||(pl_role[i]<2&&gdx*gdx+gdy*gdy<280*280&&gdx*gdx+gdy*gdy>40*40))){
+    pl_vx[i]=(kcos(ma)*DASH_SPD_Q)>>10;pl_vy[i]=(ksin(ma)*DASH_SPD_Q)>>10;pl_dcd[i]=DASH_CD+30;pl_dt[i]=9;
+  }
+  int spd=isqrt(((pl_vx[i]>>4)*(pl_vx[i]>>4))+((pl_vy[i]>>4)*(pl_vy[i]>>4)))<<4;
+  int bmax=pl_dt[i]>0?DASH_SPD_Q:(MAX_SPD_Q-80);
+  if(spd>bmax&&spd>0){pl_vx[i]=(pl_vx[i]*bmax)/spd;pl_vy[i]=(pl_vy[i]*bmax)/spd;}
+  move_slide(i,pl_vx[i],pl_vy[i]);
+  if(en>=0){
+    int lead=isqrt(bd2)/13,jit=(og_rand()%9)-4;
+    pl_ang[i]=(iatan2((pl_y[en]+pl_vy[en]*lead)-pl_y[i],(pl_x[en]+pl_vx[en]*lead)-pl_x[i])+jit)&255;
+    if(pl_fcd[i]<=0&&(og_rand()%10)<5){fire_pl(i);pl_fcd[i]=FIRE_CD+11;}
+  }else pl_ang[i]=ma;
+  return 0;
+}
+
+/* -- 8. Simulation Tick & Running FNV-1a State Checksum -- */
+int tick_local(int i){
+  int ix=((key_mask&8)?1:0)-((key_mask&4)?1:0),iy=((key_mask&2)?1:0)-((key_mask&1)?1:0);
+  if(ix!=0||iy!=0){
+    int ax=ix*ACCEL_Q,ay=iy*ACCEL_Q;
+    if(ix!=0&&iy!=0){ax=(ax*181)>>8;ay=(ay*181)>>8;}
+    pl_vx[i]=((pl_vx[i]*208)>>8)+ax; pl_vy[i]=((pl_vy[i]*208)>>8)+ay;
+  }else{
+    pl_vx[i]=(pl_vx[i]*168)>>8; pl_vy[i]=(pl_vy[i]*168)>>8;
+    if(iabs(pl_vx[i])<16)pl_vx[i]=0; if(iabs(pl_vy[i])<16)pl_vy[i]=0;
+  }
+  if(((key_mask&32)||(mclicked&&mbtn==2))&&pl_dcd[i]<=0){
+    int da=(ix!=0||iy!=0)?iatan2(iy*256,ix*256):pl_ang[i];
+    pl_vx[i]=(kcos(da)*DASH_SPD_Q)>>10;pl_vy[i]=(ksin(da)*DASH_SPD_Q)>>10;
+    pl_dcd[i]=DASH_CD;pl_dt[i]=10;spawn_sp(pl_x[i],pl_y[i],8,pl_team[i]==0?C_CHI:C_VHI,680);sfx_dash();
+  }
+  int cap=pl_dt[i]>0?DASH_SPD_Q:MAX_SPD_Q;
+  int spd=isqrt(((pl_vx[i]>>4)*(pl_vx[i]>>4))+((pl_vy[i]>>4)*(pl_vy[i]>>4)))<<4;
+  if(spd>cap&&spd>0){pl_vx[i]=(pl_vx[i]*cap)/spd;pl_vy[i]=(pl_vy[i]*cap)/spd;}
+  move_slide(i,pl_vx[i],pl_vy[i]);
+  if(use_mouse)pl_ang[i]=iatan2(s2wy_q(my)-pl_y[i],s2wx_q(mx)-pl_x[i]);
+  else if(ix!=0||iy!=0)pl_ang[i]=iatan2(iy*256,ix*256);
+  if(((key_mask&16)||(mdown&&mbtn==0))&&pl_fcd[i]<=0)fire_pl(i);
+  return 0;
+}
+int tick_bolts(void){
+  int hr2=(PL_R+4)*(PL_R+4);
+  for(int i=0;i<MAX_BOLTS;i++){
+    if(!bl_u[i])continue;
+    bl_px[i]=bl_x[i];bl_py[i]=bl_y[i];
+    int nx=bl_x[i]+bl_vx[i],ny=bl_y[i]+bl_vy[i];
+    int hx=hits_wall(nx,bl_y[i],BLT_R_Q),hy=hits_wall(bl_x[i],ny,BLT_R_Q);
+    if(hx||hy||hits_wall(nx,ny,BLT_R_Q)){
+      if(bl_bn[i]>0){
+        bl_bn[i]--;if(hx)bl_vx[i]=-bl_vx[i];if(hy)bl_vy[i]=-bl_vy[i];
+        if(!hx&&!hy){bl_vx[i]=-bl_vx[i];bl_vy[i]=-bl_vy[i];}
+        tot_bnc++;spawn_sp(bl_x[i],bl_y[i],6,C_FLGHI,640);if(bl_own[i]==my_slot)sfx_bnc();
+      }else{spawn_sp(bl_x[i],bl_y[i],4,C_TMD,420);bl_u[i]=0;continue;}
+    }else{bl_x[i]=nx;bl_y[i]=ny;}
+    int hp=-1;
+    for(int p=0;p<MAX_PL;p++){
+      if(!pl_alive[p]||pl_team[p]==bl_tm[i])continue;
+      int dx=(pl_x[p]-bl_x[i])>>8,dy=(pl_y[p]-bl_y[i])>>8;
+      if(dx*dx+dy*dy<=hr2){hp=p;break;}
+    }
+    if(hp>=0){
+      bl_u[i]=0;tot_hit++;pl_hit[hp]=8;pl_hp[hp]-=25;
+      spawn_sp(bl_x[i],bl_y[i],8,bl_tm[i]==0?C_CHI:C_VHI,720);
+      if(hp==my_slot){dmg_fl=14;shake_t=5;sfx_hit(1);}else if(bl_own[i]==my_slot)sfx_hit(0);
+      if(pl_hp[hp]<=0)kill_pl(hp,bl_own[i],1);
+      continue;
+    }
+    if(--bl_lf[i]<=0)bl_u[i]=0;
+  }
+  return 0;
+}
+int tick_flags_pads(void){
+  for(int p=0;p<MAX_PADS;p++){
+    if(pad_cd[p]>0){pad_cd[p]--;continue;}
+    int pxq=pad_x[p]*FP,pyq=pad_y[p]*FP;
+    for(int i=0;i<MAX_PL;i++){
+      if(!pl_alive[i]||pl_ctrl[i]==2||(pl_hp[i]>=100&&pl_dcd[i]<=0))continue;
+      int dx=(pl_x[i]-pxq)>>8,dy=(pl_y[i]-pyq)>>8;
+      if(dx*dx+dy*dy<=24*24){pl_hp[i]=iclamp(pl_hp[i]+35,0,100);pl_dcd[i]=0;pad_cd[p]=600;spawn_sp(pxq,pyq,8,C_PAD1,540);if(i==my_slot)sfx_pad();break;}
+    }
+  }
+  for(int f=0;f<2;f++){
+    if(fl_st[f]==1){int c=fl_car[f];if(c<0||c>=MAX_PL||!pl_alive[c])do_drop(f,fl_x[f],fl_y[f],0);else{fl_x[f]=pl_x[c];fl_y[f]=pl_y[c];}}
+    else if(fl_st[f]==2&&--fl_ret[f]<=0)do_ret(f,"",0);
+  }
+  for(int i=0;i<MAX_PL;i++){
+    if(!pl_alive[i]||pl_ctrl[i]==2)continue;
+    int t=pl_team[i],et=1-t;
+    if(fl_st[et]!=1){int dx=(pl_x[i]-fl_x[et])>>8,dy=(pl_y[i]-fl_y[et])>>8;if(dx*dx+dy*dy<=26*26)do_take(i,et,1);}
+    if(fl_st[t]==2){int dx=(pl_x[i]-fl_x[t])>>8,dy=(pl_y[i]-fl_y[t])>>8;if(dx*dx+dy*dy<=26*26)do_ret(t,pl_name+i*20,i==my_slot);}
+    if(fl_st[et]==1&&fl_car[et]==i&&fl_st[t]==0){int dx=(pl_x[i]-fl_hx[t])>>8,dy=(pl_y[i]-fl_hy[t])>>8;if(dx*dx+dy*dy<=30*30)do_cap(i,t,1);}
+  }
+  return 0;
+}
+int update_hash(void){
+  unsigned int h=(unsigned int)(-2128831035);
+  h=fnv_mix(h,tick_cnt);h=fnv_mix(h,score[0]);h=fnv_mix(h,score[1]);h=fnv_mix(h,og_rng);
+  for(int f=0;f<2;f++){h=fnv_mix(h,fl_st[f]);h=fnv_mix(h,fl_car[f]);h=fnv_mix(h,fl_x[f]);h=fnv_mix(h,fl_y[f]);}
+  for(int i=0;i<MAX_PL;i++){
+    h=fnv_mix(h,pl_team[i]);h=fnv_mix(h,pl_x[i]);h=fnv_mix(h,pl_y[i]);h=fnv_mix(h,pl_vx[i]);
+    h=fnv_mix(h,pl_vy[i]);h=fnv_mix(h,pl_ang[i]);h=fnv_mix(h,pl_hp[i]);h=fnv_mix(h,pl_alive[i]);h=fnv_mix(h,pl_kills[i]);
+  }
+  for(int i=0;i<MAX_BOLTS;i++)if(bl_u[i]){h=fnv_mix(h,i);h=fnv_mix(h,bl_x[i]);h=fnv_mix(h,bl_y[i]);h=fnv_mix(h,bl_vx[i]);h=fnv_mix(h,bl_vy[i]);h=fnv_mix(h,bl_bn[i]);}
+  replay_hash=h;return 0;
+}
+int tick(void){
+  tick_cnt++;if((tick_cnt&63)==0)sync_hdl();
+  pump_chan();
+  if(auto_wait>0&&--auto_wait==0&&!man_tm&&!auto_done){
+    int same=0;for(int i=0;i<MAX_PL;i++)if(pl_ctrl[i]==2&&pl_team[i]==pl_team[my_slot])same=1;
+    if(same)switch_team(1-pl_team[my_slot],0);else auto_done=1;
+  }
+  if(!auto_done&&tick_cnt>=30&&!p2p_seen)auto_done=1;
+  if(shake_t>0)shake_t--;if(dmg_fl>0)dmg_fl--;if(cap_fl>0)cap_fl--;
+  for(int i=0;i<MAX_FEED;i++)if(fd_ttl[i]>0)fd_ttl[i]--;
+  for(int i=0;i<MAX_SPARKS;i++)if(sp_u[i]){
+    int nx=sp_x[i]+sp_vx[i],ny=sp_y[i]+sp_vy[i];
+    if(nx<(PLAY_PAD+2)*FP||nx>(MAP_W-PLAY_PAD-2)*FP||ny<(PLAY_PAD+2)*FP||ny>(MAP_H-PLAY_PAD-2)*FP){sp_u[i]=0;continue;}
+    sp_x[i]=nx;sp_y[i]=ny;sp_vx[i]=(sp_vx[i]*226)>>8;sp_vy[i]=(sp_vy[i]*226)>>8;
+    if(--sp_lf[i]<=0)sp_u[i]=0;
+  }
+  if(hitstop>0){hitstop--;return update_hash();}
+  if(win_tm>=0){if(--win_cd<=0)reset_match(1);return update_hash();}
+  int ra=0;
+  for(int i=0;i<MAX_PL;i++){
+    if(pl_fcd[i]>0)pl_fcd[i]--;if(pl_dcd[i]>0)pl_dcd[i]--;if(pl_dt[i]>0)pl_dt[i]--;
+    if(pl_muz[i]>0)pl_muz[i]--;if(pl_hit[i]>0)pl_hit[i]--;
+    if(pl_ctrl[i]==2){
+      if(tick_cnt-pl_rseen[i]>REM_TTL){pl_ctrl[i]=0;pl_rid[i*12]=0;bot_name(i,pl_name+i*20);spawn_pl(i);}
+      else{ra++;pl_x[i]+=(pl_tx[i]-pl_x[i])>>1;pl_y[i]+=(pl_ty[i]-pl_y[i])>>1;}
+      continue;
+    }
+    if(!pl_alive[i]){if(--pl_resp[i]<=0)spawn_pl(i);continue;}
+    if(pl_ctrl[i]==1)tick_local(i);else tick_bot(i);
+  }
+  p2p_seen=ra>0?1:0;
+  for(int i=0;i<MAX_PL;i++)if(pl_alive[i])for(int j=i+1;j<MAX_PL;j++)if(pl_alive[j]){
+    int dx=(pl_x[j]-pl_x[i])>>8,dy=(pl_y[j]-pl_y[i])>>8,d2=dx*dx+dy*dy,md=PL_R*2;
+    if(d2>0&&d2<md*md){int d=isqrt(d2),p=(md-d)*96,px=(dx*p)/d,py=(dy*p)/d;
+      if(pl_ctrl[i]!=2)move_slide(i,-px,-py);if(pl_ctrl[j]!=2)move_slide(j,px,py);}
+  }
+  tick_bolts();tick_flags_pads();
+  if(tx_cd>0)tx_cd--;else{tx_cd=2;send_state();}
+  return update_hash();
+}
+
+/* -- 9. Serigraph Carbon Darkroom Renderer -- */
+int render_floor(int ox,int oy){
+  int ax=ar_x+ox,ay=ar_y+oy,bw=w2sw(202),bp=w2sw(PLAY_PAD),bpy=w2sh(PLAY_PAD),bph=ar_h-bpy*2;
+  fill_rect(ax,ay,ar_w,ar_h,C_FLOOR);
+  fill_rect(ax+bp,ay+bpy,bw,bph,C_CFLR);
+  fill_rect(ax+ar_w-bp-bw,ay+bpy,bw,bph,C_VFLR);
+  for(int gx=40;gx<MAP_W;gx+=40)fill_rect(ax+(gx*ar_w)/MAP_W,ay+bpy,1,bph,(gx%120==0)?C_GRID2:C_GRID);
+  for(int gy=40;gy<MAP_H;gy+=40)fill_rect(ax+bp,ay+(gy*ar_h)/MAP_H,ar_w-bp*2,1,(gy%120==0)?C_GRID2:C_GRID);
+  fill_rect(ax+bp+bw,ay+bpy,2,bph,C_CDK); fill_rect(ax+ar_w-bp-bw-2,ay+bpy,2,bph,C_VDK);
+  int cx=ax+ar_w/2,cy=ay+ar_h/2;
+  for(int dy=bpy+6;dy<ar_h-bpy-6;dy+=12)fill_rect(cx,ay+dy,1,6,C_HBD);
+  draw_circle(cx,cy,w2sw(68),C_GRID2); draw_circle(cx,cy,w2sw(16),C_GRID2);
+  fill_rect(ax,ay,ar_w,bpy,C_WBG); fill_rect(ax,ay+ar_h-bpy,ar_w,bpy,C_WBG);
+  fill_rect(ax,ay,bp,ar_h,C_WBG); fill_rect(ax+ar_w-bp,ay,bp,ar_h,C_WBG);
+  stroke_rect(ax,ay,ar_w,ar_h,C_WHI); stroke_rect(ax+bp,ay+bpy,ar_w-bp*2,bph,C_WLO);
+  return 0;
+}
+int render_walls_pads(int ox,int oy){
+  int pr=w2sw(15);
+  for(int p=0;p<MAX_PADS;p++){
+    int sx=w2sx(pad_x[p]*FP)+ox,sy=w2sy(pad_y[p]*FP)+oy,rdy=pad_cd[p]<=0?1:0;
+    fill_circle(sx,sy,pr,rdy?rgb(24,52,44):rgb(24,28,34));
+    draw_circle(sx,sy,pr,rdy?C_PAD1:C_PAD0);
+    if(rdy){
+      if(pr<=9){int cr=pr>4?pr-3:2;fill_rect(sx-cr,sy,cr*2+1,1,C_PAD1);fill_rect(sx,sy-cr,1,cr*2+1,C_PAD1);}
+      else{int cr=pr-5;fill_rect(sx-cr,sy-1,cr*2+1,3,C_PAD1);fill_rect(sx-1,sy-cr,3,cr*2+1,C_PAD1);}
+    }else{int pct=((600-pad_cd[p])*(pr*2-4))/600;fill_rect(sx-pr+2,sy-1,pct,2,C_PAD0);}
+  }
+  int sh=ar_w<700?2:4;
+  for(int i=0;i<MAX_WALLS;i++){
+    int x=w2sx(wx0[i]*FP)+ox,y=w2sy(wy0[i]*FP)+oy,w=w2sw(ww[i]),h=w2sh(wh[i]);
+    fill_rect(x+sh,y+sh,w,h,C_SHAD);
+    draw_bevel(x,y,w,h,C_WBG,C_WHI,C_WLO);
+    if(w>8&&h>8){fill_rect(x+3,y+3,w-6,h-6,C_WIN);stroke_rect(x+3,y+3,w-6,h-6,C_WLO);}
+    if(wtm[i]==0)fill_rect(x+w-2,y+2,2,h-4,C_CMD);else if(wtm[i]==1)fill_rect(x,y+2,2,h-4,C_VMD);
+  }
+  return 0;
+}
+int render_flag_glyph(int fx,int fy,int tc,int ph,int pw,int wv){
+  int pol=ar_w<700?1:2,py0=fy-ph,th=(ph*48)/100;
+  if(th<4)th=4;
+  fill_rect(fx,py0,pol,ph+1,C_THI);
+  for(int k=0;k<pw;k++){
+    int hc=((pw-k)*th)/pw+1;
+    int off=(k*wv)/(pw>1?pw:1);
+    int wy=py0+1+off;
+    fill_rect(fx+pol+k,wy,1,hc,k<(pol+1)?C_FLGHI:C_FLG);
+  }
+  fill_rect(fx+pol,py0+1,pol,th>2?(th-1):2,tc);
+  return 0;
+}
+int render_flags(int ox,int oy,int carried_pass){
+  int br=w2sw(22),ph=w2sh(20),pw=w2sw(15);
+  if(ph<10)ph=10; if(pw<7)pw=7;
+  for(int f=0;f<2;f++){
+    int tc=f==0?C_CHI:C_VHI,td=f==0?C_CDK:C_VDK;
+    int pls=((ksin(tick_cnt*7+f*64)+1024)*4)>>11,wv=iclamp((ksin(tick_cnt*9+f*96)*2)>>10,-1,1);
+    if(!carried_pass){
+      int hx=w2sx(fl_hx[f])+ox,hy=w2sy(fl_hy[f])+oy;
+      fill_circle(hx,hy,br,f==0?rgb(20,38,60):rgb(52,22,22));
+      draw_circle(hx,hy,br,td); draw_circle(hx,hy,br-3,tc);
+      if(fl_st[f]==0){
+        draw_circle(hx,hy,w2sw(14)+(pls>>1),C_FLGDK);
+        render_flag_glyph(hx-1,hy+w2sh(6),tc,ph,pw,wv);
+      }else if(fl_st[f]==2){
+        int fx=w2sx(fl_x[f])+ox,fy=w2sy(fl_y[f])+oy,rr=w2sw(16)+pls;
+        draw_circle(fx,fy,rr,C_FLG);
+        int bw=w2sw(26),fw=(fl_ret[f]*bw)/FLAG_RET_T;
+        fill_rect(fx-bw/2,fy+rr+3,bw,3,C_SHAD); fill_rect(fx-bw/2,fy+rr+3,fw,3,C_FLGHI);
+        render_flag_glyph(fx-1,fy+w2sh(6),tc,ph,pw,wv);
+      }
+    }else if(fl_st[f]==1){
+      /* Carrier pulsing halo + proportional flag mounted cleanly outward/above with clear gap from HP bar */
+      int fx=w2sx(fl_x[f])+ox,fy=w2sy(fl_y[f])+oy,pr=w2sw(PL_R);if(pr<5)pr=5;
+      int cr=pr+w2sw(5)+(pls>>1);
+      draw_circle(fx,fy,cr,C_FLG); draw_circle(fx,fy,cr+2,C_FLGHI);
+      int cph=w2sh(15),cpw=w2sw(12); if(cph<8)cph=8; if(cpw<6)cpw=6;
+      render_flag_glyph(fx+pr+4,fy-pr-2,tc,cph,cpw,wv);
+    }
+  }
+  return 0;
+}
+int draw_mini_flag(int x,int y,int st){
+  /* Crisp 7x8 scoreboard flag icon: solid saffron=HOME, hollow=TAKEN, pulsing=DROPPED */
+  fill_rect(x,y,1,8,C_THI);
+  if(st==0){
+    fill_rect(x+1,y,6,5,C_FLG); fill_rect(x+1,y,2,5,C_FLGHI);
+  }else if(st==2&&(tick_cnt&8)){
+    stroke_rect(x+1,y,6,5,C_FLG);
+  }else{
+    stroke_rect(x+1,y,6,5,C_TLO);
+  }
+  return 0;
+}
+int render_players(int ox,int oy){
+  int pr=w2sw(PL_R);if(pr<5)pr=5;int blen=pr+w2sw(10),r0=pr+1,shd=ar_w<700?1:2;
+  for(int i=0;i<MAX_PL;i++){
+    int sx=w2sx(pl_x[i])+ox,sy=w2sy(pl_y[i])+oy;
+    int dk=pl_team[i]==0?C_CDK:C_VDK,md=pl_team[i]==0?C_CMD:C_VMD,hi=pl_team[i]==0?C_CHI:C_VHI;
+    if(!pl_alive[i]){
+      int rr=((RESPAWN_T-pl_resp[i])*pr)/RESPAWN_T;if(rr<3)rr=3;
+      draw_circle(sx,sy,rr,dk);
+      continue;
+    }
+    fill_circle(sx+shd,sy+shd+1,pr,C_SHAD);
+    if(pl_dt[i]>0)draw_circle(w2sx(pl_x[i]-pl_vx[i]*2)+ox,w2sy(pl_y[i]-pl_vy[i]*2)+oy,pr,hi);
+    /* Self / remote halo drawn strictly ABOVE drop shadow */
+    if(i==my_slot)draw_circle(sx,sy,pr+3,C_THI);
+    else if(pl_ctrl[i]==2)draw_circle(sx,sy,pr+2,C_FLGHI);
+    /* Solid annulus hit-flash rim (zero 45-deg diagonal moire holes!) + preserved solid team body */
+    if(pl_hit[i]>0)fill_circle(sx,sy,pr+1,C_THI);
+    fill_circle(sx,sy,pl_hit[i]>0?(pr-1):pr,dk);
+    fill_circle(sx,sy,pr-2,md);
+    if(pl_hit[i]<=0)draw_circle(sx,sy,pr,hi);
+    /* High-contrast external brushed-steel barrel anchored cleanly OUTSIDE disc rim (zero black bite-mark!) */
+    int a=pl_ang[i]&255,ca=kcos(a),sa=ksin(a);
+    int x0=sx+((ca*r0)>>10),y0=sy+((sa*r0)>>10),bx=sx+((ca*blen)>>10),by=sy+((sa*blen)>>10);
+    int ux=iabs(ca)>=iabs(sa)?0:1,uy=ux?0:1;
+    draw_line(x0+ux*2,y0+uy*2,bx+ux*2,by+uy*2,C_SHAD); draw_line(x0-ux*2,y0-uy*2,bx-ux*2,by-uy*2,C_SHAD);
+    draw_line(x0+ux,y0+uy,bx+ux,by+uy,C_TMD); draw_line(x0-ux,y0-uy,bx-ux,by-uy,C_TMD);
+    draw_line(x0,y0,bx,by,C_THI);
+    if(pl_muz[i]>0){fill_circle(bx,by,pr>7?4:2,C_FLGHI);px_set(bx,by,C_THI);}
+    /* Framed HP bar with clear separation from carrier halo & flagpole */
+    if(pl_hp[i]<100){
+      int hw=pr*2; if(hw<20)hw=20;
+      int hf=(iclamp(pl_hp[i],0,100)*hw)/100;
+      int hy=sy-pr-(has_flag(i)?16:9),hx=sx-hw/2;
+      fill_rect(hx-1,hy-1,hw+2,5,C_HBD);
+      fill_rect(hx,hy,hw,3,rgb(14,17,22));
+      if(hf>0)fill_rect(hx,hy,hf,3,pl_hp[i]>40?C_GOOD:C_VHI);
+    }
+  }
+  return 0;
+}
+int render_labels(int ox,int oy){
+  /* Drawn LAST above walls, bolts & sparks; strips -xxxx hex suffix at ALL viewport sizes! */
+  int pr=w2sw(PL_R);if(pr<5)pr=5;int cmp=vp_w<760?1:0;
+  int bp=w2sw(PLAY_PAD),bpy=w2sh(PLAY_PAD);
+  for(int pass=0;pass<2;pass++)for(int i=0;i<MAX_PL;i++){
+    if(!pl_alive[i])continue;
+    int is_h=pl_ctrl[i]>=1?1:0;
+    if(is_h!=pass)continue;
+    if(!cmp||is_h){
+      int sx=w2sx(pl_x[i])+ox,sy=w2sy(pl_y[i])+oy;
+      char lbl[20]; short_nm(lbl,20,pl_name+i*20);
+      int down_aim=ksin(pl_ang[i]&255)>240?1:0;
+      int tw=draw_text_w(lbl,1),ty=sy+pr+(down_aim?(w2sh(11)+5):6);
+      if(ty+9>=ar_y+ar_h-bpy)ty=sy-pr-16;
+      int lx=iclamp(sx-tw/2,ar_x+bp+4,ar_x+ar_w-bp-tw-4);
+      fill_rect(lx-2,ty-1,tw+4,9,rgb(14,17,22));
+      draw_text(lx,ty,lbl,i==my_slot?C_THI:(pl_ctrl[i]==2?C_FLGHI:C_TLO),1);
+    }
+  }
+  return 0;
+}
+int render_bolts_sparks(int ox,int oy){
+  int br=ar_w<700?2:3;
+  int bp=w2sw(PLAY_PAD),bpy=w2sh(PLAY_PAD);
+  int cx0=ar_x+bp+1,cy0=ar_y+bpy+1,cx1=ar_x+ar_w-bp-2,cy1=ar_y+ar_h-bpy-2;
+  for(int i=0;i<MAX_BOLTS;i++)if(bl_u[i]){
+    int sx=iclamp(w2sx(bl_x[i])+ox,cx0,cx1),sy=iclamp(w2sy(bl_y[i])+oy,cy0,cy1);
+    int tx=iclamp(w2sx(bl_x[i]-bl_vx[i]*2)+ox,cx0,cx1),ty=iclamp(w2sy(bl_y[i]-bl_vy[i]*2)+oy,cy0,cy1);
+    int col=bl_tm[i]==0?C_CHI:C_VHI;
+    draw_line(tx,ty,sx,sy,col); draw_line(tx,ty+1,sx,sy+1,bl_tm[i]==0?C_CDK:C_VDK);
+    fill_circle(sx,sy,br,col); px_set(sx,sy,C_THI);
+  }
+  for(int i=0;i<MAX_SPARKS;i++)if(sp_u[i]){
+    int sx=w2sx(sp_x[i])+ox,sy=w2sy(sp_y[i])+oy;
+    if(sx<cx0||sx>cx1||sy<cy0||sy>cy1)continue;
+    int ex=iclamp(w2sx(sp_x[i]-sp_vx[i])+ox,cx0,cx1),ey=iclamp(w2sy(sp_y[i]-sp_vy[i])+oy,cy0,cy1);
+    draw_line(ex,ey,sx,sy,sp_c[i]);
+    px_set(sx,sy,C_THI);
+  }
+  return 0;
+}
+int render_hud(void){
+  int cmp=vp_w<760?1:0;
+  if(dmg_fl>0){
+    fill_rect(ar_x,ar_y,ar_w,4,C_VHI); fill_rect(ar_x,ar_y+ar_h-4,ar_w,4,C_VHI);
+    fill_rect(ar_x,ar_y,4,ar_h,C_VHI); fill_rect(ar_x+ar_w-4,ar_y,4,ar_h,C_VHI);
+  }else if(cap_fl>0&&(cap_fl&4)){
+    stroke_rect(ar_x-1,ar_y-1,ar_w+2,ar_h+2,cap_tm==0?C_CHI:C_VHI);
+    stroke_rect(ar_x-2,ar_y-2,ar_w+4,ar_h+4,C_FLG);
+  }
+  fill_rect(0,0,vp_w,top_h,C_HBG); fill_rect(0,top_h-1,vp_w,1,C_HBD);
+  int ty=(top_h-7)/2,lx=10;
+  fill_rect(lx,ty-1,4,9,pl_team[my_slot]==0?C_CHI:C_VHI); lx+=9;
+  lx+=draw_text(lx,ty,"OUTGUN",C_THI,1)+10;
+  lx+=draw_text(lx,ty,my_handle,pl_team[my_slot]==0?C_CHI:C_VHI,1)+8;
+  if(p2p_seen)fill_rect(lx,ty+2,4,4,C_GOOD);
+
+  int mid=vp_w/2,sbw=cmp?156:196,sbh=top_h-6;
+  fill_rect(mid-sbw/2,3,sbw,sbh,rgb(14,17,22)); stroke_rect(mid-sbw/2,3,sbw,sbh,C_HBD);
+  draw_mini_flag(mid-sbw/2+10,ty,fl_st[0]);
+  draw_mini_flag(mid+sbw/2-17,ty,fl_st[1]);
+  sb_rst();sb_s("COB ");sb_i(score[0]);draw_text(mid-14-draw_text_w(sb,1),ty,sb,C_CHI,1);
+  draw_text_center(mid,ty,"-",C_TLO,1);
+  sb_rst();sb_i(score[1]);sb_s(" VER");draw_text(mid+14,ty,sb,C_VHI,1);
+
+  sb_rst();sb_s("H:");sb_hex8(replay_hash);
+  draw_text(vp_w-draw_text_w(sb,1)-10,ty,sb,C_TLO,1);
+
+  int fdy=ar_y+w2sh(PLAY_PAD)+5;
+  for(int i=0;i<MAX_FEED;i++){
+    if(fd_ttl[i]<=0||!fd_a[i*20])continue;
+    const char *ta=fd_a+i*20,*to=fd_op+i*16,*tb=fd_b+i*20;
+    int wa=draw_text_w(ta,1),wo=draw_text_w(to,1),wb=draw_text_w(tb,1),tw=wa+wo+wb;
+    int fx=ar_x+ar_w-w2sw(PLAY_PAD)-tw-8;
+    if(fx>ar_x+8){
+      fill_rect(fx-4,fdy-2,tw+8,11,rgb(14,17,22));
+      fill_rect(fx-4,fdy-2,2,11,fd_ca[i]);
+      draw_text(fx,fdy,ta,fd_ca[i],1);
+      draw_text(fx+wa,fdy,to,C_TLO,1);
+      draw_text(fx+wa+wo,fdy,tb,fd_cb[i],1);
+      fdy+=13;
+    }
+  }
+
+  int by=vp_h-bot_h,bty=by+(bot_h-7)/2,bx=10;
+  fill_rect(0,by,vp_w,bot_h,C_HBG); fill_rect(0,by,vp_w,1,C_HBD);
+  draw_text(bx,bty,"HP",C_TLO,1); bx+=18;
+  int hbw=cmp?50:80,hf=(iclamp(pl_hp[my_slot],0,100)*(hbw-2))/100;
+  fill_rect(bx,bty,hbw,7,rgb(12,14,18)); stroke_rect(bx,bty,hbw,7,C_HBD);
+  if(hf>0)fill_rect(bx+1,bty+1,hf,5,pl_hp[my_slot]>35?C_GOOD:C_VHI);
+  bx+=hbw+6; bx+=draw_int(bx,bty,pl_hp[my_slot],C_TMD,1)+12;
+  draw_text(bx,bty,"DASH",C_TLO,1); bx+=30;
+  int dbw=cmp?34:52,df=((DASH_CD-pl_dcd[my_slot])*(dbw-2))/DASH_CD;
+  fill_rect(bx,bty,dbw,7,rgb(12,14,18)); stroke_rect(bx,bty,dbw,7,C_HBD);
+  if(df>0)fill_rect(bx+1,bty+1,df,5,pl_dcd[my_slot]==0?C_FLG:C_TLO);
+  bx+=dbw+12;
+  if(!cmp){sb_rst();sb_s("K:");sb_i(pl_kills[my_slot]);sb_s(" D:");sb_i(pl_deaths[my_slot]);bx+=draw_text(bx,bty,sb,C_TLO,1)+10;}
+  const char *ks=cmp?"WASD MOVE  SPACE/CLICK FIRE  SHIFT DASH":"WASD MOVE  MOUSE+CLICK/SPACE FIRE  SHIFT DASH  T TEAM  R RESET";
+  int kw=draw_text_w(ks,1); if(bx<vp_w-kw-10)draw_text(vp_w-kw-10,bty,ks,C_TLO,1);
+
+  if(win_tm>=0){
+    int bw=220,bh=38,vx0=vp_w/2-bw/2,vy0=vp_h/2-bh/2;
+    fill_rect(vx0,vy0,bw,bh,rgb(14,17,22)); stroke_rect(vx0,vy0,bw,bh,win_tm==0?C_CHI:C_VHI);
+    draw_text_center(vp_w/2,vy0+8,win_tm==0?"COBALT WINS ROUND":"VERMILION WINS ROUND",win_tm==0?C_CHI:C_VHI,1);
+    draw_text_center(vp_w/2,vy0+22,"NEXT MATCH STARTING  [R] NOW",C_TMD,1);
+  }
+  if(use_mouse&&mx>=ar_x&&mx<ar_x+ar_w&&my>=ar_y&&my<ar_y+ar_h){
+    int rc=pl_team[my_slot]==0?C_CHI:C_VHI;
+    fill_rect(mx-6,my,4,1,rc);fill_rect(mx+3,my,4,1,rc);fill_rect(mx,my-6,1,4,rc);fill_rect(mx,my+3,1,4,rc);px_set(mx,my,C_THI);
+  }
+  return 0;
+}
+int render(int t){
+  if(CK_W!=vp_w||CK_H!=vp_h)layout_vp(CK_W,CK_H);
+  clear_fb(C_SURR);
+  int ox=0,oy=0;
+  if(shake_t>0){int m=shake_t>6?3:2;ox=((tick_cnt*7)&3)-m;oy=((tick_cnt*11)&3)-m;}
+  render_floor(ox,oy);render_walls_pads(ox,oy);render_flags(ox,oy,0);render_players(ox,oy);render_flags(ox,oy,1);render_bolts_sparks(ox,oy);render_labels(ox,oy);render_hud();
+  return 0;
+}
+
+/* -- 10. Lifecycle, Held-Key `on_key` / `on_key_up` & Inspection Exports -- */
+int frame_w(void){return 0;}
+int on_resize(int w,int h){return layout_vp(w,h);}
+int kbit(int c){
+  if(c==1||c==11)return 1; if(c==2||c==8)return 2; if(c==3||c==12)return 4;
+  if(c==4||c==13)return 8; if(c==5)return 16; if(c==23)return 32; return 0;
+}
+int on_key(int c){
+  int b=kbit(c);if(b){key_mask|=b;return 0;}
+  if(c==116||c==84)return switch_team(1-pl_team[my_slot],1);
+  if(c==6)return reset_match(1);
+  return 0;
+}
+int on_key_up(int c){int b=kbit(c);if(b)key_mask&=(~b);return 0;}
+int on_mouse(int act,int x,int y){
+  int sx=x,sy=y;if(CK_W<=640&&CK_H<=400){sx=(x*CK_W)/640;sy=(y*CK_H)/400;}
+  mx=iclamp(sx,0,CK_W-1);my=iclamp(sy,0,CK_H-1);
+  if(act==1){mdown=1;mclicked=1;}else if(act==3){mdown=0;mreleased=1;}
+  use_mouse=1;return 0;
+}
+int init(void){
+  init_pal();init_map();init_id();
+  my_slot=0;man_tm=0;auto_done=0;auto_wait=-1;p2p_seen=0;tx_cd=0;tick_cnt=0;key_mask=0;use_mouse=0;
+  tot_pick=0;tot_cap=0;tot_kill=0;tot_hit=0;tot_bnc=0;
+  layout_vp(CK_W,CK_H);reset_match(0);return update_hash();
+}
+
+int stat_replay_hash(void){return(int)replay_hash;}
+int stat_tick(void){return tick_cnt;}
+int stat_my_slot(void){return my_slot;}
+int stat_my_team(void){return pl_team[my_slot];}
+int stat_my_x(void){return pl_x[my_slot];}
+int stat_my_y(void){return pl_y[my_slot];}
+int stat_my_vx(void){return pl_vx[my_slot];}
+int stat_my_vy(void){return pl_vy[my_slot];}
+int stat_my_hp(void){return pl_hp[my_slot];}
+int stat_score(int t){return score[t&1];}
+int stat_flag_state(int t){return fl_st[t&1];}
+int stat_flag_carrier(int t){return fl_car[t&1];}
+int stat_flag_pickups(void){return tot_pick;}
+int stat_flag_captures(void){return tot_cap;}
+int stat_kills(void){return tot_kill;}
+int stat_hits(void){return tot_hit;}
+int stat_bounces(void){return tot_bnc;}
+int stat_bolt_count(void){int n=0;for(int i=0;i<MAX_BOLTS;i++)if(bl_u[i])n++;return n;}
+int stat_remote_count(void){int n=0;for(int i=0;i<MAX_PL;i++)if(pl_ctrl[i]==2)n++;return n;}
+int stat_my_id_ptr(void){return(int)my_id;}
+int stat_my_handle_ptr(void){return(int)my_handle;}
+int stat_key_mask(void){return key_mask;}
+int stat_pl_x(int i){return(i>=0&&i<MAX_PL)?(pl_x[i]>>8):0;}
+int stat_pl_y(int i){return(i>=0&&i<MAX_PL)?(pl_y[i]>>8):0;}
+int stat_pl_alive(int i){return(i>=0&&i<MAX_PL)?pl_alive[i]:0;}

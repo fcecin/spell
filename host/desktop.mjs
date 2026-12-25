@@ -647,6 +647,8 @@ export function resolveGhRefUrl(ref) {
 // ---- SSRF-Safe Net Resolver (Matches host/runtime_src.js policy) ----
 const SAFE_REL_RE = /^[A-Za-z0-9][A-Za-z0-9._/?&=%-]{0,510}$/;
 const BLOB_REL_RE = /^blob\/([0-9a-f]{64})$/;
+const CAS_ROOT_RE = /^\/c\/[0-9a-f]{64}$/;
+const KEY_HEAD_ROOT_RE = /^\/k\/[0-9a-f]{64}\/[A-Za-z0-9._-]{1,64}$/;
 
 function isPrivateHost(hostname) {
   const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
@@ -662,27 +664,62 @@ function isPrivateHost(hostname) {
   return false;
 }
 
-function resolveNetUrl(rawUrl, method, remoteBase, offline) {
+function isAllowedCasOrKeyHead(u, rawStr = '') {
+  const raw = String(rawStr || '');
+  const rawLo = raw.toLowerCase();
+  if (u.search || u.hash || raw.includes('?') || raw.includes('#') || raw.includes('\\')) return false;
+  if (rawLo.includes('..') || rawLo.includes('%2e') || rawLo.includes('%2f') || rawLo.includes('%5c')) return false;
+  const p = u.pathname;
+  if (CAS_ROOT_RE.test(p)) return true;
+  if (KEY_HEAD_ROOT_RE.test(p) && !p.includes('..') && !p.endsWith('/.')) return true;
+  return false;
+}
+
+export function resolveNetUrl(rawUrl, method, remoteBase, offline) {
   if (offline) return null;
   const raw = String(rawUrl || '');
+  if (/[\x00-\x1f\x7f]/.test(raw)) return null;
   const meth = String(method || 'GET').toUpperCase();
   if (meth !== 'GET' && meth !== 'HEAD' && meth !== 'POST') return null;
 
   let base = null, serviceBase = '';
   if (remoteBase) {
     try {
-      base = new URL(remoteBase.endsWith('/') ? remoteBase : (remoteBase + '/'));
-      serviceBase = base.pathname.replace(/\/+$/, '');
+      const parsed = new URL(remoteBase.endsWith('/') ? remoteBase : (remoteBase + '/'));
+      if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.origin && parsed.origin !== 'null') {
+        base = parsed;
+        serviceBase = parsed.pathname.replace(/\/+$/, '');
+      }
     } catch (_) {}
   }
 
-  const checkSameOriginRoute = (u) => {
+  const checkSameOriginRoute = (u, rawInput) => {
+    if (meth === 'GET' || meth === 'HEAD') {
+      if (isAllowedCasOrKeyHead(u, rawInput)) return true;
+    }
     const pfx = serviceBase + '/';
     if (!u.pathname.startsWith(pfx)) return false;
     const rel = u.pathname.slice(pfx.length);
-    if (meth === 'GET' || meth === 'HEAD') return rel === 'sea' || rel === 'atlas' || (BLOB_REL_RE.test(rel) && !u.search);
-    return meth === 'POST' && rel === 'publish' && !u.search;
+    if (meth === 'GET' || meth === 'HEAD') {
+      return rel === 'sea' || rel === 'atlas' || rel === 'peers' ||
+        (BLOB_REL_RE.test(rel) && !u.search && !String(rawInput || '').includes('?'));
+    }
+    return meth === 'POST' && rel === 'publish' && !u.search && !String(rawInput || '').includes('?');
   };
+
+  if (raw.startsWith('/') && !raw.startsWith('//')) {
+    if (!base) return null;
+    const rawLo = raw.toLowerCase();
+    if (raw.includes('?') || raw.includes('#') || raw.includes('\\') || raw.slice(1).includes('//') ||
+        rawLo.includes('..') || rawLo.includes('%2e') || rawLo.includes('%2f') || rawLo.includes('%5c')) {
+      return null;
+    }
+    try {
+      const u = new URL(raw, base.origin);
+      if (u.origin !== base.origin || u.protocol !== base.protocol || u.username || u.password) return null;
+      return checkSameOriginRoute(u, raw) ? u.href : null;
+    } catch (_) { return null; }
+  }
 
   if (SAFE_REL_RE.test(raw) && !raw.includes('..') && !raw.includes('//')) {
     const pathPart = (raw.includes('?') ? raw.slice(0, raw.indexOf('?')) : raw).toLowerCase();
@@ -690,7 +727,7 @@ function resolveNetUrl(rawUrl, method, remoteBase, offline) {
     try {
       const u = new URL(raw, base.origin + serviceBase + '/');
       if (u.origin !== base.origin || u.username || u.password) return null;
-      return checkSameOriginRoute(u) ? u.href : null;
+      return checkSameOriginRoute(u, raw) ? u.href : null;
     } catch (_) { return null; }
   }
 
@@ -700,7 +737,7 @@ function resolveNetUrl(rawUrl, method, remoteBase, offline) {
   try { u = new URL(raw); } catch (_) { return null; }
   if (u.username || u.password) return null;
   if (base && u.origin === base.origin && u.protocol === base.protocol) {
-    return checkSameOriginRoute(u) ? u.href : null;
+    return checkSameOriginRoute(u, raw) ? u.href : null;
   }
   if (meth !== 'GET' && meth !== 'HEAD') return null;
   if (u.protocol !== 'https:' || isPrivateHost(u.hostname)) return null;

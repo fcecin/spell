@@ -35,6 +35,7 @@ import {
   createDiskCas,
   loadLocalStore,
   resolveGhRefUrl,
+  resolveNetUrl,
 } from './desktop.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -513,6 +514,22 @@ int render(int t) {
     } catch (e) { err4d = String(e.message || e); }
     check('T4d malformed gh: ref rejected with E_NET_DENIED on CLI',
       err4d.includes('E_NET_DENIED'), err4d);
+
+    // 4e (AUD12 #20): resolveNetUrl rejects ASCII control chars (\t, \r, \n, \x00, \x1f, \x7f) before WHATWG URL normalization
+    const ctrlNetUrls = [
+      'https://raw.githubusercontent.com/fcecin/spell/main/.\t./README.md',
+      'https://raw.githubusercontent.com/fcecin/spell/main/README.md\n',
+      'https://raw.githubusercontent.com/fcecin/spell/main/README.md\r',
+      'https://raw.githubusercontent.com/fcecin/spell/main/README\x00.md',
+      'https://raw.githubusercontent.com/fcecin/spell/main/README\x1f.md',
+      'https://raw.githubusercontent.com/fcecin/spell/main/README\x7f.md',
+      'sea\t?latest=1',
+      '/c/' + 'a'.repeat(64) + '\n',
+    ];
+    for (const badU of ctrlNetUrls) {
+      check(`T4e (AUD12 #20) resolveNetUrl rejects control-char URL ${JSON.stringify(badU)}`,
+        resolveNetUrl(badU, 'GET', 'https://ces.pubcom.org/service/spell', false) === null);
+    }
   }
 
   // ---- Test 5 (AUD11-04): Untrusted /c/<sha256> store isolation + sys_back() personal restore ----

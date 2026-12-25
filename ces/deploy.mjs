@@ -170,6 +170,22 @@ function buildBundle(opts) {
     pack: packGzBuf,
   };
 
+  // Seal standalone sandboxed Lua 5.4.7 reactor (`machine05.wasm`) as an immutable
+  // `/c/<sha256>` UTF-8 base64 asset alongside `shimu.wasm` (zero bloat to `spell-pack/1`!).
+  const m05WasmPath = path.join(ROOT, 'tools', 'machine05', 'machine05.wasm');
+  let m05Meta = null;
+  if (fs.existsSync(m05WasmPath)) {
+    const m05Raw = fs.readFileSync(m05WasmPath);
+    const m05B64Buf = Buffer.from(m05Raw.toString('base64'), 'utf8');
+    rawAssets.machine05 = m05B64Buf;
+    m05Meta = {
+      wasm_bytes: m05Raw.length,
+      wasm_sha256: sha256Hex(m05Raw),
+      cas_b64_bytes: m05B64Buf.length,
+      cas_b64_sha256: sha256Hex(m05B64Buf),
+    };
+  }
+
   fs.mkdirSync(ASSETS_DIR, { recursive: true });
   const hashes = {};
   const sizes = {};
@@ -247,6 +263,7 @@ function buildBundle(opts) {
     pack_index_bytes: Buffer.byteLength(compactIndexJson, 'utf8'),
     assets: hashes,
     sizes,
+    ...(m05Meta ? { machine05_wasm: m05Meta } : {}),
   };
   fs.writeFileSync(outManifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
   return { manifest, outLuaPath, outManifestPath };
@@ -257,7 +274,10 @@ const { manifest, outLuaPath, outManifestPath } = buildBundle(opts);
 
 console.log(`Built CES zero-VPS bundle in ${DIST_DIR}:`);
 console.log(`  Service Lua : ${outLuaPath} (${(manifest.service_lua_bytes / 1024).toFixed(1)} KiB — micro-tier 8 MiB safe)`);
-console.log(`  /c/ Files   : 3 immutable files (${(manifest.total_asset_bytes / 1024).toFixed(1)} KiB total: wasm ${(manifest.sizes.wasm / 1024).toFixed(1)} KiB + host ${(manifest.sizes.host / 1024).toFixed(1)} KiB + pack ${(manifest.sizes.pack / 1024).toFixed(1)} KiB)`);
+const assetSummary = Object.entries(manifest.sizes)
+  .map(([k, sz]) => `${k} ${(sz / 1024).toFixed(1)} KiB`)
+  .join(' + ');
+console.log(`  /c/ Files   : ${Object.keys(manifest.assets).length} immutable files (${(manifest.total_asset_bytes / 1024).toFixed(1)} KiB total: ${assetSummary})`);
 console.log(`  Manifest    : ${outManifestPath}`);
 
 const shimuBin = findShimu();
@@ -385,9 +405,14 @@ try {
   if (rp && rp.path) callTarget = rp.path;
 } catch {}
 
+const pinPayload = {
+  wasm: manifest.assets.wasm,
+  host: manifest.assets.host,
+  pack: manifest.assets.pack,
+};
 runShimu(shimuBin, [
   '-x', 'ces', 'call', callTarget,
-  'pin-assets ' + JSON.stringify(manifest.assets),
+  'pin-assets ' + JSON.stringify(pinPayload),
   ...epArgs,
 ]);
 

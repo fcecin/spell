@@ -20,7 +20,12 @@
   - `GET  /atlas` — Content-indexed `spell-atlas/1` DAG (`parents`, reverse `used_by`, `pins`, `sources`).
   - `GET  /blob/<sha256>` — Immutable raw `.spell` source (`Cache-Control: public, max-age=31536000, immutable`).
   - `GET  /stage/<sha256>` — Ephemeral staged `.spell` source (`Cache-Control: no-store`, falling back to published `/blob/<sha256>`).
-  - `GET  /agent.json` — Machine-readable discovery manifest.
+  - `GET  /peers` — Bounded O(1) decentralized federation directory: 0-fee live CES rock topology (`ces.server_info()` + `ces.peers()`, 30 s RAM cache) plus up to `32` announced peer spell services, signed Lichen archives (`/k/<pub>/archive-<name>`), and opaque `lichen:r1:...` wind rooms (`POST /peers` rate-limited, SSRF-hardened, owner `pinned` protected).
+  - `GET  /agent.json` — Machine-readable discovery manifest (includes `peers_url`).
+  - **Same-Origin Guest `net` Routes:** Read-only `GET`/`HEAD` to `/c/<64-hex>`, `/k/<64-hex>/<label>`, `peers`, `sea`, `atlas`, and `blob/<64-hex>` (strictly rejecting control chars, query strings on `/c/`+`/k/`, traversal, and non-GET/HEAD).
+  - **CLI Decentralized Plane (`./dev.sh discover | archive | wind`, `host/lichen_net.mjs`):** Multi-rock `ces find` + DNS-verified `/peers`/`/atlas` + Ed25519-verified `/k/<pub>/archive-*` crawler (`spell-discovery/1`), signed `lichen archive` & `lichen commons tithe --rehost` wrapper, and opaque `lichen:r1:...` room <-> CES WS `wind` bridge.
+  - **Pure-C99 Standalone Runtime (`./dev.sh native`, `native/spell-native`):** Zero-Node, zero-Chrome ~`115 KiB` stripped C99 WASM32 VM + X11/PNG + TLS 1.2+/RFC 6455 WS runtime.
+  - **Sandboxed Lua 5.4.7 WASM32 Tongue (`#! machine05`, `tools/machine05/machine05.wasm`):** 0-import `272 KiB` Lua 5.4.7 WASM32 reactor (`0.55 ms/f`, `__gc`-disabled, pattern-ReDoS & `E_FUEL` budgeted) pinned as a 4th immutable `/c/` asset.
   - **Local-only dev endpoints (`magic/serve.mjs`):** Single-machine shorthand and dev routes `POST /mcp`, `POST /cast`, `GET|POST /ack`, `POST /reset`, `GET /state`, `GET /events`, and local CAS `GET /c/<sha256>`.
 
 ---
@@ -44,7 +49,7 @@ Inside `#! rio` portals (`ext/spell/spells/rio.spell`), child handles are strict
 
 ---
 
-## 3. Exact Live MCP Tool Inventory (13 Tools)
+## 3. Exact Live MCP Tool Inventory (14 Tools)
 
 Exposed over `POST /m/<machine-id>/mcp` (`ces/spell_service.lua` & `magic/serve.mjs`):
 1. `read_guide` — Dialect ABIs (`overview`, `c-kit`, `c-wasm`, `lua-wasm`, `coral-room`, `tracker`, `classic`, `all`)
@@ -60,6 +65,7 @@ Exposed over `POST /m/<machine-id>/mcp` (`ces/spell_service.lua` & `magic/serve.
 11. `atlas_packs` — List mounted `/c/<sha256>` pack URLs & sourcing mirrors
 12. `machine_state` — Read/write/export/import browser IndexedDB `store` over RAM-only WS RPC
 13. `machine_drive` — Drive live running OS/world with bounded `key`/`text`/`paste`/`mouse` actions without rebooting
+14. `discover_peers` — List live CES rock peers (`ces.peers()`), federated spell services, signed Lichen `/k/<pub>/archive-*` heads, and opaque `lichen:r1:...` wind rooms
 
 ---
 
