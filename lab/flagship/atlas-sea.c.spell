@@ -1,0 +1,1072 @@
+#! c-kit
+/* keys: [CLICK] X-ray mind  [1] Scent  [2] Tempest  [3] P2P Rift  [SPACE] Pause */
+/* ATLAS SEA II - Persistent P2P Living Archipelago & Slow-Mail Oracle (60 FPS WASM32) */
+
+#define GW 160
+#define GH 100
+#define GC 16000
+#define MW 320
+#define MH 200
+#define MC 64000
+#define ME 96
+#define MP 128
+#define R rgb
+#define C iclamp
+#define F fill_rect
+#define T draw_text
+#define S stroke_rect
+#define O blend_oval
+#define K krand
+#define A iabs
+#define W draw_text_w
+
+int frame_w(void) { return 0; }
+
+unsigned char te[GC], tb[GC], trv[GC], ttr[GC], tfi[GC], tas[GC], tsp[GC], tsc[GC], trn[GC], twt[GC], tpt[GC], twk[GC];
+unsigned char mr[MC], mg[MC], mb[MC], msx[MC], msy[MC], mta[MC], mjt[MC];
+int mpx[MC], mapx[2048];
+int lcw = 0, lch = 0, tdirty = 1;
+
+int ek[ME], ex[ME], ey[ME], evx[ME], evy[ME], ehp[ME], emh[ME], een[ME], eag[ME], ern[ME], ekl[ME];
+int ego[ME], etg[ME], ehx[ME], ehy[ME], ecd[ME], erc[ME], efl[ME], eau[ME];
+int esn[ME], esd[ME], esr[ME], esc[ME], escd[ME], efi[ME], efid[ME];
+int eom[ME], eox[ME], eoy[ME], eoi[ME], eok[ME], eoa[ME];
+char enm[ME * 16], epr[ME * 8], edd[ME * 32], eot[ME * 96];
+
+int pl[MP], pxa[MP], pya[MP], pvx[MP], pvy[MP], pco[MP], pkn[MP];
+char chl[192], tale[48], lpeer[8], sb[160], sb2[64], cmsg[512], oms[128], loms[128];
+int winit = 0, wtk = 0, wpau = 0, wsd = 1337, wtl = 0, wsl = -1, whv = -1;
+int wland = 1, wash = 0, wmo = 0, wmi = 0, woc = 0;
+int sph = 340, sday = 1, slx = 80, sly = -95, salt = 210, ssr = 256, ssg = 252, ssb = 240, samb = 222, snit = 0;
+int pkx[6], pky[6], pknm = 0, rnx[4], rny[4], rnnm = 0, _ox = 0, _oy = 0, _sc = 1;
+
+/* String & lookup helpers */
+int slen(const char *s){int n=0;while(s[n])n++;return n;}
+int scpy(char *d,const char *s,int c){int i=0;while(s[i]&&i<c-1){d[i]=s[i];i++;}d[i]=0;return i;}
+int scat(char *d,const char *s,int c){int i=slen(d),j=0;while(s[j]&&i<c-1)d[i++]=s[j++];d[i]=0;return i;}
+int scati(char *d,int v,int c){
+  char t[16];int p=0,ng=0;if(!v)return scat(d,"0",c);if(v<0){ng=1;v=-v;}
+  while(v>0&&p<14){t[p++]=(char)(48+v%10);v/=10;}if(ng)t[p++]=45;
+  for(int i=0;i<p/2;i++){char x=t[i];t[i]=t[p-1-i];t[p-1-i]=x;}t[p]=0;return scat(d,t,c);
+}
+int sb0(void){sb[0]=0;return 0;}
+int sba(const char *s){return scat(sb,s,160);}
+int sbi(int v){return scati(sb,v,160);}
+int seq(const char *a,const char *b){int i=0;while(1){if(a[i]!=b[i])return 0;if(!a[i])return 1;i++;}}
+int clow(int c){return (c>=65&&c<=90)?c+32:c;}
+int ieq(const char *a,const char *b){int i=0;while(1){int ca=clow(a[i]),cb=clow(b[i]);if(ca!=cb)return 0;if(!ca)return 1;i++;}}
+int iany(const char *h,const char *lst){
+  int p=0;while(lst[p]){int e=p;while(lst[e]&&lst[e]!=124)e++;int ln=e-p;
+    if(ln>0)for(int i=0;h[i];i++){int j=0;while(j<ln&&h[i+j]&&clow(h[i+j])==clow(lst[p+j]))j++;if(j==ln)return 1;}
+    p=lst[e]?e+1:e;}return 0;
+}
+int odir(int x,int y,int dm){return ((dm&1)?x*4:0)+((dm&2)?(GW-x)*4:0)+((dm&4)?(GH-y)*4:0)+((dm&8)?y*4:0);}
+int spint(const char *s){int i=0,ng=0,v=0;if(s[0]==45){ng=1;i=1;}while(s[i]>=48&&s[i]<=57)v=v*10+s[i++]-48;return ng?-v:v;}
+int hch(int v){v&=15;return v<10?48+v:87+v;}
+int log_ch(const char *m){scpy(chl+96,chl,96);scpy(chl,m,96);return 0;}
+int pword(const char *tbl,int idx,char *o,int cap){
+  int c=1;for(int i=0;tbl[i];i++)if(tbl[i]==124)c++;
+  int w=(idx&1023)%c,u=0,p=0,j=0;while(tbl[p]&&u<w){if(tbl[p]==124)u++;p++;}
+  while(tbl[p]&&tbl[p]!=124&&j<cap-1)o[j++]=tbl[p++];o[j]=0;return j;
+}
+const char *dname(int d){if(d==0)return "E";if(d==1)return "SE";if(d==2)return "S";if(d==3)return "SW";if(d==4)return "W";if(d==5)return "NW";if(d==6)return "N";return "NE";}
+int vdir(int dx,int dy){int ax=A(dx),ay=A(dy);if(ax>ay*2)return dx>=0?0:4;if(ay>ax*2)return dy>=0?2:6;return dx>=0?(dy>=0?1:7):(dy>=0?3:5);}
+const char *klbl(int k){if(k==1)return "SUN";if(k==2)return "TEMPEST";if(k==3)return "VILLAGE";if(k==4)return "HERO";if(k==5)return "DRAGON";if(k==6)return "LICH";if(k==7)return "DEER";if(k==8)return "BARD";return k==9?"P2P RIFT":"RENEWAL";}
+int kcol(int k){if(k==1)return R(232,176,56);if(k==2)return R(196,188,172);if(k==3)return R(224,159,36);if(k==4)return R(228,194,126);if(k==5)return R(214,76,54);if(k==6)return R(124,186,144);if(k==7)return R(206,156,104);if(k==8)return R(224,159,36);return k==9?R(194,132,208):R(68,168,124);}
+
+/* 5-octave integer fBm archipelago & steepest-descent rivers */
+int h2(int x,int y,int s){unsigned int h=(unsigned int)(x*374761393+y*668265263+s*1442695041);h=(h^(h>>13))*1274126177U;return (int)((h^(h>>16))&1023U);}
+int vn(int x,int y,int s){
+  int ix=x>>8,iy=y>>8,tx=x&255,ty=y&255,fx=(tx*tx*(768-2*tx))>>16,fy=(ty*ty*(768-2*ty))>>16;
+  int a=h2(ix,iy,s),b=h2(ix+1,iy,s),c=h2(ix,iy+1,s),d=h2(ix+1,iy+1,s),n0=a+(((b-a)*fx)>>8),n1=c+(((d-c)*fx)>>8);
+  return n0+(((n1-n0)*fy)>>8);
+}
+int fbm5(int x,int y,int s){return (vn(x,y,s)*52+vn(x*2,y*2,s+17)*26+vn(x*4,y*4,s+37)*13+vn(x*8,y*8,s+73)*6+vn(x*16,y*16,s+131)*3)/100;}
+int dome(int x,int y,int cx,int cy,int rx,int ry){int dx=((x-cx)*256)/rx,dy=((y-cy)*256)/ry,d2=(dx*dx+dy*dy)>>8;if(d2>=256)return 0;int u=256-d2;return (u*u)>>8;}
+int is_land(int x,int y){return x>=0&&x<GW&&y>=0&&y<GH&&tb[y*GW+x]>=3&&tb[y*GW+x]!=9;}
+int is_walk(int x,int y){return x>=1&&x<GW-1&&y>=1&&y<GH-1&&tb[y*GW+x]>=3;}
+
+int build_tile(int tx, int ty) {
+  int idx=ty*GW+tx, e=te[idx], b=tb[idx];
+  int eL=tx>0?te[idx-1]:e, eR=tx<GW-1?te[idx+1]:e, eU=ty>0?te[idx-GW]:e, eD=ty<GH-1?te[idx+GW]:e;
+  int nl=(eL>=94||eR>=94||eU>=94||eD>=94);
+  for (int sy=0; sy<2; sy++) for (int sx=0; sx<2; sx++) {
+    int mxp=tx*2+sx, myp=ty*2+sy, p=myp*MW+mxp, h=h2(mxp,myp,wsd+911), j=(h&15)-8, r=24, g=62, bl=94, tg=4;
+    if (trv[idx] && e>=92) { r=66+(j>>1); g=168+(j>>1); bl=188+(j>>1); tg=6; if ((sx^sy)==0 && (h&3)==0) { r+=34; g+=34; bl+=22; } }
+    else if (b==0) { int d=C(e,0,58); r=24+(d>>3)+(j>>2); g=60+(d>>2)+(j>>2); bl=94+(d>>1)+(j>>2); tg=0; }
+    else if (b==1) { int d=C(e-58,0,26); r=34+(d>>1)+(j>>2); g=98+d+(j>>2); bl=128+d+(j>>2); tg=1; }
+    else if (b==2) { int d=C(e-84,0,10); r=72+d*4+(j>>2); g=172+d*4+(j>>2); bl=174+d*2+(j>>2); tg=2; if (nl && ((h&3)==0||e>=91)) { r=188+(j>>1); g=228+(j>>1); bl=216+(j>>1); tg=3; } }
+    else if (b==3) { int d=C(e-94,0,10); r=232-d+(j>>1); g=212-d+(j>>1); bl=156-d+(j>>1); if ((h&7)==0) { r-=12; g-=10; bl-=8; } }
+    else if (b==4) { int d=C(e-104,0,32); r=126-(d>>1)+(j>>1); g=182-(d>>2)+(j>>1); bl=88-(d>>2)+(j>>2); if ((h&15)==0) { r+=34; g+=26; bl+=6; } else if ((h&7)==1) { r-=12; g-=12; bl-=6; } }
+    else if (b==5) {
+      int d=C(e-136,0,36);
+      if (ttr[idx]>20) { int cr=(!sx&&!sy)||(h&3)==0; r=62-(d>>3)+(cr?20:-8)+(j>>2); g=124-(d>>2)+(cr?28:-14)+(j>>2); bl=70-(d>>3)+(cr?10:-6)+(j>>2); }
+      else { r=118+(j>>1); g=166+(j>>1); bl=84+(j>>2); }
+    } else if (b==6) { int d=C(e-172,0,30); r=188-(d>>1)+j; g=148-(d>>1)+(j>>1); bl=96-(d>>2)+(j>>1); if (sy&&(h&3)==0) { r-=18; g-=15; bl-=10; } }
+    else if (b==7) { int d=C(e-202,0,22); r=132+(d>>1)+j; g=120+(d>>1)+j; bl=112+(d>>1)+j; }
+    else { r=246+(j>>2); g=242+(j>>2); bl=234+(j>>2); tg=5; if (sy&&(h&3)==0) { r-=24; g-=16; bl-=4; } }
+    if (trn[idx] && (sx||sy)) { r=74; g=84; bl=86; tg=7; }
+    mr[p]=(unsigned char)C(r,0,255); mg[p]=(unsigned char)C(g,0,255); mb[p]=(unsigned char)C(bl,0,255);
+    mta[p]=(unsigned char)tg; mjt[p]=(unsigned char)(h&255);
+    int gx=b<3?0:(eR-eL)*4, gy=b<3?0:(eD-eU)*4;
+    if (b==5 && ttr[idx]>20) { gx+=sx?16:-16; gy+=sy?16:-16; }
+    msx[p]=(unsigned char)C(128+gx,0,255); msy[p]=(unsigned char)C(128+gy,0,255);
+  }
+  return 0;
+}
+
+int carve_river(int sx, int sy) {
+  int cx = sx, cy = sy;
+  for (int st = 0; st < 140; st++) {
+    int idx = cy * GW + cx; if (te[idx] < 92) break;
+    if (trv[idx] < 3) trv[idx]++; if (te[idx] >= 94) tb[idx] = 9;
+    int be = 999, bx = -1, by = -1;
+    for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+      if (!dx && !dy) continue;
+      int nx = cx + dx, ny = cy + dy; if (nx < 1 || nx >= GW - 1 || ny < 1 || ny >= GH - 1) continue;
+      int ni = ny * GW + nx, ne = te[ni] + (trv[ni] && te[ni] >= te[idx] ? 24 : 0);
+      if (ne < be) { be = ne; bx = nx; by = ny; }
+    }
+    if (bx < 0) break;
+    if (be >= te[idx] && te[by * GW + bx] > 91) te[by * GW + bx] = (unsigned char)(te[idx] - 1);
+    cx = bx; cy = by;
+  }
+  return 0;
+}
+
+int gen_world(int seed) {
+  wsd=seed; wland=0; pknm=0; rnnm=0;
+  for (int y=0; y<GH; y++) for (int x=0; x<GW; x++) {
+    int idx=y*GW+x, wx=x*11+((vn(x*16,y*16,seed+501)-512)>>1), wy=y*11+((vn(x*16,y*16,seed+709)-512)>>1);
+    int n=fbm5(wx,wy,seed), dm=dome(x,y,46,48,39,31), d=dome(x,y,106,44,43,33); if (d>dm) dm=d;
+    d=(dome(x,y,76,74,24,19)*215)>>8; if (d>dm) dm=d;
+    d=(dome(x,y,128,68,22,18)*198)>>8; if (d>dm) dm=d;
+    d=(dome(x,y,74,24,24,16)*190)>>8; if (d>dm) dm=d;
+    int ed=x<GW-1-x?x:GW-1-x; if (y<ed) ed=y; if (GH-1-y<ed) ed=GH-1-y;
+    int pk=dome(x,y,41,45,16,14); d=dome(x,y,111,39,17,15); if (d>pk) pk=d;
+    d=(dome(x,y,78,73,11,9)*175)>>8; if (d>pk) pk=d;
+    int h=C(((((n*114)>>10)+((dm*122)>>8)+((pk*84)>>8)+(((vn(x*32,y*32,seed+823)-512)*pk)>>11))*(ed<11?ed*23:256))>>8,4,252);
+    te[idx]=(unsigned char)h; trv[idx]=tfi[idx]=tas[idx]=tsp[idx]=tsc[idx]=trn[idx]=twt[idx]=ttr[idx]=tpt[idx]=twk[idx]=0;
+    int bio=8;
+    if (h<58) bio=0; else if (h<84) bio=1; else if (h<94) bio=2; else if (h<104) bio=3;
+    else if (h<136) bio=4; else if (h<172) { bio=5; ttr[idx]=(unsigned char)(64+(h2(x,y,seed+33)&31)); }
+    else if (h<202) bio=6; else if (h<224) bio=7;
+    tb[idx]=(unsigned char)bio; if (h>=94) wland++;
+  }
+  for (int k=0; k<5; k++) {
+    int be=185, bx=-1, by=-1;
+    for (int y=10; y<GH-10; y++) for (int x=10; x<GW-10; x++) {
+      int e=te[y*GW+x]; if (e<=be) continue;
+      int ok=1; for (int j=0; j<pknm; j++) if (iabs(x-pkx[j])+iabs(y-pky[j])<24) ok=0;
+      if (ok) { be=e; bx=x; by=y; }
+    }
+    if (bx>=0) { pkx[pknm]=bx; pky[pknm]=by; pknm++; }
+  }
+  for (int i=0; i<pknm; i++) {
+    int ox=(i&1)?4:-4; carve_river(C(pkx[i]+ox,4,GW-5),C(pky[i]+5,4,GH-5));
+    if (i<2) carve_river(C(pkx[i]-ox,4,GW-5),C(pky[i]-4,4,GH-5));
+  }
+  for (int y=2; y<GH-2; y++) for (int x=2; x<GW-2; x++) if (trv[y*GW+x])
+    for (int dy=-2; dy<=2; dy++) for (int dx=-2; dx<=2; dx++) { int n=(y+dy)*GW+x+dx; if ((tb[n]==6&&te[n]<188)||(tb[n]==3&&te[n]>98)) tb[n]=4; }
+  for (int r=0; r<3; r++) {
+    int bs=-1, bx=-1, by=-1;
+    for (int y=12; y<GH-12; y+=2) for (int x=12; x<GW-12; x+=2) {
+      int b=tb[y*GW+x]; if (b<5||b>7) continue;
+      int ok=1; for (int j=0; j<rnnm; j++) if (iabs(x-rnx[j])+iabs(y-rny[j])<34) ok=0;
+      for (int j=0; j<pknm; j++) if (iabs(x-pkx[j])+iabs(y-pky[j])<12) ok=0;
+      int sc=(h2(x,y,seed+409)&127)+(b==6?40:0); if (ok&&sc>bs) { bs=sc; bx=x; by=y; }
+    }
+    if (bx>=0) { rnx[rnnm]=bx; rny[rnnm]=by; rnnm++; trn[by*GW+bx]=1; trn[by*GW+bx+1]=1; }
+  }
+  for (int y=0; y<GH; y++) for (int x=0; x<GW; x++) build_tile(x,y);
+  tdirty=1; return 0;
+}
+
+/* Particles, entity lifecycle & steering */
+int add_p(int x, int y, int vx, int vy, int col, int k) {
+  for (int i=0; i<MP; i++) if (pl[i]<=0) { pxa[i]=x; pya[i]=y; pvx[i]=vx; pvy[i]=vy; pco[i]=col; pkn[i]=k; pl[i]=k==2?38:(k==3?14:22+(K()&15)); return i; }
+  return -1;
+}
+int spawn_e(int k, int tx, int ty, const char *nm, int hp) {
+  int s=-1; for (int i=0; i<ME; i++) if (!ek[i]) { s=i; break; }
+  if (s<0) return -1;
+  ek[s]=k; ex[s]=C(tx,1,GW-2)*256+128; ey[s]=C(ty,1,GH-2)*256+128;
+  evx[s]=evy[s]=eag[s]=ern[s]=ekl[s]=erc[s]=eau[s]=esr[s]=esc[s]=escd[s]=efi[s]=efid[s]=eom[s]=eox[s]=eoy[s]=eok[s]=eoa[s]=0;
+  ehp[s]=emh[s]=hp; een[s]=56; ego[s]=1; etg[s]=esn[s]=eoi[s]=-1; ehx[s]=C(tx,1,GW-2); ehy[s]=C(ty,1,GH-2);
+  ecd[s]=20+(K()&31); efl[s]=20; esd[s]=999; eot[s*96]=epr[s*8]=0;
+  scpy(enm+s*16,nm,16); scpy(edd+s*32,"native",32); return s;
+}
+int kill_e(int id) { if (id>=0 && id<ME) { ek[id]=0; if (wsl==id) wsl=-1; if (whv==id) whv=-1; } return 0; }
+int cnt_k(int k) { int c=0; for (int i=0; i<ME; i++) if (ek[i]==k) c++; return c; }
+int cnt_all(void) { int c=0; for (int i=0; i<ME; i++) if (ek[i]) c++; return c; }
+int dtiles(int a, int b) { int dx=(ex[b]-ex[a])>>8, dy=(ey[b]-ey[a])>>8; return isqrt(dx*dx+dy*dy); }
+int fnear(int self, int k, int md) {
+  int best=-1, bd=md; for (int i=0; i<ME; i++) if (i!=self && ek[i]==k) { int d=dtiles(self,i); if (d<bd) { bd=d; best=i; } } return best;
+}
+int steer_ex(int i, int tx, int ty, int spd, int fly, int pilg) {
+  int dx=tx-ex[i], dy=ty-ey[i], ax=A(dx), ay=A(dy), mg=ax>ay?ax+(ay>>1):ay+(ax>>1);
+  if (mg<16) { evx[i]=evy[i]=0; return 1; }
+  int vx=(dx*spd)/mg, vy=(dy*spd)/mg, nx=C(ex[i]+vx,512,(GW-2)*256), ny=C(ey[i]+vy,512,(GH-2)*256);
+  if (fly || is_walk(nx>>8,ny>>8)) { ex[i]=nx; ey[i]=ny; evx[i]=vx; evy[i]=vy; return 0; }
+  if ((!pilg || ax>256) && is_walk(nx>>8,ey[i]>>8)) { ex[i]=nx; evx[i]=vx; evy[i]=0; return 0; }
+  if ((!pilg || ay>256) && is_walk(ex[i]>>8,ny>>8)) { ey[i]=ny; evx[i]=0; evy[i]=vy; return 0; }
+  if (pilg) {
+    int fvx=(vx*2)/3, fvy=(vy*2)/3; if (!fvx && vx) fvx=vx>0?1:-1; if (!fvy && vy) fvy=vy>0?1:-1;
+    ex[i]=C(ex[i]+fvx,512,(GW-2)*256); ey[i]=C(ey[i]+fvy,512,(GH-2)*256); evx[i]=fvx; evy[i]=fvy; return 0;
+  }
+  int px=C(ex[i]-vy,512,(GW-2)*256), py=C(ey[i]+vx,512,(GH-2)*256);
+  if (is_walk(px>>8,py>>8)) { ex[i]=px; ey[i]=py; } return 0;
+}
+int steer(int i, int tx, int ty, int spd, int fly) { return steer_ex(i, tx, ty, spd, fly, 0); }
+int wear_path(int i, int amt, int cap) {
+  if (!evx[i] && !evy[i]) return 0;
+  int tx=ex[i]>>8, ty=ey[i]>>8; if (tx<1 || tx>=GW-1 || ty<1 || ty>=GH-1) return 0;
+  int idx=ty*GW+tx, b=tb[idx];
+  if ((b==4 || (b==5 && ttr[idx]<=24)) && !trv[idx] && !tfi[idx] && !tas[idx]) {
+    int nv=tpt[idx]+amt; if (nv>cap) nv=cap; if (nv>tpt[idx]) tpt[idx]=(unsigned char)nv;
+  }
+  return 0;
+}
+int step_pilgrim(int i, int spd, int fly) {
+  int cx=ex[i]>>8, cy=ey[i]>>8;
+  if (eom[i]>1 || fly || is_walk(cx,cy)) eom[i]--;
+  if (eoi[i]>=0 && eoi[i]<ME && ek[eoi[i]]) { eox[i]=ex[eoi[i]]>>8; eoy[i]=ey[eoi[i]]>>8; } else if (eoi[i]>=0) eoi[i]=-1;
+  if (cx>=1 && cx<GW-1 && cy>=1 && cy<GH-1) {
+    int idx=cy*GW+cx; if (twk[idx]<232) twk[idx]=232;
+    if (cx+1<GW-1 && twk[idx+1]<104) twk[idx+1]=104;
+    if (cy+1<GH-1 && twk[idx+GW]<104) twk[idx+GW]=104;
+  }
+  if ((wtk%10)==(i%10)) add_p(ex[i],ey[i],(K()&7)-4,-8,R(224,159,36),0);
+  ego[i]=21; etg[i]=eoi[i];
+  int tx=eox[i]*256+128, ty=eoy[i]*256+128, dx=(tx-ex[i])>>8, dy=(ty-ey[i])>>8;
+  if (isqrt(dx*dx+dy*dy)<=3) {
+    if (!eoa[i]) {
+      eoa[i]=1; ern[i]++; add_p(ex[i],ey[i],0,0,R(224,159,36),2); snd_play(528,70,1,22); snd_play(792,100,1,20);
+      sb0(); sba(enm+i*16); sba(" fulfilled the oracle pilgrimage"); log_ch(sb); if (eom[i]>420) eom[i]=420;
+    }
+    if (ek[i]==4 && eoi[i]>=0 && (ek[eoi[i]]==5 || ek[eoi[i]]==6)) return 0;
+    return 1;
+  }
+  steer_ex(i,tx,ty,spd,fly,1); if (!fly && (wtk&1)==0) wear_path(i,16,230); return 1;
+}
+int fscent(int i, int spd) {
+  int tx=ex[i]>>8, ty=ey[i]>>8, bs=0, bx=tx, by=ty;
+  for (int dy=-8; dy<=8; dy+=2) for (int dx=-8; dx<=8; dx+=2) {
+    int nx=C(tx+dx,1,GW-2), ny=C(ty+dy,1,GH-2); if (tsc[ny*GW+nx]>bs) { bs=tsc[ny*GW+nx]; bx=nx; by=ny; }
+  }
+  return steer(i,bx*256+128,by*256+128,spd,0);
+}
+int flee(int i, int th, int spd) { return steer(i,C(ex[i]*2-ex[th],512,(GW-2)*256),C(ey[i]*2-ey[th],512,(GH-2)*256),spd,0); }
+int ignite(int tx, int ty, int st) {
+  if (tx<1 || tx>=GW-1 || ty<1 || ty>=GH-1) return 0;
+  int idx=ty*GW+tx, b=tb[idx]; if ((b!=5 && b!=4) || trv[idx] || twt[idx]>20 || tas[idx]>40 || wash*12>wland) return 0;
+  if (tfi[idx]<st) tfi[idx]=(unsigned char)C(st,0,255); return 1;
+}
+int drop_scent(int tx, int ty) {
+  for (int dy=-9; dy<=9; dy++) for (int dx=-9; dx<=9; dx++) {
+    int nx=tx+dx, ny=ty+dy, d2=dx*dx+dy*dy; if (nx<1 || nx>=GW-1 || ny<1 || ny>=GH-1 || d2>81) continue;
+    int nv=tsc[ny*GW+nx]+(232-(d2*220)/81); tsc[ny*GW+nx]=(unsigned char)(nv>255?255:nv);
+  }
+  add_p(tx*256+128,ty*256+128,0,0,R(224,159,36),2); snd_play(528,70,1,32); snd_play(660,90,2,24); return 0;
+}
+int sense_e(int i) {
+  int tx=ex[i]>>8, ty=ey[i]>>8, bs=20, bx=tx, by=ty;
+  for (int dy=-18; dy<=18; dy+=3) if (ty+dy>=1 && ty+dy<GH-1)
+    for (int dx=-18; dx<=18; dx+=3) if (tx+dx>=1 && tx+dx<GW-1 && tsc[(ty+dy)*GW+tx+dx]>bs) { bs=tsc[(ty+dy)*GW+tx+dx]; bx=tx+dx; by=ty+dy; }
+  esc[i]=bs>20?isqrt((bx-tx)*(bx-tx)+(by-ty)*(by-ty)):0; if (bs>20) escd[i]=vdir(bx-tx,by-ty);
+  int bf=99, fx=tx, fy=ty;
+  for (int dy=-12; dy<=12; dy+=2) if (ty+dy>=1 && ty+dy<GH-1)
+    for (int dx=-12; dx<=12; dx+=2) if (tx+dx>=1 && tx+dx<GW-1 && tfi[(ty+dy)*GW+tx+dx]>20) { int d=isqrt(dx*dx+dy*dy); if (d<bf) { bf=d; fx=tx+dx; fy=ty+dy; } }
+  efi[i]=bf<99?bf:0; if (bf<99) efid[i]=vdir(fx-tx,fy-ty);
+  int best=-1, bd=34, mk=ek[i];
+  for (int j=0; j<ME; j++) { if (j==i || !ek[j] || ek[j]==1 || (mk==7 && ek[j]==7) || (mk==10 && ek[j]==10)) continue; int d=dtiles(i,j); if (d<bd) { bd=d; best=j; } }
+  esn[i]=best; esd[i]=bd; if (best>=0) esr[i]=vdir(ex[best]-ex[i],ey[best]-ey[i]); return 0;
+}
+
+/* P2P Rift & Slow-Mail AI Oracle codecs (`M|...` & `O|...` over `chan`, `oracle_msg` over `store`) */
+int rift_send(int rid, int eid) {
+  int k=ek[eid]; const char *ts=k==5?"DRAGON":(k==8?"BARD":"HERO");
+  cmsg[0]=0; scat(cmsg,"M|",512); scat(cmsg,lpeer,512); scat(cmsg,"|",512); scat(cmsg,ts,512);
+  scat(cmsg,"|",512); scat(cmsg,enm+eid*16,512); scat(cmsg,"|",512); scati(cmsg,ehp[eid],512);
+  scat(cmsg,"|",512); scati(cmsg,ern[eid],512); scat(cmsg,"|",512); scat(cmsg,edd+eid*32,512);
+  chan_send(cmsg); sb0(); sba(enm+eid*16); sba(" stepped through the P2P Rift"); log_ch(sb);
+  ern[rid]++; efl[rid]=40; wmo++; add_p(ex[rid],ey[rid],0,0,R(194,132,208),2);
+  snd_play(440,80,1,30); snd_play(554,90,1,26); snd_play(659,120,2,24); kill_e(eid); return 0;
+}
+int pfld(const char *s, int p, char *o, int c) { int i=0; while (s[p] && s[p]!=124) { if (i<c-1) o[i++]=s[p]; p++; } o[i]=0; return s[p]==124?p+1:p; }
+int rift_recv_msg(int rid, const char *msg) {
+  if (rid<0 || rid>=ME || !ek[rid]) return 0;
+  char pr[8], ts[16], nm[16], hs[12], rs[12], dd[32];
+  int p=pfld(msg,2,pr,8); p=pfld(msg,p,ts,16); p=pfld(msg,p,nm,16); p=pfld(msg,p,hs,12); p=pfld(msg,p,rs,12); pfld(msg,p,dd,32);
+  if (!pr[0] || !nm[0] || seq(pr,lpeer)) return 0;
+  int k=seq(ts,"DRAGON")?5:(seq(ts,"BARD")?8:4), rx=ex[rid]>>8, ry=ey[rid]>>8, sx=rx, sy=ry;
+  int lim=k==5?5:(k==8?8:10);
+  if (cnt_k(k)>=lim || cnt_all()>=ME-12) return 0;
+  for (int r=1; r<=4; r++) {
+    if (is_walk(rx+r,ry)) { sx=rx+r; sy=ry; break; } if (is_walk(rx-r,ry)) { sx=rx-r; sy=ry; break; }
+    if (is_walk(rx,ry+r)) { sx=rx; sy=ry+r; break; } if (is_walk(rx,ry-r)) { sx=rx; sy=ry-r; break; }
+  }
+  int nid=spawn_e(k,sx,sy,nm,k==5?220:100);
+  if (nid>=0) {
+    ehp[nid]=C(spint(hs),35,220); ern[nid]=C(spint(rs),0,99); erc[nid]=480; efl[nid]=48;
+    scpy(epr+nid*8,pr,8); scpy(edd+nid*32,dd[0]?dd:"riftborn",32);
+    ern[rid]++; efl[rid]=44; wmi++; add_p(ex[rid],ey[rid],0,0,R(224,159,36),2);
+    snd_play(659,75,1,28); snd_play(523,85,1,26); snd_play(784,120,2,28);
+    sb0(); sba(nm); sba(" crossed rift from @"); sba(pr); log_ch(sb); scpy(tale,sb,48);
+  }
+  return 0;
+}
+int pick_oracle_dst(int id, const char *prp) {
+  int sx=ex[id]>>8, sy=ey[id]>>8;
+  int dm=iany(prp,"east")|(iany(prp,"west")<<1)|(iany(prp,"north")<<2)|(iany(prp,"south")<<3);
+  eoi[id]=-1; eox[id]=GW/2; eoy[id]=GH/2; eok[id]=7; eoa[id]=0;
+  if (iany(prp,"peak|dragon|fire|summit|wyrm|flame")) {
+    int dr=iany(prp,"peak|summit")?-1:fnear(id,5,220);
+    if (dr>=0) { eoi[id]=dr; eox[id]=ex[dr]>>8; eoy[id]=ey[dr]>>8; eok[id]=1; return 0; }
+    int bp=-1, bs=-99999;
+    for (int j=0; j<pknm; j++) { int d=A(pkx[j]-sx)+A(pky[j]-sy), sc=dm?odir(pkx[j],pky[j],dm):(d<10?-d-400:-d); if (sc>bs) { bs=sc; bp=j; } }
+    if (bp>=0) { eox[id]=pkx[bp]; eoy[id]=pky[bp]; eok[id]=2; return 0; }
+  }
+  if (iany(prp,"rift|portal|sea|coast|shore|gate")) {
+    int rf=fnear(id,9,220);
+    if (rf>=0) { eoi[id]=rf; eox[id]=ex[rf]>>8; eoy[id]=ey[rf]>>8; eok[id]=3; return 0; }
+    int bs=-99999;
+    for (int y=8; y<GH-8; y+=3) for (int x=8; x<GW-8; x+=3) if (tb[y*GW+x]==3) { int sc=dm?odir(x,y,dm):-(A(x-sx)+A(y-sy)); if (sc>bs) { bs=sc; eox[id]=x; eoy[id]=y; } }
+    eok[id]=3; return 0;
+  }
+  if (iany(prp,"village|hearth|home|oakhaven|saltmere|redford|ashwick")) {
+    int bv=-1, bs=-99999;
+    for (int j=0; j<ME; j++) if (ek[j]==3) {
+      int vx=ex[j]>>8, vy=ey[j]>>8, sc=iany(prp,enm+j*16)?100000:(dm?odir(vx,vy,dm):-(A(vx-sx)+A(vy-sy)));
+      if (sc>bs) { bs=sc; bv=j; }
+    }
+    if (bv>=0) { eoi[id]=bv; eox[id]=ex[bv]>>8; eoy[id]=ey[bv]>>8; eok[id]=4; return 0; }
+  }
+  if (iany(prp,"lich|dark|ruin|monolith|shadow")) {
+    int lc=fnear(id,6,220);
+    if (lc>=0) { eoi[id]=lc; eox[id]=ex[lc]>>8; eoy[id]=ey[lc]>>8; eok[id]=5; return 0; }
+    int br=-1, bs=-99999;
+    for (int j=0; j<rnnm; j++) { int sc=dm?odir(rnx[j],rny[j],dm):-(A(rnx[j]-sx)+A(rny[j]-sy)); if (sc>bs) { bs=sc; br=j; } }
+    if (br>=0) { eox[id]=rnx[br]; eoy[id]=rny[br]; eok[id]=6; return 0; }
+  }
+  int bs=-99999;
+  for (int j=0; j<pknm; j++) { int sc=A(pkx[j]-sx)+A(pky[j]-sy)+(odir(pkx[j],pky[j],dm)>>1); if (sc>bs) { bs=sc; eox[id]=pkx[j]; eoy[id]=pky[j]; } }
+  for (int j=0; j<rnnm; j++) { int sc=A(rnx[j]-sx)+A(rny[j]-sy)+(odir(rnx[j],rny[j],dm)>>1); if (sc>bs) { bs=sc; eox[id]=rnx[j]; eoy[id]=rny[j]; } }
+  eok[id]=7; return 0;
+}
+int apply_oracle(const char *tgt, const char *prp) {
+  if (!prp || !prp[0]) return 0;
+  int all=(!tgt || !tgt[0] || ieq(tgt,"all") || seq(tgt,"*")), wh=ieq(tgt,"hero"), wd=ieq(tgt,"dragon"), wb=ieq(tgt,"bard"), hit=0, fi=-1;
+  for (int i=0; i<ME; i++) {
+    int k=ek[i]; if (k!=4 && k!=5 && k!=8) continue;
+    if (all || (wh && k==4) || (wd && k==5) || (wb && k==8) || ieq(enm+i*16,tgt)) {
+      scpy(eot+i*96,prp,96); eom[i]=1500; efl[i]=28; pick_oracle_dst(i,prp); ego[i]=21; etg[i]=eoi[i];
+      add_p(ex[i],ey[i],0,0,R(224,159,36),2); if (fi<0) fi=i; hit++;
+    }
+  }
+  if (hit>0) {
+    woc++; tdirty=1; snd_play(392,85,1,22); snd_play(587,120,1,20);
+    sb0(); sba("Oracle to "); sba(all?"all":(fi>=0?enm+fi*16:tgt)); sba(": "); sba(prp); log_ch(sb);
+  }
+  return hit;
+}
+int parse_oracle_line(const char *raw) {
+  int p=(raw[0]==79 && raw[1]==124)?2:0, sep=-1; char tgt[24], prp[96];
+  for (int i=p; raw[i]; i++) if (raw[i]==124) { sep=i; break; }
+  if (sep>=0) { pfld(raw,p,tgt,24); scpy(prp,raw+sep+1,96); } else { scpy(tgt,"all",24); scpy(prp,raw+p,96); }
+  return apply_oracle(tgt,prp);
+}
+int poll_oracle_store(void) {
+  int n=store_get("oracle_msg",oms,127);
+  if (n<=0 || !oms[0]) { loms[0]=0; return 0; }
+  if (seq(oms,loms)) return 0;
+  scpy(loms,oms,128); return parse_oracle_line(oms);
+}
+int poll_chan(void) {
+  int rid=-1; for (int j=0; j<ME; j++) if (ek[j]==9) { rid=j; break; }
+  for (int t=0; t<8; t++) {
+    int n=chan_recv(cmsg,511); if (n<=0) break;
+    if (cmsg[0]==77 && cmsg[1]==124) rift_recv_msg(rid,cmsg);
+    else if (cmsg[0]==79 && cmsg[1]==124) parse_oracle_line(cmsg);
+  }
+  return 0;
+}
+
+/* 10 entity-located archetype programs */
+int tick_sun(int i) {
+  if (++sph >= 1800) { sph = 0; sday++; }
+  int ang=(sph*256)/1800, sn=ksin(ang), cs=kcos(ang);
+  ex[i]=GW*128-((cs*GW*108)>>10); ey[i]=2560-((iabs(sn)*1536)>>10);
+  ego[i]=18; een[i]=C((sn+1024)*100/2048,0,100);
+  salt=C((sn+1024)>>3,0,255); slx=(-cs*130)>>10; sly=-72-((iabs(sn)*58)>>10);
+  if (sn>=240) { ssr=256; ssg=252; ssb=240; samb=224; snit=0; }
+  else if (sn>=-240) {
+    int t=((sn+240)*256)/480, wm=256-iabs(t-128)*2;
+    ssr=ilerp(142,256,t)+((wm*24)>>8); ssg=ilerp(152,252,t)+((wm*6)>>8);
+    ssb=ilerp(196,240,t)-((wm*32)>>8); samb=ilerp(166,224,t); snit=256-t;
+  } else {
+    int t=C(((-sn)-240)*256/784,0,256);
+    ssr=ilerp(142,118,t); ssg=ilerp(152,136,t); ssb=ilerp(196,192,t); samb=ilerp(166,154,t); snit=256;
+  }
+  int sl=(wtk&31)*500, en=sl+500; if (en>GC) en=GC; if (!sl) wash=0;
+  for (int idx=sl; idx<en; idx++) {
+    if (tsc[idx]) tsc[idx]=(unsigned char)(tsc[idx]>3?tsc[idx]-3:0);
+    if (twt[idx]) twt[idx]=(unsigned char)(twt[idx]>4?twt[idx]-4:0);
+    if (twk[idx]) twk[idx]=(unsigned char)(twk[idx]>5?twk[idx]-5:0);
+    if (tpt[idx]) {
+      if (twt[idx]>20) tpt[idx]=(unsigned char)(tpt[idx]>4?tpt[idx]-4:0);
+      else if (salt>110 && (K()&7)==0) tpt[idx]=(unsigned char)(tpt[idx]>2?tpt[idx]-2:0);
+      if (tpt[idx]>175 && cnt_k(10)<10 && (K()&63)==0) {
+        int tx=idx%GW, ty=idx/GW, nf=0;
+        for (int j=0; j<ME; j++) if (ek[j]==10 && iabs((ex[j]>>8)-tx)+iabs((ey[j]>>8)-ty)<14) { nf=1; break; }
+        if (!nf) spawn_e(10,tx,ty,"Spore",60);
+      }
+    }
+    if (tfi[idx]) {
+      int tx=idx%GW, ty=idx/GW;
+      if (tfi[idx]>95 && (K()&15)==0) { int d=K()&3; ignite(tx+(d==0?1:(d==1?-1:0)),ty+(d==2?1:(d==3?-1:0)),145); }
+      if (tfi[idx]<=18) {
+        tfi[idx]=0; tas[idx]=185; if (ttr[idx]>18) ttr[idx]-=18;
+        if (cnt_k(10)<10) {
+          int nf=0; for (int j=0; j<ME; j++) if (ek[j]==10 && iabs((ex[j]>>8)-tx)+iabs((ey[j]>>8)-ty)<14) { nf=1; break; }
+          if (!nf) spawn_e(10,tx,ty,"Spore",60);
+        }
+      } else tfi[idx]-=18;
+    } else if (tas[idx] && salt>120 && (K()&15)==0) {
+      if (tas[idx]<=30) { tas[idx]=0; tsp[idx]=180; } else tas[idx]-=30;
+    } else if (tsp[idx] && salt>90) {
+      if (tsp[idx]<=16) { tsp[idx]=0; if (tb[idx]==5 && ttr[idx]<78) { ttr[idx]=78; build_tile(idx%GW,idx/GW); } }
+      else tsp[idx]-=16;
+    }
+    if (tas[idx]) wash++;
+  }
+  if (!cnt_k(2)) { if (++eau[i]>220) { eau[i]=0; int s=spawn_e(2,10,18+K()%(GH-36),"Trade Squall",90); if (s>=0) { een[s]=100; ego[s]=16; } } }
+  else eau[i]=0;
+  if ((wtk%280)==140 && cnt_k(5)<2 && pknm>0) {
+    int pi=K()%pknm; char nm[16]; pword("Cinder|Veyr|Ashen|Pyre|Ember|Skar|Drak|Sable",wtk+pi,nm,16);
+    if (spawn_e(5,pkx[pi],pky[pi],nm,220)>=0) { sb0(); sba(nm); sba(" spread wings over the volcanic peak"); log_ch(sb); }
+  }
+  if ((wtk%260)==90 && salt<160 && cnt_k(6)<2 && rnnm>0) {
+    int ri=K()%rnnm; char nm[16]; pword("Vex|Mor|Nyx|Shade|Orr|Mire|Keth|Wraith",wtk+ri,nm,16);
+    if (spawn_e(6,rnx[ri],rny[ri],nm,96)>=0) { sb0(); sba(nm); sba(" rose from the dark monoliths"); log_ch(sb); }
+  }
+  return 0;
+}
+
+int tick_storm(int i) {
+  ego[i]=16; int tx=ex[i]>>8, ty=ey[i]>>8, vx=24, vy=(ksin((wtk>>2)+i*37)*14)>>10;
+  if (efi[i]>0) {
+    int d=efid[i];
+    if (d==0||d==1||d==7) vx=28; else if (d==3||d==4||d==5) vx=-28;
+    if (d==1||d==2||d==3) vy=24; else if (d==5||d==6||d==7) vy=-24;
+  }
+  ex[i]+=vx; ey[i]+=vy; evx[i]=vx; evy[i]=vy;
+  if ((wtk&3)==0) for (int dy=-7; dy<=7; dy++) if (ty+dy>=1 && ty+dy<GH-1)
+    for (int dx=-7; dx<=7; dx++) if (tx+dx>=1 && tx+dx<GW-1 && dx*dx+dy*dy<=49) {
+      int idx=(ty+dy)*GW+tx+dx; twt[idx]=200;
+      if (tfi[idx]) { tfi[idx]=0; tsp[idx]=210; }
+      if (tas[idx]) { if (tas[idx]<=75) { tas[idx]=0; tsp[idx]=220; } else tas[idx]-=75; }
+    }
+  if (--ecd[i]<=0) {
+    ecd[i]=75+(K()&63); int dr=fnear(i,5,13);
+    if (dr>=0) {
+      ehp[dr]-=34; efl[dr]=26; efl[i]=18; add_p(ex[dr],ey[dr],0,0,R(252,242,168),3);
+      sb0(); sba(ehp[dr]<=0?"Tempest felled ":"Tempest struck "); sba(enm+dr*16); log_ch(sb);
+      if (ehp[dr]<=0) { scpy(tale,sb,48); kill_e(dr); }
+    } else if (is_land(tx,ty) && tb[ty*GW+tx]==5 && (K()&3)==0) {
+      int lx=C(tx+K()%9-4,2,GW-3), ly=C(ty+K()%9-4,2,GH-3);
+      twt[ly*GW+lx]=0; if (ignite(lx,ly,160)) { add_p(lx*256+128,ly*256+128,0,0,R(250,236,152),3); efl[i]=14; }
+    }
+  }
+  if ((wtk&7)==0) een[i]--;
+  if (een[i]<=0 || tx<2 || tx>=GW-2 || ty<2 || ty>=GH-2) kill_e(i);
+  return 0;
+}
+
+int tick_vil(int i) {
+  ego[i]=19; int tx=ex[i]>>8, ty=ey[i]>>8;
+  if ((wtk&31)==(i&31)) {
+    ehp[i]=C(ehp[i]+2,0,emh[i]); een[i]=C(een[i]+3,0,100);
+    for (int dy=-2; dy<=2; dy++) for (int dx=-2; dx<=2; dx++) tfi[(ty+dy)*GW+tx+dx]=0;
+  }
+  if ((wtk&23)==(i&15)) add_p(ex[i]+64,ey[i]-160,4,-14,R(220,214,204),1);
+  if (--ecd[i]<=0 && een[i]>=64) {
+    ecd[i]=175+(K()&63); char nm[16]; int nh=cnt_k(4), nb=cnt_k(8), nd=cnt_k(7);
+    if (nh<7 && (nh<4||(K()&1)==0)) {
+      pword("Kael|Lyra|Orin|Sora|Tarn|Bryn|Vela|Rowan|Nira|Cael|Maren|Dax|Elowen|Torin|Faye|Alden",wtk+i*7,nm,16);
+      if (spawn_e(4,tx+1,ty+1,nm,100)>=0) { een[i]-=24; ern[i]++; sb0(); sba(nm); sba(" set forth from "); sba(enm+i*16); log_ch(sb); }
+    } else if (nb<4 && (K()&1)==0) {
+      pword("Pip|Lark|Wren|Tali|Oren|Milo|Sera|Fenn",wtk+i*5,nm,16); if (spawn_e(8,tx-1,ty+1,nm,75)>=0) een[i]-=18;
+    } else if (nd<9) {
+      int fx=C(tx+K()%9-4,2,GW-3), fy=C(ty+K()%9-4,2,GH-3);
+      if (is_walk(fx,fy)) { pword("Moss|Clover|Fern|Bramble|Hazel|Fawn|Sorrel|Reed",wtk+i,nm,16); spawn_e(7,fx,fy,nm,52); een[i]-=10; }
+    }
+  }
+  return 0;
+}
+
+int tick_hero(int i) {
+  if (erc[i]>0) erc[i]--; if (ecd[i]>0) ecd[i]--;
+  if ((wtk&1)==0) wear_path(i, 16, 230);
+  int tx=ex[i]>>8, ty=ey[i]>>8;
+  if (tfi[ty*GW+tx]>40 && (wtk&7)==0) ehp[i]-=2;
+  if (ehp[i]<48) {
+    int v=fnear(i,3,180);
+    if (v>=0) { ego[i]=5; etg[i]=v; steer(i,ex[v],ey[v],42,0); if (dtiles(i,v)<=3 && (wtk&7)==0) ehp[i]=C(ehp[i]+5,0,emh[i]); return 0; }
+  }
+  if (eom[i]>0 && step_pilgrim(i, 42, 0)) return 0;
+  int rf=fnear(i,9,18);
+  if (rf>=0 && !erc[i] && (eag[i]>240||ern[i]>0||esc[i]>0)) {
+    ego[i]=6; etg[i]=rf; steer(i,ex[rf],ey[rf],42,0); if (dtiles(i,rf)<=3) rift_send(rf,i); return 0;
+  }
+  int dr=ehp[i]>=58?fnear(i,5,22):-1, lc=fnear(i,6,20);
+  int pr=(dr>=0 && (lc<0||dtiles(i,dr)<=dtiles(i,lc)+2))?dr:lc;
+  if (pr>=0) {
+    ego[i]=ek[pr]==5?3:4; etg[i]=pr; steer(i,ex[pr],ey[pr],40,0);
+    if (dtiles(i,pr)<=3 && ecd[i]<=0) {
+      ecd[i]=28; ehp[pr]-=15+ern[i]; efl[pr]=14;
+      add_p(ex[pr],ey[pr],(K()&31)-16,(K()&31)-16,R(248,240,178),0);
+      if (ehp[pr]<=0) {
+        ekl[i]++; ern[i]+=ek[pr]==5?3:2; ehp[i]=C(ehp[i]+18,0,emh[i]);
+        sb0(); sba(enm+i*16); sba(" slew "); sba(enm+pr*16); log_ch(sb); scpy(tale,sb,48);
+        sb2[0]=0; scat(sb2,"slayer-of-",32); scat(sb2,enm+pr*16,32); scpy(edd+i*32,sb2,32);
+        snd_play(587,70,2,24); snd_play(880,110,1,22); kill_e(pr);
+      }
+    }
+    return 0;
+  }
+  if (esc[i]>1) { ego[i]=2; etg[i]=-1; fscent(i,38); return 0; }
+  ego[i]=1; etg[i]=-1;
+  if ((wtk&63)==(i&63) || iabs(tx-ehx[i])+iabs(ty-ehy[i])<4) {
+    int nx=C(tx+K()%33-16,4,GW-5), ny=C(ty+K()%25-12,4,GH-5);
+    if (is_walk(nx,ny)) { ehx[i]=nx; ehy[i]=ny; }
+  }
+  steer(i,ehx[i]*256+128,ehy[i]*256+128,30,0);
+  if ((wtk&31)==0 && ehp[i]<emh[i]) ehp[i]++;
+  if (ehp[i]<=0) kill_e(i); return 0;
+}
+
+int tick_drag(int i) {
+  if (ecd[i]>0) ecd[i]--; if (erc[i]>0) erc[i]--;
+  int tx=ex[i]>>8, ty=ey[i]>>8;
+  if (ehp[i]<96) {
+    ego[i]=9; etg[i]=-1; steer(i,ehx[i]*256+128,ehy[i]*256+128,56,1);
+    if (iabs(tx-ehx[i])+iabs(ty-ehy[i])<5 && (wtk&7)==0) ehp[i]=C(ehp[i]+7,0,emh[i]);
+    return 0;
+  }
+  if (eom[i]>0 && step_pilgrim(i, 48, 1)) return 0;
+  int rf=fnear(i,9,10);
+  if (rf>=0 && !erc[i] && eag[i]>600 && cnt_k(5)>=2 && (K()&63)==0) {
+    ego[i]=6; etg[i]=rf; steer(i,ex[rf],ey[rf],46,1); if (dtiles(i,rf)<=3) rift_send(rf,i); return 0;
+  }
+  int lc=fnear(i,6,24), hr=fnear(i,4,18), tg=lc>=0?lc:hr;
+  if (tg>=0) {
+    ego[i]=8; etg[i]=tg; steer(i,ex[tg],ey[tg],48,1);
+    if (dtiles(i,tg)<=6 && ecd[i]<=0) {
+      ecd[i]=34; int tk=ek[tg]; ehp[tg]-=tk==6?62:26; efl[tg]=20;
+      for (int p=0; p<5; p++) add_p(ex[i],ey[i],((ex[tg]-ex[i])>>4)+(K()&15)-8,((ey[tg]-ey[i])>>4)+(K()&15)-8,(p&1)?R(252,168,60):R(238,86,46),0);
+      ignite(ex[tg]>>8,ey[tg]>>8,185);
+      if (ehp[tg]<=0) {
+        ekl[i]++; ern[i]+=2;
+        if (tk==6) { sb0(); sba(enm+i*16); sba(" incinerated Lich "); sba(enm+tg*16); log_ch(sb); scpy(tale,sb,48); }
+        kill_e(tg);
+      }
+    }
+    return 0;
+  }
+  ego[i]=7; etg[i]=-1; int a=((wtk>>1)+i*85)&255;
+  steer(i,C(ehx[i]+((kcos(a)*22)>>10),6,GW-7)*256+128,C(ehy[i]+((ksin(a)*15)>>10),6,GH-7)*256+128,40,1);
+  if (ecd[i]<=0 && tb[ty*GW+tx]==5 && (K()&15)==0) { ecd[i]=110; ignite(tx,ty,175); add_p(ex[i],ey[i],evx[i],evy[i],R(252,152,54),0); }
+  if (ehp[i]<=0) kill_e(i); return 0;
+}
+
+int tick_lich(int i) {
+  if (ecd[i] > 0) ecd[i]--;
+  int dr=fnear(i,5,18); if (dr>=0) { ego[i]=11; etg[i]=dr; flee(i,dr,44); return 0; }
+  if (salt>145) { ego[i]=10; etg[i]=-1; steer(i,ehx[i]*256+128,ehy[i]*256+128,36,0); if ((wtk&31)==0 && ehp[i]>36) ehp[i]--; return 0; }
+  int pr=fnear(i,7,22), hr=fnear(i,4,18); if (hr>=0 && (pr<0 || dtiles(i,hr)<dtiles(i,pr))) pr=hr;
+  if (pr>=0) {
+    ego[i]=12; etg[i]=pr; steer(i,ex[pr],ey[pr],34,0);
+    if (dtiles(i,pr)<=5 && ecd[i]<=0) {
+      ecd[i]=36; ehp[pr]-=15; ehp[i]=C(ehp[i]+9,0,emh[i]); efl[pr]=12;
+      add_p(ex[pr],ey[pr],(ex[i]-ex[pr])>>5,(ey[i]-ey[pr])>>5,R(124,186,144),0);
+      if (ehp[pr]<=0) { ekl[i]++; kill_e(pr); }
+    }
+    return 0;
+  }
+  ego[i]=7; etg[i]=-1; int a=((wtk>>2)+i*97)&255;
+  steer(i,C(ehx[i]+((kcos(a)*9)>>10),2,GW-3)*256+128,C(ehy[i]+((ksin(a)*9)>>10),2,GH-3)*256+128,22,0);
+  if (ehp[i]<=0) kill_e(i); return 0;
+}
+
+int tick_deer(int i) {
+  int tx=ex[i]>>8, ty=ey[i]>>8, th=fnear(i,5,14); if (th<0) th=fnear(i,6,12);
+  if (th>=0) { ego[i]=14; etg[i]=th; flee(i,th,42); return 0; }
+  if (efi[i]>0 && efi[i]<7) {
+    ego[i]=14; etg[i]=-1; int d=(efid[i]+4)&7;
+    steer(i,ex[i]+((d==0||d==1||d==7)?1024:((d==3||d==4||d==5)?-1024:0)),ey[i]+((d==1||d==2||d==3)?1024:((d==5||d==6||d==7)?-1024:0)),38,0); return 0;
+  }
+  if (esc[i]>1) { ego[i]=2; etg[i]=-1; fscent(i,28); return 0; }
+  ego[i]=13; etg[i]=-1; int b=tb[ty*GW+tx];
+  if ((wtk&15)==(i&15) && (b==4||b==5)) { een[i]=C(een[i]+3,0,100); if (ehp[i]<emh[i]) ehp[i]++; }
+  if (een[i]>=92 && cnt_k(7)<18) { een[i]=48; char nm[16]; pword("Moss|Clover|Fern|Bramble|Hazel|Fawn|Sorrel|Reed",wtk+i*3,nm,16); spawn_e(7,tx,ty,nm,52); }
+  if ((wtk&63)==(i&63) || A(tx-ehx[i])+A(ty-ehy[i])<3) {
+    int nx=C(tx+K()%19-9,3,GW-4), ny=C(ty+K()%15-7,3,GH-4);
+    if (tb[ny*GW+nx]>=3 && tb[ny*GW+nx]<=5) { ehx[i]=nx; ehy[i]=ny; }
+  }
+  steer(i,ehx[i]*256+128,ehy[i]*256+128,20,0);
+  if ((wtk&3)==0) wear_path(i,5,135);
+  if (ehp[i]<=0) kill_e(i); return 0;
+}
+
+int tick_bard(int i) {
+  if (erc[i]>0) erc[i]--;
+  if ((wtk&1)==0) wear_path(i, 18, 235);
+  int dr=fnear(i,5,12); if (dr>=0) { ego[i]=14; etg[i]=dr; flee(i,dr,40); return 0; }
+  if (eom[i]>0 && step_pilgrim(i,36,0)) return 0;
+  int rf=fnear(i,9,14);
+  if (rf>=0 && !erc[i] && eag[i]>320 && (ern[i]>0 || esc[i]>0)) { ego[i]=6; etg[i]=rf; steer(i,ex[rf],ey[rf],36,0); if (dtiles(i,rf)<=3) rift_send(rf,i); return 0; }
+  if (esc[i]>1) { ego[i]=2; etg[i]=-1; fscent(i,34); return 0; }
+  ego[i]=15; int dst=etg[i];
+  if (dst<0 || dst>=ME || ek[dst]!=3) {
+    int pk=-1, sn=0; for (int j=0; j<ME; j++) if (ek[j]==3) { sn++; if (pk<0 || (K()%sn)==0) pk=j; }
+    etg[i]=pk; dst=pk;
+  }
+  if (dst>=0) {
+    steer(i,ex[dst],ey[dst],30,0);
+    if (dtiles(i,dst)<=3) {
+      ern[i]++; een[dst]=C(een[dst]+12,0,100); ehp[i]=C(ehp[i]+12,0,emh[i]);
+      add_p(ex[i],ey[i]-120,4,-18,R(224,159,36),0);
+      for (int j=0; j<ME; j++) if (ek[j]==3 && j!=dst && (K()&1)==0) { etg[i]=j; break; }
+      if (etg[i]==dst) for (int j=0; j<ME; j++) if (ek[j]==3 && j!=dst) { etg[i]=j; break; }
+    }
+  }
+  if (ehp[i]<=0) kill_e(i); return 0;
+}
+
+int tick_rift(int i) {
+  ego[i]=20;
+  if ((wtk&15)==(i&15)) { int a=(wtk*5+i*90)&255; add_p(ex[i]+((kcos(a)*220)>>10),ey[i]+((ksin(a)*140)>>10),0,-10,(wtk&16)?R(194,132,208):R(224,159,36),0); }
+  return 0;
+}
+
+int tick_fade(int i) {
+  ego[i]=17; int tx=ex[i]>>8, ty=ey[i]>>8, hd=0;
+  for (int dy=-2; dy<=2; dy++) if (ty+dy>=1 && ty+dy<GH-1)
+    for (int dx=-2; dx<=2; dx++) if (tx+dx>=1 && tx+dx<GW-1) {
+      int idx=(ty+dy)*GW+tx+dx;
+      if (tas[idx]) { if (tas[idx]<=50) { tas[idx]=0; tsp[idx]=220; } else tas[idx]-=50; hd=1; }
+      if (tpt[idx]) { tpt[idx]=(unsigned char)(tpt[idx]>28?tpt[idx]-28:0); hd=1; }
+    }
+  if (hd && (wtk&7)==0) add_p(ex[i],ey[i],(K()&15)-8,-14,R(68,168,124),0);
+  int ax=-1, ay=-1, bd=99;
+  for (int dy=-16; dy<=16; dy+=2) if (ty+dy>=1 && ty+dy<GH-1)
+    for (int dx=-16; dx<=16; dx+=2) if (tx+dx>=1 && tx+dx<GW-1 && (tas[(ty+dy)*GW+tx+dx]||tpt[(ty+dy)*GW+tx+dx]>140) && A(dx)+A(dy)<bd) {
+      bd=A(dx)+A(dy); ax=tx+dx; ay=ty+dy;
+    }
+  if (ax>=0) steer(i,ax*256+128,ay*256+128,34,1); else een[i]-=4;
+  if ((wtk&7)==0) een[i]--; if (een[i]<=0) kill_e(i); return 0;
+}
+
+/* World init & 60 Hz tick */
+int find_site(int pb,int nrv,int sep){
+  int bs=-1,bx=GW/2,by=GH/2;
+  for(int y=12;y<GH-12;y++)for(int x=12;x<GW-12;x++){
+    if(tb[y*GW+x]!=pb)continue;
+    int ok=1;for(int i=0;i<ME;i++)if((ek[i]==3||ek[i]==9)&&A(x-(ex[i]>>8))+A(y-(ey[i]>>8))<sep)ok=0;
+    if(!ok)continue;
+    int sc=h2(x,y,wsd+613)&63;
+    if(nrv){int r=0;for(int dy=-3;dy<=3;dy++)for(int dx=-3;dx<=3;dx++)if(trv[(y+dy)*GW+x+dx])r=1;if(r)sc+=140;}
+    if(sc>bs){bs=sc;bx=x;by=y;}
+  }
+  return (by<<8)|bx;
+}
+
+int init(void){
+  for(int i=0;i<ME;i++)ek[i]=0;for(int i=0;i<MP;i++)pl[i]=0;
+  chl[0]=chl[96]=loms[0]=0;scpy(tale,"wings over the volcanic ridge",48);
+  int r1=K(),r2=K();lpeer[0]=(char)hch(r1>>8);lpeer[1]=(char)hch(r1>>4);lpeer[2]=(char)hch(r2>>4);lpeer[3]=(char)hch(r2);lpeer[4]=0;
+  wtk=wpau=wtl=wash=wmo=wmi=woc=0;wsl=whv=-1;sph=340;sday=1;gen_world(1337);
+  char nm[16];spawn_e(1,GW/2,8,"Solis",100);
+  for(int v=0;v<4;v++){int p=find_site(4,1,32);pword("Oakhaven|Saltmere|Redford|Ashwick",v,nm,16);int id=spawn_e(3,p&255,p>>8,nm,120);if(id>=0)een[id]=58+v*6;}
+  int rp=find_site(3,0,22);spawn_e(9,rp&255,rp>>8,"Aether Gate",100);
+  for(int d=0;d<pknm&&d<3;d++){pword("Cinder|Veyr|Ashen|Pyre",d,nm,16);spawn_e(5,pkx[d],pky[d],nm,220);}
+  for(int l=0;l<rnnm&&l<2;l++){pword("Vex|Mor|Nyx|Shade",l,nm,16);spawn_e(6,rnx[l],rny[l],nm,96);}
+  int vc=0;
+  for(int i=0;i<ME;i++)if(ek[i]==3){
+    int vx=ex[i]>>8,vy=ey[i]>>8;
+    pword("Kael|Lyra|Orin|Sora|Tarn|Bryn",vc,nm,16);spawn_e(4,vx+2,vy+1,nm,100);
+    if(vc<2){pword("Kael|Lyra|Orin|Sora|Tarn|Bryn",vc+4,nm,16);spawn_e(4,vx-2,vy-1,nm,100);}
+    if(vc<3){pword("Pip|Lark|Wren",vc,nm,16);spawn_e(8,vx+1,vy-2,nm,75);}
+    vc++;
+  }
+  for(int k=0,dp=0;k<240&&dp<12;k++){int dx=12+K()%(GW-24),dy=12+K()%(GH-24);if(tb[dy*GW+dx]==4){pword("Moss|Clover|Fern|Bramble|Hazel|Fawn|Sorrel|Reed",dp++,nm,16);spawn_e(7,dx,dy,nm,52);}}
+  int st=spawn_e(2,26,30,"Trade Squall",90);if(st>=0){een[st]=100;ego[st]=16;}
+  log_ch("Morning light warms the living archipelago");winit=1;return 0;
+}
+
+int tick(void){
+  if(!winit)init();if(wpau)return 0;wtk++;poll_chan();if((wtk%60)==1)poll_oracle_store();
+  for(int i=0;i<ME;i++){
+    int k=ek[i];if(!k)continue;eag[i]++;if(efl[i]>0)efl[i]--;if(((wtk+i)&7)==0&&k!=1)sense_e(i);
+    if(k==1)tick_sun(i);else if(k==2)tick_storm(i);else if(k==3)tick_vil(i);else if(k==4)tick_hero(i);else if(k==5)tick_drag(i);
+    else if(k==6)tick_lich(i);else if(k==7)tick_deer(i);else if(k==8)tick_bard(i);else if(k==9)tick_rift(i);else tick_fade(i);
+  }
+  for(int i=0;i<MP;i++)if(pl[i]>0){pl[i]--;pxa[i]+=pvx[i];pya[i]+=pvy[i];}
+  return 0;
+}
+
+/* True semantic Mind X-Ray builders */
+int b_sense(int i){
+  sb0();
+  if(ek[i]==1){sba(sph<240?"Dawn mist over eastern shoals; Liches retreating":(sph<780?"High sun warming snow peaks and turquoise shallows":(sph<1140?"Amber dusk rays; village hearths kindling below":"Deep indigo sea; moonlight waking coastal ruins")));return 0;}
+  int pts=0,sid=esn[i];
+  if(sid>=0&&ek[sid]){sba(klbl(ek[sid]));sba(" ");sba(enm+sid*16);sba(" ");sbi(esd[i]);sba(" ");sba(dname(esr[i]));pts++;}
+  if(esc[i]>0){if(pts)sba(", ");sba("amber scent ");sbi(esc[i]);sba(" ");sba(dname(escd[i]));pts++;}
+  if(efi[i]>0){if(pts)sba(", ");sba("wildfire ");sbi(efi[i]);sba(" ");sba(dname(efid[i]));pts++;}
+  if(!pts)sba(ek[i]==9?"Open P2P channel across living shores":"Calm emerald meadows and coastal breeze");
+  return 0;
+}
+int b_goal(int i){
+  sb0();int g=ego[i],t=etg[i],ht=(t>=0&&t<ME&&ek[t]);
+  if(g==3||g==4){sba("hunting ");sba(ht?enm+t*16:"threat");}
+  else if(g==2)sba("following amber pheromone trail");
+  else if(g==5){sba("seeking ");sba(ht?enm+t*16:"nearest");sba(" hearth");}
+  else if(g==6)sba("crossing P2P rift to another browser");
+  else if(g==8){sba("breathing dragonfire on ");sba(ht?enm+t*16:"ridge");}
+  else if(g==9)sba("retreating to snow peak to heal");
+  else if(g==10)sba("fleeing dawn sunlight toward monoliths");
+  else if(g==11)sba("recoiling from dragonfire");
+  else if(g==12){sba("draining vitality from ");sba(ht?enm+t*16:"prey");}
+  else if(g==14)sba("fleeing danger across the valley");
+  else if(g==13)sba("grazing sunlit emerald meadows");
+  else if(g==15){sba("carrying chronicle to ");sba(ht?enm+t*16:"hearth");}
+  else if(g==16)sba(efi[i]?"dousing wildfire & regrowing forest":"drifting on trade winds with rain");
+  else if(g==17)sba("turning scorched ash into green sprouts");
+  else if(g==18)sba("turning the archipelago day-night wheel");
+  else if(g==19)sba(een[i]>=64?"outfitting a hero at the forge":"tending hearths & river timber");
+  else if(g==20)sba("listening for migrating souls on chan");
+  else if(g==21){
+    sba("pilgrimage: ");int ok=eok[i];
+    if(ok==1){sba("Dragon ");sba(ht?enm+t*16:"wyrm");}else if(ok==2)sba(eox[i]>GW/2?"eastern snow peak":"western snow peak");
+    else if(ok==3)sba(ht?"P2P Rift gate":"sunlit coast");else if(ok==4){sba(ht?enm+t*16:"nearest");sba(" hearth");}
+    else if(ok==5){sba("Lich ");sba(ht?enm+t*16:"wraith");}else sba(ok==6?"dark monoliths":"distant landmark");
+  } else sba(g==7?"patrolling volcanic highland territory":"foraging along island trails");
+  return 0;
+}
+int b_voice(int i){
+  sb0();int k=ek[i],g=ego[i],t=etg[i],ht=(t>=0&&t<ME&&ek[t]);
+  if(g==21){sba(k==5?"\"The old wind calls from the high stone; my wings turn.\"":(k==8?"\"A new refrain blows off the sea - I must hear its end.\"":"\"A distant bell rings along the high ridge; I follow it.\""));return 0;}
+  if(k==4){
+    if(epr[i*8]&&eag[i]<420){sba("\"Salt winds taste brighter here than @");sba(epr+i*8);sba("'s coast.\"");}
+    else if(g==3){sba("\"Steel holds steady; ");sba(ht?enm+t*16:"the wyrm");sba(" will not burn this valley.\"");}
+    else if(g==4)sba("\"Cold monolith shadow ahead - keep the torch high.\"");
+    else if(g==5)sba("\"Ash in my lungs; warm broth by the hearth will mend me.\"");
+    else if(g==6)sba("\"Another sea hums past the violet glass - I cross.\"");
+    else if(g==2)sba("\"Sweet amber resin on the wind - someone beckons.\"");
+    else sba(ekl[i]?"\"The ridge remembers my blade; watch the high clouds.\"":"\"Clear trails between the river valleys today.\"");
+  } else if(k==5)sba(g==9?"\"Scarred wings fold into snow and basalt until dusk.\"":(g==8&&ht&&ek[t]==6?"\"Ruin-bone beneath my shadow - flame will unmake it.\"":(g==8?"\"Embers rise in my throat; the dry pines crackle.\"":"\"Every turquoise cove below belongs to my shadow.\"")));
+  else if(k==6)sba(g==11?"\"Dragonfire! Retreat before these wards turn to cinders.\"":(g==10?"\"First light cuts like iron; back to the cold stones.\"":"\"The hearths sleep; warm breath drifts close.\""));
+  else if(k==3)sba(snit>140?"\"Shutters latched, hearths bright against the dark.\"":"\"River mills turning; young folk sharpen trail blades.\"");
+  else if(k==8){sba("\"Wait till they hear: ");sba(tale);sba(".\"");}
+  else if(k==7)sba(g==14?"\"Smoke and shadow - bound for the far meadow!\"":(g==2?"\"Warm clover-amber drifts ahead; the herd follows.\"":"\"Soft dew on the river grass; ears up.\""));
+  else if(k==2)sba(efi[i]?"\"Heavy rain-belly breaks over red embers - drink.\"":"\"Silver squall rolling off the western shoals.\"");
+  else if(k==9)sba("\"Stone ring tuned; souls may cross between living seas.\"");
+  else if(k==10)sba("\"Charcoal cools; emerald shoots push through soot.\"");
+  else sba("\"Golden arc across the shoals; every tide keeps time.\"");
+  return 0;
+}
+
+/* Zero-division terrain shader, fast blit & storybook sprites */
+int w2x(int x){return (x*CK_W)/(GW*256);}
+int w2y(int y){return (y*CK_H)/(GH*256);}
+int dr(int x,int y,int w,int h,int c){return F(_ox+x*_sc,_oy+y*_sc,w*_sc,h*_sc,c);}
+
+int shade_rows(int ty0,int ty1,int t){
+  int lx=slx,ly=sly,sr=ssr,sg=ssg,sbv=ssb,amb=samb,nt=snit,gt=t>>2;
+  for(int ty=ty0;ty<ty1;ty++){
+    int tr=ty*GW,my0=ty*2;
+    for(int tx=0;tx<GW;tx++){
+      int ti=tr+tx,fi=tfi[ti],as=tas[ti],sp=tsp[ti],sc=tsc[ti],pt=tpt[ti],wk=twk[ti];
+      for(int sy=0;sy<2;sy++){
+        int mrow=(my0+sy)*MW+tx*2;
+        for(int sx=0;sx<2;sx++){
+          int p=mrow+sx;
+          if(fi){int fl=(t*7+p*13)&31;mpx[p]=(-16777216)|248|((116+fl*3)<<8)|((38+(fl>>1))<<16);continue;}
+          int tg=mta[p],r=mr[p],g=mg[p],b=mb[p];
+          if(as&&tg==4){int k=as>200?200:as,ik=256-k;r=(r*ik+74*k)>>8;g=(g*ik+66*k)>>8;b=(b*ik+60*k)>>8;}
+          else if(sp&&tg==4){int k=sp>180?180:sp,ik=256-k;r=(r*ik+150*k)>>8;g=(g*ik+214*k)>>8;b=(b*ik+96*k)>>8;}
+          else if(pt>18&&tg==4&&(((sx^sy)==0)||((mjt[p]&3)==0)||(pt>125&&(mjt[p]&1)==0))){int k=(pt*175)>>8;if(k>176)k=176;int ik=256-k;r=(r*ik+204*k)>>8;g=(g*ik+168*k)>>8;b=(b*ik+110*k)>>8;}
+          if(tg>=4){int lit=amb+(((msx[p]-128)*lx+(msy[p]-128)*ly)>>9);if(lit<104)lit=104;else if(lit>296)lit=296;r=(((r*sr)>>8)*lit)>>8;g=(((g*sg)>>8)*lit)>>8;b=(((b*sbv)>>8)*lit)>>8;}
+          else{int ph=(mjt[p]+gt)&63;if(tg==2||tg==3){if(!ph&&nt<180){r+=44;g+=48;b+=40;}else if(tg==3&&ph>48){r-=22;g-=16;b-=12;}}else if(!ph&&(mjt[p]&3)==0&&nt<160){r+=18;g+=26;b+=30;}r=(r*sr)>>8;g=(g*sg)>>8;b=(b*sbv)>>8;}
+          if(sc>18){int k=(sc*112)>>8;if(k>160)k=160;int ik=256-k;r=(r*ik+228*k)>>8;g=(g*ik+168*k)>>8;b=(b*ik+52*k)>>8;}
+          if(wk>12){int k=(wk*138)>>8;if(k>162)k=162;int ik=256-k;r=(r*ik+238*k)>>8;g=(g*ik+176*k)>>8;b=(b*ik+46*k)>>8;}
+          if(r<0)r=0;else if(r>255)r=255;if(g<0)g=0;else if(g>255)g=255;if(b<0)b=0;else if(b>255)b=255;
+          mpx[p]=(-16777216)|r|(g<<8)|(b<<16);
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+int blit_world(void){
+  int cw=CK_W,ch=CK_H;if(lcw!=cw||lch!=ch){lcw=cw;lch=ch;for(int x=0;x<cw&&x<2048;x++)mapx[x]=(x*MW)/cw;}
+  int psy=-1;int *prow=fb;
+  if(cw==1280){
+    for(int y=0;y<ch;y++){
+      int sy=(y*MH)/ch;int *dst=fb+y*1280;
+      if(sy==psy){unsigned long *s64=(unsigned long *)prow,*d64=(unsigned long *)dst;for(int i=0;i<640;i++)d64[i]=s64[i];}
+      else{int *src=mpx+sy*MW;unsigned long *d64=(unsigned long *)dst;for(int sx=0;sx<MW;sx++){unsigned long u=(unsigned long)(unsigned int)src[sx],cc=u|(u<<32);d64[0]=cc;d64[1]=cc;d64+=2;}psy=sy;prow=dst;}
+    }
+    return 0;
+  }
+  for(int y=0;y<ch;y++){
+    int sy=(y*MH)/ch;int *dst=fb+y*cw;
+    if(sy==psy){unsigned long *s64=(unsigned long *)prow,*d64=(unsigned long *)dst;int n64=cw>>1;for(int i=0;i<n64;i++)d64[i]=s64[i];if(cw&1)dst[cw-1]=prow[cw-1];}
+    else{int *src=mpx+sy*MW;for(int x=0;x<cw;x++)dst[x]=src[mapx[x]];psy=sy;prow=dst;}
+  }
+  return 0;
+}
+
+int blend_oval(int cx,int cy,int rx,int ry,int col,int al){
+  int cw=CK_W,ch=CK_H;if(rx<=0||ry<=0)return 0;
+  int r=col&255,g=(col>>8)&255,b=(col>>16)&255,x0=cx-rx;if(x0<0)x0=0;int x1=cx+rx;if(x1>=cw-1)x1=cw-2;
+  int y0=cy-ry;if(y0<0)y0=0;int y1=cy+ry;if(y1>=ch-1)y1=ch-2;int irx=65536/(rx*rx),iry=65536/(ry*ry);
+  for(int y=y0;y<=y1;y+=2){
+    int dy=y-cy,ny=dy*dy*iry;int *r0=fb+y*cw,*r1=r0+cw;
+    for(int x=x0;x<=x1;x+=2){
+      int dx=x-cx,n2=dx*dx*irx+ny;if(n2>=65536)continue;
+      int a=al<100?(((65536-n2)*al)>>16):al,ia=256-a,d=r0[x];
+      int c=(-16777216)|(((d&255)*ia+r*a)>>8)|(((((d>>8)&255)*ia+g*a)>>8)<<8)|(((((d>>16)&255)*ia+b*a)>>8)<<16);
+      r0[x]=c;r0[x+1]=c;r1[x]=c;r1[x+1]=c;
+    }
+  }
+  return 0;
+}
+
+int draw_sprite(int i, int t, int sc) {
+  int k=ek[i]; _ox=w2x(ex[i]); _oy=w2y(ey[i]); _sc=sc;
+  int sx=_ox, sy=_oy, fl=efl[i]>0, ink=R(20,17,16);
+  if (eom[i]>0) O(sx,sy,(9+(((t>>3)&3)>1?1:0))*sc,(9+(((t>>3)&3)>1?1:0))*sc,R(224,159,36),72);
+  if (k==1) {
+    if (snit>200) { O(sx,sy,14*sc,14*sc,R(178,184,206),74); fill_circle(sx,sy,5*sc,R(234,228,214)); fill_circle(sx+2*sc,sy-sc,4*sc,R(38,44,62)); }
+    else { int col=R(244,snit>60?166:208,snit>60?68:96); O(sx,sy,18*sc,18*sc,col,82); fill_circle(sx,sy,5*sc,col); fill_circle(sx,sy,3*sc,R(255,246,214)); }
+  } else if (k==3) {
+    int gr=(11+(snit>>4))*sc; if (snit>40||een[i]>58) O(sx,sy,gr,gr,R(224,159,36),78);
+    dr(-6,-1,5,4,ink); dr(-5,0,3,2,R(236,224,198)); dr(-6,-2,5,2,R(194,74,52)); dr(-5,-3,3,1,R(210,92,66)); dr(-4,1,1,1,R(244,202,94));
+    dr(1,-2,6,5,ink); dr(2,-1,4,3,R(240,228,202)); dr(1,-3,6,2,R(184,68,48)); dr(2,-4,4,1,R(204,84,60)); dr(3,0,2,1,R(248,208,104));
+  } else if (k==9) {
+    O(sx,sy,15*sc,15*sc,R(174,116,198),82); draw_circle(sx,sy,(6+(((t>>2)&7)>3?1:0))*sc,R(202,144,218));
+    fill_circle(sx,sy,4*sc,R(54,32,68)); fill_circle(sx,sy,2*sc,fl?R(255,248,212):R(224,159,36));
+    int a1=(t*4)&255, a2=(a1+128)&255;
+    F(sx+((kcos(a1)*7*sc)>>10),sy+((ksin(a1)*5*sc)>>10),sc,sc,R(238,196,96));
+    F(sx+((kcos(a2)*7*sc)>>10),sy+((ksin(a2)*5*sc)>>10),sc,sc,R(208,158,224));
+  } else if (k==5) {
+    dr(-4,6,9,1,R(20,18,18));
+    int wy=(((t>>3)+i)&1)?-4:1, dx=evx[i]>=0?1:-1, bd=fl?R(255,234,186):R(204,61,40), wg=fl?R(246,184,122):R(156,42,32);
+    dr(-8,wy,6,2,ink); dr(-7,wy,5,1,wg); dr(2,wy,6,2,ink); dr(2,wy,5,1,wg); dr(-3,-2,6,4,ink); dr(-2,-1,4,2,bd);
+    dr(0,0,1,1,R(224,159,36)); dr(dx*3,-2,3,2,bd); dr(dx*5,-2,1,1,R(248,214,104)); dr(-dx*5,1,3,1,wg);
+  } else if (k==4) {
+    dr(-1,3,3,1,R(20,18,18)); dr(-2,-2,4,5,ink);
+    dr(-2,-1,4,3,fl?R(252,238,196):(eom[i]>0?R(224,159,36):(epr[i*8]?R(178,122,196):R(56,98,148))));
+    dr(-1,-3,2,2,R(242,224,194)); dr(2,-3,1,4,R(236,227,210));
+  } else if (k==6) {
+    if (snit>80) O(sx,sy,9*sc,9*sc,R(106,180,136),72);
+    dr(-2,-3,4,6,R(28,24,36)); dr(-1,-2,2,4,fl?R(236,248,236):R(72,62,92)); dr(-1,-3,2,1,R(138,208,162)); dr(2,-2,1,1,R(138,208,162));
+  } else if (k==8) { dr(-2,-2,4,5,ink); dr(-1,-1,2,3,R(44,134,100)); dr(-1,-3,2,1,R(224,159,36)); dr(1,0,2,2,R(218,166,76)); }
+  else if (k==7) { dr(-2,-1,4,2,R(184,130,76)); dr(1,-2,1,2,R(208,154,96)); dr(-2,-1,1,1,R(236,227,210)); dr(-2,1,1,1,R(124,86,52)); dr(1,1,1,1,R(124,86,52)); }
+  else if (k==10) { int a=(t*6+i*40)&255, ox=(kcos(a)*3*sc)>>10, oy=(ksin(a)*3*sc)>>10; fill_circle(sx+ox,sy+oy,sc,R(86,184,126)); F(sx-ox,sy-oy,sc,sc,R(198,232,148)); }
+  else if (k==2) {
+    int c1=fl?R(244,236,214):R(92,88,86), c2=fl?R(252,246,226):R(178,172,162);
+    O(sx-8*sc,sy+sc,9*sc,5*sc,c1,166); O(sx+8*sc,sy+sc,9*sc,5*sc,c1,166);
+    O(sx,sy+2*sc,13*sc,5*sc,R(76,72,72),166); O(sx-4*sc,sy-2*sc,9*sc,5*sc,c2,166); O(sx+5*sc,sy-2*sc,8*sc,4*sc,c2,156);
+    for (int r=0; r<6; r++) { int rx=sx-10*sc+r*4*sc+(((t+r*7)&3)*sc), ry=sy+6*sc+(((t*2+r*11)&7)*sc); draw_line(rx,ry,rx-2*sc,ry+4*sc,R(196,194,182)); }
+  }
+  return 0;
+}
+
+int draw_ret(int cx, int cy, int r, int c) {
+  int k=r/2+2;
+  F(cx-r,cy-r,k,2,c); F(cx-r,cy-r,2,k,c); F(cx+r-k+1,cy-r,k,2,c); F(cx+r-1,cy-r,2,k,c);
+  F(cx-r,cy+r-1,k,2,c); F(cx-r,cy+r-k+1,2,k,c); F(cx+r-k+1,cy+r-1,k,2,c); F(cx+r-1,cy+r-k+1,2,k,c);
+  return 0;
+}
+int falpha(int x, int y, int w, int h, int r, int g, int b) {
+  int x0=C(x,0,CK_W), x1=C(x+w,0,CK_W), y0=C(y,0,CK_H), y1=C(y+h,0,CK_H);
+  for (int py=y0; py<y1; py++) {
+    int *row=fb+py*CK_W;
+    for (int px=x0; px<x1; px++) { int d=row[px]; row[px]=(-16777216)|(((d&255)*16+r*240)>>8)|(((((d>>8)&255)*16+g*240)>>8)<<8)|(((((d>>16)&255)*16+b*240)>>8)<<16); }
+  }
+  return 0;
+}
+int dbtn(int x, int y, int w, int h, const char *lbl, int act) {
+  int hov=ui_hit(x,y,w,h);
+  falpha(x,y,w,h,act?54:(hov?36:20),act?39:(hov?31:17),act?19:(hov?26:16));
+  S(x,y,w,h,act?R(224,159,36):(hov?R(146,126,96):R(82,73,64)));
+  T(x+(w-draw_text_w(lbl,1))/2,y+(h-7)/2,lbl,act?R(248,236,204):(hov?R(236,227,210):R(214,204,186)),1);
+  return hov && mclicked && mbtn==0;
+}
+int xray_h(int id,int wide){int ho=(id>=0&&id<ME&&ek[id]&&eom[id]>0&&eot[id*96]);return wide?(ho?108:92):(ho?79:66);}
+int draw_xray(int id){
+  if(id<0||id>=ME||!ek[id])return 0;
+  int wide=CK_W>=900,ho=(eom[id]>0&&eot[id*96]),cw=wide?512:CK_W-16,ch=xray_h(id,wide);
+  int cx=wide?CK_W-cw-14:8,cy=wide?CK_H-ch-14:CK_H-ch-34,acc=kcol(ek[id]),ink=R(236,227,210),sep=R(82,73,64);
+  falpha(cx,cy,cw,ch,20,17,16);S(cx,cy,cw,ch,ho?R(138,108,58):sep);F(cx+1,cy+1,cw-2,2,acc);
+  int px=cx+10,py=cy+(wide?8:5);px+=T(px,py,enm+id*16,ink,wide?2:1)+8;
+  const char *kl=klbl(ek[id]);int kw=W(kl,1)+10;
+  F(px,py+(wide?2:-1),kw,11,R(34,29,25));S(px,py+(wide?2:-1),kw,11,acc);T(px+5,py+(wide?4:1),kl,acc,1);px+=kw+8;
+  int tm=py+(wide?4:1),bw=wide?50:34;T(px,tm,"VIT",R(164,152,134),1);px+=21;F(px,tm+1,bw,6,R(34,29,25));
+  int fl=emh[id]>0?C((ehp[id]*bw)/emh[id],0,bw):bw; if(ehp[id]>0&&fl<2)fl=2;
+  if(fl>0)F(px,tm+1,fl,6,ehp[id]*3<emh[id]?R(204,61,40):R(44,134,100));
+  S(px,tm+1,bw,6,sep);px+=bw+8;
+  sb0();sba("AGE ");sbi(eag[id]/60);sba("s");
+  if(ek[id]>=4&&ek[id]<=6){sba("  REN ");sbi(ern[id]);sba("  KILLS ");sbi(ekl[id]);}
+  else if(ek[id]==9){sba("  CROSSED ");sbi(ern[id]);}else if(ek[id]==3){sba("  HEARTH ");sbi(een[id]);sba("%");}
+  T(px,tm,sb,R(204,192,172),1);
+  int xbx=cx+cw-18,xby=cy+(wide?6:4),xhv=ui_hit(xbx,xby,12,11);
+  F(xbx,xby,12,11,xhv?R(54,36,28):R(30,25,22));S(xbx,xby,12,11,xhv?R(224,159,36):sep);T(xbx+4,xby+2,"x",xhv?R(248,236,204):R(178,166,148),1);
+  if(xhv&&mclicked&&mbtn==0){wsl=-1;snd_beep(320,20);return 0;}
+  sb2[0]=0;if(epr[id*8]){scat(sb2,"RIFT @",40);scat(sb2,epr+id*8,40);}else scat(sb2,"NATIVE",40);
+  T(xbx-W(sb2,1)-8,tm,sb2,epr[id*8]?R(206,146,214):R(146,134,118),1);
+  int y1=cy+(wide?27:18),rh=wide?17:13,mc=(cw-72)/6;if(mc<2)mc=2;if(mc>120)mc=120;F(cx+10,y1,cw-20,1,sep);
+  int r0=y1+(wide?7:4);
+  b_sense(id);if(slen(sb)>mc)sb[mc]=0;T(cx+10,r0,"SENSES",R(212,170,96),1);T(cx+60,r0,sb,ink,1);
+  b_goal(id);if(slen(sb)>mc)sb[mc]=0;T(cx+10,r0+rh,"GOAL",R(68,168,126),1);T(cx+60,r0+rh,sb,ink,1);
+  b_voice(id);if(slen(sb)>mc){sb[mc-1]=34;sb[mc]=0;}T(cx+10,r0+rh*2,"VOICE",R(188,156,132),1);T(cx+60,r0+rh*2,sb,R(228,214,186),1);
+  if(ho){
+    int yo=r0+rh*3;
+    F(cx+6,yo-2,cw-12,wide?12:11,R(36,28,17));F(cx+6,yo-2,2,wide?12:11,R(224,159,36));
+    sb0();sba("\"");sba(eot+id*96);sba("\"");if(slen(sb)>mc){sb[mc-1]=34;sb[mc]=0;}
+    T(cx+10,yo,"ORACLE",R(224,159,36),1);T(cx+60,yo,sb,R(246,218,144),1);
+  }
+  return 0;
+}
+
+int render(int t) {
+  if (!winit) init();
+  int sc=CK_W>=960?2:1;
+  if (tdirty) { shade_rows(0,GH,t); tdirty=0; } else { int b=(t&3)*25; shade_rows(b,b+25,t); }
+  blit_world();
+  for (int i=0; i<MP; i++) if (pl[i]>0) {
+    int px=w2x(pxa[i]), py=w2y(pya[i]);
+    if (pkn[i]==2) { int r=(40-pl[i])*sc; if (r>1) draw_circle(px,py,r,pco[i]); }
+    else if (pkn[i]==3) { draw_line(px,py-24*sc,px+3*sc,py-12*sc,pco[i]); draw_line(px+3*sc,py-12*sc,px-2*sc,py-4*sc,pco[i]); draw_line(px-2*sc,py-4*sc,px,py,R(255,250,228)); }
+    else F(px,py,sc+1,sc+1,pco[i]);
+  }
+  for (int pass=0; pass<2; pass++) for (int i=0; i<ME; i++) if (ek[i] && (((ek[i]==5||ek[i]==2||ek[i]==1)?1:0)==pass)) draw_sprite(i,t,sc);
+
+  int wide=CK_W>=900, by=CK_H-(wide?38:28), bh=wide?26:20, gap=wide?6:4, bx0=wide?14:8, bx=bx0, uh=0;
+  int bw1=wide?86:62, bw2=wide?96:72, bw3=wide?84:60, bw4=wide?102:70;
+  int barw=bw1+bw2+bw3+bw4+gap*3;
+  int cw=wide?512:CK_W-16, ch=xray_h(wsl,wide), cx=wide?CK_W-cw-14:8, cy=wide?CK_H-ch-14:CK_H-ch-34;
+
+  /* Crisp engraved village names at high res, placed cleanly above roofs & suppressed in small portals */
+  if (CK_W >= 800) {
+    for (int i=0; i<ME; i++) if (ek[i]==3) {
+      const char *vn = enm + i * 16;
+      int vx = w2x(ex[i]), vy = w2y(ey[i]), tw = W(vn, 1);
+      int lx = C(vx - tw / 2, 6, CK_W - tw - 6), ly = vy - 10 * sc;
+      if (ly < 36 || (wsl >= 0 && ek[wsl] && lx + tw > cx - 4 && lx < cx + cw + 4 && ly + 9 > cy - 4 && ly < cy + ch + 4)) ly = vy + 7 * sc;
+      if (ly < 36 || ly + 9 >= by - 4) continue;
+      if (wsl >= 0 && ek[wsl] && lx + tw > cx - 4 && lx < cx + cw + 4 && ly + 9 > cy - 4 && ly < cy + ch + 4) continue;
+      int sh = R(20, 17, 16);
+      T(lx-1,ly,vn,sh,1); T(lx+1,ly,vn,sh,1); T(lx,ly-1,vn,sh,1); T(lx,ly+1,vn,sh,1); T(lx+1,ly+1,vn,sh,1);
+      T(lx,ly,vn,R(236,227,210),1);
+    }
+  }
+
+  if (dbtn(bx,by,bw1,bh,wide?"[1] SCENT":"1 SCENT",wtl==1)) { wtl=wtl==1?0:1; uh=1; snd_beep(440,25); } bx+=bw1+gap;
+  if (dbtn(bx,by,bw2,bh,wide?"[2] TEMPEST":"2 TEMPEST",wtl==2)) { wtl=wtl==2?0:2; uh=1; snd_beep(370,25); } bx+=bw2+gap;
+  if (dbtn(bx,by,bw3,bh,wide?"[3] RIFT":"3 RIFT",wtl==3)) { wtl=wtl==3?0:3; uh=1; snd_beep(520,25); } bx+=bw3+gap;
+  if (dbtn(bx,by,bw4,bh,wpau?(wide?"[SPC] RESUME":"SPC RUN"):(wide?"[SPC] PAUSE":"SPC PAUSE"),wpau)) { wpau=!wpau; uh=1; snd_beep(300,25); }
+  int hx0=bx+bw4+gap+8, inc=0, inbar=ui_hit(bx0-2,by-2,barw+4,bh+4);
+  if (wsl>=0 && ek[wsl] && ui_hit(cx,cy,cw,ch)) inc=1;
+  whv=-1; int bd=wide?576:324;
+  if (!inc && !inbar) for (int i=0; i<ME; i++) if (ek[i]) { int dx=mx-w2x(ex[i]), dy=my-w2y(ey[i]), d2=dx*dx+dy*dy; if (d2<bd) { bd=d2; whv=i; } }
+  if (mclicked && !uh && !inc && !inbar) {
+    if (mbtn==2) wtl=0;
+    else if (!wtl) { if (whv>=0) { wsl=whv; snd_play(660,28,2,20); } else wsl=-1; }
+    else {
+      int tx=C((mx*GW)/CK_W,2,GW-3), ty=C((my*GH)/CK_H,2,GH-3);
+      if (wtl==1) { drop_scent(tx,ty); tdirty=1; }
+      else if (wtl==2) {
+        if (cnt_k(2)>=4) for (int i=0; i<ME; i++) if (ek[i]==2) { kill_e(i); break; }
+        int s=spawn_e(2,tx,ty,"Tempest",90); if (s>=0) { een[s]=100; ecd[s]=10; ego[s]=16; }
+        add_p(tx*256+128,ty*256+128,0,0,R(196,188,172),2); snd_play(140,160,4,38); snd_play(220,90,2,24); log_ch("A sudden tempest gathers over the sea");
+      } else if (wtl==3) {
+        if (cnt_k(9)>=2) for (int i=0; i<ME; i++) if (ek[i]==9) { kill_e(i); break; }
+        int r=spawn_e(9,tx,ty,"Aether Gate",100); if (r>=0) ego[r]=20;
+        add_p(tx*256+128,ty*256+128,0,0,R(194,132,208),2); snd_play(392,80,1,30); snd_play(587,120,1,28); log_ch("A P2P Rift opens between living shores");
+      }
+    }
+  }
+  if (wsl<0 && !wtl && wide) { T(hx0+1,by+10,"CLICK SOUL: X-RAY MIND",R(20,17,16),1); T(hx0,by+9,"CLICK SOUL: X-RAY MIND",R(198,186,166),1); }
+  if (whv>=0 && whv!=wsl) {
+    int hx=w2x(ex[whv]), hy=w2y(ey[whv]), ho=eom[whv]>0;
+    draw_ret(hx,hy,8*sc,ho?R(224,159,36):R(236,227,210));
+    sb0(); sba(enm+whv*16); sba("  "); sba(klbl(ek[whv])); if (ho) sba(" *");
+    int tw=draw_text_w(sb,1)+10, lx=C(hx-tw/2,4,CK_W-tw-4), ly=C(hy-13*sc-10,4,CK_H-18);
+    falpha(lx,ly,tw,13,20,17,16); S(lx,ly,tw,13,ho?R(224,159,36):R(82,73,64)); T(lx+5,ly+3,sb,ho?R(244,212,132):R(236,227,210),1);
+  }
+  if (wsl>=0 && ek[wsl]) {
+    int sx=w2x(ex[wsl]), sy=w2y(ey[wsl]);
+    draw_ret(sx,sy,(9+((t>>3)&1))*sc,eom[wsl]>0?R(224,159,36):kcol(ek[wsl]));
+    if (eom[wsl]>0) {
+      int dx=w2x(eox[wsl]*256+128), dy=w2y(eoy[wsl]*256+128);
+      draw_circle(dx,dy,4*sc,R(224,159,36)); F(dx-1,dy-1,3,3,R(246,218,144));
+    }
+  } else if (wtl>0 && !inbar) draw_circle(mx,my,10*sc,wtl==1?R(224,159,36):(wtl==2?R(196,188,172):R(194,132,208)));
+  int cy0=wide?12:8, cx0=wide?14:8;
+  for (int li=0; li<2; li++) if (chl[li*96]) {
+    int lw=draw_text_w(chl+li*96,1)+14; if (lw>CK_W-148) lw=CK_W-148;
+    falpha(cx0,cy0+li*17,lw,15,20,17,16); S(cx0,cy0+li*17,lw,15,R(82,73,64));
+    F(cx0+1,cy0+li*17+1,2,13,li?R(82,73,64):R(224,159,36));
+    T(cx0+7,cy0+li*17+4,chl+li*96,li?R(168,156,138):R(236,227,210),1);
+  }
+  sb0(); sba("DAY "); sbi(sday); sba("  "); sba(sph<240?"DAWN":(sph<800?"NOON":(sph<1160?"DUSK":"NIGHT"))); sba("  @"); sba(lpeer);
+  int sw=draw_text_w(sb,1)+14; falpha(CK_W-sw-cx0,cy0,sw,16,20,17,16); S(CK_W-sw-cx0,cy0,sw,16,R(82,73,64));
+  T(CK_W-sw-cx0+7,cy0+5,sb,R(236,227,210),1);
+  if (wsl>=0) draw_xray(wsl);
+  return 0;
+}
+
+int on_resize(int w, int h) { lcw = 0; lch = 0; tdirty = 1; return 0; }
+int on_key(int code) {
+  if (code == 49) { wtl = wtl == 1 ? 0 : 1; snd_beep(440, 25); }
+  else if (code == 50) { wtl = wtl == 2 ? 0 : 2; snd_beep(370, 25); }
+  else if (code == 51) { wtl = wtl == 3 ? 0 : 3; snd_beep(520, 25); }
+  else if (code == 5 || code == 32 || code == 7) { wpau = !wpau; snd_beep(300, 25); }
+  else if (code == 17) { wtl = 0; wsl = -1; }
+  return 0;
+}
+
+/* Read-only telemetry exports for headless regression harness */
+int stat_total(void){int c=0;for(int i=0;i<ME;i++)if(ek[i])c++;return c;}
+int stat_count(int k){return cnt_k(k);}
+int stat_land_tiles(void){return wland;}
+int stat_scorched_tiles(void){int c=0;for(int i=0;i<GC;i++)if(tas[i])c++;return c;}
+int stat_fire_tiles(void){int c=0;for(int i=0;i<GC;i++)if(tfi[i])c++;return c;}
+int stat_path_tiles(void){int c=0;for(int i=0;i<GC;i++)if(tpt[i]>18)c++;return c;}
+int stat_wake_tiles(void){int c=0;for(int i=0;i<GC;i++)if(twk[i]>12)c++;return c;}
+int stat_migrated_out(void){return wmo;}
+int stat_migrated_in(void){return wmi;}
+int stat_oracle_count(void){return woc;}
+int stat_selected(void){return wsl;}
+int stat_hover(void){return whv;}
+int stat_peer_ptr(void){return (int)lpeer;}
+int stat_find_kind(int k){for(int i=0;i<ME;i++)if(ek[i]==k)return i;return -1;}
+int stat_ent_sx(int id){return (id>=0&&id<ME&&ek[id])?w2x(ex[id]):-1;}
+int stat_ent_sy(int id){return (id>=0&&id<ME&&ek[id])?w2y(ey[id]):-1;}
+int stat_ent_tx(int id){return (id>=0&&id<ME&&ek[id])?(ex[id]>>8):-1;}
+int stat_ent_ty(int id){return (id>=0&&id<ME&&ek[id])?(ey[id]>>8):-1;}
+int stat_ent_ox(int id){return (id>=0&&id<ME)?eox[id]:-1;}
+int stat_ent_oy(int id){return (id>=0&&id<ME)?eoy[id]:-1;}
+int stat_ent_goal(int id){return (id>=0&&id<ME)?ego[id]:-1;}
+int stat_ent_goal_ptr(int id){if(id<0||id>=ME||!ek[id])return 0;b_goal(id);return (int)sb;}
+int stat_ent_oracle_timer(int id){return (id>=0&&id<ME)?eom[id]:0;}
+int stat_ent_oracle_ptr(int id){return (id>=0&&id<ME)?(int)(eot+id*96):0;}
+int stat_ent_name_ptr(int id){return (id>=0&&id<ME)?(int)(enm+id*16):0;}
+int stat_ent_peer_ptr(int id){return (id>=0&&id<ME)?(int)(epr+id*8):0;}
+int stat_ent_ren(int id){return (id>=0&&id<ME)?ern[id]:-1;}
+int stat_ent_hp(int id){return (id>=0&&id<ME)?ehp[id]:-1;}
