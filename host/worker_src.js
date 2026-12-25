@@ -657,11 +657,11 @@
       if (typeof OffscreenCanvas !== 'undefined') {
         if (!emb.offCanvas) {
           emb.offCanvas = new OffscreenCanvas(emb.w, emb.h);
-          emb.offCtx = emb.offCanvas.getContext('2d');
+          emb.offCtx = emb.offCanvas.getContext('2d', { willReadFrequently: true });
         } else if (emb.offCanvas.width !== emb.w || emb.offCanvas.height !== emb.h) {
           emb.offCanvas.width = emb.w;
           emb.offCanvas.height = emb.h;
-          if (!emb.offCtx) emb.offCtx = emb.offCanvas.getContext('2d');
+          if (!emb.offCtx) emb.offCtx = emb.offCanvas.getContext('2d', { willReadFrequently: true });
         }
         if (emb.offCtx) {
           if (emb.hadBlitSinceDraw && emb.rgba && emb.bufW > 0 && emb.bufH > 0) {
@@ -669,24 +669,26 @@
             try {
               const mkImg = () => {
                 if (typeof ImageData !== 'undefined') {
-                  return new ImageData(new Uint8ClampedArray(emb.rgba), emb.bufW, emb.bufH);
+                  return new ImageData(emb.rgba, emb.bufW, emb.bufH);
                 }
                 if (typeof emb.offCtx.createImageData === 'function') {
                   const id = emb.offCtx.createImageData(emb.bufW, emb.bufH);
                   id.data.set(emb.rgba.subarray(0, id.data.length));
                   return id;
                 }
-                return { width: emb.bufW, height: emb.bufH, data: new Uint8ClampedArray(emb.rgba) };
+                return { width: emb.bufW, height: emb.bufH, data: emb.rgba };
               };
               if (emb.bufW === emb.w && emb.bufH === emb.h) {
                 if (typeof emb.offCtx.putImageData === 'function') emb.offCtx.putImageData(mkImg(), 0, 0);
               } else if (typeof emb.offCtx.drawImage === 'function') {
-                const tmp = new OffscreenCanvas(emb.bufW, emb.bufH);
-                const tctx = tmp.getContext('2d');
-                if (tctx && typeof tctx.putImageData === 'function') {
-                  tctx.putImageData(mkImg(), 0, 0);
+                if (!emb.tmpCanvas || emb.tmpCanvas.width !== emb.bufW || emb.tmpCanvas.height !== emb.bufH) {
+                  emb.tmpCanvas = new OffscreenCanvas(emb.bufW, emb.bufH);
+                  emb.tmpCtx = emb.tmpCanvas.getContext('2d', { willReadFrequently: true });
+                }
+                if (emb.tmpCtx && typeof emb.tmpCtx.putImageData === 'function') {
+                  emb.tmpCtx.putImageData(mkImg(), 0, 0);
                   emb.offCtx.imageSmoothingEnabled = false;
-                  emb.offCtx.drawImage(tmp, 0, 0, emb.w, emb.h);
+                  emb.offCtx.drawImage(emb.tmpCanvas, 0, 0, emb.w, emb.h);
                 }
               }
             } catch (_) {}
@@ -1278,6 +1280,14 @@
         if (cmd === 'topic_join') {
           const topic = args.length >= 1 ? String(args[0] || '') : '';
           emitAsync({ type: 'chan_join', topic });
+          return true;
+        }
+        if (cmd === 'topic_leave') {
+          const topic = args.length >= 1 ? String(args[0] || '') : '';
+          if (topic) {
+            roomInboxes.delete(topic);
+            emitAsync({ type: 'chan_leave', topic });
+          }
           return true;
         }
         if (cmd === 'bcast_send' && args.length > 0) {

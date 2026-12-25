@@ -93,6 +93,10 @@
                          ((and (_eq cmd "send") (_eq (_len av) 1)) (_hc "chan" "bcast_send" av))
                          ((and (_eq cmd "poll") (_eq (_len av) 0)) (_hc "chan" "bcast_poll" (_list)))
                          ((and (_eq cmd "join") (_eq (_len av) 0)) (_hc "chan" "topic_join" (_list "")))
+                         ((and (_eq cmd "topic-join") (_eq (_len av) 1)) (_hc "chan" "topic_join" (_list (_to-str (_nth av 0)))))
+                         ((and (_eq cmd "topic-send") (_eq (_len av) 2)) (_hc "chan" "bcast_send" (_list (_to-str (_nth av 0)) (_to-str (_nth av 1)))))
+                         ((and (_eq cmd "topic-poll") (_eq (_len av) 1)) (_hc "chan" "bcast_poll" (_list (_to-str (_nth av 0)))))
+                         ((and (_eq cmd "topic-leave") (_eq (_len av) 1)) (_hc "chan" "topic_leave" (_list (_to-str (_nth av 0)))))
                          (else (raw-chan-pin cmd av)))))
           (net-obj   (cloud/new-net raw-chan-pin (map "async_host" true "host_call" _hc)))
           (surf-mgr  (cloud/new-surface-manager (map "backend" "browser-host" "max_surfaces" 8 "host_call" _hc

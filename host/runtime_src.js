@@ -518,6 +518,7 @@
     const onRoomStatus = opts.onRoomStatus || null;
     let defaultChanTopic = '';
     const joinedTopics = new Set();
+    const explicitTopics = new Set();
     const MAX_JOINED_TOPICS = 4;
     const allowOrigins = opts.allowOrigins || DEFAULT_NET_ORIGINS;
     const serviceBaseOpt = opts.serviceBase;
@@ -615,6 +616,7 @@
       for (const tp of Array.from(joinedTopics)) {
         if (tp !== defaultChanTopic) joinedTopics.delete(tp);
       }
+      explicitTopics.clear();
     }
 
     function canTriggerSurfaceBoot() {
@@ -673,8 +675,12 @@
           if (!d || typeof d !== 'object') return;
           if (d.type === 'chan' && typeof d.msg === 'string') {
             const incomingTopic = String(d.topic || '');
-            const localTopic = (defaultChanTopic && incomingTopic === defaultChanTopic) ? '' : incomingTopic;
-            pushBcastMsg(localTopic, d.msg);
+            if (defaultChanTopic && incomingTopic === defaultChanTopic) {
+              pushBcastMsg('', d.msg);
+              if (explicitTopics.has(incomingTopic)) pushBcastMsg(incomingTopic, d.msg);
+            } else {
+              pushBcastMsg(incomingTopic, d.msg);
+            }
           } else if (onRoomMessage) {
             onRoomMessage(d);
           }
@@ -898,31 +904,53 @@
     async function handleAsyncEvent(ev, gen) {
       if (!ev || gen !== workerGen) return;
       if (ev.type === 'chan_join') {
-        const tp = String(ev.topic || '') || defaultChanTopic;
+        const rawTp = String(ev.topic || '');
+        const tp = rawTp || defaultChanTopic;
         if (roomWsUrl) {
           if (tp) {
             if (!joinedTopics.has(tp)) {
               if (joinedTopics.size >= MAX_JOINED_TOPICS) return;
               joinedTopics.add(tp);
             }
+            if (rawTp) explicitTopics.add(rawTp);
             sendRoomJson({ type: 'chan_join', topic: tp });
           }
         } else {
-          ensureTopicChannel(ev.topic || '');
+          if (ensureTopicChannel(rawTp) && rawTp) explicitTopics.add(rawTp);
+        }
+        return;
+      }
+      if (ev.type === 'chan_leave') {
+        const rawTp = String(ev.topic || '');
+        if (!rawTp) return;
+        explicitTopics.delete(rawTp);
+        if (roomWsUrl) {
+          if (rawTp !== defaultChanTopic) joinedTopics.delete(rawTp);
+        } else {
+          const ch = topicChans.get(rawTp);
+          if (ch) {
+            try { ch.close(); } catch (_) {}
+            topicChans.delete(rawTp);
+          }
         }
         return;
       }
       if (ev.type === 'chan_bcast') {
-        const tp = String(ev.topic || '') || defaultChanTopic;
+        const rawTp = String(ev.topic || '');
+        const tp = rawTp || defaultChanTopic;
         if (roomWsUrl) {
           if (tp && !joinedTopics.has(tp)) {
             if (joinedTopics.size >= MAX_JOINED_TOPICS) return;
             joinedTopics.add(tp);
           }
+          if (rawTp) explicitTopics.add(rawTp);
           sendRoomJson({ type: 'chan', topic: tp, msg: String(ev.msg) });
         } else {
-          const ch = ensureTopicChannel(ev.topic || '');
-          if (ch) try { ch.postMessage(String(ev.msg)); } catch (_) {}
+          const ch = ensureTopicChannel(rawTp);
+          if (ch) {
+            if (rawTp) explicitTopics.add(rawTp);
+            try { ch.postMessage(String(ev.msg)); } catch (_) {}
+          }
         }
         return;
       }
@@ -1119,7 +1147,7 @@
             if (myGen !== workerGen) return;
             const d = e.data;
             if (!d) return;
-            if (d.type === 'net_req' || d.type === 'chan_bcast' || d.type === 'chan_join') {
+            if (d.type === 'net_req' || d.type === 'chan_bcast' || d.type === 'chan_join' || d.type === 'chan_leave') {
               handleAsyncEvent(d, myGen);
               return;
             }
