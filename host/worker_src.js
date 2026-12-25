@@ -1510,7 +1510,7 @@
           vfs,
           allow: ['core', 'fs-read', 'gui', 'audio', 'crypto-hash'],
           ports: hostPorts,
-          maxMemoryMB: 64,
+          maxMemoryMB: 128,
           onPresent(rgbaView, w, h) {
             if (rootBlittedThisStep) return;
             const { dst, prevIdx } = takeBlitDst('s0', rgbaView.byteLength);

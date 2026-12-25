@@ -803,6 +803,8 @@
     cloudStageEl: cloudStage,
     channelTopic: 'spell-magic-chan-v1',
     roomWsUrl: machineWsUrl,
+    bootTimeoutMs: 12000,
+    stepTimeoutMs: 4000,
     initialStore: {},
     getViewport: currentViewport,
     onRoomStatus(up) { wsLiveState = Boolean(up); syncNavBar(); },
