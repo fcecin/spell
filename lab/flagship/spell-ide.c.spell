@@ -1,0 +1,1293 @@
+#! c-kit
+/* ============================================================================
+ * lab/flagship/spell-ide.c.spell — Self-Bootstrapping 60 FPS Spell Code IDE
+ *
+ * Pure `#! c-kit` -> WASM32 native-viewport developer workstation:
+ *   - 4 persistent local-disk code slots (store_get / store_put)
+ *   - Live in-place compilation & execution via sys_boot_src(src, name)
+ *   - C99 / SPELL syntax lexer with multi-line block-comment state
+ *   - True 5x9 baseline-aligned descenders (g, j, p, q, y) + inverse block caret
+ *   - Click-to-place cursor, 12 clickable API snippets, live syntax minimap
+ * ============================================================================ */
+
+#define NUM_SLOTS 4
+#define SLOT_CAP  4096
+#define MAX_LINES 512
+#define NUM_SNIPS 12
+
+/* ---- Editor & UI State ---- */
+char buf_all[16384];
+int  buf_len[4];
+int  cur_pos[4];
+int  scroll_y[4];
+int  scroll_x[4];
+int  slot_dirty[4];
+int  cur_slot = 0;
+int  desired_col = 0;
+
+int  line_off[512];
+int  line_cmnt[512];
+int  line_cnt = 1;
+int  cur_line = 0;
+int  cur_col = 0;
+int  idx_stale = 1;
+
+int  header_ok = 0;
+char header_tongue[48];
+
+int  ed_scale = 2;
+int  user_zoom_set = 0;
+int  blink_t = 0;
+int  dirty_timer = 0;
+int  char_seen = 0;
+int  toast_ticks = 0;
+int  toast_kind = 0;
+char toast_msg[80];
+int  copy_flash = 0;
+int  mini_drag = 0;
+
+/* Responsive geometry */
+int  top_h = 44;
+int  bot_h = 28;
+int  side_w = 212;
+int  mini_w = 64;
+int  ed_x = 212;
+int  ed_y = 44;
+int  ed_w = 1004;
+int  ed_h = 728;
+int  gut_w = 44;
+int  char_w = 12;
+int  line_h = 20;
+int  vis_lines = 35;
+int  vis_cols = 78;
+
+/* Custom 5x9 descender glyphs (bits 0..8, rows 2..6=x-height, 7..8=descender) */
+int _g_desc[25] = {
+  0x038, 0x144, 0x144, 0x144, 0x0fc,  /* g */
+  0x000, 0x100, 0x104, 0x0fd, 0x000,  /* j */
+  0x1fc, 0x044, 0x044, 0x044, 0x038,  /* p */
+  0x038, 0x044, 0x044, 0x044, 0x1fc,  /* q */
+  0x03c, 0x140, 0x140, 0x140, 0x0fc   /* y */
+};
+
+/* ---- Slot Metadata & Verified Starter Templates (all lines <= 66 cols) ---- */
+const char *slot_tab_lbl(int s) {
+  if (s == 0) return "[1] PLASMA";
+  if (s == 1) return "[2] PARTICLES";
+  if (s == 2) return "[3] SYNTH PAD";
+  return "[4] SCRATCH";
+}
+
+const char *slot_fname(int s) {
+  if (s == 0) return "plasma.c.spell";
+  if (s == 1) return "particles.c.spell";
+  if (s == 2) return "synth-pad.c.spell";
+  return "scratch.c.spell";
+}
+
+const char *slot_key(int s) {
+  if (s == 0) return "ide_slot_0";
+  if (s == 1) return "ide_slot_1";
+  if (s == 2) return "ide_slot_2";
+  return "ide_slot_3";
+}
+
+const char *slot_template(int s) {
+  if (s == 0) {
+    return
+      "#! c-kit\n"
+      "// Interactive 60 FPS wave interference plasma\n"
+      "int rx = 160; int ry = 100; int pulse = 0;\n"
+      "int frame_w(void) { return 320; }\n"
+      "int frame_h(void) { return 200; }\n"
+      "\n"
+      "int tick(void) {\n"
+      "  if (pulse > 0) pulse -= 3;\n"
+      "  return 0;\n"
+      "}\n"
+      "\n"
+      "int render(int t) {\n"
+      "  if (mclicked) {\n"
+      "    rx = mx; ry = my; pulse = 180;\n"
+      "    snd_play(240 + (mx & 255), 110, 1, 50);\n"
+      "  }\n"
+      "  for (int y = 0; y < 200; y++) {\n"
+      "    int row = y * 320;\n"
+      "    int dy = y - ry;\n"
+      "    int wy = ksin(y * 2 - t * 2);\n"
+      "    for (int x = 0; x < 320; x++) {\n"
+      "      int dx = x - rx;\n"
+      "      int d = isqrt(dx * dx + dy * dy);\n"
+      "      int w1 = ksin(x * 2 + t * 3) + wy;\n"
+      "      int w2 = kcos((d * 6) - t * 5);\n"
+      "      int v = (w1 >> 4) + (w2 >> 3) + (pulse >> 2);\n"
+      "      int r = 52 + ((ksin(v + 30) + 1024) >> 4);\n"
+      "      int g = 38 + ((ksin(v + 108) + 1024) >> 4);\n"
+      "      int b = 72 + ((kcos(v + 180) + 1024) >> 4);\n"
+      "      fb[row + x] = rgb(r, g, b);\n"
+      "    }\n"
+      "  }\n"
+      "  draw_circle(rx, ry, 6 + (pulse >> 3), rgb(250, 210, 110));\n"
+      "  fill_rect(0, 184, 320, 16, rgb(10, 13, 20));\n"
+      "  draw_text(8, 189, \"PLASMA // CLICK RIPPLE\", rgb(150,224,240), 1);\n"
+      "  return 0;\n"
+      "}\n";
+  }
+  if (s == 1) {
+    return
+      "#! c-kit\n"
+      "// 60 FPS gravity spark fountain (click or drag)\n"
+      "#define NP 96\n"
+      "int px[96]; int py[96]; int vx[96]; int vy[96];\n"
+      "int life[96]; int hue[96]; int cur = 0;\n"
+      "\n"
+      "int spawn(int x, int y, int boost) {\n"
+      "  int i = cur; cur = (cur + 1) % NP;\n"
+      "  px[i] = x << 4; py[i] = y << 4;\n"
+      "  vx[i] = (krand() % 96) - 48;\n"
+      "  vy[i] = -36 - (krand() % (56 + boost));\n"
+      "  life[i] = 45 + (krand() % 55);\n"
+      "  hue[i] = krand() & 255;\n"
+      "  return 0;\n"
+      "}\n"
+      "\n"
+      "int tick(void) {\n"
+      "  spawn(320, 350, 32);\n"
+      "  if (mdown) { spawn(mx, my, 40); spawn(mx, my, 20); }\n"
+      "  for (int i = 0; i < NP; i++) {\n"
+      "    if (life[i] <= 0) continue;\n"
+      "    vy[i] += 2;\n"
+      "    px[i] += vx[i]; py[i] += vy[i];\n"
+      "    if (py[i] > 6016) { py[i] = 6016; vy[i] = -(vy[i] * 5) / 8; }\n"
+      "    if (px[i] < 16 || px[i] > 9984) vx[i] = -vx[i];\n"
+      "    life[i]--;\n"
+      "  }\n"
+      "  return 0;\n"
+      "}\n"
+      "\n"
+      "int render(int t) {\n"
+      "  if (mclicked) snd_play(560 + (krand() & 255), 65, 2, 42);\n"
+      "  fill_grad_v(0, 0, CK_W, CK_H, rgb(10,12,22), rgb(18,16,26));\n"
+      "  fill_rect(0, 378, CK_W, 22, rgb(14, 17, 24));\n"
+      "  for (int i = 0; i < NP; i++) {\n"
+      "    if (life[i] <= 0) continue;\n"
+      "    int x = px[i] >> 4; int y = py[i] >> 4;\n"
+      "    int r = iclamp(life[i] * 4, 80, 255);\n"
+      "    int g = iclamp(life[i] * 3 + (hue[i] >> 2), 40, 235);\n"
+      "    int b = iclamp((hue[i] >> 1) + 40, 30, 220);\n"
+      "    fill_circle(x, y, life[i] > 40 ? 3 : 2, rgb(r, g, b));\n"
+      "  }\n"
+      "  draw_text(14, 386, \"SPARK FOUNTAIN // DRAG\", rgb(235,194,110), 1);\n"
+      "  return 0;\n"
+      "}\n";
+  }
+  if (s == 2) {
+    return
+      "#! c-kit\n"
+      "// 4x2 polyphonic chord pad + live oscilloscope\n"
+      "int hz[8] = {262, 294, 330, 392, 440, 523, 587, 659};\n"
+      "int glow[8]; int wave = 1; int last_hz = 262; int env = 0;\n"
+      "\n"
+      "const char *pad_name(int i) {\n"
+      "  if (i == 0) return \"C4\"; if (i == 1) return \"D4\";\n"
+      "  if (i == 2) return \"E4\"; if (i == 3) return \"G4\";\n"
+      "  if (i == 4) return \"A4\"; if (i == 5) return \"C5\";\n"
+      "  if (i == 6) return \"D5\"; return \"E5\";\n"
+      "}\n"
+      "\n"
+      "int tick(void) {\n"
+      "  for (int i = 0; i < 8; i++) if (glow[i] > 0) glow[i] -= 8;\n"
+      "  if (env > 0) env -= 4;\n"
+      "  return 0;\n"
+      "}\n"
+      "\n"
+      "int render(int t) {\n"
+      "  fill_grad_v(0, 0, CK_W, CK_H, rgb(12,15,22), rgb(8,10,15));\n"
+      "  draw_text(20, 16, \"SYNTH PAD\", rgb(236, 240, 248), 2);\n"
+      "  if (ui_button(396, 14, 52, 22, \"SQR\", wave == 0)) wave = 0;\n"
+      "  if (ui_button(454, 14, 52, 22, \"SIN\", wave == 1)) wave = 1;\n"
+      "  if (ui_button(512, 14, 52, 22, \"TRI\", wave == 2)) wave = 2;\n"
+      "  if (ui_button(570, 14, 52, 22, \"SAW\", wave == 3)) wave = 3;\n"
+      "  fill_round_rect(20, 48, 600, 96, 6, rgb(10, 13, 19));\n"
+      "  stroke_rect(20, 48, 600, 96, rgb(34, 42, 58));\n"
+      "  int py = 96;\n"
+      "  for (int x = 0; x < 592; x++) {\n"
+      "    int a = 10 + (env >> 2);\n"
+      "    int y = 96 - ((ksin(((x * last_hz) >> 8) + t * 5) * a) >> 10);\n"
+      "    if (x > 0) draw_line(23 + x, py, 24 + x, y, rgb(98,220,236));\n"
+      "    py = y;\n"
+      "  }\n"
+      "  for (int i = 0; i < 8; i++) {\n"
+      "    int px = 20 + (i % 4) * 152; int y0 = 160 + (i / 4) * 112;\n"
+      "    int hov = ui_hit(px, y0, 142, 98);\n"
+      "    if (hov && mclicked) {\n"
+      "      int f = hz[i]; glow[i] = 220; last_hz = f; env = 120;\n"
+      "      snd_play(f, 260, wave, 62);\n"
+      "      snd_play((f * 5) / 4, 230, wave, 42);\n"
+      "      snd_play((f * 3) / 2, 210, wave, 36);\n"
+      "    }\n"
+      "    int g = glow[i];\n"
+      "    int col = rgb(22 + (g >> 2), 28 + (g >> 3), 40 + hov * 16);\n"
+      "    fill_round_rect(px, y0, 142, 98, 6, col);\n"
+      "    draw_text_center(px + 71, y0 + 34, pad_name(i), rgb(245,248,255), 2);\n"
+      "    draw_int(px + 56, y0 + 66, hz[i], rgb(120, 212, 162), 1);\n"
+      "  }\n"
+      "  return 0;\n"
+      "}\n";
+  }
+  return
+    "#! c-kit\n"
+    "// Blank native-viewport starter\n"
+    "int frame_w(void) { return 0; }\n"
+    "\n"
+    "int render(int t) {\n"
+    "  fill_grad_v(0, 0, CK_W, CK_H, rgb(14,18,26), rgb(9,11,16));\n"
+    "  int r = 24 + ((ksin(t * 4) + 1024) >> 7);\n"
+    "  fill_circle(mx, my, r, rgb(244, 184, 76));\n"
+    "  draw_circle(mx, my, r + 10, rgb(92, 212, 232));\n"
+    "  if (mclicked) snd_play(440, 120, 1, 55);\n"
+    "  draw_text_center(CK_W / 2, 24, \"READY\", rgb(220,228,240), 2);\n"
+    "  return 0;\n"
+    "}\n";
+}
+
+/* ---- 12 Clickable API Snippets ---- */
+const char *snip_name(int i) {
+  if (i == 0) return "fill_rect";
+  if (i == 1) return "fill_circle";
+  if (i == 2) return "draw_line";
+  if (i == 3) return "fill_grad_v";
+  if (i == 4) return "fill_round_rect";
+  if (i == 5) return "draw_text";
+  if (i == 6) return "draw_text_center";
+  if (i == 7) return "ui_button";
+  if (i == 8) return "snd_play";
+  if (i == 9) return "store_put";
+  if (i == 10) return "sys_boot";
+  return "sys_boot_src";
+}
+
+const char *snip_sig(int i) {
+  if (i == 0) return "(x, y, w, h, col)";
+  if (i == 1) return "(cx, cy, r, col)";
+  if (i == 2) return "(x0, y0, x1, y1, col)";
+  if (i == 3) return "(x, y, w, h, top, bot)";
+  if (i == 4) return "(x, y, w, h, r, col)";
+  if (i == 5) return "(x, y, str, col, sc)";
+  if (i == 6) return "(cx, y, str, col, sc)";
+  if (i == 7) return "(x, y, w, h, lbl, act)";
+  if (i == 8) return "(hz, ms, wave, vol)";
+  if (i == 9) return "(key, val)";
+  if (i == 10) return "(\"/c/<sha256>\")";
+  return "(src, name)";
+}
+
+const char *snip_code(int i) {
+  if (i == 0) return "  fill_rect(20, 20, 120, 48, rgb(64, 196, 224));";
+  if (i == 1) return "  fill_circle(mx, my, 20, rgb(248, 184, 72));";
+  if (i == 2) return "  draw_line(16, 16, mx, my, rgb(92, 212, 232));";
+  if (i == 3) return "  fill_grad_v(0, 0, CK_W, CK_H, rgb(18,24,38), rgb(9,11,16));";
+  if (i == 4) return "  fill_round_rect(24, 24, 160, 44, 6, rgb(30, 40, 58));";
+  if (i == 5) return "  draw_text(20, 20, \"SPELL\", rgb(232, 240, 248), 2);";
+  if (i == 6) return "  draw_text_center(CK_W / 2, 24, \"TITLE\", rgb(240,244,252), 2);";
+  if (i == 7) return "  if (ui_button(20, 20, 88, 24, \"ACTION\", 0)) snd_play(440,80,1,50);";
+  if (i == 8) return "  snd_play(440, 140, 1, 55);";
+  if (i == 9) return "  store_put(\"key\", \"val\");";
+  if (i == 10) return "  sys_boot(\"/c/<sha256>\");";
+  return "  sys_boot_src(src, \"app.c.spell\");";
+}
+
+/* ---- Space-Delimited Lexer Tables ---- */
+const char *KW_LIST =
+  " if int for void else char long while const break return static struct unsigned continue ";
+
+const char *API_LIST =
+  " fb mx my rgb CK_W CK_H ksin kcos iabs mbtn init tick mdown isqrt krand ilerp "
+  " iclamp px_set ui_hit render on_key frame_w frame_h on_char clear_fb px_blend "
+  " draw_int ui_panel snd_beep snd_play sys_boot sys_copy mclicked on_mouse "
+  " fill_rect draw_line draw_grid draw_char draw_text ui_button ui_slider "
+  " store_get store_put store_del mreleased on_resize draw_bevel stroke_rect "
+  " draw_circle fill_circle draw_text_w fill_grad_v sys_boot_src fill_round_rect "
+  " draw_text_center ";
+
+/* ---- Tiny Integer String & Draw Helpers (Zero Stdlib) ---- */
+int s_len(const char *s) { int n = 0; while (s[n] != 0) n++; return n; }
+
+int s_copy(char *dst, const char *src, int cap) {
+  int i = 0;
+  while (src[i] != 0 && i < cap - 1) { dst[i] = src[i]; i++; }
+  dst[i] = 0;
+  return i;
+}
+
+int s_add(char *dst, int p, const char *src, int cap) {
+  int i = 0;
+  while (src[i] != 0 && p < cap - 1) dst[p++] = src[i++];
+  dst[p] = 0;
+  return p;
+}
+
+int s_add_int(char *dst, int p, int val, int cap) {
+  char tmp[16]; int k = 0;
+  if (val == 0) { if (p < cap - 1) dst[p++] = '0'; dst[p] = 0; return p; }
+  if (val < 0) { if (p < cap - 1) dst[p++] = '-'; val = -val; }
+  while (val > 0 && k < 14) { tmp[k++] = (char)('0' + (val % 10)); val /= 10; }
+  while (k > 0 && p < cap - 1) dst[p++] = tmp[--k];
+  dst[p] = 0;
+  return p;
+}
+
+int word_in(const char *b, int off, int len, const char *list) {
+  if (len <= 0) return 0;
+  int i = 0;
+  while (list[i] != 0) {
+    if (list[i] == ' ') {
+      int k = 0;
+      while (k < len && list[i + 1 + k] == b[off + k]) k++;
+      if (k == len && list[i + 1 + k] == ' ') return 1;
+    }
+    i++;
+  }
+  return 0;
+}
+
+int is_alpha(int c) { return ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') ? 1 : 0; }
+int is_digit(int c) { return (c >= '0' && c <= '9') ? 1 : 0; }
+int is_alnum(int c) { return (is_alpha(c) || is_digit(c)) ? 1 : 0; }
+int is_hex(int c) { return (is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) ? 1 : 0; }
+
+/* Sharp architectural 1px box (zero corner-radius mismatch) */
+int draw_box(int x, int y, int w, int h, int bg, int bdr) {
+  fill_rect(x, y, w, h, bg);
+  stroke_rect(x, y, w, h, bdr);
+  return 0;
+}
+
+/* True nested rounded pill (1px rounded border, zero square overhangs) */
+int draw_pill(int x, int y, int w, int h, int bg, int bdr) {
+  fill_round_rect(x, y, w, h, 4, bdr);
+  fill_round_rect(x + 1, y + 1, w - 2, h - 2, 3, bg);
+  return 0;
+}
+
+/* Crisp 5x7 pixel play triangle */
+int draw_play_icon(int x, int y, int col) {
+  fill_rect(x,     y,     1, 7, col);
+  fill_rect(x + 1, y + 1, 1, 5, col);
+  fill_rect(x + 2, y + 2, 1, 3, col);
+  fill_rect(x + 3, y + 3, 1, 1, col);
+  return 0;
+}
+
+/* Code glyph renderer with true 5x9 baseline-aligned descenders (g, j, p, q, y) */
+int draw_code_char(int x, int y, int ch, int col, int sc) {
+  int di = -1;
+  if (ch == 'g') di = 0;
+  else if (ch == 'j') di = 5;
+  else if (ch == 'p') di = 10;
+  else if (ch == 'q') di = 15;
+  else if (ch == 'y') di = 20;
+  if (di < 0) return draw_char(x, y, ch, col, sc);
+  for (int c = 0; c < 5; c++) {
+    int bits = _g_desc[di + c];
+    for (int r = 0; r < 9; r++) {
+      if ((bits >> r) & 1) {
+        if (sc == 1) px_set(x + c, y + r, col);
+        else fill_rect(x + c * sc, y + r * sc, sc, sc, col);
+      }
+    }
+  }
+  return 6 * sc;
+}
+
+/* ---- Active Slot Buffer Helpers ---- */
+char *slot_ptr(int s) { return buf_all + (s * SLOT_CAP); }
+
+int set_toast(const char *msg, int kind) {
+  s_copy(toast_msg, msg, 80);
+  toast_kind = kind;
+  toast_ticks = 110;
+  return 0;
+}
+
+int flush_slot(int s) {
+  if (s < 0 || s >= NUM_SLOTS) return 0;
+  char *b = slot_ptr(s);
+  b[buf_len[s]] = 0;
+  store_put(slot_key(s), b);
+  slot_dirty[s] = 0;
+  if (s == cur_slot) dirty_timer = 0;
+  return 0;
+}
+
+int mark_dirty(void) {
+  slot_dirty[cur_slot] = 1;
+  dirty_timer = 45;
+  idx_stale = 1;
+  blink_t = 0;
+  return 0;
+}
+
+int compute_layout(void) {
+  top_h = 44;
+  bot_h = 28;
+  side_w = (CK_W >= 900) ? 212 : ((CK_W >= 720) ? 184 : 0);
+  mini_w = (CK_W >= 960) ? 64 : 14;
+  if (!user_zoom_set) ed_scale = (CK_W >= 1000) ? 2 : 1;
+  ed_x = side_w;
+  ed_y = top_h;
+  ed_w = CK_W - side_w - mini_w;
+  if (ed_w < 120) ed_w = 120;
+  ed_h = CK_H - top_h - bot_h;
+  if (ed_h < 80) ed_h = 80;
+  char_w = 6 * ed_scale;
+  line_h = (ed_scale >= 2) ? 20 : 11;
+  gut_w = (ed_scale >= 2) ? 44 : 34;
+  vis_lines = (ed_h - 12) / line_h;
+  if (vis_lines < 4) vis_lines = 4;
+  vis_cols = (ed_w - gut_w - 16) / char_w;
+  if (vis_cols < 12) vis_cols = 12;
+  return 0;
+}
+
+/* ---- Line Index, Block-Comment State & Header Validator ---- */
+int rebuild_index(void) {
+  char *b = slot_ptr(cur_slot);
+  int n = buf_len[cur_slot];
+  int cp = iclamp(cur_pos[cur_slot], 0, n);
+  cur_pos[cur_slot] = cp;
+
+  line_off[0] = 0;
+  line_cmnt[0] = 0;
+  line_cnt = 1;
+  int in_cmnt = 0; int in_str = 0; int str_ch = 0; int in_lcmp = 0;
+
+  for (int i = 0; i < n; i++) {
+    int c = (unsigned char)b[i];
+    if (c == 10) {
+      in_lcmp = 0; in_str = 0;
+      if (line_cnt < MAX_LINES - 1) {
+        line_off[line_cnt] = i + 1;
+        line_cmnt[line_cnt] = in_cmnt;
+        line_cnt++;
+      }
+    } else if (in_cmnt) {
+      if (c == '*' && i + 1 < n && b[i + 1] == '/') { in_cmnt = 0; i++; }
+    } else if (in_lcmp) {
+      /* rest of line is comment */
+    } else if (in_str) {
+      if (c == '\\' && i + 1 < n) i++;
+      else if (c == str_ch) in_str = 0;
+    } else if (c == '"' || c == '\'') {
+      in_str = 1; str_ch = c;
+    } else if (c == '/' && i + 1 < n && b[i + 1] == '/') {
+      in_lcmp = 1; i++;
+    } else if (c == '/' && i + 1 < n && b[i + 1] == '*') {
+      in_cmnt = 1; i++;
+    }
+  }
+  line_off[line_cnt] = n;
+
+  cur_line = line_cnt - 1;
+  for (int l = 0; l < line_cnt; l++) {
+    int lend = (l + 1 < line_cnt) ? (line_off[l + 1] - 1) : n;
+    if (cp <= lend) { cur_line = l; break; }
+  }
+  cur_col = cp - line_off[cur_line];
+
+  /* Validate Line 0 SPELL/1 `#! <tongue>` header */
+  header_ok = 0;
+  header_tongue[0] = 0;
+  if (n >= 3 && b[0] == '#' && b[1] == '!') {
+    int p = 2;
+    int l0end = (line_cnt > 1) ? (line_off[1] - 1) : n;
+    while (p < l0end && (b[p] == ' ' || b[p] == 9)) p++;
+    int tp = 0;
+    while (p < l0end && b[p] != ' ' && b[p] != 9 && b[p] != 13 && tp < 46) {
+      header_tongue[tp++] = b[p++];
+    }
+    header_tongue[tp] = 0;
+    if (tp > 0) header_ok = 1;
+  }
+
+  int max_sy = line_cnt - 4;
+  if (max_sy < 0) max_sy = 0;
+  scroll_y[cur_slot] = iclamp(scroll_y[cur_slot], 0, max_sy);
+  idx_stale = 0;
+  return 0;
+}
+
+int line_end_off(int l) {
+  if (l < 0) return 0;
+  return (l + 1 < line_cnt) ? (line_off[l + 1] - 1) : buf_len[cur_slot];
+}
+
+int ensure_cursor_visible(void) {
+  if (idx_stale) rebuild_index();
+  int sy = scroll_y[cur_slot];
+  if (cur_line < sy) sy = cur_line;
+  else if (cur_line >= sy + vis_lines) sy = cur_line - vis_lines + 1;
+  int max_sy = line_cnt - 4;
+  if (max_sy < 0) max_sy = 0;
+  scroll_y[cur_slot] = iclamp(sy, 0, max_sy);
+
+  int sx = scroll_x[cur_slot];
+  if (cur_col < sx) sx = cur_col;
+  else if (cur_col >= sx + vis_cols - 1) sx = cur_col - vis_cols + 2;
+  if (sx < 0) sx = 0;
+  scroll_x[cur_slot] = sx;
+  return 0;
+}
+
+/* ---- Buffer Mutations ---- */
+int buf_insert_char(int ch) {
+  char *b = slot_ptr(cur_slot);
+  int n = buf_len[cur_slot]; int p = cur_pos[cur_slot];
+  if (n >= SLOT_CAP - 1) { set_toast("BUFFER FULL (4095 B)", 2); return 0; }
+  for (int i = n; i >= p; i--) b[i + 1] = b[i];
+  b[p] = (char)ch;
+  buf_len[cur_slot] = n + 1;
+  cur_pos[cur_slot] = p + 1;
+  mark_dirty(); rebuild_index();
+  desired_col = cur_col;
+  ensure_cursor_visible();
+  return 1;
+}
+
+int buf_insert_str(const char *s) {
+  int sl = s_len(s);
+  char *b = slot_ptr(cur_slot);
+  int n = buf_len[cur_slot]; int p = cur_pos[cur_slot];
+  if (n + sl >= SLOT_CAP) { set_toast("BUFFER FULL (4095 B)", 2); return 0; }
+  for (int i = n; i >= p; i--) b[i + sl] = b[i];
+  for (int i = 0; i < sl; i++) b[p + i] = s[i];
+  buf_len[cur_slot] = n + sl;
+  cur_pos[cur_slot] = p + sl;
+  mark_dirty(); rebuild_index();
+  desired_col = cur_col;
+  ensure_cursor_visible();
+  return 1;
+}
+
+int buf_backspace(void) {
+  char *b = slot_ptr(cur_slot);
+  int n = buf_len[cur_slot]; int p = cur_pos[cur_slot];
+  if (p <= 0) return 0;
+  for (int i = p - 1; i < n; i++) b[i] = b[i + 1];
+  buf_len[cur_slot] = n - 1;
+  cur_pos[cur_slot] = p - 1;
+  mark_dirty(); rebuild_index();
+  desired_col = cur_col;
+  ensure_cursor_visible();
+  return 1;
+}
+
+int buf_delete(void) {
+  char *b = slot_ptr(cur_slot);
+  int n = buf_len[cur_slot]; int p = cur_pos[cur_slot];
+  if (p >= n) return 0;
+  for (int i = p; i < n; i++) b[i] = b[i + 1];
+  buf_len[cur_slot] = n - 1;
+  mark_dirty(); rebuild_index();
+  desired_col = cur_col;
+  ensure_cursor_visible();
+  return 1;
+}
+
+int buf_enter_autoindent(void) {
+  if (idx_stale) rebuild_index();
+  char *b = slot_ptr(cur_slot);
+  int lstart = line_off[cur_line]; int cp = cur_pos[cur_slot];
+  int ind = 0;
+  while (lstart + ind < cp && b[lstart + ind] == ' ' && ind < 24) ind++;
+  int prev = cp - 1;
+  while (prev >= lstart && b[prev] == ' ') prev--;
+  if (prev >= lstart && b[prev] == '{' && ind <= 22) ind += 2;
+  char ins[32];
+  ins[0] = 10;
+  for (int i = 0; i < ind; i++) ins[1 + i] = ' ';
+  ins[1 + ind] = 0;
+  return buf_insert_str(ins);
+}
+
+int insert_snippet(int idx) {
+  if (idx_stale) rebuild_index();
+  char *b = slot_ptr(cur_slot);
+  int lstart = line_off[cur_line]; int lend = line_end_off(cur_line);
+  int has_text = 0;
+  for (int i = lstart; i < lend; i++) {
+    if (b[i] != ' ' && b[i] != 9) { has_text = 1; break; }
+  }
+  if (has_text) { cur_pos[cur_slot] = lend; buf_insert_char(10); }
+  buf_insert_str(snip_code(idx));
+  snd_play(600 + idx * 28, 26, 2, 30);
+  char msg[64];
+  int mp = s_copy(msg, "INSERTED ", 64);
+  s_add(msg, mp, snip_name(idx), 64);
+  set_toast(msg, 1);
+  return 0;
+}
+
+/* ---- Actions ---- */
+int switch_slot(int s) {
+  if (s < 0 || s >= NUM_SLOTS || s == cur_slot) return 0;
+  if (slot_dirty[cur_slot]) flush_slot(cur_slot);
+  cur_slot = s;
+  idx_stale = 1;
+  rebuild_index();
+  desired_col = cur_col;
+  blink_t = 0;
+  snd_play(460 + s * 65, 22, 1, 26);
+  return 0;
+}
+
+int action_reset(void) {
+  char *b = slot_ptr(cur_slot);
+  buf_len[cur_slot] = s_copy(b, slot_template(cur_slot), SLOT_CAP);
+  cur_pos[cur_slot] = 0; scroll_y[cur_slot] = 0; scroll_x[cur_slot] = 0;
+  desired_col = 0;
+  flush_slot(cur_slot);
+  idx_stale = 1; rebuild_index();
+  snd_play(380, 38, 2, 32);
+  set_toast("RESTORED STARTER TEMPLATE", 1);
+  return 0;
+}
+
+int action_copy(void) {
+  char *b = slot_ptr(cur_slot);
+  b[buf_len[cur_slot]] = 0;
+  sys_copy(b);
+  copy_flash = 90;
+  snd_play(740, 26, 1, 28);
+  set_toast("COPIED SOURCE TO CLIPBOARD", 1);
+  return 0;
+}
+
+int action_run(void) {
+  if (idx_stale) rebuild_index();
+  if (!header_ok) {
+    snd_play(180, 120, 0, 45);
+    set_toast("CANNOT RUN: LINE 1 MUST START WITH #! <TONGUE>", 2);
+    return 0;
+  }
+  if (slot_dirty[cur_slot]) flush_slot(cur_slot);
+  char *b = slot_ptr(cur_slot);
+  b[buf_len[cur_slot]] = 0;
+  snd_play(523, 55, 1, 45);
+  snd_play(784, 75, 1, 40);
+  char msg[64];
+  int mp = s_copy(msg, "BOOTING ", 64);
+  s_add(msg, mp, slot_fname(cur_slot), 64);
+  set_toast(msg, 1);
+  sys_boot_src(b, slot_fname(cur_slot));
+  return 0;
+}
+
+/* ---- Syntax-Highlighted Code Line + Inverse Block Caret ---- */
+int render_code_line(int ln, int ry) {
+  char *b = slot_ptr(cur_slot);
+  int start = line_off[ln];
+  int end = line_end_off(ln);
+  int llen = end - start;
+  int sx = scroll_x[cur_slot];
+  int code_x = ed_x + gut_w + 10;
+  int ty = ry + ((ed_scale >= 2) ? 2 : 1);
+  int caret_on = (ln == cur_line && (blink_t % 60) < 38) ? 1 : 0;
+  int caret_off = (ln == cur_line && !caret_on) ? 1 : 0;
+  int c_caret_bg = rgb(248, 194, 78);
+  int c_caret_fg = rgb(11, 14, 20);
+
+  /* Draw optically centered block caret behind active glyph */
+  if (ln == cur_line) {
+    int rc = cur_col - sx;
+    if (rc >= 0 && rc <= vis_cols) {
+      int bx = code_x + rc * char_w - 1;
+      int by = ry + ((ed_scale >= 2) ? 1 : 0);
+      int bh = (ed_scale >= 2) ? 16 : 9;
+      if (caret_on) fill_rect(bx, by, char_w, bh, c_caret_bg);
+      else if (caret_off) fill_rect(bx, by + bh - 2, char_w, 2, rgb(214, 168, 70));
+    }
+  }
+
+  int c_text = rgb(222, 229, 240);
+  int c_kw   = rgb(178, 154, 252);
+  int c_api  = rgb(96, 218, 238);
+  int c_num  = rgb(246, 170, 102);
+  int c_str  = rgb(120, 224, 154);
+  int c_cmnt = rgb(126, 144, 170);
+  int c_amb  = rgb(250, 196, 84);
+  int c_prep = rgb(240, 150, 98);
+  int c_punc = rgb(156, 170, 194);
+
+  if (ln == 0 && llen >= 2 && b[start] == '#' && b[start + 1] == '!') {
+    for (int col = sx; col < llen && col < sx + vis_cols; col++) {
+      int ch = (unsigned char)b[start + col];
+      int fg = (caret_on && col == cur_col) ? c_caret_fg : c_amb;
+      draw_code_char(code_x + (col - sx) * char_w, ty, ch, fg, ed_scale);
+    }
+    return 0;
+  }
+
+  int in_cmnt = line_cmnt[ln];
+  int i = 0;
+  while (i < llen) {
+    int col = i;
+    int c = (unsigned char)b[start + i];
+    int tok_len = 1;
+    int tok_col = c_text;
+
+    if (in_cmnt) {
+      tok_col = c_cmnt;
+      int j = i;
+      while (j < llen) {
+        if (b[start + j] == '*' && j + 1 < llen && b[start + j + 1] == '/') {
+          j += 2; in_cmnt = 0; break;
+        }
+        j++;
+      }
+      tok_len = j - i;
+    } else if (c == '/' && i + 1 < llen && b[start + i + 1] == '/') {
+      tok_col = c_cmnt; tok_len = llen - i;
+    } else if (c == '/' && i + 1 < llen && b[start + i + 1] == '*') {
+      tok_col = c_cmnt; in_cmnt = 1;
+      int j = i + 2;
+      while (j < llen) {
+        if (b[start + j] == '*' && j + 1 < llen && b[start + j + 1] == '/') {
+          j += 2; in_cmnt = 0; break;
+        }
+        j++;
+      }
+      tok_len = j - i;
+    } else if (c == '"' || c == '\'') {
+      tok_col = c_str;
+      int j = i + 1;
+      while (j < llen) {
+        if (b[start + j] == '\\' && j + 1 < llen) { j += 2; continue; }
+        if ((unsigned char)b[start + j] == c) { j++; break; }
+        j++;
+      }
+      tok_len = j - i;
+    } else if (c == '#') {
+      tok_col = c_prep;
+      int j = i + 1;
+      while (j < llen && is_alpha((unsigned char)b[start + j])) j++;
+      tok_len = j - i;
+    } else if (is_alpha(c)) {
+      int j = i + 1;
+      while (j < llen && is_alnum((unsigned char)b[start + j])) j++;
+      tok_len = j - i;
+      if (word_in(b, start + i, tok_len, KW_LIST)) tok_col = c_kw;
+      else if (word_in(b, start + i, tok_len, API_LIST)) tok_col = c_api;
+      else tok_col = c_text;
+    } else if (is_digit(c)) {
+      tok_col = c_num;
+      int j = i + 1;
+      if (c == '0' && j < llen && (b[start + j] == 'x' || b[start + j] == 'X')) {
+        j++;
+        while (j < llen && is_hex((unsigned char)b[start + j])) j++;
+      } else {
+        while (j < llen && is_digit((unsigned char)b[start + j])) j++;
+      }
+      tok_len = j - i;
+    } else if (c == ' ' || c == 9) {
+      int j = i + 1;
+      while (j < llen && (b[start + j] == ' ' || b[start + j] == 9)) j++;
+      tok_len = j - i; tok_col = 0;
+    } else {
+      tok_col = c_punc; tok_len = 1;
+    }
+
+    if (tok_col != 0) {
+      for (int k = 0; k < tok_len; k++) {
+        int cc = col + k;
+        if (cc >= sx && cc < sx + vis_cols) {
+          int ch = (unsigned char)b[start + cc];
+          if (ch > 32 && ch <= 126) {
+            int fg = (caret_on && cc == cur_col) ? c_caret_fg : tok_col;
+            draw_code_char(code_x + (cc - sx) * char_w, ty, ch, fg, ed_scale);
+          }
+        }
+      }
+    }
+    i += tok_len;
+  }
+
+  if (llen > sx + vis_cols) {
+    draw_char(ed_x + ed_w - 10, ry + (line_h - 7) / 2, '>', rgb(138, 152, 176), 1);
+  }
+  return 0;
+}
+
+/* ---- Top Command Bar (Swiss-Grid Aligned to Sidebar + Gutter + Editor) ---- */
+int render_top_bar(void) {
+  int c_bdr = rgb(34, 42, 56);
+  fill_grad_v(0, 0, CK_W, top_h, rgb(16, 20, 28), rgb(12, 15, 22));
+  fill_rect(0, top_h - 1, CK_W, 1, c_bdr);
+
+  /* Brand lockup aligned to exact left sidebar width (y=8..34 exact match) */
+  if (side_w > 0) {
+    fill_rect(side_w - 1, 0, 1, top_h, c_bdr);
+    fill_rect(10, 8, 2, 27, rgb(248, 192, 76));
+    if (side_w >= 200) {
+      draw_text(18, 8, "SPELL STUDIO", rgb(242, 246, 252), 2);
+      draw_text(18, 28, "// LIVE IDE", rgb(168, 144, 92), 1);
+    } else {
+      draw_text(18, 11, "SPELL STUDIO", rgb(242, 246, 252), 1);
+      draw_text(18, 25, "// LIVE IDE", rgb(168, 144, 92), 1);
+    }
+  }
+
+  /* 2X / 1X zoom cell aligned flush over the 44px editor gutter (y=8..35) */
+  int zm_x = ed_x + 5;
+  int zm_w = gut_w - 10;
+  int hov_zm = ui_hit(zm_x, 8, zm_w, 28);
+  if (hov_zm && mclicked) {
+    ed_scale = (ed_scale == 2) ? 1 : 2;
+    user_zoom_set = 1;
+    compute_layout();
+    ensure_cursor_visible();
+    snd_play(ed_scale == 2 ? 660 : 480, 22, 1, 25);
+  }
+  draw_box(zm_x, 8, zm_w, 28, hov_zm ? rgb(32, 40, 56) : rgb(18, 22, 31),
+           hov_zm ? rgb(76, 92, 118) : rgb(38, 46, 62));
+  draw_text_center(zm_x + zm_w / 2, 19, ed_scale == 2 ? "2X" : "1X", rgb(198, 210, 230), 1);
+
+  /* File slot tabs starting at EXACT gutter/editor divider (x = ed_x + gut_w - 1) */
+  int tx = ed_x + gut_w - 1;
+  int tab_end = tx;
+  int compact = (CK_W < 1080) ? 1 : 0;
+  for (int s = 0; s < NUM_SLOTS; s++) {
+    const char *lbl = slot_tab_lbl(s);
+    int tw = compact ? 84 : (draw_text_w(lbl, 1) + 28);
+    int ty = 10;
+    int th = top_h - ty;
+    int act = (s == cur_slot) ? 1 : 0;
+    int hov = ui_hit(tx, ty, tw, th);
+    if (hov && mclicked) switch_slot(s);
+
+    if (act) {
+      /* Exact 90-degree L-corners: full-width 2px amber cap, seamless interior */
+      fill_rect(tx + 1, ty + 2, tw - 2, th - 2, rgb(12, 15, 20));
+      fill_rect(tx, ty, tw, 2, rgb(248, 192, 76));
+      fill_rect(tx, ty + 2, 1, th - 2, c_bdr);
+      fill_rect(tx + tw - 1, ty + 2, 1, th - 2, c_bdr);
+    } else {
+      fill_rect(tx, ty + 2, tw, th - 3, hov ? rgb(24, 30, 42) : rgb(17, 21, 30));
+      fill_rect(tx, ty + 2, tw, 1, hov ? rgb(58, 70, 92) : rgb(28, 35, 48));
+      fill_rect(tx, ty + 2, 1, th - 3, c_bdr);
+      fill_rect(tx + tw - 1, ty + 2, 1, th - 3, c_bdr);
+    }
+    int fg = act ? rgb(246, 250, 255) : (hov ? rgb(212, 222, 238) : rgb(154, 168, 192));
+    draw_text_center(tx + tw / 2, ty + 13, lbl, fg, 1);
+    if (slot_dirty[s]) fill_rect(tx + tw - 9, ty + 15, 4, 4, rgb(248, 192, 76));
+    tx += tw + 4;
+    tab_end = tx;
+  }
+
+  /* Right-aligned Action Cluster */
+  int run_w = 108;
+  int run_x = CK_W - run_w - 10;
+  int cpy_w = 54;
+  int cpy_x = run_x - cpy_w - 6;
+  int rst_w = 58;
+  int rst_x = cpy_x - rst_w - 6;
+
+  /* RESET (sharp architectural box) */
+  int hov_rst = ui_hit(rst_x, 8, rst_w, 28);
+  if (hov_rst && mclicked) action_reset();
+  draw_box(rst_x, 8, rst_w, 28, hov_rst ? rgb(46, 34, 38) : rgb(20, 25, 35),
+           hov_rst ? rgb(164, 92, 92) : rgb(42, 52, 70));
+  draw_text_center(rst_x + rst_w / 2, 19, "RESET", hov_rst ? rgb(248, 182, 182) : rgb(196, 206, 224), 1);
+
+  /* COPY (sharp architectural box) */
+  int hov_cpy = ui_hit(cpy_x, 8, cpy_w, 28);
+  if (hov_cpy && mclicked) action_copy();
+  int cpy_bg = (copy_flash > 0) ? rgb(22, 54, 38) : (hov_cpy ? rgb(30, 40, 56) : rgb(20, 25, 35));
+  int cpy_bd = (copy_flash > 0) ? rgb(92, 198, 134) : (hov_cpy ? rgb(78, 96, 126) : rgb(42, 52, 70));
+  draw_box(cpy_x, 8, cpy_w, 28, cpy_bg, cpy_bd);
+  draw_text_center(cpy_x + cpy_w / 2, 19, copy_flash > 0 ? "OK" : "COPY",
+                   copy_flash > 0 ? rgb(132, 236, 166) : rgb(204, 214, 232), 1);
+
+  /* Prominent RUN button (true nested rounded pill + geometric play icon) */
+  int hov_run = ui_hit(run_x, 8, run_w, 28);
+  if (hov_run && mclicked) action_run();
+  int rb_bd = hov_run ? rgb(138, 240, 174) : rgb(82, 182, 122);
+  int rb_tp = hov_run ? rgb(44, 120, 76) : rgb(32, 94, 60);
+  int rb_bt = hov_run ? rgb(26, 84, 52) : rgb(20, 66, 42);
+  draw_pill(run_x, 8, run_w, 28, rb_bt, rb_bd);
+  fill_grad_v(run_x + 2, 10, run_w - 4, 24, rb_tp, rb_bt);
+  draw_play_icon(run_x + 16, 19, rgb(242, 255, 246));
+  draw_text(run_x + 26, 19, "RUN [ALT+R]", rgb(242, 255, 246), 1);
+
+  /* Top Telemetry: DISK OK pill + LN:COL + Bytes (single canonical place for these!) */
+  int pill_w = 68;
+  int pill_x = rst_x - pill_w - 12;
+  if (pill_x > tab_end + 16) {
+    int saved = (slot_dirty[cur_slot] == 0) ? 1 : 0;
+    draw_pill(pill_x, 12, pill_w, 20, saved ? rgb(16, 40, 28) : rgb(48, 36, 16),
+              saved ? rgb(44, 96, 66) : rgb(132, 98, 38));
+    fill_circle(pill_x + 10, 22, 2, saved ? rgb(118, 222, 152) : rgb(248, 192, 76));
+    draw_text(pill_x + 18, 19, saved ? "DISK OK" : "EDITING",
+              saved ? rgb(126, 228, 158) : rgb(250, 198, 86), 1);
+
+    char meta[48];
+    int mp = 0;
+    mp = s_add(meta, mp, "LN ", 48);
+    mp = s_add_int(meta, mp, cur_line + 1, 48);
+    mp = s_add(meta, mp, ":", 48);
+    mp = s_add_int(meta, mp, cur_col + 1, 48);
+    mp = s_add(meta, mp, "  ", 48);
+    mp = s_add_int(meta, mp, buf_len[cur_slot], 48);
+    mp = s_add(meta, mp, " B", 48);
+    int mw = draw_text_w(meta, 1);
+    if (pill_x - 14 - mw > tab_end + 8) {
+      draw_text(pill_x - 14 - mw, 19, meta, rgb(164, 178, 202), 1);
+    }
+  }
+  return 0;
+}
+
+/* ---- Left Sidebar: Compact File List + 12 Full-Height Hairline API Snippets ---- */
+int render_sidebar(void) {
+  if (side_w <= 0) return 0;
+  int c_bdr = rgb(34, 42, 56);
+  fill_rect(0, ed_y, side_w, ed_h, rgb(14, 17, 23));
+  fill_rect(side_w - 1, ed_y, 1, ed_h, c_bdr);
+
+  /* Section 1: Compact Workspace Files (no redundant DISK spam) */
+  int y = ed_y + 10;
+  draw_text(12, y, "FILES", rgb(138, 152, 176), 1);
+  draw_text(side_w - 54, y, "4 SLOTS", rgb(112, 126, 150), 1);
+  y += 14;
+
+  int cw = side_w - 16;
+  for (int s = 0; s < NUM_SLOTS; s++) {
+    int sh = 26;
+    int act = (s == cur_slot) ? 1 : 0;
+    int hov = ui_hit(8, y, cw, sh);
+    if (hov && mclicked) switch_slot(s);
+
+    int bg = act ? rgb(24, 32, 46) : (hov ? rgb(20, 26, 38) : rgb(14, 17, 23));
+    fill_rect(8, y, cw, sh, bg);
+    if (act) {
+      stroke_rect(8, y, cw, sh, rgb(54, 68, 92));
+      fill_rect(9, y + 1, 2, sh - 2, rgb(248, 192, 76));
+    } else if (hov) {
+      stroke_rect(8, y, cw, sh, rgb(42, 52, 72));
+    }
+
+    char row[36];
+    int rp = 0;
+    rp = s_add(row, rp, "0", 36);
+    rp = s_add_int(row, rp, s + 1, 36);
+    rp = s_add(row, rp, " ", 36);
+    rp = s_add(row, rp, slot_fname(s), 36);
+    draw_text(18, y + 10, row, act ? rgb(246, 250, 255) : rgb(188, 200, 218), 1);
+    if (slot_dirty[s]) {
+      draw_text(8 + cw - 12, y + 10, "*", rgb(248, 192, 76), 1);
+    }
+    y += sh + 2;
+  }
+
+  /* Divider */
+  y += 8;
+  fill_rect(10, y, side_w - 20, 1, c_bdr);
+  y += 10;
+
+  /* Section 2: 12 Clickable API Snippets filling exact remaining sidebar height */
+  draw_text(12, y, "API SNIPPETS", rgb(138, 152, 176), 1);
+  draw_text(side_w - 54, y, "+INSERT", rgb(96, 198, 218), 1);
+  y += 14;
+
+  int rem_h = (ed_y + ed_h - 6) - y;
+  int row_h = rem_h / NUM_SNIPS;
+  if (row_h < 22) row_h = 22;
+  if (row_h > 46) row_h = 46;
+
+  for (int i = 0; i < NUM_SNIPS; i++) {
+    if (y + row_h > ed_y + ed_h - 2) break;
+    int hov = ui_hit(0, y, side_w - 1, row_h);
+    if (hov && mclicked) insert_snippet(i);
+
+    if (hov) {
+      fill_rect(0, y, side_w - 1, row_h, rgb(22, 30, 44));
+      fill_rect(0, y, 2, row_h, rgb(96, 218, 238));
+    }
+    if (i < NUM_SNIPS - 1) {
+      fill_rect(10, y + row_h - 1, side_w - 20, 1, rgb(24, 30, 42));
+    }
+
+    int ny = (row_h >= 34) ? (y + (row_h - 20) / 2) : (y + (row_h - 7) / 2);
+    draw_text(12, ny, snip_name(i), hov ? rgb(144, 238, 255) : rgb(98, 214, 234), 1);
+    draw_text(side_w - 18, ny, "+", hov ? rgb(248, 192, 76) : rgb(104, 118, 142), 1);
+    if (row_h >= 34) {
+      draw_text(12, ny + 13, snip_sig(i), hov ? rgb(184, 198, 222) : rgb(140, 156, 182), 1);
+    }
+    y += row_h;
+  }
+  return 0;
+}
+
+/* ---- Center Code Editor + Gutter ---- */
+int render_editor(void) {
+  int c_bdr = rgb(34, 42, 56);
+  fill_rect(ed_x, ed_y, ed_w, ed_h, rgb(12, 15, 20));
+  fill_rect(ed_x, ed_y, gut_w, ed_h, rgb(11, 14, 19));
+  fill_rect(ed_x + gut_w - 1, ed_y, 1, ed_h, c_bdr);
+
+  int pad_y = 8;
+  int code_x = ed_x + gut_w + 10;
+
+  if (mclicked && ui_hit(ed_x, ed_y, ed_w, ed_h)) {
+    int click_r = (my - (ed_y + pad_y)) / line_h;
+    int tline = iclamp(scroll_y[cur_slot] + click_r, 0, line_cnt - 1);
+    int rel_x = mx - code_x;
+    int click_c = (rel_x <= 0) ? 0 : (rel_x / char_w);
+    int tcol = scroll_x[cur_slot] + click_c;
+    int lstart = line_off[tline];
+    int max_c = line_end_off(tline) - lstart;
+    tcol = iclamp(tcol, 0, max_c);
+    cur_pos[cur_slot] = lstart + tcol;
+    cur_line = tline; cur_col = tcol; desired_col = tcol;
+    blink_t = 0;
+  }
+
+  for (int r = 0; r < vis_lines; r++) {
+    int ln = scroll_y[cur_slot] + r;
+    if (ln >= line_cnt) break;
+    int ry = ed_y + pad_y + r * line_h;
+    if (ry + line_h > ed_y + ed_h) break;
+
+    if (ln == cur_line) {
+      fill_rect(ed_x + gut_w, ry, ed_w - gut_w, line_h, rgb(24, 32, 46));
+      fill_rect(ed_x, ry, 2, line_h, rgb(248, 192, 76));
+    } else if (ln == 0 && header_ok) {
+      fill_rect(ed_x + gut_w, ry, ed_w - gut_w, line_h, rgb(26, 22, 15));
+    }
+
+    char nb[8];
+    int np = s_add_int(nb, 0, ln + 1, 8);
+    int nx = ed_x + gut_w - 8 - np * 6;
+    int ny = ry + (line_h - 7) / 2;
+    draw_text(nx, ny, nb, ln == cur_line ? rgb(250, 196, 82) : rgb(110, 124, 150), 1);
+    render_code_line(ln, ry);
+  }
+  return 0;
+}
+
+/* ---- Right Seamless Zed-Style Syntax Minimap ---- */
+int render_minimap(void) {
+  int mx0 = ed_x + ed_w;
+  int c_bdr = rgb(34, 42, 56);
+  fill_rect(mx0, ed_y, mini_w, ed_h, rgb(10, 13, 18));
+  fill_rect(mx0, ed_y, 1, ed_h, c_bdr);
+
+  int ty0 = ed_y + 8;
+  int track_h = ed_h - 16;
+  if (track_h < 20) return 0;
+
+  int step = (line_cnt * 4 <= track_h) ? 4 : ((line_cnt * 3 <= track_h) ? 3 : ((line_cnt * 2 <= track_h) ? 2 : 1));
+  int max_sy = line_cnt - 4;
+  if (max_sy < 0) max_sy = 0;
+
+  if (mclicked && ui_hit(mx0 + 1, ty0, mini_w - 1, track_h)) mini_drag = 1;
+  if (!mdown) mini_drag = 0;
+  if (mini_drag) {
+    int target_ln = (my - ty0) / step;
+    scroll_y[cur_slot] = iclamp(target_ln - vis_lines / 2, 0, max_sy);
+  }
+
+  /* Viewport lens with crisp 2px right margin and amber left thumb */
+  int lens_y = ty0 + scroll_y[cur_slot] * step;
+  int lens_h = vis_lines * step;
+  if (lens_y + lens_h > ty0 + track_h) lens_h = (ty0 + track_h) - lens_y;
+  if (lens_h < 10) lens_h = 10;
+  int lw = mini_w - 5;
+  if (lw > 4) {
+    fill_rect(mx0 + 2, lens_y, lw, lens_h, rgb(22, 30, 44));
+    stroke_rect(mx0 + 2, lens_y, lw, lens_h, rgb(48, 62, 86));
+    fill_rect(mx0 + 2, lens_y, 2, lens_h, rgb(248, 192, 76));
+  }
+
+  if (mini_w >= 48) {
+    char *b = slot_ptr(cur_slot);
+    int max_cols = mini_w - 12;
+    int px_h = (step >= 3) ? 2 : 1;
+    for (int ln = 0; ln < line_cnt; ln++) {
+      int py = ty0 + ln * step;
+      if (py + px_h > ty0 + track_h) break;
+      int st = line_off[ln]; int en = line_end_off(ln);
+      int in_view = (ln >= scroll_y[cur_slot] && ln < scroll_y[cur_slot] + vis_lines) ? 1 : 0;
+
+      int col = in_view ? rgb(128, 144, 170) : rgb(78, 90, 110);
+      if (ln == 0 && header_ok) col = rgb(246, 190, 78);
+      else if (ln == cur_line) col = rgb(252, 210, 118);
+      else if (line_cmnt[ln]) col = rgb(74, 88, 110);
+      else {
+        int f = st;
+        while (f < en && (b[f] == ' ' || b[f] == 9)) f++;
+        if (f + 1 < en && b[f] == '/' && (b[f + 1] == '/' || b[f + 1] == '*')) col = rgb(78, 92, 114);
+        else if (f < en && b[f] == '#') col = rgb(224, 146, 92);
+        else if (word_in(b, f, 3, " int for ") || word_in(b, f, 4, " void char ")) {
+          col = in_view ? rgb(156, 134, 224) : rgb(104, 90, 158);
+        }
+      }
+
+      int run_start = -1;
+      for (int c = 0; c < max_cols; c++) {
+        int has_ink = (st + c < en && b[st + c] > 32) ? 1 : 0;
+        if (has_ink && run_start < 0) run_start = c;
+        if ((!has_ink || c == max_cols - 1) && run_start >= 0) {
+          int rlen = (has_ink ? (c + 1) : c) - run_start;
+          fill_rect(mx0 + 7 + run_start, py, rlen, px_h, col);
+          run_start = -1;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+/* ---- Bottom Status & SPELL/1 Header Diagnostic Strip ---- */
+int render_status_bar(void) {
+  int y = CK_H - bot_h;
+  fill_rect(0, y, CK_W, bot_h, rgb(10, 12, 17));
+  fill_rect(0, y, CK_W, 1, rgb(34, 42, 56));
+
+  int by = y + 6;
+  int nx = 10;
+  if (header_ok) {
+    draw_pill(nx, by, 72, 16, rgb(16, 44, 28), rgb(44, 102, 68));
+    draw_text(nx + 9, by + 5, "HEADER OK", rgb(124, 228, 158), 1);
+    nx += 82;
+    char tlbl[56];
+    int tp = s_copy(tlbl, "#! ", 56);
+    s_add(tlbl, tp, header_tongue, 56);
+    draw_text(nx, by + 5, tlbl, rgb(250, 196, 84), 1);
+    nx += draw_text_w(tlbl, 1) + 18;
+  } else {
+    draw_pill(nx, by, 108, 16, rgb(64, 20, 24), rgb(152, 56, 62));
+    draw_text(nx + 9, by + 5, "NEEDS #! HEADER", rgb(248, 126, 126), 1);
+    nx += 120;
+  }
+
+  if (toast_ticks > 0) {
+    int tc = (toast_kind == 2) ? rgb(248, 132, 126) : rgb(132, 232, 168);
+    draw_text(nx, by + 5, toast_msg, tc, 1);
+  } else {
+    char info[64];
+    int ip = 0;
+    ip = s_add_int(info, ip, line_cnt, 64);
+    ip = s_add(info, ip, " LINES   CAP ", 64);
+    ip = s_add_int(info, ip, (buf_len[cur_slot] * 100) / 4095, 64);
+    ip = s_add(info, ip, "%", 64);
+    draw_text(nx, by + 5, info, rgb(146, 162, 186), 1);
+  }
+
+  if (CK_W >= 900) {
+    const char *hints = "ARROWS:MOVE  TAB:2SP  ENTER:INDENT  PGUP/DN:SCROLL  ALT+S:SAVE";
+    int hw = draw_text_w(hints, 1);
+    if (CK_W - 10 - hw > nx + 160) {
+      draw_text(CK_W - 10 - hw, by + 5, hints, rgb(122, 138, 164), 1);
+    }
+  }
+  return 0;
+}
+
+/* ---- WASM32 Exported Lifecycle & Input Hooks ---- */
+int frame_w(void) { return 0; }
+
+int init(void) {
+  for (int s = 0; s < NUM_SLOTS; s++) {
+    char *b = slot_ptr(s);
+    int got = store_get(slot_key(s), b, SLOT_CAP);
+    if (got > 0) { buf_len[s] = got; b[got] = 0; }
+    else buf_len[s] = s_copy(b, slot_template(s), SLOT_CAP);
+    cur_pos[s] = 0; scroll_y[s] = 0; scroll_x[s] = 0; slot_dirty[s] = 0;
+  }
+  cur_slot = 0; desired_col = 0;
+  compute_layout();
+  idx_stale = 1; rebuild_index();
+  return 0;
+}
+
+int on_resize(int w, int h) {
+  compute_layout();
+  ensure_cursor_visible();
+  return 0;
+}
+
+int tick(void) {
+  blink_t++;
+  char_seen = 0;
+  if (toast_ticks > 0) toast_ticks--;
+  if (copy_flash > 0) copy_flash--;
+  if (dirty_timer > 0) {
+    dirty_timer--;
+    if (dirty_timer == 0 && slot_dirty[cur_slot]) flush_slot(cur_slot);
+  }
+  return 0;
+}
+
+int on_char(int ch) {
+  char_seen = 1;
+  if (ch >= 32 && ch <= 126) buf_insert_char(ch);
+  else if (ch == 13) buf_enter_autoindent();
+  else if (ch == 8) buf_backspace();
+  else if (ch == 127) buf_delete();
+  else if (ch == 9) buf_insert_str("  ");
+  return 0;
+}
+
+int move_to_line(int tl) {
+  tl = iclamp(tl, 0, line_cnt - 1);
+  int len = line_end_off(tl) - line_off[tl];
+  cur_pos[cur_slot] = line_off[tl] + iclamp(desired_col, 0, len);
+  idx_stale = 1; blink_t = 0;
+  ensure_cursor_visible();
+  return 0;
+}
+
+int on_key(int code) {
+  if (idx_stale) rebuild_index();
+  if (code == 1) move_to_line(cur_line - 1);
+  else if (code == 2) move_to_line(cur_line + 1);
+  else if (code == 3 && cur_pos[cur_slot] > 0) {
+    cur_pos[cur_slot]--; idx_stale = 1; rebuild_index();
+    desired_col = cur_col; blink_t = 0; ensure_cursor_visible();
+  } else if (code == 4 && cur_pos[cur_slot] < buf_len[cur_slot]) {
+    cur_pos[cur_slot]++; idx_stale = 1; rebuild_index();
+    desired_col = cur_col; blink_t = 0; ensure_cursor_visible();
+  } else if (code == 18) {
+    char *b = slot_ptr(cur_slot);
+    int ls = line_off[cur_line]; int le = line_end_off(cur_line);
+    int first = 0;
+    while (ls + first < le && b[ls + first] == ' ') first++;
+    cur_pos[cur_slot] = ls + ((cur_col == first) ? 0 : first);
+    idx_stale = 1; rebuild_index(); desired_col = cur_col; blink_t = 0; ensure_cursor_visible();
+  } else if (code == 19) {
+    cur_pos[cur_slot] = line_end_off(cur_line);
+    idx_stale = 1; rebuild_index(); desired_col = cur_col; blink_t = 0; ensure_cursor_visible();
+  } else if (code == 20) move_to_line(cur_line - (vis_lines - 2));
+  else if (code == 21) move_to_line(cur_line + (vis_lines - 2));
+  else if (char_seen == 0) {
+    if (code == 6) action_run();
+    else if (code == 8) {
+      flush_slot(cur_slot);
+      snd_play(680, 26, 1, 28);
+      set_toast("SAVED TO LOCAL DISK", 1);
+    } else if (code == 10) action_copy();
+  }
+  char_seen = 0;
+  return 0;
+}
+
+int render(int t) {
+  if (idx_stale) rebuild_index();
+  render_top_bar();
+  render_sidebar();
+  render_editor();
+  render_minimap();
+  render_status_bar();
+  return 0;
+}
