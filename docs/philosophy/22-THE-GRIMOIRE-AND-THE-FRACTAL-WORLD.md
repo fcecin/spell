@@ -13,7 +13,9 @@ The host browser does **not** get to cheat by pasting HTML chrome, return bars, 
 - Another stacks `#! amber-crt`, `#! profile`, `#! frame`, and `/c/<sha256>` four levels deep.
 - Every layer is just another immutable `.spell` file in the sprawling tree of grimoires — forkable, discardable, nestable `1, 2, 3, 4` levels deep with zero host chrome.
 
-## 2. Not an App Store — A Vast Living World
+## 2. Nothing Is First Class — A Vast Living World, Not an App Store
+
+**Nothing is first class.** No app, OS, or IDE gets privileged launcher buttons hardcoded onto the bare empty machine (`/`). Every spell — whether a 10-line sketch, a desktop launcher, a live IDE, or a multiplayer instrument — is an equal immutable `/c/<sha256>` node in the Grimoire. At most, the MCP cable gives pointers into the web of search (`atlas_search`, `sea`, `atlas_inspect`) so humans and AIs discover and choose their own paths.
 
 An app store wants every entry vetted, uniform, and polished to corporate gloss. A real world is vast, heterogeneous, and alive:
 
