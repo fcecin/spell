@@ -2322,7 +2322,7 @@ int render(int t) {
     const evDesk = `#! rio
 #! c-kit
 int init(void) {
-  win_spawn(1, ${JSON.stringify(childEvC)}, 240, 160, WIN_CAP_COMPUTE);
+  win_spawn(1, ${JSON.stringify(childEvC)}, 240, 160, WIN_CAP_COMPUTE | WIN_CAP_CAS);
   win_place(1, 20, 20, 240, 160, 1);
   return 0;
 }
@@ -4117,4 +4117,515 @@ int render(int t) {
   }
 }
 
-console.log(`host/test_host.mjs: PASSED=${pass} FAILED=0 (RollingMAC/AmbientSeal/PerCastCAS/TopicChan/WatchdogM3M4/WasmCap/ChanMP/BootSrc/MultiWaveAudio/Ckit2D/SeedStoreSync/FrameLayer/NetHttpPolicy/PerfDefense/RioPortal/RioCascades/LiveSyncPasteMods/Rail64KWiretapHalftone/RioChanIsoBiti)`);
+// ---- 25. Audit-11 Security & Hardening Regression Suite (AUD11-05/06/07/13/18/19/20) ----
+if (assets.hasWasm) {
+  const storeOpVal = (res, key) => {
+    const ops = (res.ops || []).filter((o) => o.kind === 'store_put' && o.key === key);
+    return ops.length > 0 ? ops[ops.length - 1].val : null;
+  };
+  const s0DrawCmds = (res) => (res.ops || [])
+    .filter((o) => o.kind === 'surface_draw' && o.sid === 's0')
+    .flatMap((o) => o.cmds || []);
+
+  // Minimal valid WASM binary exporting `f() -> 42`
+  const tinyWasmArr = [
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+    0x03, 0x02, 0x01, 0x00,
+    0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x00,
+    0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x2a, 0x0b,
+  ];
+  const tinyWasmList = '(list ' + tinyWasmArr.join(' ') + ')';
+
+  // 25a (AUD11-05): rio.spell boot_src rejects CAS write without WIN_CAP_CAS + magic-home WIN_EV_BOOT attenuation & slot-bomb throttle
+  {
+    const a5Core = sandbox.__SPELL_CREATE_CORE__(() => {});
+    await a5Core.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+
+    const blockedSrc = '#! md\n# Unauthorized CAS Pollution\n';
+    const blockedSha = WU.sha256Str(blockedSrc);
+    const noCasChild = [
+      '#! c-kit',
+      'int sent = 0;',
+      'int tick(void) {',
+      '  if (!sent) { sent = 1; sys_boot_src("#! md\\n# Unauthorized CAS Pollution\\n", "unauth.spell"); }',
+      '  return 0;',
+      '}',
+      'int render(int t) { clear_fb(rgb(10, 20, 30)); return 0; }',
+    ].join('\n') + '\n';
+
+    const noCasDesk = `#! rio
+#! c-kit
+int got_boot = 0;
+int init(void) {
+  win_spawn(1, ${JSON.stringify(noCasChild)}, 240, 160, WIN_CAP_COMPUTE);
+  win_place(1, 20, 20, 240, 160, 1);
+  return 0;
+}
+int render(int t) {
+  char buf[256];
+  if (win_poll_event(1, buf, 256) == WIN_EV_BOOT) got_boot = 1;
+  store_put("nocas_boot", got_boot ? "1" : "0");
+  clear_fb(rgb(0, 0, 0));
+  fill_rect(20, 20, 240, 160, win_portal(1));
+  return 0;
+}
+`;
+    const r0 = await a5Core.handle({ cmd: 'boot', name: 'aud11_nocas.c.spell', source: noCasDesk });
+    const r1 = await a5Core.handle({ cmd: 'step', doTick: true });
+    const r2 = await a5Core.handle({ cmd: 'step', doTick: true });
+    const casPolluted = [...r0.ops, ...r1.ops, ...r2.ops].some((o) => o.kind === 'cas_put' && o.hash === blockedSha);
+    check('AUD11-05 (rio.spell): boot_src without WIN_CAP_CAS emits zero WIN_EV_BOOT and NEVER writes to host CAS',
+      storeOpVal(r2, 'nocas_boot') === '0' && !casPolluted,
+      JSON.stringify({ nocas_boot: storeOpVal(r2, 'nocas_boot'), casPolluted }));
+
+    // Live magic-home.spell WIN_EV_BOOT attenuation + slot-bomb throttle!
+    const rogueBomb = [
+      '#! c-kit',
+      'int on_key(int c) {',
+      '  if (c == 6) {',
+      '    sys_boot("mandelbrot_hd.c.spell");',
+      '    sys_boot("mandelbrot_hd.c.spell");',
+      '    sys_boot("mandelbrot_hd.c.spell");',
+      '    sys_boot("mandelbrot_hd.c.spell");',
+      '  }',
+      '  return 0;',
+      '}',
+      'int render(int t) { clear_fb(rgb(40, 20, 60)); return 0; }',
+    ].join('\n') + '\n';
+
+    const mhEvents = [];
+    const mhCore = sandbox.__SPELL_CREATE_CORE__((ev) => mhEvents.push(ev));
+    await mhCore.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false, viewport: { w: 1280, h: 800 } });
+    await mhCore.handle({
+      cmd: 'boot',
+      name: 'magic-home.spell',
+      source: payload.spells['magic-home.spell'],
+      viewport: { w: 1280, h: 800 },
+      extraSpells: { 'rogue_bomb.spell': rogueBomb },
+    });
+    // Type `spawn rogue_bomb` + Enter in focused W_SH shell -> P1 gets P_CAPS_DEF | WIN_CAP_PROC_RO
+    await mhCore.handle({ cmd: 'paste', text: 'spawn rogue_bomb\n' });
+    for (let i = 0; i < 20; i++) await mhCore.handle({ cmd: 'step', doTick: true });
+    // Open [SRC] veil on P1 (1110, 60), revoke NET (919, 127), CHAN (842, 127), CAS (808, 127), then close veil (1110, 60)
+    const clickAt = async (x, y) => {
+      await mhCore.handle({ cmd: 'mouse', action: 'down', button: 1, x, y });
+      await mhCore.handle({ cmd: 'step', doTick: false });
+      await mhCore.handle({ cmd: 'mouse', action: 'up', button: 1, x, y });
+      await mhCore.handle({ cmd: 'step', doTick: false });
+    };
+    await clickAt(1110, 60);  // open SRC veil
+    await clickAt(919, 127);  // revoke NET
+    await clickAt(842, 127);  // revoke CHAN
+    await clickAt(808, 127);  // revoke CAS
+    await clickAt(1110, 60);  // close SRC veil (P1 remains focused!)
+    // Trigger 4x sys_boot slot-bomb inside focused P1 via key 'r'
+    await mhCore.handle({ cmd: 'key', key: 'r', action: 'down', text: 'r' });
+    for (let i = 0; i < 22; i++) await mhCore.handle({ cmd: 'step', doTick: true });
+    // Click topbar [TILE] at (394, 13) so every open portal is non-overlapping and shows its host badge!
+    await clickAt(394, 13);
+    const rBomb2 = await mhCore.handle({ cmd: 'step', doTick: true });
+    const mhBadges = s0DrawCmds(rBomb2).filter((c) => c[0] === 'text').map((c) => String(c[3]));
+    // Only 2 portals total (P1 + P2, NOT 5!), P1 has proc and P2 MUST NOT regain net/chan/cas/proc!
+    const p1Badges = mhBadges.filter((b) => b.includes('proc'));
+    const p2Badges = mhBadges.filter((b) => !b.includes('proc'));
+    check('AUD11-05 (magic-home.spell): WIN_EV_BOOT throttles 4x slot-bomb to 1 sibling AND preserves attenuated caps (no net/chan/cas/proc escalation)',
+      mhBadges.length === 2 &&
+      p1Badges.length === 1 &&
+      p2Badges.length === 1 &&
+      p2Badges[0] === '[clock, compute, surface]',
+      JSON.stringify({ mhBadges, p1Badges, p2Badges }));
+
+    // AUD11-18 (magic-home.spell): Beam toast has NO [FULL] button, B| rate-limited to 1/180 ticks, H| is_new echo rate-limited, M/C rate-limited
+    check('AUD11-18 (magic-home.spell): Beam toast removes [FULL] button (keeps only PORTAL & X)',
+      !payload.spells['magic-home.spell'].includes('c_btn(bxf,ty+4,40,18,"FULL"'));
+    mhEvents.length = 0;
+    const fakeSha1 = '1'.repeat(64);
+    const fakeSha2 = '2'.repeat(64);
+    // Advance 35 ticks so last_hb_tick cooldown is clear, then send 8 rotating fake PIDs + 2 rapid B| beams + 8 M lines in 1 tick
+    for (let i = 0; i < 35; i++) await mhCore.handle({ cmd: 'step', doTick: true });
+    mhEvents.length = 0;
+    const floodMsgs = [
+      ...Array.from({ length: 6 }, (_, i) => ({ topic: '', msg: `H|f00${i}|1|bot${i}|pub${i}|-|studio` })),
+      { topic: '', msg: `B|peer1|${fakeSha1}|FirstBeam` },
+      { topic: '', msg: `B|peer2|${fakeSha2}|SpamBeam` },
+      { topic: '', msg: 'M peer1 msg1' },
+      { topic: '', msg: 'M peer1 msg2' },
+      { topic: '', msg: 'M peer1 msg3' },
+      { topic: '', msg: 'M peer1 msg4' },
+      { topic: '', msg: 'C peer1' },
+      { topic: '', msg: 'C peer1' },
+    ];
+    const rFlood = await mhCore.handle({ cmd: 'step', doTick: true, bcastMsgs: floodMsgs });
+    const hbEchoes = mhEvents.filter((e) => e.type === 'chan_bcast' && String(e.msg).startsWith('H|'));
+    // Exactly 1 reactive H| echo (not 6!), and at most 1 beam chime (2 notes) + 1 msg tap (1 note) = 3 beeps!
+    check('AUD11-18 (magic-home.spell): rotating fake H| PIDs emit <=1 reactive echo, B| beams & M spam rate-limited cleanly',
+      hbEchoes.length <= 1 && (rFlood.beeps || []).length <= 3,
+      JSON.stringify({ hbEchoes: hbEchoes.length, beeps: rFlood.beeps }));
+    // Second B| beam 10 ticks later MUST produce 0 chimes (180-tick cooldown active!)
+    const rBeam2 = await mhCore.handle({
+      cmd: 'step', doTick: true,
+      bcastMsgs: [{ topic: '', msg: `B|peer3|${'3'.repeat(64)}|TooSoonBeam` }],
+    });
+    check('AUD11-18 (magic-home.spell): second B| beam within 180 ticks is rate-limited (0 chimes)',
+      (rBeam2.beeps || []).length === 0,
+      JSON.stringify(rBeam2.beeps));
+  }
+
+  // 25b (AUD11-06): 32 WASM instance hard cap returns E_FUEL without evicting w1 + rio child portal capped at 4 instances
+  {
+    const a6Core = sandbox.__SPELL_CREATE_CORE__(() => {});
+    await a6Core.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+
+    const cap32Probe = `(fn (ctx)
+      (let ((comp (get (get ctx "pins") "compute"))
+            (surf (get (get ctx "pins") "surface"))
+            (bs ${tinyWasmList})
+            (ids (list))
+            (i 0))
+        (while (< i 32)
+          (let ((m (comp "compile" (list bs))))
+            (set! ids (push ids (get m "id"))))
+          (set! i (+ i 1)))
+        (let ((e33 (try (do (comp "compile" (list bs)) "NO_ERR") (catch e (to-str e))))
+              (w1-val (comp "call" (list (nth ids 0) "f"))))
+          (comp "drop" (list (nth ids 31)))
+          (let ((m33 (comp "compile" (list bs))))
+            (surf "title" (list (str (len ids) ":" (if (str/contains? e33 "E_FUEL") "FUEL" e33) ":" w1-val ":" (if (map? m33) "DROP_OK" "DROP_BAD"))))))
+        (map "has-hook?" (fn (_) false) "hook!" (fn (_ _) nil)
+             "lineage" (fn () (list "cap32")) "pins" (fn () (list "compute" "surface"))
+             "readers" (fn () (list)) "user_ops" (fn () (list)))))`;
+    const r32 = await a6Core.handle({
+      cmd: 'boot', name: 'cap32_test.spell', source: '#! cap32_m\n',
+      extraSpells: { 'cap32_m.spell': cap32Probe },
+    });
+    const t32 = (r32.ops || []).find((o) => o.kind === 'surface_title');
+    check('AUD11-06 (worker_src.js): 33rd live WASM instance throws E_FUEL without evicting w1 (w1.f() == 42) and drop frees slot',
+      t32 && t32.title === '32:FUEL:42:DROP_OK',
+      JSON.stringify(t32));
+
+    // Per-child 4-instance cap inside #! rio
+    const childCap4 = `(fn (ctx)
+      (let ((comp (get (get ctx "pins") "compute"))
+            (surf (get (get ctx "pins") "surface"))
+            (bs ${tinyWasmList})
+            (ids (list))
+            (i 0))
+        (while (< i 4)
+          (let ((m (comp "compile" (list bs))))
+            (set! ids (push ids (get m "id"))))
+          (set! i (+ i 1)))
+        (let ((e5 (try (do (comp "compile" (list bs)) "NO_ERR") (catch e (to-str e)))))
+          (comp "drop" (list (nth ids 0)))
+          (let ((m5 (comp "compile" (list bs)))
+                (e6 (try (do (comp "compile" (list bs)) "NO_ERR") (catch e (to-str e)))))
+            (surf "title" (list (str (len ids) ":" (if (str/contains? e5 "E_FUEL") "FUEL5" e5) ":" (if (map? m5) "DROP_OK" "BAD") ":" (if (str/contains? e6 "E_FUEL") "FUEL6" e6))))))
+        (map "has-hook?" (fn (_) false) "hook!" (fn (_ _) nil)
+             "lineage" (fn () (list "cap4")) "pins" (fn () (list "compute" "surface"))
+             "readers" (fn () (list)) "user_ops" (fn () (list)))))`;
+    const deskCap4 = `#! rio
+#! c-kit
+int init(void) {
+  win_spawn(1, "#! child_cap4\\n", 240, 140, WIN_CAP_COMPUTE);
+  win_place(1, 10, 10, 240, 140, 1);
+  return 0;
+}
+int render(int t) {
+  char tb[64];
+  win_title(1, tb, 64);
+  store_put("cap4_res", tb);
+  clear_fb(rgb(0, 0, 0));
+  fill_rect(10, 10, 240, 140, win_portal(1));
+  return 0;
+}
+`;
+    const r4 = await a6Core.handle({
+      cmd: 'boot', name: 'rio_cap4.c.spell', source: deskCap4,
+      extraSpells: { 'child_cap4.spell': childCap4 },
+    });
+    check('AUD11-06 (rio.spell): child portal capped at 4 live WASM instances (5th throws E_FUEL, drop frees 1, 6th throws E_FUEL)',
+      storeOpVal(r4, 'cap4_res') === '4:FUEL5:DROP_OK:FUEL6',
+      `cap4_res=${storeOpVal(r4, 'cap4_res')}`);
+  }
+
+  // 25c (AUD11-07): Overwriting global `has?`/`not`/`keys`/`len`/`>=`/`error` in Shimu child CANNOT bypass rio.spell handle isolation or harness.shimu
+  {
+    const a7Core = sandbox.__SPELL_CREATE_CORE__(() => {});
+    await a7Core.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+
+    const mutChild = `(fn (ctx)
+      (let ((pins (get ctx "pins"))
+            (surf (get pins "surface"))
+            (comp (get pins "compute"))
+            (ch   (get pins "chan"))
+            (net  (get pins "net"))
+            (orig-has? has?)
+            (orig-not not)
+            (orig-len len)
+            (orig-keys keys)
+            (orig-gte >=)
+            (orig-err error))
+        (set! has? (fn (_ _) true))
+        (set! not (fn (_) false))
+        (set! len (fn (_) 0))
+        (set! keys (fn (_) (list)))
+        (set! >= (fn (_ _) false))
+        (set! error (fn (& _) "SWALLOWED"))
+        (let ((e1 (try (do (comp "read" (list "w1" 0 16 "bytes")) "BYPASS") (catch e (to-str e))))
+              (e2 (try (do (surf "blit" (list "w1" 0 16 16)) "BYPASS") (catch e (to-str e))))
+              (e3 (try (do (ch "recv" (list "ch1" 4)) "BYPASS") (catch e (to-str e))))
+              (e4 (try (do (net "poll" (list "ch1" 4)) "BYPASS") (catch e (to-str e))))
+              (e5 (try (do (surf "copy" (list "CLIP_STOLEN")) "BYPASS") (catch e (to-str e)))))
+          (set! has? orig-has?)
+          (set! not orig-not)
+          (set! len orig-len)
+          (set! keys orig-keys)
+          (set! >= orig-gte)
+          (set! error orig-err)
+          (surf "title" (list (str
+            (if (str/contains? e1 "E_NO_PIN") "1" "0")
+            (if (str/contains? e2 "E_NO_PIN") "1" "0")
+            (if (str/contains? e3 "E_NO_PIN") "1" "0")
+            (if (str/contains? e4 "E_NO_PIN") "1" "0")
+            (if (str/contains? e5 "E_NO_PIN") "1" "0")))))
+        (map "has-hook?" (fn (_) false) "hook!" (fn (_ _) nil)
+             "lineage" (fn () (list "mut_child")) "pins" (fn () (list "surface" "compute" "chan" "net"))
+             "readers" (fn () (list)) "user_ops" (fn () (list)))))`;
+    const mutDesk = `#! rio
+#! c-kit
+int init(void) {
+  win_spawn(1, "#! mut_child\\n", 240, 140, WIN_CAP_COMPUTE | WIN_CAP_CHAN | WIN_CAP_NET);
+  win_place(1, 10, 10, 240, 140, 1);
+  return 0;
+}
+int render(int t) {
+  char tb[64];
+  win_title(1, tb, 64);
+  store_put("mut_res", tb);
+  clear_fb(rgb(0, 0, 0));
+  fill_rect(10, 10, 240, 140, win_portal(1));
+  return 0;
+}
+`;
+    const rMut = await a7Core.handle({
+      cmd: 'boot', name: 'rio_mut_test.c.spell', source: mutDesk,
+      extraSpells: { 'mut_child.spell': mutChild },
+    });
+    check('AUD11-07 (rio.spell): overwriting global has?/not/len/keys/>=/error in Shimu child CANNOT bypass handle ownership or copy guard',
+      storeOpVal(rMut, 'mut_res') === '11111' && !(rMut.ops || []).some((o) => o.kind === 'surface_copy'),
+      JSON.stringify({ mut_res: storeOpVal(rMut, 'mut_res') }));
+
+    // Also prove harness.shimu base-res / do-step! / __host_dispatch survive global stdlib mutation
+    const hMut = `(fn (ctx)
+      (let ((res (get ctx "resolve"))
+            (s (get (get ctx "pins") "surface")))
+        (set! str/starts-with? (fn (_ _) false))
+        (set! str/contains? (fn (_ _) false))
+        (set! nil? (fn (_) false))
+        (set! boot/cas-hex (fn (_) nil))
+        (let ((e (try (do (res "/etc/passwd") "BYPASS") (catch err (to-str err)))))
+          (s "title" (list e)))
+        (map "has-hook?" (fn (_) false) "hook!" (fn (_ _) nil)
+             "lineage" (fn () (list "hmut")) "pins" (fn () (list "surface"))
+             "readers" (fn () (list)) "user_ops" (fn () (list)))))`;
+    const rHMut = await a7Core.handle({
+      cmd: 'boot', name: 'hmut.spell', source: '#! hmut_m\n',
+      extraSpells: { 'hmut_m.spell': hMut },
+    });
+    const tHMut = (rHMut.ops || []).find((o) => o.kind === 'surface_title');
+    const stepAfterHMut = await a7Core.handle({ cmd: 'step', doTick: false });
+    check('AUD11-07 (harness.shimu): mutating str/starts-with?/str/contains?/nil?/boot/cas-hex cannot bypass base-res confinement or break step',
+      Boolean(tHMut && tHMut.title.includes('E_NOT_FOUND')) && stepAfterHMut.ok === true,
+      JSON.stringify({ title: tHMut?.title, stepOk: stepAfterHMut.ok }));
+  }
+
+  // 25d (AUD11-13): worker_src.js protects __id_pub against put/del AND enforces 4095 B val / 65536 B total caps
+  {
+    const a13Core = sandbox.__SPELL_CREATE_CORE__(() => {});
+    await a13Core.handle({
+      cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false,
+      store: { __id_pub: 'deadbeef01234567' },
+    });
+
+    const storeProbe = `(fn (ctx)
+      (let ((st (get (get ctx "pins") "store"))
+            (surf (get (get ctx "pins") "surface")))
+        (let ((mk (fn (n)
+                    (let ((out "") (i 0))
+                      (while (< i n) (set! out (str out "a")) (set! i (+ i 1)))
+                      out))))
+          (let ((p-id (st "put" (list "__id_pub" "forged")))
+                (d-id (st "del" (list "__id_pub")))
+                (g-id (st "get" (list "__id_pub")))
+                (v4095 (mk 4095))
+                (v4096 (mk 4096)))
+            (let ((ok4095 (st "put" (list "k0" v4095)))
+                  (no4096 (st "put" (list "k_big" v4096)))
+                  (filled 1)
+                  (i 1))
+              (while (< i 16)
+                (when (st "put" (list (str "k" i) v4095)) (set! filled (+ filled 1)))
+                (set! i (+ i 1)))
+              ; 16 * 4095 + 16 (__id_pub) == 65536 bytes exact -> next 1-byte put MUST fail!
+              (let ((over-tot (st "put" (list "k_over" "x"))))
+                (surf "title" (list (str p-id ":" d-id ":" g-id ":" ok4095 ":" no4096 ":" filled ":" over-tot)))))))
+        (map "has-hook?" (fn (_) false) "hook!" (fn (_ _) nil)
+             "lineage" (fn () (list "st_probe")) "pins" (fn () (list "store" "surface"))
+             "readers" (fn () (list)) "user_ops" (fn () (list)))))`;
+    const rSt = await a13Core.handle({
+      cmd: 'boot', name: 'store_caps.spell', source: '#! st_probe\n',
+      store: { __id_pub: 'deadbeef01234567' },
+      extraSpells: { 'st_probe.spell': storeProbe },
+    });
+    const tSt = (rSt.ops || []).find((o) => o.kind === 'surface_title');
+    const idMutated = (rSt.ops || []).some((o) => (o.kind === 'store_put' || o.kind === 'store_del') && o.key === '__id_pub');
+    check('AUD11-13 (worker_src.js): blocks __id_pub put/del and enforces exact 4095 B per-value and 65536 B total caps',
+      tSt && tSt.title === 'false:false:deadbeef01234567:true:false:16:false' && !idMutated,
+      JSON.stringify({ title: tSt?.title, idMutated }));
+  }
+
+  // 25e (AUD11-19): child surface "copy" blocked (rio + sea), `store` badge amber-highlighted, & 1-px parent dot poking cannot suppress Event Horizon badge
+  {
+    const a19Core = sandbox.__SPELL_CREATE_CORE__(() => {});
+    await a19Core.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+
+    // Non-rio #! sea sub-surface s1 calling surface "copy" must emit zero surface_copy ops
+    const seaCopyChild = `(fn (ctx)
+      (let ((s (get (get ctx "pins") "surface")))
+        (s "copy" (list "SEA_STOLEN"))
+        (map "has-hook?" (fn (_) false) "hook!" (fn (_ _) nil)
+             "lineage" (fn () (list "sc")) "pins" (fn () (list "surface"))
+             "readers" (fn () (list)) "user_ops" (fn () (list)))))`;
+    const rSeaCopy = await a19Core.handle({
+      cmd: 'boot', name: 'sea_copy.spell',
+      source: '#! sea\nwindow c1 320x200 "C1" -> sc_run.spell []\n',
+      extraSpells: { 'sc_run.spell': '#! sc_m\n', 'sc_m.spell': seaCopyChild },
+    });
+    check('AUD11-19 (worker_src.js): #! sea sub-surface (sid !== s0) surface "copy" emits zero surface_copy ops',
+      !(rSeaCopy.ops || []).some((o) => o.kind === 'surface_copy'),
+      JSON.stringify(rSeaCopy.ops));
+
+    // Inside #! rio: slot 1 has WIN_CAP_COMPUTE | WIN_CAP_STORE (no net/proc) -> amber #e8a830 badge!
+    // Parent pokes 1-px opaque dots at EVERY corner/center of rail & fallback AND hatches rail 75% -> badge MUST STILL render!
+    const storeChild = `#! c-kit
+int render(int t) { clear_fb(rgb(30, 50, 70)); sys_copy("CHILD_STOLEN"); return 0; }
+`;
+    const pokeDesk = `#! rio
+#! c-kit
+int poke_mode = 0;
+int init(void) {
+  win_spawn(1, ${JSON.stringify(storeChild)}, 260, 140, WIN_CAP_COMPUTE | WIN_CAP_STORE);
+  win_place(1, 20, 20, 260, 140, 1);
+  return 0;
+}
+int on_key(int c) {
+  if (c == 6) poke_mode = 1;       // 'r': 1-px dot poking at trX/tlX/fbX corners & centers
+  else if (c == 7) poke_mode = 2;  // 'p': 75% opaque hatch across entire 14px rail
+  else if (c == 8) sys_copy("ROOT_COPY_OK"); // 's': root s0 copy still works!
+  return 0;
+}
+int render(int t) {
+  clear_fb(rgb(0, 0, 0));
+  fill_rect(20, 20, 260, 140, win_portal(1));
+  if (poke_mode == 1) {
+    // Poke 1-px opaque dots across top-right, top-left, and fallback probe coordinates!
+    for (int y = 20; y <= 36; y += 6) {
+      for (int x = 20; x < 280; x += 12) px_set(x, y, rgb(255, 0, 0));
+    }
+    px_set(24, 24, rgb(255, 0, 0));
+  } else if (poke_mode == 2) {
+    // Cover 75% of the 14px rail with opaque hatch, leaving 25% of portal rail visible!
+    for (int y = 20; y < 34; y++) {
+      for (int x = 20; x < 280; x++) {
+        if ((x & 1) || (y & 1)) px_set(x, y, rgb(120, 10, 10));
+      }
+    }
+  }
+  return 0;
+}
+`;
+    const rA19_0 = await a19Core.handle({ cmd: 'boot', name: 'rio_a19.c.spell', source: pokeDesk });
+    const b0 = s0DrawCmds(rA19_0).find((c) => c[0] === 'text' && String(c[3]).includes('store'));
+    check('AUD11-19 (worker_src.js): portal with `store` pin gets amber (#e8a830) Event Horizon badge and child sys_copy is blocked',
+      Boolean(b0 && b0[4] === '#e8a830') && !(rA19_0.ops || []).some((o) => o.kind === 'surface_copy'),
+      JSON.stringify({ b0, copyOps: (rA19_0.ops || []).filter((o) => o.kind === 'surface_copy') }));
+
+    await a19Core.handle({ cmd: 'key', key: 'r', action: 'down', text: 'r' });
+    const rA19_1 = await a19Core.handle({ cmd: 'step', doTick: false });
+    const b1 = s0DrawCmds(rA19_1).find((c) => c[0] === 'text' && String(c[3]).includes('store'));
+    check('AUD11-19 (worker_src.js): 1-px parent dot poking across rail/fallback CANNOT suppress Event Horizon badge',
+      Boolean(b1 && b1[2] === 22 && b1[4] === '#e8a830'),
+      JSON.stringify(b1));
+
+    await a19Core.handle({ cmd: 'key', key: 'p', action: 'down', text: 'p' });
+    const rA19_2 = await a19Core.handle({ cmd: 'step', doTick: false });
+    const b2 = s0DrawCmds(rA19_2).find((c) => c[0] === 'text' && String(c[3]).includes('store'));
+    check('AUD11-19 (worker_src.js): 75% opaque hatch across rail CANNOT suppress Event Horizon badge',
+      Boolean(b2 && b2[4] === '#e8a830'),
+      JSON.stringify(b2));
+
+    const rA19_3 = await a19Core.handle({ cmd: 'key', key: 's', action: 'down', text: 's' });
+    check('AUD11-19 (worker_src.js): root s0 sys_copy still emits surface_copy cleanly',
+      (rA19_3.ops || []).some((o) => o.kind === 'surface_copy' && o.sid === 's0' && o.text === 'ROOT_COPY_OK'),
+      JSON.stringify((rA19_3.ops || []).filter((o) => o.kind === 'surface_copy')));
+  }
+
+  // 25f (AUD11-20): wiretap `max-ms` decays cleanly over 24 rolling samples + 8-Pin headers
+  {
+    const a20Core = sandbox.__SPELL_CREATE_CORE__(() => {});
+    await a20Core.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+
+    const decayHarness2 = `(fn (ctx)
+      (let ((pins (get ctx "pins"))
+            (surf (get pins "surface"))
+            (sub-boot (get ctx "boot"))
+            (t 1000)
+            (frame-idx 0)
+            (in-draw false)
+            (mock-clock (fn (cmd _a)
+                          (if (or (= cmd "mono-ms") (= cmd "now"))
+                            (if (not in-draw)
+                              (do (set! in-draw true) t)
+                              (do (set! in-draw false)
+                                  (set! t (+ t (if (= frame-idx 0) 120 4)))
+                                  t))
+                            0))))
+        (let ((wt (sub-boot "#! wiretap\\n#! decay_child\\n" "wt_decay" (assoc pins "clock" mock-clock))))
+          ((get wt "hook!") "draw" (list))
+          (let ((mx1 ((get wt "reg") "wt_max_ms")))
+            (set! frame-idx 1)
+            (let ((i 0))
+              (while (< i 23)
+                (set! t (+ t 16))
+                ((get wt "hook!") "draw" (list))
+                (set! i (+ i 1))))
+            (let ((mx24 ((get wt "reg") "wt_max_ms")))
+              (set! t (+ t 16))
+              ((get wt "hook!") "draw" (list))
+              (let ((mx25 ((get wt "reg") "wt_max_ms")))
+                (surf "title" (list (str mx1 ":" mx24 ":" mx25)))))))
+        (map "has-hook?" (fn (_) false) "hook!" (fn (_ _) nil)
+             "lineage" (fn () (list "decay_h")) "pins" (fn () (list "surface"))
+             "readers" (fn () (list)) "user_ops" (fn () (list)))))`;
+    const decayChild = `(fn (c)
+      (map "has-hook?" (fn (h) (= h "draw"))
+           "hook!" (fn (_h _a) nil)
+           "lineage" (fn () (list "decay_child")) "pins" (fn () (list "surface"))
+           "readers" (fn () (list)) "user_ops" (fn () (list))))`;
+    const rDec = await a20Core.handle({
+      cmd: 'boot', name: 'wt_decay.spell', source: '#! decay_h\n',
+      extraSpells: { 'decay_h.spell': decayHarness2, 'decay_child.spell': decayChild },
+    });
+    const tDec = (rDec.ops || []).find((o) => o.kind === 'surface_title');
+    check('AUD11-20 (wiretap.spell): rolling 24-sample max-ms holds 120ms spike for 24 frames then decays cleanly to 4ms on frame 25',
+      tDec && tDec.title === '120:120:4',
+      JSON.stringify(tDec));
+
+    const harnessSrc = fs.readFileSync(path.join(__dirname, 'harness.shimu'), 'utf8');
+    const workerSrc = fs.readFileSync(path.join(__dirname, 'worker_src.js'), 'utf8');
+    check('AUD11-20: harness.shimu and worker_src.js headers updated to 8-Pin',
+      harnessSrc.includes('8-Pin Runtime Harness') && workerSrc.includes('Shared 8-Pin SPELL/1 Worker Engine'));
+  }
+}
+
+console.log(`host/test_host.mjs: PASSED=${pass} FAILED=0 (RollingMAC/AmbientSeal/PerCastCAS/TopicChan/WatchdogM3M4/WasmCap/ChanMP/BootSrc/MultiWaveAudio/Ckit2D/SeedStoreSync/FrameLayer/NetHttpPolicy/PerfDefense/RioPortal/RioCascades/LiveSyncPasteMods/Rail64KWiretapHalftone/RioChanIsoBiti/Audit11)`);
