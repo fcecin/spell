@@ -493,11 +493,11 @@ int rect_hits_card(int x,int y,int w,int h,int sk){
   return 0;
 }
 int next_drop_pos(int *ox,int *oy){
-  for(int r=0;r<6;r++)for(int c=0;c<3;c++){
-    int tx=-260+c*244,ty=92+r*124;
+  for(int r=0;r<8;r++)for(int c=0;c<2;c++){
+    int tx=-260+c*248,ty=124+r*124;
     if(!rect_hits_card(tx,ty,SPELL_W,SPELL_H,-1)){*ox=tx;*oy=ty;return 0;}
   }
-  int n=count_cards();*ox=cam_x+CK_W/2-110+((n%3)-1)*44;*oy=cam_y+CK_H/2-50+(((n/3)%3)-1)*34;return 0;
+  int n=count_cards();*ox=cam_x+CK_W/2-110+((n%2)*248-124);*oy=cam_y+CK_H/2+60+(n/2)*124;return 0;
 }
 int stamp_my_note(const char *txt,int wx,int wy){
   if(!txt[0])return -1;
