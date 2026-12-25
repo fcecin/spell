@@ -521,14 +521,14 @@ int cmd_exec(const char *raw) {
       term_push(sb, (st == WIN_CRASHED) ? c_coral : ((w == focus_win) ? c_cyan : (st == WIN_ALIVE ? c_green : c_amber)));
       pc++;
     }
-    if (!pc) term_push("  (no portal slots active -- try 'spawn mandelbrot_hd.c.spell')", c_fg_dim);
+    if (!pc) term_push("  (no portal slots active -- try 'spawn hello.c.spell')", c_fg_dim);
     return 0;
   }
   if (s_eqi(verb, "spawn")) {
     char tok[256]; int tl = s_cpy(tok, 256, arg);
     while (tl > 0 && (tok[tl - 1] == ' ' || tok[tl - 1] == '\t')) tok[--tl] = 0;
-    if (!tl) return term_push("usage: spawn <ref|n|file> (e.g. spawn mandelbrot_hd.c.spell | spawn 1)", c_amber);
-    int caps = WIN_CAP_COMPUTE | WIN_CAP_CAS | WIN_CAP_CHAN | WIN_CAP_CLOCK;
+    if (!tl) return term_push("usage: spawn <ref|n|file> (e.g. spawn hello.c.spell | spawn 1)", c_amber);
+    int caps = WIN_CAP_COMPUTE | WIN_CAP_CAS | WIN_CAP_CHAN | WIN_CAP_CLOCK | WIN_CAP_PROC_RO;
     int slot = -1;
     if (is_digits(tok)) {
       int n = s_atoi(tok);
@@ -1102,7 +1102,7 @@ int portal_pump(void) {
       p_stat[p] = st;
       if (st == WIN_ALIVE) {
         char tb[64];
-        if (win_title(slot, tb, 64) > 0 && tb[0]) s_cpy(p_title_ptr(p), P_TITLE_CAP, tb);
+        if (win_title(slot, tb, 64) > 0 && tb[0] && !s_starts(tb, "win") && !s_starts(tb, "/c/")) s_cpy(p_title_ptr(p), P_TITLE_CAP, tb);
         tel_pulse = 34;
       } else if (st == WIN_CRASHED) {
         if (win_err(slot, p_err_ptr(p), P_ERR_CAP) <= 0 || !p_err[p * P_ERR_CAP])
@@ -2008,7 +2008,7 @@ int init(void) {
   term_push("disk    : IndexedDB mounted (hello.c.spell, ripple.c.spell, README.txt)", c_fg_mut);
   term_push("procs   : [01 sh] [02 grimoire] [03 3d/sys] [04 synth] (+edit +paint P1..P7)", c_fg_mut);
   term_push("------------------------------------------------------------------------", c_fg_dim);
-  term_push("ready. try: help | ps | spawn mandelbrot_hd.c.spell | beam 1 | edit hello.c", c_amber);
+  term_push("ready. try: help | ps | spawn hello.c.spell | spawn ripple.c.spell | edit hello.c", c_amber);
 
   ed_err[0] = 0;
   if (store_get("__last_err", ed_err, 128) > 0) {
