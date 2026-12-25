@@ -801,25 +801,91 @@
     return Promise.resolve(false);
   }
 
+  const bootStack = [];
+  function snapshotParent() {
+    if (!curWorld || !curWorld.source) return null;
+    return {
+      name: curWorld.name,
+      title: curWorld.title,
+      caption: curWorld.caption,
+      source: curWorld.source,
+      viewingImmutable,
+    };
+  }
+  function pushBootParent(parent) {
+    if (!parent) return;
+    bootStack.push(parent);
+    if (bootStack.length > 16) bootStack.shift();
+    try { history.pushState({ spellBootDepth: bootStack.length }, ''); } catch (_) {}
+  }
+  async function popBootParent() {
+    if (bootStack.length === 0) return false;
+    const prev = bootStack.pop();
+    viewingImmutable = Boolean(prev.viewingImmutable);
+    return runSpell({
+      name: prev.name,
+      title: prev.title,
+      caption: prev.caption,
+      source: prev.source,
+      persist: !viewingImmutable,
+    });
+  }
+
   bootRefHandler = async (ref) => {
+    const parent = snapshotParent();
     try {
       const got = await fetchRef(ref);
-      await runSpell({ name: got.name, title: got.name, source: got.raw, persist: !viewingImmutable });
+      const ok = await runSpell({ name: got.name, title: got.name, source: got.raw, persist: !viewingImmutable });
+      if (ok) {
+        if (typeof host.delStoreKey === 'function') host.delStoreKey('__last_err');
+        if (parent) pushBootParent(parent);
+      } else {
+        const emsg = String(lastError || 'Boot failed').slice(0, 240);
+        if (typeof host.setStoreKey === 'function') host.setStoreKey('__last_err', emsg);
+        if (parent) {
+          viewingImmutable = Boolean(parent.viewingImmutable);
+          await runSpell({ name: parent.name, title: parent.title, caption: parent.caption, source: parent.source, persist: !viewingImmutable });
+        }
+      }
     } catch (e) {
-      reportErr('sys_boot failed: ' + String(e && e.message || e));
+      const emsg = String(e && e.message || e).slice(0, 240);
+      reportErr('sys_boot failed: ' + emsg);
+      if (typeof host.setStoreKey === 'function') host.setStoreKey('__last_err', emsg);
+      if (parent) {
+        viewingImmutable = Boolean(parent.viewingImmutable);
+        await runSpell({ name: parent.name, title: parent.title, caption: parent.caption, source: parent.source, persist: !viewingImmutable });
+      }
     }
   };
 
   bootSrcHandler = async (source, name) => {
+    const parent = snapshotParent();
     try {
       const src = String(source || '');
       if (!src.startsWith('#!') || !H.extractShebangRef(src)) {
         throw new Error('E_BAD_HEADER: sys_boot_src requires a valid #! spell header');
       }
       const cleanName = String(name || 'sketch.spell').replace(/[\r\n\x00-\x1f\x7f/\\]/g, '').replace(/\.\./g, '').trim().slice(0, 63) || 'sketch.spell';
-      await runSpell({ name: cleanName, title: cleanName, source: src, persist: !viewingImmutable });
+      const ok = await runSpell({ name: cleanName, title: cleanName, source: src, persist: !viewingImmutable });
+      if (ok) {
+        if (typeof host.delStoreKey === 'function') host.delStoreKey('__last_err');
+        if (parent) pushBootParent(parent);
+      } else {
+        const emsg = String(lastError || 'Compile or boot failed').slice(0, 240);
+        if (typeof host.setStoreKey === 'function') host.setStoreKey('__last_err', emsg);
+        if (parent) {
+          viewingImmutable = Boolean(parent.viewingImmutable);
+          await runSpell({ name: parent.name, title: parent.title, caption: parent.caption, source: parent.source, persist: !viewingImmutable });
+        }
+      }
     } catch (e) {
-      reportErr('sys_boot_src failed: ' + String(e && e.message || e));
+      const emsg = String(e && e.message || e).slice(0, 240);
+      reportErr('sys_boot_src failed: ' + emsg);
+      if (typeof host.setStoreKey === 'function') host.setStoreKey('__last_err', emsg);
+      if (parent) {
+        viewingImmutable = Boolean(parent.viewingImmutable);
+        await runSpell({ name: parent.name, title: parent.title, caption: parent.caption, source: parent.source, persist: !viewingImmutable });
+      }
     }
   };
 
@@ -846,7 +912,20 @@
     if (['space', 'left', 'right', 'up', 'down', 'tab', 'backspace', 'home'].includes(k)) e.preventDefault();
     host.sendKey(k, act, H.keyText(e)).then(() => { dirty = true; }).catch(handleRuntimeError);
   }
-  canvas.addEventListener('keydown', (e) => sendKey('down', e));
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && e.shiftKey && bootStack.length > 0) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (history.state && Number(history.state.spellBootDepth) > 0) {
+        try { history.back(); return; } catch (_) {}
+      }
+      popBootParent().catch(handleRuntimeError);
+    }
+  }, true);
+  canvas.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && e.shiftKey && bootStack.length > 0) return;
+    sendKey('down', e);
+  });
   canvas.addEventListener('keyup', (e) => sendKey('up', e));
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
   canvas.addEventListener('pointerdown', (e) => {
@@ -895,6 +974,7 @@
     }
     if (!source) return;
     lastCastKey = key;
+    bootStack.length = 0;
     viewingImmutable = false;
     await runSpell(Object.assign({}, data, { source, persist: true }));
   }
@@ -933,6 +1013,7 @@
         reportErr('Skipped crashed run #' + d.seq + ' (' + d.name + '): ' + d.err);
       } else if (d.type === 'reset') {
         lastCastKey = '';
+        bootStack.length = 0;
         await clearMachineState();
         await bootEmptyMachine();
       }
@@ -979,6 +1060,12 @@
     await bootEmptyMachine();
     if (initialErr) reportErr(initialErr);
   }
+
+  window.addEventListener('popstate', async () => {
+    if (bootStack.length > 0) {
+      try { await popBootParent(); } catch (e) { reportErr(e && e.message || e); }
+    }
+  });
 
   window.addEventListener('hashchange', async () => {
     try {
@@ -1040,6 +1127,8 @@
     get machineId() { return machineId; },
     get mcpUrl() { return machineMcpUrl; },
     get lastError() { return lastError; },
+    get bootDepth() { return bootStack.length; },
+    bootBack: () => popBootParent(),
     manifestSpell: runSpell,
     runSpell,
     bootEmptyMachine,

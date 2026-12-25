@@ -1021,6 +1021,12 @@
       injectRoomMsg(msg, topic = '') {
         pushBcastMsg(topic, msg);
       },
+      setStoreKey(k, v) {
+        onStorePut(String(k), String(v));
+      },
+      delStoreKey(k) {
+        onStoreDel(String(k));
+      },
     };
   }
 

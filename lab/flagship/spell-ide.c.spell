@@ -671,6 +671,10 @@ int action_run(void) {
     return 0;
   }
   if (slot_dirty[cur_slot]) flush_slot(cur_slot);
+  char sbuf[4];
+  sbuf[0] = (char)('0' + cur_slot);
+  sbuf[1] = 0;
+  store_put("ide_cur_slot", sbuf);
   char *b = slot_ptr(cur_slot);
   b[buf_len[cur_slot]] = 0;
   snd_play(523, 55, 1, 45);
@@ -1171,9 +1175,11 @@ int render_status_bar(void) {
     nx += 120;
   }
 
+  int used_x = nx + 160;
   if (toast_ticks > 0) {
     int tc = (toast_kind == 2) ? rgb(248, 132, 126) : rgb(132, 232, 168);
     draw_text(nx, by + 5, toast_msg, tc, 1);
+    used_x = nx + draw_text_w(toast_msg, 1) + 24;
   } else {
     char info[64];
     int ip = 0;
@@ -1182,12 +1188,13 @@ int render_status_bar(void) {
     ip = s_add_int(info, ip, (buf_len[cur_slot] * 100) / 4095, 64);
     ip = s_add(info, ip, "%", 64);
     draw_text(nx, by + 5, info, rgb(146, 162, 186), 1);
+    used_x = nx + draw_text_w(info, 1) + 24;
   }
 
   if (CK_W >= 900) {
-    const char *hints = "ARROWS:MOVE  TAB:2SP  ENTER:INDENT  PGUP/DN:SCROLL  ALT+S:SAVE";
+    const char *hints = "ALT+R:RUN  SHIFT+ESC/BACK:EXIT RUN  ALT+S:SAVE  TAB:2SP";
     int hw = draw_text_w(hints, 1);
-    if (CK_W - 10 - hw > nx + 160) {
+    if (CK_W - 10 - hw > used_x) {
       draw_text(CK_W - 10 - hw, by + 5, hints, rgb(122, 138, 164), 1);
     }
   }
@@ -1205,9 +1212,23 @@ int init(void) {
     else buf_len[s] = s_copy(b, slot_template(s), SLOT_CAP);
     cur_pos[s] = 0; scroll_y[s] = 0; scroll_x[s] = 0; slot_dirty[s] = 0;
   }
-  cur_slot = 0; desired_col = 0;
+  cur_slot = 0;
+  char sb[8];
+  if (store_get("ide_cur_slot", sb, 8) > 0 && sb[0] >= '0' && sb[0] <= '3') {
+    cur_slot = sb[0] - '0';
+  }
+  desired_col = 0;
   compute_layout();
   idx_stale = 1; rebuild_index();
+  char ebuf[128];
+  int elen = store_get("__last_err", ebuf, 128);
+  if (elen > 0) {
+    ebuf[elen] = 0;
+    store_del("__last_err");
+    set_toast(ebuf, 2);
+    toast_ticks = 600;
+    snd_play(180, 120, 0, 45);
+  }
   return 0;
 }
 
