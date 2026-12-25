@@ -217,9 +217,9 @@
     return `(str/from-bytes (list ${enc.encode(s).join(' ')}))`;
   }
 
-  function applyLuminanceRamp(src, byteLen, ramp) {
+  function applyLuminanceRamp(src, byteLen, ramp, dst) {
     const [r0, r1, g0, g1, b0, b1] = ramp.map(Number);
-    const out = new Uint8ClampedArray(byteLen);
+    const out = (dst && dst.byteLength === byteLen) ? dst : new Uint8ClampedArray(byteLen);
     for (let i = 0; i < byteLen; i += 4) {
       const lum = (src[i] * 30 + src[i + 1] * 59 + src[i + 2] * 11) / 25500;
       out[i]     = Math.max(0, Math.min(255, (r0 + lum * r1) | 0));
@@ -255,6 +255,8 @@
     let vmEpoch = 0;
     let vmSecret = '';
     let vmCallSeq = 0;
+    let vmVirgin = false;
+    let freeBlitBuf = null;
     let castCasStore = new Map();
     let machineStore = new Map();
     let machineStoreBytes = 0;
@@ -265,6 +267,7 @@
     let wasmInstances = new Map();
 
     function callHarness(op, argForms) {
+      vmVirgin = false;
       vmCallSeq += 1;
       const mac = sha256Str(vmSecret + ':' + vmCallSeq + ':' + op);
       return runJson(`(__host_dispatch ${JSON.stringify(mac)} ${vmCallSeq} ${JSON.stringify(op)} ${argForms})`);
@@ -282,17 +285,57 @@
     let roomInboxes = new Map(); // topic -> string[] (capped at MAX_ROOM_INBOX per topic)
     const MAX_ROOM_INBOX = 256;
 
-    // Per-command collected outputs returned to main thread
+    // Per-command collected outputs returned to main thread (bounded against watchdog-bypass floods)
+    const MAX_OUT_OPS_PER_STEP = 64;
+    const MAX_DRAW_CMDS_PER_STEP = 2048;
+    const MAX_BEEPS_PER_STEP = 16;
     let outOps = [];
+    let outDrawCmds = 0;
+    let outBootOps = 0;
     let outFrames = [];
     let outBeeps = [];
     let rootBlittedThisStep = false;
 
-    function indexCastCas(txt) {
+    function pushOp(op) {
+      if (!op || outOps.length >= MAX_OUT_OPS_PER_STEP) return false;
+      if (op.kind === 'surface_boot' || op.kind === 'surface_boot_src') {
+        if (outBootOps >= 1) return false;
+        outBootOps += 1;
+        outOps.push(op);
+        return true;
+      }
+      if (op.kind === 'surface_draw') {
+        const rem = MAX_DRAW_CMDS_PER_STEP - outDrawCmds;
+        if (rem <= 0) return false;
+        const cmds = op.cmds.length > rem ? op.cmds.slice(0, rem) : op.cmds;
+        outDrawCmds += cmds.length;
+        outOps.push({ kind: 'surface_draw', sid: op.sid, cmds });
+        return true;
+      }
+      outOps.push(op);
+      return true;
+    }
+
+    function indexCastCas(txt, mount = true) {
       const h = sha256Str(txt);
       castCasStore.set(h, txt);
-      if (vfsSetFn) vfsSetFn('/spell/cas/' + h, txt);
+      if (mount && vfsSetFn) vfsSetFn('/spell/cas/' + h, txt);
       return h;
+    }
+
+    function takeBlitDst(sid, byteLen) {
+      const prevIdx = outFrames.findIndex((f) => f.sid === sid);
+      if (prevIdx >= 0 && outFrames[prevIdx].buf && outFrames[prevIdx].buf.byteLength === byteLen) {
+        return { dst: new Uint8ClampedArray(outFrames[prevIdx].buf), prevIdx };
+      }
+      if (sid === 's0' && freeBlitBuf) {
+        const buf = freeBlitBuf;
+        freeBlitBuf = null;
+        if (buf.byteLength === byteLen) {
+          return { dst: new Uint8ClampedArray(buf), prevIdx };
+        }
+      }
+      return { dst: new Uint8ClampedArray(byteLen), prevIdx };
     }
 
     function copyBlitFrame(sid, rec, ptr, w, h, rampArg) {
@@ -309,8 +352,12 @@
       const ramp = (Array.isArray(rampArg) && rampArg.length === 6)
         ? rampArg
         : (surfaceRamps.get(sid) || null);
-      const copy = ramp ? applyLuminanceRamp(srcView, byteLen, ramp) : new Uint8ClampedArray(srcView);
-      outFrames.push({ sid, w, h, buf: copy.buffer });
+      const { dst, prevIdx } = takeBlitDst(sid, byteLen);
+      if (ramp) applyLuminanceRamp(srcView, byteLen, ramp, dst);
+      else dst.set(srcView);
+      const frame = { sid, w, h, buf: dst.buffer };
+      if (prevIdx >= 0) outFrames[prevIdx] = frame;
+      else outFrames.push(frame);
       if (sid === 's0') rootBlittedThisStep = true;
     }
 
@@ -415,15 +462,15 @@
           const badge = String(args[4] || '[surface]');
           surfaceRamps.delete(sid);
           surfaceEvents.set(sid, []);
-          outOps.push({ kind: 'surface_open', sid, w, h, title, badge });
+          pushOp({ kind: 'surface_open', sid, w, h, title, badge });
           return true;
         }
         if (cmd === 'title' && args.length >= 2) {
-          outOps.push({ kind: 'surface_title', sid: String(args[0]), title: String(args[1]) });
+          pushOp({ kind: 'surface_title', sid: String(args[0]), title: String(args[1]) });
           return true;
         }
         if (cmd === 'badge' && args.length >= 2) {
-          outOps.push({ kind: 'surface_badge', sid: String(args[0]), badge: String(args[1]) });
+          pushOp({ kind: 'surface_badge', sid: String(args[0]), badge: String(args[1]) });
           return true;
         }
         if (cmd === 'filter' && args.length >= 2) {
@@ -431,13 +478,13 @@
           const ramp = (Array.isArray(args[1]) && args[1].length === 6) ? args[1].map(Number) : null;
           if (ramp) surfaceRamps.set(sid, ramp);
           else surfaceRamps.delete(sid);
-          outOps.push({ kind: 'surface_filter', sid, ramp });
+          pushOp({ kind: 'surface_filter', sid, ramp });
           return true;
         }
         if (cmd === 'draw' && args.length >= 2) {
           const sid = String(args[0]);
           if (Array.isArray(args[1]) && args[1].length > 0) {
-            outOps.push({ kind: 'surface_draw', sid, cmds: args[1] });
+            pushOp({ kind: 'surface_draw', sid, cmds: args[1] });
           }
           return true;
         }
@@ -449,7 +496,7 @@
         }
         if (cmd === 'copy' && args.length >= 2) {
           const txt = String(args[1] || '').replace(/[\r\n\x00-\x1f\x7f]/g, '').slice(0, 256);
-          if (txt) outOps.push({ kind: 'surface_copy', sid: String(args[0]), text: txt });
+          if (txt) pushOp({ kind: 'surface_copy', sid: String(args[0]), text: txt });
           return true;
         }
         if (cmd === 'viewport') {
@@ -457,7 +504,7 @@
         }
         if (cmd === 'boot' && args.length >= 2) {
           const ref = String(args[1] || '').replace(/[\r\n\x00-\x1f\x7f]/g, '').trim().slice(0, 256);
-          if (ref) outOps.push({ kind: 'surface_boot', sid: String(args[0]), ref });
+          if (ref) pushOp({ kind: 'surface_boot', sid: String(args[0]), ref });
           return true;
         }
         if (cmd === 'boot_src' && args.length >= 2) {
@@ -465,12 +512,12 @@
           const rawName = String(args[2] || '').replace(/[\r\n\x00-\x1f\x7f/\\]/g, '').replace(/\.\./g, '').trim().slice(0, 63);
           const name = rawName || 'sketch.spell';
           if (source.startsWith('#!')) {
-            outOps.push({ kind: 'surface_boot_src', sid: String(args[0]), source, name });
+            pushOp({ kind: 'surface_boot_src', sid: String(args[0]), source, name });
           }
           return true;
         }
         if (cmd === 'back') {
-          outOps.push({ kind: 'surface_back', sid: String(args[0] || 's0') });
+          pushOp({ kind: 'surface_back', sid: String(args[0] || 's0') });
           return true;
         }
         if (cmd === 'present') return true;
@@ -482,7 +529,7 @@
           const sid = String(args[0]);
           surfaceRamps.delete(sid);
           surfaceEvents.delete(sid);
-          outOps.push({ kind: 'surface_close', sid });
+          pushOp({ kind: 'surface_close', sid });
           return true;
         }
         return null;
@@ -533,7 +580,7 @@
         if (cmd === 'put' && args.length > 0) {
           const txt = String(args[0]);
           const h = indexCastCas(txt);
-          outOps.push({ kind: 'cas_put', hash: h, text: txt });
+          pushOp({ kind: 'cas_put', hash: h, text: txt });
           return '/c/' + h;
         }
         if (cmd === 'get' && args.length > 0) {
@@ -578,7 +625,7 @@
           if (machineStoreBytes - prev + vBytes > MAX_STORE_TOTAL_BYTES) return false;
           machineStore.set(k, v);
           machineStoreBytes = machineStoreBytes - prev + vBytes;
-          outOps.push({ kind: 'store_put', key: k, val: v });
+          pushOp({ kind: 'store_put', key: k, val: v });
           return true;
         }
         if (cmd === 'del' && args.length >= 1) {
@@ -586,7 +633,7 @@
           if (machineStore.has(k)) {
             machineStoreBytes = Math.max(0, machineStoreBytes - enc.encode(machineStore.get(k)).length);
             machineStore.delete(k);
-            outOps.push({ kind: 'store_del', key: k });
+            pushOp({ kind: 'store_del', key: k });
           }
           return true;
         }
@@ -718,6 +765,8 @@
     }
 
     async function resetVm(castExtras) {
+      vmVirgin = false;
+      freeBlitBuf = null;
       vmEpoch += 1;
       vmSecret = randHex32();
       vmCallSeq = 0;
@@ -738,8 +787,11 @@
           maxMemoryMB: 64,
           onPresent(rgbaView, w, h) {
             if (rootBlittedThisStep) return;
-            const copy = new Uint8ClampedArray(rgbaView);
-            outFrames.push({ sid: 's0', w, h, buf: copy.buffer });
+            const { dst, prevIdx } = takeBlitDst('s0', rgbaView.byteLength);
+            dst.set(rgbaView);
+            const frame = { sid: 's0', w, h, buf: dst.buffer };
+            if (prevIdx >= 0) outFrames[prevIdx] = frame;
+            else outFrames.push(frame);
           },
         });
         activeRuntime = 'wasm32';
@@ -791,12 +843,17 @@
       if (!c2 || !c2.getImageData) return;
       try {
         const img = c2.getImageData(0, 0, cv.width, cv.height);
-        outFrames.push({ sid: 's0', w: cv.width, h: cv.height, buf: img.data.buffer });
+        const prevIdx = outFrames.findIndex((f) => f.sid === 's0');
+        const frame = { sid: 's0', w: cv.width, h: cv.height, buf: img.data.buffer };
+        if (prevIdx >= 0) outFrames[prevIdx] = frame;
+        else outFrames.push(frame);
       } catch (_) {}
     }
 
     function drainOutput() {
       const ops = outOps; outOps = [];
+      outDrawCmds = 0;
+      outBootOps = 0;
       const frames = outFrames; outFrames = [];
       const beeps = outBeeps; outBeeps = [];
       const transfers = frames.map((f) => f.buf);
@@ -805,15 +862,23 @@
 
     function stepAndCapture(doTick) {
       const beeps = callHarness('step', doTick ? 'true' : 'false') || [];
-      for (const b of beeps) outBeeps.push(b);
+      for (const b of beeps) {
+        if (outBeeps.length >= MAX_BEEPS_PER_STEP) break;
+        outBeeps.push(b);
+      }
       captureJsCanvasFrame();
     }
 
     async function handle(msg) {
       outOps = [];
+      outDrawCmds = 0;
+      outBootOps = 0;
       outFrames = [];
       outBeeps = [];
       rootBlittedThisStep = false;
+      if (msg && msg.recycleBuf instanceof ArrayBuffer && msg.recycleBuf.byteLength > 0) {
+        freeBlitBuf = msg.recycleBuf;
+      }
 
       if (msg.cmd === 'init') {
         payload = msg.payload;
@@ -857,6 +922,7 @@
         }
         const t0 = performance.now();
         await resetVm(null);
+        vmVirgin = true;
         return {
           runtime: activeRuntime,
           bootMs: Math.round(performance.now() - t0),
@@ -898,12 +964,28 @@
             if (typeof txt === 'string') castCasStore.set(h, txt);
           }
         }
-        indexCastCas(src);
+        indexCastCas(src, false);
         for (const ev of Object.values(castExtras)) {
-          if (typeof ev === 'string') indexCastCas(ev);
+          if (typeof ev === 'string') indexCastCas(ev, false);
         }
-        // Always boot inside a brand-new isolated VM instance (zero cross-cast poisoning!)
-        await resetVm(castExtras);
+        if (vmVirgin) {
+          // Cold-boot fast path: zero guest code ever ran in the freshly initialized VM.
+          vmVirgin = false;
+          vmEpoch += 1;
+          surfaceEvents = new Map();
+          roomInboxes = new Map();
+          for (const [k, v] of Object.entries(castExtras)) {
+            if (typeof v !== 'string') continue;
+            if (!allowLayerOverride && isCoreSpellName(k)) continue;
+            if (vfsSetFn) vfsSetFn('/spell/spells/' + k, v);
+          }
+          for (const [h, txt] of castCasStore.entries()) {
+            if (vfsSetFn) vfsSetFn('/spell/cas/' + h, txt);
+          }
+        } else {
+          // Always boot inside a brand-new isolated VM instance (zero cross-cast poisoning!)
+          await resetVm(castExtras);
+        }
         const meta = callHarness('boot', `${encodeShimuStr(src, true)} ${encodeShimuStr(name)}`);
         stepAndCapture(false);
         return { meta, ...drainOutput() };
@@ -925,6 +1007,9 @@
             if (!surfaceEvents.has(se.sid)) surfaceEvents.set(se.sid, []);
             surfaceEvents.get(se.sid).push(se.ev);
           }
+        }
+        if (Array.isArray(msg.mouseMove) && msg.mouseMove.length >= 2) {
+          callHarness('mouse', `"move" 0 ${Number(msg.mouseMove[0]) | 0} ${Number(msg.mouseMove[1]) | 0}`);
         }
         stepAndCapture(doTick);
         return { ok: true, ...drainOutput() };

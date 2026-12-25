@@ -274,11 +274,13 @@
 
   // ---- Shared Studio-Grade Multi-Waveform WebAudio Synth ----
   const WAVE_TYPES = ['square', 'sine', 'triangle', 'sawtooth'];
+  const MAX_ACTIVE_VOICES = 16;
 
   function createAudio() {
     let audioCtx = null;
     let noiseBuf = null;
     let enabled = true;
+    let activeVoiceEnds = [];
     return {
       isEnabled: () => enabled,
       setEnabled(v) { enabled = Boolean(v); return enabled; },
@@ -287,13 +289,24 @@
         try {
           if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
           if (audioCtx.state === 'suspended') audioCtx.resume();
+          const now = audioCtx.currentTime;
+          activeVoiceEnds = activeVoiceEnds.filter((t) => t > now);
+          if (activeVoiceEnds.length >= MAX_ACTIVE_VOICES) return;
           const f = Math.max(30, Math.min(8000, Number(freq) || 440));
           const dur = Math.max(0.005, Math.min(1.0, (Number(ms) || 25) / 1000));
           const w = (wave === undefined || wave === null) ? 0 : Math.max(0, Math.min(4, Number(wave) | 0));
           const v = (vol === undefined || vol === null) ? 50 : Math.max(1, Math.min(100, Number(vol) || 50));
-          const now = audioCtx.currentTime;
           const atk = Math.min(0.003, dur * 0.25);
           const end = now + dur;
+          const endTs = end + 0.01;
+          activeVoiceEnds.push(endTs);
+          let released = false;
+          const releaseVoice = () => {
+            if (released) return;
+            released = true;
+            const idx = activeVoiceEnds.indexOf(endTs);
+            if (idx >= 0) activeVoiceEnds.splice(idx, 1);
+          };
           const peakScale = w === 4 ? 0.16 : ((w === 1 || w === 2) ? 0.14 : 0.09);
           const peak = Math.max(0.0005, (v / 100) * peakScale);
 
@@ -339,6 +352,7 @@
             } else {
               src.connect(gain);
             }
+            src.onended = releaseVoice;
             src.start(now, Math.random() * 0.5);
             src.stop(end + 0.005);
           } else {
@@ -347,6 +361,7 @@
             if (typeof osc.frequency.setValueAtTime === 'function') osc.frequency.setValueAtTime(f, now);
             else osc.frequency.value = f;
             osc.connect(gain);
+            osc.onended = releaseVoice;
             osc.start(now);
             osc.stop(end + 0.005);
           }
@@ -424,9 +439,12 @@
   }
 
   function draw2dCommands(ctx, w, h, cmds, ramp) {
+    if (!Array.isArray(cmds) || cmds.length === 0) return;
+    const lim = Math.min(cmds.length, 2048);
     ctx.save();
     ctx.textBaseline = 'top';
-    for (const it of cmds) {
+    for (let i = 0; i < lim; i++) {
+      const it = cmds[i];
       if (!Array.isArray(it) || it.length < 2) continue;
       const op = it[0];
       if (op === 'clear') {
@@ -442,17 +460,18 @@
         ctx.beginPath(); ctx.moveTo(Number(it[1])+0.5, Number(it[2])+0.5); ctx.lineTo(Number(it[3])+0.5, Number(it[4])+0.5); ctx.stroke();
       } else if (op === 'circle' && it.length >= 5) {
         const col = applyCssRamp(String(it[4]||'#fff'), ramp);
-        ctx.beginPath(); ctx.arc(Number(it[1])||0, Number(it[2])||0, Math.max(0, Number(it[3])||0), 0, Math.PI*2);
+        const rad = Math.max(0, Math.min(2048, Number(it[3]) || 0));
+        ctx.beginPath(); ctx.arc(Number(it[1])||0, Number(it[2])||0, rad, 0, Math.PI*2);
         if (it.length >= 6 ? Boolean(it[5]) : true) { ctx.fillStyle = col; ctx.fill(); } else { ctx.strokeStyle = col; ctx.stroke(); }
       } else if (op === 'pixel' && it.length >= 4) {
         ctx.fillStyle = applyCssRamp(String(it[3]||'#fff'), ramp);
         ctx.fillRect(Number(it[1])|0, Number(it[2])|0, 1, 1);
       } else if (op === 'text' && it.length >= 4) {
-        const sc = Math.max(1, Number(it[5])||1), fnt = String(it[6]||'8x8');
+        const sc = Math.max(1, Math.min(16, Number(it[5]) || 1)), fnt = String(it[6] || '8x8');
         const px = (fnt === '5x7' ? 10 : (fnt === '8x16' ? 14 : 11)) * sc;
         ctx.font = 'bold ' + px + 'px ui-monospace, SFMono-Regular, Menlo, monospace';
         ctx.fillStyle = applyCssRamp(String(it[4]||'#fff'), ramp);
-        ctx.fillText(String(it[3]||''), Number(it[1])||0, Number(it[2])||0);
+        ctx.fillText(String(it[3] || '').slice(0, 256), Number(it[1]) || 0, Number(it[2]) || 0);
       }
     }
     ctx.restore();
@@ -480,7 +499,7 @@
     const forceJs = Boolean(opts.forceJs);
     const allowLayerOverride = Boolean(opts.allowLayerOverride);
     const canvas = opts.canvas;
-    const rootCtx = canvas.getContext('2d');
+    const rootCtx = canvas.getContext('2d', { alpha: false });
     const crtFrameEl = opts.crtFrameEl;
     const cloudStageEl = opts.cloudStageEl;
     const channelTopic = opts.channelTopic || 'spell-chan-v1';
@@ -489,11 +508,13 @@
     const onRoomStatus = opts.onRoomStatus || null;
     let defaultChanTopic = '';
     const joinedTopics = new Set();
+    const MAX_JOINED_TOPICS = 4;
     const allowOrigins = opts.allowOrigins || DEFAULT_NET_ORIGINS;
     const serviceBaseOpt = opts.serviceBase;
     const netPostGestureMs = opts.netPostGestureMs !== undefined ? Number(opts.netPostGestureMs) : 5000;
     const netPostCooldownMs = opts.netPostCooldownMs !== undefined ? Number(opts.netPostCooldownMs) : 3000;
     const requirePostGesture = opts.requirePostGesture !== undefined ? Boolean(opts.requirePostGesture) : true;
+    const bootCooldownMs = opts.bootCooldownMs !== undefined ? Number(opts.bootCooldownMs) : 1000;
     const bootTimeoutMs = opts.bootTimeoutMs || 3500;
     const stepTimeoutMs = opts.stepTimeoutMs || 450;
     const allowInProcessFallback = opts.allowInProcessFallback !== undefined
@@ -531,7 +552,10 @@
     let roomWsTimer = null;
     const pendingWsOut = [];
     let rootRamp = null;
+    let lastAr = '';
+    let recycledBuf = null;
     let lastGestureMs = -1e9;
+    let lastUngesturedBootMs = -1e9;
     let lastNetPostMs = -1e9;
     let inflightNetCount = 0;
     let pendingSurfEvents = [];
@@ -561,7 +585,7 @@
       const t = String(topic || '');
       if (typeof BroadcastChannel === 'undefined') return null;
       if (topicChans.has(t)) return topicChans.get(t);
-      if (topicChans.size >= 16) return null;
+      if (topicChans.size >= MAX_JOINED_TOPICS) return null;
       try {
         const wireTopic = t || defaultChanTopic;
         const wireName = wireTopic ? (channelTopic + ':' + wireTopic) : channelTopic;
@@ -574,6 +598,22 @@
       } catch (_) {
         return null;
       }
+    }
+
+    function clearNonDefaultTopics() {
+      for (const tp of Array.from(joinedTopics)) {
+        if (tp !== defaultChanTopic) joinedTopics.delete(tp);
+      }
+    }
+
+    function canTriggerSurfaceBoot() {
+      const nowMs = performance.now();
+      if ((nowMs - lastGestureMs) < 5000) return true;
+      if ((nowMs - lastUngesturedBootMs) >= bootCooldownMs) {
+        lastUngesturedBootMs = nowMs;
+        return true;
+      }
+      return false;
     }
 
     function clearTopicChannels() {
@@ -685,7 +725,11 @@
           targetCanvas.height = wantH;
         }
         if (crtFrameEl && crtFrameEl.style) {
-          crtFrameEl.style.setProperty('--crt-ar', String(wantW / wantH));
+          const ar = String(wantW / wantH);
+          if (ar !== lastAr) {
+            lastAr = ar;
+            crtFrameEl.style.setProperty('--crt-ar', ar);
+          }
         }
       }
       const rgba = new Uint8ClampedArray(frame.buf);
@@ -701,6 +745,9 @@
         offCtx.putImageData(new ImageData(rgba, frame.w, frame.h), 0, 0);
         targetCtx.imageSmoothingEnabled = false;
         targetCtx.drawImage(offCanvas, 0, 0, targetCanvas.width, targetCanvas.height);
+      }
+      if (isolatedWorker && frame.sid === 's0' && frame.buf instanceof ArrayBuffer && frame.buf.byteLength > 0) {
+        recycledBuf = frame.buf;
       }
     }
 
@@ -800,9 +847,13 @@
               navigator.clipboard.writeText(String(op.text)).catch(() => {});
             }
           } else if (op.kind === 'surface_boot' && onBootRef && op.ref) {
-            setTimeout(() => onBootRef(String(op.ref)), 0);
+            if (canTriggerSurfaceBoot()) {
+              setTimeout(() => onBootRef(String(op.ref)), 0);
+            }
           } else if (op.kind === 'surface_boot_src' && onBootSrc && op.source) {
-            setTimeout(() => onBootSrc(String(op.source), String(op.name || 'sketch.spell')), 0);
+            if (canTriggerSurfaceBoot()) {
+              setTimeout(() => onBootSrc(String(op.source), String(op.name || 'sketch.spell')), 0);
+            }
           } else if (op.kind === 'surface_back' && onBootBack) {
             setTimeout(() => onBootBack(), 0);
           } else if (op.kind === 'store_put' && onStorePut) {
@@ -839,7 +890,10 @@
         const tp = String(ev.topic || '') || defaultChanTopic;
         if (roomWsUrl) {
           if (tp) {
-            joinedTopics.add(tp);
+            if (!joinedTopics.has(tp)) {
+              if (joinedTopics.size >= MAX_JOINED_TOPICS) return;
+              joinedTopics.add(tp);
+            }
             sendRoomJson({ type: 'chan_join', topic: tp });
           }
         } else {
@@ -850,7 +904,10 @@
       if (ev.type === 'chan_bcast') {
         const tp = String(ev.topic || '') || defaultChanTopic;
         if (roomWsUrl) {
-          if (tp) joinedTopics.add(tp);
+          if (tp && !joinedTopics.has(tp)) {
+            if (joinedTopics.size >= MAX_JOINED_TOPICS) return;
+            joinedTopics.add(tp);
+          }
           sendRoomJson({ type: 'chan', topic: tp, msg: String(ev.msg) });
         } else {
           const ch = ensureTopicChannel(ev.topic || '');
@@ -939,7 +996,15 @@
             .finally(() => { respawnPromise = null; });
         }
       }, next.timeoutMs);
-      worker.postMessage(Object.assign({ id: next.id }, next.msg));
+      const wire = Object.assign({ id: next.id }, next.msg);
+      const xfer = [];
+      if (next.msg && next.msg.cmd === 'step' && recycledBuf && recycledBuf.byteLength > 0) {
+        wire.recycleBuf = recycledBuf;
+        xfer.push(recycledBuf);
+        recycledBuf = null;
+      }
+      if (xfer.length > 0) worker.postMessage(wire, xfer);
+      else worker.postMessage(wire);
     }
 
     function buildWorkerBlobUrl() {
@@ -1002,6 +1067,8 @@
     async function spawnWorker() {
       terminateWorker();
       clearCloudSurfaces();
+      clearNonDefaultTopics();
+      recycledBuf = null;
       inflightNetCount = 0;
       fallbackCore = null;
       isolatedWorker = false;
@@ -1095,6 +1162,7 @@
       sendRoomJson,
       async boot(source, name, extraSpells, casObj) {
         lastGestureMs = -1e9;
+        clearNonDefaultTopics();
         const myBoot = ++bootSeq;
         // If a previous boot is stuck in-flight, hard-reset the Worker cleanly first!
         if (bootingInFlight && isolatedWorker) {
@@ -1126,10 +1194,14 @@
           if (myBoot === bootSeq) bootingInFlight = false;
         }
       },
-      step(doTick) {
+      step(doTick, mouseMove) {
         const bcastMsgs = pendingBcastMsgs.splice(0, pendingBcastMsgs.length);
         const surfEvents = pendingSurfEvents.splice(0, pendingSurfEvents.length);
-        return callWorker({ cmd: 'step', doTick: Boolean(doTick), bcastMsgs, surfEvents }, stepTimeoutMs);
+        const msg = { cmd: 'step', doTick: Boolean(doTick), bcastMsgs, surfEvents };
+        if (Array.isArray(mouseMove) && mouseMove.length >= 2) {
+          msg.mouseMove = [Number(mouseMove[0]) | 0, Number(mouseMove[1]) | 0];
+        }
+        return callWorker(msg, stepTimeoutMs);
       },
       sendKey(key, action, text) {
         if (action === 'down') lastGestureMs = performance.now();
@@ -1153,6 +1225,11 @@
         }
         defaultChanTopic = next;
         if (roomWsUrl && defaultChanTopic) {
+          if (!joinedTopics.has(defaultChanTopic) && joinedTopics.size >= MAX_JOINED_TOPICS) {
+            for (const k of joinedTopics) {
+              if (k !== defaultChanTopic) { joinedTopics.delete(k); break; }
+            }
+          }
           joinedTopics.add(defaultChanTopic);
           sendRoomJson({ type: 'chan_join', topic: defaultChanTopic });
         } else if (!roomWsUrl) {
@@ -1194,8 +1271,8 @@
         const targetStepMs = opts.getStepMs ? opts.getStepMs() : stepMs;
         if (wantsTick) {
           accum += elapsed;
-          if (accum >= targetStepMs) {
-            accum = Math.min(accum - targetStepMs, targetStepMs * 2);
+          if (accum + 1.5 >= targetStepMs) {
+            accum = Math.max(0, Math.min(accum - targetStepMs, targetStepMs * 2));
             inFlight = true;
             const t0 = performance.now();
             Promise.resolve(opts.onStep(true))

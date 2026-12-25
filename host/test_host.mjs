@@ -1499,4 +1499,384 @@ int render(int t) { px_set(0, 0, ok ? rgb(0, 230, 90) : rgb(230, 0, 0)); return 
   }
 }
 
-console.log(`host/test_host.mjs: PASSED=${pass} FAILED=0 (RollingMAC/AmbientSeal/PerCastCAS/TopicChan/WatchdogM3M4/WasmCap/ChanMP/BootSrc/MultiWaveAudio/Ckit2D/SeedStoreSync/FrameLayer/NetHttpPolicy)`);
+// ---- 19. Pack A & Pack B: 60 FPS Ping-Pong/Piggyback/Virgin-Boot & Watchdog-Bypass Caps ----
+{
+  // 19a. Virgin VM first-boot reuse increments vmEpoch and isolates subsequent boots (zero CAS leak!)
+  const vCore = sandbox.__SPELL_CREATE_CORE__(() => {});
+  await vCore.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+  const epInit = vCore.getEpoch();
+  const cast1Secret = '#! md\n# VIRGIN_FIRST_CAST_SECRET\n';
+  const cast1Hash = WU.sha256Str(cast1Secret);
+  const firstBoot = await vCore.handle({ cmd: 'boot', name: 'virgin1.md.spell', source: cast1Secret });
+  const epBoot1 = vCore.getEpoch();
+  check('Virgin VM first-boot reuse increments vmEpoch monotonically and paints cleanly',
+    epBoot1 === epInit + 1 && firstBoot.frames.some((f) => f.sid === 's0'),
+    `epInit=${epInit} epBoot1=${epBoot1} frames=${firstBoot.frames.length}`);
+  const dropEp1 = await vCore.handle({
+    cmd: 'deliver_net', epoch: epInit, replyCh: 'ch1', rid: 'stale1',
+    url: 'https://raw.githubusercontent.com/x', status: 200, body: 'OLD', err: null,
+  });
+  check('deliver_net for pre-boot init epoch is dropped after virgin first boot', dropEp1.dropped === true);
+
+  const probeCast2 = `(fn (ctx)
+    (let ((res (get ctx "resolve")) (s (get (get ctx "pins") "surface")))
+      (let ((st (try (do (res "/c/${cast1Hash}") "LEAKED") (catch e (to-str e)))))
+        (s "title" (list st))
+        (map "has-hook?" (fn (_) false) "hook!" (fn (_ _) nil)
+             "lineage" (fn () (list "p")) "pins" (fn () (list "cas"))
+             "readers" (fn () (list)) "user_ops" (fn () (list))))))`;
+  const boot2Res = await vCore.handle({
+    cmd: 'boot', name: 'virgin2_probe.spell', source: '#! vp2\n',
+    extraSpells: { 'vp2.spell': probeCast2 },
+  });
+  const epBoot2 = vCore.getEpoch();
+  const vp2Title = boot2Res.ops.find((o) => o.kind === 'surface_title');
+  check('Second boot after virgin first boot resets VM cleanly (vmEpoch increments & Cast 1 CAS is unreachable)',
+    epBoot2 === epBoot1 + 1 && Boolean(vp2Title && vp2Title.title.includes('E_NOT_FOUND')),
+    JSON.stringify({ epBoot1, epBoot2, vp2Title }));
+
+  // 19b. outFrames coalescing (10 blits in 1 step -> 1 frame/sid with latest pixels) + recycleBuf reuse & resize
+  const blitBombTongue = `(fn (ctx)
+    (let ((pins (get ctx "pins")) (surf (get pins "surface")) (comp (get pins "compute")))
+      (let ((bs (comp "compile-c" (list "int fb[256]; int get_fb(void){return (int)fb;} int paint(int v){ for(int i=0;i<256;i++) fb[i]=v; return 0; } int main(void){return 0;}"))))
+        (let ((m (comp "compile" (list bs "bb.wasm"))))
+          (let ((wid (get m "id")) (ptr (comp "call" (list (get m "id") "get_fb"))))
+            (map "has-hook?" (fn (h) (= h "draw"))
+                 "hook!" (fn (h _a)
+                           (when (= h "draw")
+                             (let ((i 1))
+                               (while (<= i 10)
+                                 (comp "call" (list wid "paint" (+ (- 16777216) (* i 20))))
+                                 (surf "blit" (list wid ptr 16 16))
+                                 (set! i (+ i 1))))))
+                 "lineage" (fn () (list "bb")) "pins" (fn () (list "surface" "compute"))
+                 "readers" (fn () (list)) "user_ops" (fn () (list))))))))`;
+  const bbBoot = await vCore.handle({
+    cmd: 'boot', name: 'bb.spell', source: '#! bb_m\n', extraSpells: { 'bb_m.spell': blitBombTongue },
+  });
+  check('outFrames coalesces 10 same-step s0 blits into 1 frame containing the latest blit pixels',
+    bbBoot.frames.length === 1 && bbBoot.frames[0].sid === 's0' &&
+    new Uint8ClampedArray(bbBoot.frames[0].buf)[0] === 200,
+    JSON.stringify({ count: bbBoot.frames.length, r0: bbBoot.frames[0] ? new Uint8ClampedArray(bbBoot.frames[0].buf)[0] : -1 }));
+
+  const firstBuf = bbBoot.frames[0].buf;
+  const bbStepReuse = await vCore.handle({ cmd: 'step', doTick: false, recycleBuf: firstBuf });
+  check('worker reuses transferred recycleBuf in-place when byteLength matches (0-alloc ping-pong)',
+    bbStepReuse.frames.length === 1 && bbStepReuse.frames[0].buf === firstBuf &&
+    new Uint8ClampedArray(bbStepReuse.frames[0].buf)[0] === 200,
+    `sameBuf=${bbStepReuse.frames[0]?.buf === firstBuf}`);
+
+  const wrongSizeBuf = new ArrayBuffer(64);
+  const bbStepResize = await vCore.handle({ cmd: 'step', doTick: false, recycleBuf: wrongSizeBuf });
+  check('worker ignores mismatched-size recycleBuf and allocates exact new frame cleanly',
+    bbStepResize.frames.length === 1 && bbStepResize.frames[0].buf !== wrongSizeBuf &&
+    bbStepResize.frames[0].buf.byteLength === 16 * 16 * 4,
+    `len=${bbStepResize.frames[0]?.buf?.byteLength}`);
+
+  // 19c. outOps (<= 64), surface_boot (<= 1), surface_draw cmds (<= 2048), and _beeps (<= 16) per-step caps
+  const floodTongue = `(fn (ctx)
+    (let ((pins (get ctx "pins")) (surf (get pins "surface")) (crt (get pins "crt")))
+      (map "has-hook?" (fn (h) (or (= h "tick") (= h "draw")))
+           "hook!" (fn (h _a)
+                     (when (= h "draw")
+                       (let ((i 0))
+                         (while (< i 5) (surf "boot" (list (str "target_" i))) (set! i (+ i 1))))
+                       (let ((cmds (list)) (j 0))
+                         (while (< j 1000) (set! cmds (push cmds (list "pixel" 1 1 "#fff"))) (set! j (+ j 1)))
+                         (surf "draw" (list cmds))
+                         (surf "draw" (list cmds))
+                         (surf "draw" (list cmds)))
+                       (let ((k 0))
+                         (while (< k 90) (surf "title" (list (str "T" k))) (set! k (+ k 1))))
+                       (let ((b 0))
+                         (while (< b 30) (crt "beep" (list 440 20 0 50)) (set! b (+ b 1))))))
+           "lineage" (fn () (list "flood")) "pins" (fn () (list "surface" "crt"))
+           "readers" (fn () (list)) "user_ops" (fn () (list)))))`;
+  const floodRes = await vCore.handle({
+    cmd: 'boot', name: 'flood.spell', source: '#! flood_m\n', extraSpells: { 'flood_m.spell': floodTongue },
+  });
+  const bootOpsCount = floodRes.ops.filter((o) => o.kind === 'surface_boot' || o.kind === 'surface_boot_src').length;
+  const totalDrawCmds = floodRes.ops
+    .filter((o) => o.kind === 'surface_draw')
+    .reduce((acc, o) => acc + (Array.isArray(o.cmds) ? o.cmds.length : 0), 0);
+  check('worker enforces outOps <= 64, boot ops <= 1, total draw2d cmds <= 2048, and harness caps _beeps <= 16 per step',
+    floodRes.ops.length <= 64 && bootOpsCount === 1 && totalDrawCmds === 2048 && floodRes.beeps.length === 16,
+    JSON.stringify({ ops: floodRes.ops.length, bootOpsCount, totalDrawCmds, beeps: floodRes.beeps.length }));
+
+  // 19d. step(doTick, [mx, my]) piggybacked mouse move + store_del + se_mask
+  const piggyCart = `#! c-kit
+int del_ok = 0;
+int init(void) {
+  store_put("tmp_k", "hello");
+  store_del("tmp_k");
+  char b[16];
+  if (store_get("tmp_k", b, 16) == -1) del_ok = 1;
+  return 0;
+}
+int render(int t) {
+  clear_fb(rgb(0, 0, 0));
+  px_set(0, 0, rgb(iclamp(mx, 0, 255), iclamp(my, 0, 255), del_ok ? 255 : 0));
+  return 0;
+}
+`;
+  const piggyBoot = await vCore.handle({ cmd: 'boot', name: 'piggy.c.spell', source: piggyCart });
+  check('tightened c-wasm store_put + store_del emits store_put & store_del via se_mask',
+    piggyBoot.ops.some((o) => o.kind === 'store_put' && o.key === 'tmp_k') &&
+    piggyBoot.ops.some((o) => o.kind === 'store_del' && o.key === 'tmp_k'),
+    JSON.stringify(piggyBoot.ops));
+  const piggyStep = await vCore.handle({ cmd: 'step', doTick: true, mouseMove: [123, 77] });
+  const ppx = new Uint8ClampedArray(piggyStep.frames.find((f) => f.sid === 's0').buf);
+  check('cmd=step piggybacked mouseMove=[123,77] updates c-kit mx/my before render in single RPC & store_del tombstone works',
+    ppx[0] === 123 && ppx[1] === 77 && ppx[2] === 255,
+    `rgb=${ppx[0]},${ppx[1]},${ppx[2]}`);
+
+  // 19e. createAudio() caps concurrent active voices <= 16 and recovers once currentTime advances
+  const origAudioCtx = sandbox.AudioContext;
+  try {
+    let fakeNow = 1.0;
+    let oscCount = 0;
+    sandbox.AudioContext = class VoiceCapAudioCtx {
+      constructor() { this.state = 'running'; this.sampleRate = 44100; this.destination = {}; }
+      get currentTime() { return fakeNow; }
+      resume() {}
+      createGain() { return { gain: { value: 0 }, connect() {} }; }
+      createOscillator() {
+        oscCount++;
+        return { type: 'square', frequency: { value: 0 }, connect() {}, start() {}, stop() {} };
+      }
+    };
+    const aud = H.createAudio();
+    for (let i = 0; i < 25; i++) aud.play(440, 200, 0, 50);
+    const capped = oscCount;
+    fakeNow = 2.0; // past all 200 ms voices
+    aud.play(880, 100, 0, 50);
+    check('createAudio caps concurrent active voices at 16 and allows new voices once prior voices finish',
+      capped === 16 && oscCount === 17,
+      `capped=${capped} afterAdvance=${oscCount}`);
+  } finally {
+    sandbox.AudioContext = origAudioCtx;
+  }
+
+  // 19f. createHost: { alpha: false }, --crt-ar guard, recycleBuf transfer, draw2d clamps,
+  //      piggybacked host.step(true, [mx,my]), joinedTopics cap/clear, and surface_boot cooldown!
+  const origWorker = sandbox.Worker;
+  const origDoc = sandbox.document;
+  const origUrlCreate = URL.createObjectURL;
+  const origUrlRevoke = URL.revokeObjectURL;
+  const origWS = sandbox.WebSocket;
+  const origImgData = sandbox.ImageData;
+  const origRAF = sandbox.requestAnimationFrame;
+  try {
+    sandbox.ImageData = class FakeImageData {
+      constructor(data, width, height) { this.data = data; this.width = width; this.height = height; }
+    };
+    const wsSent = [];
+    sandbox.WebSocket = class FakeWS {
+      constructor(url) {
+        this.url = url;
+        this.readyState = 1;
+        this.onopen = null;
+        this.onmessage = null;
+        this.onclose = null;
+        this.onerror = null;
+        setTimeout(() => this.onopen?.(), 1);
+      }
+      send(txt) { wsSent.push(JSON.parse(txt)); }
+      close() { this.readyState = 3; }
+    };
+
+    const postedMsgs = [];
+    const postedXfers = [];
+    let mockW = null;
+    let nextStepOps = [];
+    let nextStepFrames = [];
+    class PerfDefenseMockWorker {
+      constructor() { this.onmessage = null; mockW = this; }
+      postMessage(msg, xfer) {
+        postedMsgs.push(msg);
+        postedXfers.push(xfer || null);
+        if (msg.cmd === 'init') {
+          setTimeout(() => this.onmessage?.({ data: { id: msg.id, ok: true, result: { runtime: 'wasm32', ops: [], frames: [], beeps: [] } } }), 1);
+        } else if (msg.cmd === 'step') {
+          const ops = nextStepOps; nextStepOps = [];
+          const frames = nextStepFrames; nextStepFrames = [];
+          setTimeout(() => this.onmessage?.({ data: { id: msg.id, ok: true, result: { ok: true, ops, frames, beeps: [] } } }), 1);
+        } else {
+          setTimeout(() => this.onmessage?.({ data: { id: msg.id, ok: true, result: { ok: true, meta: {}, ops: [], frames: [], beeps: [] } } }), 1);
+        }
+      }
+      terminate() {}
+    }
+
+    const ctxCalls = [];
+    const drawLog = { fonts: [], texts: [], radii: [] };
+    const arSetCalls = [];
+    const fakeCanvas = {
+      width: 640,
+      height: 400,
+      getContext(kind, opts) {
+        ctxCalls.push([kind, opts]);
+        return {
+          fillStyle: '#000', strokeStyle: '#000', font: '', textBaseline: '',
+          save() {}, restore() {}, fillRect() {}, strokeRect() {},
+          beginPath() {}, moveTo() {}, lineTo() {}, fill() {}, stroke() {},
+          putImageData() {},
+          arc(_x, _y, r) { drawLog.radii.push(r); },
+          fillText(txt) { drawLog.fonts.push(this.font); drawLog.texts.push(txt); },
+        };
+      },
+    };
+    const fakeCrtFrame = {
+      style: { setProperty(k, v) { arSetCalls.push([k, v]); } },
+      classList: { toggle() {} },
+    };
+
+    sandbox.Worker = PerfDefenseMockWorker;
+    sandbox.document = { getElementById: () => ({ textContent: '' }), createElement: () => new sandbox.OffscreenCanvas(640, 400) };
+    URL.createObjectURL = () => 'blob:mock';
+    URL.revokeObjectURL = () => {};
+
+    const bootRefs = [];
+    const bootSrcs = [];
+    const host = await H.createHost({
+      payload,
+      canvas: fakeCanvas,
+      crtFrameEl: fakeCrtFrame,
+      roomWsUrl: 'ws://127.0.0.1:1/ws',
+      bootCooldownMs: 1000,
+      onBootRef(ref) { bootRefs.push(ref); },
+      onBootSrc(src, nm) { bootSrcs.push([src, nm]); },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+
+    check('createHost requests 2D root context with { alpha: false }',
+      ctxCalls.length >= 1 && ctxCalls[0][0] === '2d' && ctxCalls[0][1] && ctxCalls[0][1].alpha === false,
+      JSON.stringify(ctxCalls));
+
+    // Frame 1 (640x400) + draw2d clamps + recycleBuf capture
+    const s0Buf1 = new ArrayBuffer(640 * 400 * 4);
+    nextStepFrames = [{ sid: 's0', w: 640, h: 400, buf: s0Buf1 }];
+    nextStepOps = [{
+      kind: 'surface_draw', sid: 's0',
+      cmds: [
+        ['text', 0, 0, 'A'.repeat(600), '#fff', 999, '8x8'],
+        ['circle', 10, 10, 999999, '#fff', true],
+      ],
+    }];
+    await host.step(true, [42, 84]);
+    check('draw2dCommands clamps sc to [1..16] (px<=176), text to <=256 chars, and circle radius to <=2048',
+      drawLog.texts.length === 1 && drawLog.texts[0].length === 256 &&
+      drawLog.fonts[0].includes('176px') &&
+      drawLog.radii.length === 1 && drawLog.radii[0] === 2048,
+      JSON.stringify({ textLen: drawLog.texts[0]?.length, font: drawLog.fonts[0], r: drawLog.radii[0] }));
+    const stepMsg1 = postedMsgs.find((m) => m.cmd === 'step');
+    check('host.step(true, [42, 84]) piggybacks mouseMove=[42, 84] onto step RPC',
+      Array.isArray(stepMsg1?.mouseMove) && stepMsg1.mouseMove[0] === 42 && stepMsg1.mouseMove[1] === 84,
+      JSON.stringify(stepMsg1));
+
+    // Frame 2 (same 640x400) -> transfers s0Buf1 back via recycleBuf AND skips redundant --crt-ar setProperty!
+    const s0Buf2 = new ArrayBuffer(640 * 400 * 4);
+    nextStepFrames = [{ sid: 's0', w: 640, h: 400, buf: s0Buf2 }];
+    await host.step(true);
+    const stepIdx2 = postedMsgs.map((m) => m.cmd).lastIndexOf('step');
+    check('dispatchNextRpc transfers recycled s0 ArrayBuffer back via wire.recycleBuf + transferList',
+      postedMsgs[stepIdx2]?.recycleBuf === s0Buf1 &&
+      Array.isArray(postedXfers[stepIdx2]) && postedXfers[stepIdx2][0] === s0Buf1,
+      `recycleMatch=${postedMsgs[stepIdx2]?.recycleBuf === s0Buf1} xfer=${Boolean(postedXfers[stepIdx2]?.length)}`);
+    check('--crt-ar style.setProperty runs only when aspect ratio changes (1 call across 2 same-size frames)',
+      arSetCalls.length === 1 && arSetCalls[0][0] === '--crt-ar',
+      JSON.stringify(arSetCalls));
+
+    // joinedTopics cap <= 4 and clear non-default topics on boot()
+    wsSent.length = 0;
+    host.setDefaultChanTopic('app:base');
+    for (let i = 1; i <= 6; i++) {
+      mockW.onmessage({ data: { type: 'chan_join', topic: 't' + i } });
+    }
+    const joinedBeforeBoot = wsSent.filter((m) => m.type === 'chan_join').map((m) => m.topic);
+    check('joinedTopics caps total joined room topics at 4 (default + 3 extra; t4..t6 dropped)',
+      joinedBeforeBoot.length === 4 && joinedBeforeBoot.includes('app:base') && !joinedBeforeBoot.includes('t4'),
+      JSON.stringify(joinedBeforeBoot));
+
+    wsSent.length = 0;
+    await host.boot('#! md\nhi', 'clean_topics.spell');
+    mockW.onmessage({ data: { type: 'chan_join', topic: 'fresh1' } });
+    mockW.onmessage({ data: { type: 'chan_join', topic: 'fresh2' } });
+    mockW.onmessage({ data: { type: 'chan_join', topic: 'fresh3' } });
+    mockW.onmessage({ data: { type: 'chan_join', topic: 'fresh4' } });
+    const joinedAfterBoot = wsSent.filter((m) => m.type === 'chan_join').map((m) => m.topic);
+    check('boot() clears non-default joinedTopics while keeping defaultChanTopic and enforcing <= 4 cap',
+      joinedAfterBoot.length === 3 && joinedAfterBoot.includes('fresh3') && !joinedAfterBoot.includes('fresh4'),
+      JSON.stringify(joinedAfterBoot));
+
+    // surface_boot / surface_boot_src un-gestured cooldown & user-gesture bypass
+    nextStepOps = [{ kind: 'surface_boot', sid: 's0', ref: '/c/' + 'b'.repeat(64) }];
+    await host.step(false); // 1st un-gestured boot -> allowed
+    nextStepOps = [{ kind: 'surface_boot_src', sid: 's0', source: '#! md\n# spam\n', name: 'spam.spell' }];
+    await host.step(false); // 2nd un-gestured boot within 1000 ms -> BLOCKED!
+    await new Promise((r) => setTimeout(r, 10));
+    check('surface_boot allows first un-gestured redirect and blocks rapid un-gestured boot-spam loop',
+      bootRefs.length === 1 && bootSrcs.length === 0,
+      JSON.stringify({ bootRefs: bootRefs.length, bootSrcs: bootSrcs.length }));
+
+    await host.sendMouse('down', 1, 10, 10); // fresh user gesture (< 5000 ms)
+    nextStepOps = [{ kind: 'surface_boot_src', sid: 's0', source: '#! md\n# ok\n', name: 'ok.spell' }];
+    await host.step(false);
+    await new Promise((r) => setTimeout(r, 10));
+    check('recent user gesture (< 5000 ms) allows immediate surface_boot_src without waiting for cooldown',
+      bootSrcs.length === 1 && bootSrcs[0][1] === 'ok.spell',
+      JSON.stringify(bootSrcs));
+
+    // createFixedLoop 16.5 ms beat-stutter guard (must fire every frame instead of dropping to 30 FPS)
+    let rafCb = null;
+    sandbox.requestAnimationFrame = (cb) => { rafCb = cb; return 1; };
+    let loopSteps = 0;
+    H.createFixedLoop({
+      fps: 60,
+      isActive: () => true,
+      hasTickLoop: () => true,
+      isDirty: () => false,
+      onStep: () => { loopSteps++; },
+    });
+    let t = 100;
+    rafCb(t); // seed lastNow
+    for (let i = 0; i < 6; i++) {
+      t += 16.5;
+      rafCb(t);
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    check('createFixedLoop tolerance (+1.5 ms) locks 60 FPS on 16.5 ms rAF cadence (zero 30 FPS stutter)',
+      loopSteps === 6,
+      `loopSteps=${loopSteps}`);
+
+    // And verify 120 Hz monitor (8.33 ms rAF) still steps at 60 Hz (3 steps across 6 rAF ticks)
+    let steps120 = 0;
+    H.createFixedLoop({
+      fps: 60,
+      isActive: () => true,
+      hasTickLoop: () => true,
+      isDirty: () => false,
+      onStep: () => { steps120++; },
+    });
+    let t120 = 100;
+    rafCb(t120);
+    for (let i = 0; i < 6; i++) {
+      t120 += 8.33;
+      rafCb(t120);
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    check('createFixedLoop stays locked to 60 Hz on 120 Hz monitor (3 steps across 6 x 8.33 ms ticks)',
+      steps120 === 3,
+      `steps120=${steps120}`);
+  } finally {
+    sandbox.Worker = origWorker;
+    sandbox.document = origDoc;
+    URL.createObjectURL = origUrlCreate;
+    URL.revokeObjectURL = origUrlRevoke;
+    sandbox.WebSocket = origWS;
+    sandbox.ImageData = origImgData;
+    sandbox.requestAnimationFrame = origRAF;
+  }
+}
+
+console.log(`host/test_host.mjs: PASSED=${pass} FAILED=0 (RollingMAC/AmbientSeal/PerCastCAS/TopicChan/WatchdogM3M4/WasmCap/ChanMP/BootSrc/MultiWaveAudio/Ckit2D/SeedStoreSync/FrameLayer/NetHttpPolicy/PerfDefense)`);
