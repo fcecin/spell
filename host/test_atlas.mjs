@@ -167,4 +167,45 @@ check('live /sea cast with smaller sha256 CANNOT hijack canonical c-wasm tongue 
   resolvedMandel.parent_nodes.some((p) => p.sha256 === realCwasm.node.sha256),
   JSON.stringify({ real: realCwasm.node.sha256, got: resolvedCwasm.node.sha256, spoof: spoofSha }));
 
+// 9. `frame.spell` is indexed as kind="layer" and found by atlas_search({ kind: "layer" })
+const sLayers = searchAtlas(atlas, { kind: 'layer' });
+const inspFrame = inspectNode(atlas, 'frame');
+check('searchAtlas({ kind: "layer" }) includes frame.spell with cas + surface pins',
+  sLayers.results.some((r) => r.names.includes('frame.spell')) &&
+  inspFrame.ok && inspFrame.node.kind === 'layer' &&
+  inspFrame.node.pins.includes('surface') && inspFrame.node.pins.includes('cas'),
+  JSON.stringify({ layers: sLayers.results.map((r) => r.names[0]), frame: inspFrame.node }));
+
+// 10. `parseSpellMeta` infers c-kit + chan + store + net + cas pins and `atlasFromSea` preserves pins
+const ckitNetSrc = `#! c-kit
+int render(int t) {
+  char buf[64];
+  store_put("k", "v");
+  chan_send("hi");
+  net_get("https://ces.pubcom.org/service/spell/sea");
+  sys_boot_src("#! md\\n# Hi\\n", "hi.spell");
+  return 0;
+}
+`;
+const ckitMeta = parseSpellMeta(ckitNetSrc, { name: 'multi-net.c.spell' });
+check('parseSpellMeta infers compute, surface, chan, store, net, cas pins for #! c-kit program',
+  ['cas', 'chan', 'compute', 'net', 'store', 'surface'].every((p) => ckitMeta.pins.includes(p)),
+  JSON.stringify(ckitMeta.pins));
+
+const seaWithPins = atlasFromSea({
+  entries: [{
+    sha256: ckitMeta.sha256,
+    name: 'multi-net.c.spell',
+    title: 'Multi Net',
+    bytes: ckitMeta.bytes,
+    stack: ckitMeta.stack,
+    pins: ckitMeta.pins,
+  }],
+}, 'https://ces.pubcom.org/service/spell');
+const mergedPins = mergeAtlases(atlas, seaWithPins);
+check('atlas_search({ pin: "chan" | "store" | "net" }) finds published Sea program with inferred pins',
+  searchAtlas(mergedPins, { pin: 'chan' }).results.some((r) => r.sha256 === ckitMeta.sha256) &&
+  searchAtlas(mergedPins, { pin: 'store' }).results.some((r) => r.sha256 === ckitMeta.sha256) &&
+  searchAtlas(mergedPins, { pin: 'net' }).results.some((r) => r.sha256 === ckitMeta.sha256));
+
 console.log(`host/test_atlas.mjs: PASSED=${pass} FAILED=0 (spell-pack/1 + spell-atlas/1 DAG, merge, closure & compact index)`);

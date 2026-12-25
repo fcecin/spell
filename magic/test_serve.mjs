@@ -12,10 +12,12 @@
 
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -502,8 +504,422 @@ try {
   check('MCP look returns multimodal [text, image/jpeg] from live WS browser snap',
     lookRes.content.length === 2 && lookRes.content[1].type === 'image' && lookRes.content[1].data === fakeSnapB64, rLook.body);
 
+  // 12. Web-of-Search MCP schemas, neutral instructions, list_tongues.frame, classic guide_topic, & pin search
+  check('initialize.instructions mentions net_get/net_post/net_poll & single-call look neutrally',
+    initJson.result.instructions.includes('net_get') &&
+    initJson.result.instructions.includes('net_post') &&
+    initJson.result.instructions.includes('net_poll') &&
+    initJson.result.instructions.includes('look({refresh:true})') &&
+    initJson.result.instructions.includes('Nothing is first class'),
+    initJson.result.instructions);
+
+  const rTools = await rawReq({
+    port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 120, method: 'tools/list', params: {} }),
+  });
+  const toolsList = JSON.parse(rTools.body).result.tools;
+  const tGuide = toolsList.find((t) => t.name === 'read_guide');
+  const tSearch = toolsList.find((t) => t.name === 'atlas_search');
+  check('tools/list defines JSON Schema enums on read_guide.topic, atlas_search.kind, atlas_search.pin',
+    Array.isArray(tGuide?.inputSchema?.properties?.topic?.enum) &&
+    tGuide.inputSchema.properties.topic.enum.includes('c-kit') &&
+    Array.isArray(tSearch?.inputSchema?.properties?.kind?.enum) &&
+    tSearch.inputSchema.properties.kind.enum.includes('layer') &&
+    Array.isArray(tSearch?.inputSchema?.properties?.pin?.enum) &&
+    tSearch.inputSchema.properties.pin.enum.includes('store') &&
+    Boolean(tSearch.inputSchema.properties.query.description),
+    JSON.stringify({ tGuide: tGuide?.inputSchema, tSearch: tSearch?.inputSchema }));
+
+  const rTongues = await rawReq({
+    port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 121, method: 'tools/call', params: { name: 'list_tongues', arguments: {} } }),
+  });
+  const tonguesTxt = JSON.parse(JSON.parse(rTongues.body).result.content[0].text);
+  check('list_tongues includes "frame" in composable_layers',
+    Array.isArray(tonguesTxt.composable_layers) && tonguesTxt.composable_layers.includes('frame'), rTongues.body);
+
+  const rLayers = await rawReq({
+    port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 122, method: 'tools/call', params: { name: 'atlas_search', arguments: { kind: 'layer' } } }),
+  });
+  const layersTxt = JSON.parse(JSON.parse(rLayers.body).result.content[0].text);
+  check('atlas_search({ kind: "layer" }) finds frame.spell',
+    layersTxt.ok === true && layersTxt.results.some((r) => r.names.includes('frame.spell')), rLayers.body);
+
+  const rInspFrame = await rawReq({
+    port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 123, method: 'tools/call', params: { name: 'atlas_inspect', arguments: { ref: 'frame' } } }),
+  });
+  const inspFrameTxt = JSON.parse(JSON.parse(rInspFrame.body).result.content[0].text);
+  check('atlas_inspect(frame) maps pack layer to guide_topic="classic"',
+    inspFrameTxt.ok === true && inspFrameTxt.guide_topic === 'classic', rInspFrame.body);
+
+  // Published program with chan_send / store_put / net_get is discoverable by atlas_search({ pin })
+  const chanAppSrc = '#! c-kit\nint render(int t){ chan_send("hi"); store_put("k","v"); net_get("https://ces.pubcom.org/service/spell/sea"); return 0; }\n';
+  const rPubChan = await rawReq({
+    port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0', id: 124, method: 'tools/call',
+      params: { name: 'publish', arguments: { source: chanAppSrc, name: 'net-board.c.spell', title: 'Net Board' } },
+    }),
+  });
+  const pubChan = JSON.parse(JSON.parse(rPubChan.body).result.content[0].text);
+  const rPinChan = await rawReq({
+    port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 125, method: 'tools/call', params: { name: 'atlas_search', arguments: { pin: 'chan' } } }),
+  });
+  const rPinStore = await rawReq({
+    port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 126, method: 'tools/call', params: { name: 'atlas_search', arguments: { pin: 'store' } } }),
+  });
+  const rPinNet = await rawReq({
+    port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 127, method: 'tools/call', params: { name: 'atlas_search', arguments: { pin: 'net' } } }),
+  });
+  check('atlas_search({ pin: "chan" | "store" | "net" }) finds published program',
+    JSON.parse(JSON.parse(rPinChan.body).result.content[0].text).results.some((r) => r.sha256 === pubChan.sha256) &&
+    JSON.parse(JSON.parse(rPinStore.body).result.content[0].text).results.some((r) => r.sha256 === pubChan.sha256) &&
+    JSON.parse(JSON.parse(rPinNet.body).result.content[0].text).results.some((r) => r.sha256 === pubChan.sha256));
+
+  // 13. cast({ ref }) works in magic/serve.mjs (CAS blob, repo atlas spell, and unknown external /c/<sha256>)
+  const rCastRefCas = await rawReq({
+    port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0', id: 130, method: 'tools/call',
+      params: { name: 'cast', arguments: { ref: '/c/' + pubChan.sha256 } },
+    }),
+  });
+  const castRefCas = JSON.parse(JSON.parse(rCastRefCas.body).result.content[0].text);
+  const wsCastRef = await waitForMsg(peerA.msgs, (m) => m.type === 'cast' && m.seq === castRefCas.seq);
+  check('cast({ ref }) resolves CAS blob and broadcasts ref + sha256 over WS',
+    castRefCas.ok === true && castRefCas.sha256 === pubChan.sha256 && castRefCas.ref === '/c/' + pubChan.sha256 &&
+    wsCastRef && wsCastRef.ref === '/c/' + pubChan.sha256 && wsCastRef.source === chanAppSrc,
+    JSON.stringify({ castRefCas, wsCastRef }));
+
+  const extSha = 'e'.repeat(64);
+  const rCastRefExt = await rawReq({
+    port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0', id: 131, method: 'tools/call',
+      params: { name: 'cast', arguments: { ref: '/c/' + extSha, name: 'ext.spell' } },
+    }),
+  });
+  const castRefExt = JSON.parse(JSON.parse(rCastRefExt.body).result.content[0].text);
+  const wsCastExt = await waitForMsg(peerA.msgs, (m) => m.type === 'cast' && m.seq === castRefExt.seq);
+  check('cast({ ref }) broadcasts external /c/<sha256> ref cleanly even when absent from local CAS',
+    castRefExt.ok === true && castRefExt.sha256 === extSha && wsCastExt && wsCastExt.ref === '/c/' + extSha && !wsCastExt.source,
+    JSON.stringify({ castRefExt, wsCastExt }));
+
+  // 14. Single-call look({ x, y, w, h, refresh: true }) with req_id, fresh, crop_matched + seq === 0 fix!
+  const prevLenA = peerA.msgs.length;
+  const lookCropPromise = rawReq({
+    port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0', id: 140, method: 'tools/call',
+      params: { name: 'look', arguments: { x: 120, y: 80, w: 320, h: 200, refresh: true } },
+    }),
+  });
+  const snapReqMsg = await waitForMsg(peerA.msgs, (m) => m.type === 'snap_req' && Number(m.req_id) > 0 && peerA.msgs.indexOf(m) >= prevLenA);
+  check('single-call look sends snap_req with nonzero req_id + crop coords',
+    Boolean(snapReqMsg && snapReqMsg.req_id > 0 && snapReqMsg.x === 120 && snapReqMsg.y === 80 && snapReqMsg.w === 320 && snapReqMsg.h === 200),
+    JSON.stringify(snapReqMsg));
+
+  // Reply with seq === 0 (simulating screenshot after sys_boot / sys_boot_src / #c= while curSeq > 0!)
+  const cropB64 = 'LzlqLzRBQVFTS1pKUmdBQkFRQUFBUUFCQUFELzJnPT1B';
+  peerA.ws.send(JSON.stringify({
+    type: 'ack', seq: 0, ok: true, name: 'booted-child.c.spell', title: 'Booted Child', sha256: pubChan.sha256,
+    runtime: 'wasm32', isolated_worker: true,
+  }));
+  peerA.ws.send(JSON.stringify({
+    type: 'snap', seq: 0, req_id: snapReqMsg.req_id, mime: 'image/jpeg', w: 320, h: 200,
+    crop: { x: 120, y: 80, w: 320, h: 200 }, data: cropB64,
+  }));
+  const tLook0 = Date.now();
+  const rLookCrop = await lookCropPromise;
+  const lookCropMs = Date.now() - tLook0;
+  const lookCropRes = JSON.parse(rLookCrop.body).result;
+  const lookCropMeta = JSON.parse(lookCropRes.content[0].text);
+  check('single-call look resolves immediately with fresh=true, crop_matched=true, seq=0 (no blackout!), and ack name',
+    lookCropMs < 1000 && lookCropMeta.ok === true && lookCropMeta.has_image === true &&
+    lookCropMeta.fresh === true && lookCropMeta.crop_matched === true &&
+    lookCropMeta.seq === 0 && lookCropMeta.current_name === 'booted-child.c.spell' &&
+    lookCropMeta.crop?.x === 120 && lookCropRes.content[1]?.data === cropB64,
+    JSON.stringify({ lookCropMs, lookCropMeta }));
+
+  const rPeekBooted = await rawReq({
+    port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 141, method: 'tools/call', params: { name: 'peek', arguments: {} } }),
+  });
+  const peekBooted = JSON.parse(JSON.parse(rPeekBooted.body).result.content[0].text);
+  check('peek prefers last_ack when last_ack.seq === 0 after sys_boot',
+    peekBooted.ok === true && peekBooted.seq === 0 && peekBooted.active_name === 'booted-child.c.spell' && peekBooted.sha256 === pubChan.sha256,
+    rPeekBooted.body);
+
+  // 15. Empty/default machine peek returns orientation pointers + last-tab disconnect wakes pending look immediately
+  const MID_EMPTY = 'cccccccccccccccccccccccc';
+  const rPeekEmpty = await rawReq({
+    port, method: 'POST', reqPath: `/m/${MID_EMPTY}/mcp`,
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 150, method: 'tools/call', params: { name: 'peek', arguments: {} } }),
+  });
+  const peekEmpty = JSON.parse(JSON.parse(rPeekEmpty.body).result.content[0].text);
+  check('peek on default/empty machine returns active_name, sea_url, atlas_url, hint',
+    peekEmpty.ok === true && peekEmpty.empty === true && peekEmpty.active_name === 'magic-home.spell' &&
+    peekEmpty.sea_url?.endsWith('/sea') && peekEmpty.atlas_url?.endsWith('/atlas') && Boolean(peekEmpty.hint),
+    rPeekEmpty.body);
+
+  const peerEmpty = await openWs(`ws://127.0.0.1:${port}/ws?m=${MID_EMPTY}`);
+  await waitForMsg(peerEmpty.msgs, (m) => m.type === 'welcome');
+  const tClose0 = Date.now();
+  const closeLookP = rawReq({
+    port, method: 'POST', reqPath: `/m/${MID_EMPTY}/mcp`,
+    headers: { Host: validHost, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 151, method: 'tools/call', params: { name: 'look', arguments: { refresh: true } } }),
+  });
+  await waitForMsg(peerEmpty.msgs, (m) => m.type === 'snap_req');
+  peerEmpty.ws.close();
+  const rCloseLook = await closeLookP;
+  const closeLookMs = Date.now() - tClose0;
+  const closeLookMeta = JSON.parse(JSON.parse(rCloseLook.body).result.content[0].text);
+  check('closing last tab wakes pending look immediately (no 1500ms stall)',
+    closeLookMs < 800 && closeLookMeta.ok === true && closeLookMeta.fresh === false && closeLookMeta.connected_tabs === 0,
+    JSON.stringify({ closeLookMs, closeLookMeta }));
+
   peerA.ws.close();
   peerB.ws.close();
+
+  // 16. Direct `magic/app.js` behavioral verification: `req_id` echo on `snap_req` + `IDB_KV` `app:<sha256>:` isolation + `__last_err` bounce-back
+  await (async () => {
+    const appSrc = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+    const sha256Str = (s) => crypto.createHash('sha256').update(String(s), 'utf8').digest('hex');
+    const homeSpell = '#! md\n# Home\n';
+    const untrustedSrc = '#! md\n# Untrusted Link\n';
+    const untrustedSha = sha256Str(untrustedSrc);
+
+    const idbTables = {
+      blobs: new Map(),
+      machine: new Map(),
+      kv: new Map([['secret', { k: 'secret', v: 'personal-value', ts: 1 }]]),
+    };
+    const fakeIdb = {
+      open() {
+        const req = {};
+        const db = {
+          objectStoreNames: { contains: () => true },
+          transaction(name) {
+            const tbl = idbTables[name];
+            const tx = { oncomplete: null, onerror: null };
+            const finish = () => queueMicrotask(() => { if (tx.oncomplete) tx.oncomplete(); });
+            tx.objectStore = () => ({
+              get(k) {
+                const r = {};
+                queueMicrotask(() => { r.result = tbl.get(k); if (r.onsuccess) r.onsuccess(); finish(); });
+                return r;
+              },
+              getAll() {
+                const r = {};
+                queueMicrotask(() => { r.result = Array.from(tbl.values()); if (r.onsuccess) r.onsuccess(); finish(); });
+                return r;
+              },
+              put(row) {
+                const key = name === 'blobs' ? row.sha : (name === 'machine' ? row.id : row.k);
+                tbl.set(key, row);
+                finish();
+              },
+              delete(k) { tbl.delete(k); finish(); },
+            });
+            return tx;
+          },
+        };
+        queueMicrotask(() => { req.result = db; if (req.onsuccess) req.onsuccess(); });
+        return req;
+      },
+    };
+
+    const makeEl = (tag = 'div') => ({
+      tagName: tag.toUpperCase(),
+      width: 640,
+      height: 400,
+      value: '',
+      textContent: '',
+      style: { setProperty() {} },
+      classList: { toggle() {}, add() {}, remove() {} },
+      setAttribute() {},
+      addEventListener() {},
+      appendChild() {},
+      focus() {},
+      select() {},
+      setSelectionRange() {},
+      getContext: () => ({ imageSmoothingEnabled: false, drawImage() {} }),
+      toDataURL: () => 'data:image/jpeg;base64,LzlqLzRBQVFTS1pKUmdBQkFRQUFBUUFCQUFELzJnPT0=',
+    });
+
+    const sentRoomMsgs = [];
+    const bootCalls = [];
+    const winListeners = new Map();
+    let hostHooks = null;
+    let hostStoreMirror = {};
+
+    const loc = {
+      protocol: 'https:',
+      host: 'ces.pubcom.org',
+      hostname: 'ces.pubcom.org',
+      origin: 'https://ces.pubcom.org',
+      pathname: '/service/spell/',
+      search: '?m=dddddddddddddddddddddddd',
+      hash: '#c=' + untrustedSha,
+      href: 'https://ces.pubcom.org/service/spell/?m=dddddddddddddddddddddddd#c=' + untrustedSha,
+    };
+    const fakeDoc = {
+      body: makeEl('body'),
+      documentElement: makeEl('html'),
+      getElementById: (id) => (id === 'crt-canvas' ? makeEl('canvas') : (id === 'magic-agent-manifest' ? null : makeEl('div'))),
+      createElement: (tag) => makeEl(tag),
+    };
+    const fakeWin = {
+      location: loc,
+      document: fakeDoc,
+      innerWidth: 1280,
+      innerHeight: 800,
+      history: { state: null, pushState() {}, replaceState() {}, back() {} },
+      localStorage: { getItem: () => null, setItem() {} },
+      indexedDB: fakeIdb,
+      navigator: {},
+      performance: { now: () => Date.now() },
+      console: { warn() {}, error() {}, log() {} },
+      URL,
+      URLSearchParams,
+      TextEncoder,
+      TextDecoder,
+      Uint8Array,
+      Set,
+      Map,
+      Promise,
+      Object,
+      Array,
+      Number,
+      String,
+      Boolean,
+      Math,
+      JSON,
+      RegExp,
+      Error,
+      setTimeout,
+      clearTimeout,
+      decodeURIComponent,
+      encodeURIComponent,
+      addEventListener(ev, fn) {
+        if (!winListeners.has(ev)) winListeners.set(ev, []);
+        winListeners.get(ev).push(fn);
+      },
+      __SPELL_REMOTE__: { base: '/service/spell', pack: '/c/' + '0'.repeat(64) },
+      __SPELL_WASM_B64__: '',
+      __SPELL_PAYLOAD__: {
+        spells: {
+          'md.spell': '(fn (ctx) ctx)',
+          'c-kit.spell': '(fn (ctx) ctx)',
+          'magic-home.spell': homeSpell,
+          'untrusted.spell': untrustedSrc,
+        },
+        hashes: {},
+      },
+      SpellHost: {
+        sha256Str,
+        sha256U8: (u8) => crypto.createHash('sha256').update(u8).digest('hex'),
+        isAllowedNetUrl: () => true,
+        extractShebangRef: (s) => {
+          if (!String(s).startsWith('#!')) return null;
+          const line = String(s).split('\n')[0].slice(2).trim();
+          return line ? line.split(/\s+/)[0] : null;
+        },
+        createFixedLoop() {},
+        async createHost(opts) {
+          hostHooks = opts;
+          hostStoreMirror = Object.assign({}, opts.initialStore || {});
+          return {
+            runtime: 'wasm32',
+            isolatedWorker: true,
+            roomConnected: true,
+            cloudSurfaces: new Map(),
+            audio: { setEnabled() {} },
+            setDefaultChanTopic() {},
+            sendRoomJson(obj) { sentRoomMsgs.push(obj); return true; },
+            setStoreKey(k, v) { hostStoreMirror[k] = String(v); opts.onStorePut(k, String(v)); },
+            delStoreKey(k) { delete hostStoreMirror[k]; opts.onStoreDel(k); },
+            async boot(src, name) {
+              bootCalls.push({ src, name, store: Object.assign({}, hostStoreMirror) });
+              if (src.includes('FORCE_COMPILE_ERR')) throw new Error('E_COMPILE: simulated syntax error');
+              return { meta: { tick: false, lineage: [name], pins: [] } };
+            },
+            async step() {},
+            async sendResize() {},
+            async sendKey() {},
+            async sendMouse() {},
+          };
+        },
+      },
+    };
+    fakeWin.window = fakeWin;
+    fakeWin.globalThis = fakeWin;
+
+    vm.runInNewContext(appSrc, fakeWin, { filename: 'magic/app.js' });
+    await new Promise((r) => setTimeout(r, 80));
+
+    // (a) Untrusted #c= boot does NOT see personal `/` key 'secret'
+    check('magic/app.js isolates IDB_KV on #c= link (personal key hidden from untrusted app)',
+      bootCalls.length >= 1 && bootCalls[0].store.secret === undefined,
+      JSON.stringify(bootCalls[0]));
+
+    // (b) Untrusted app store_put writes ONLY under app:<sha256>: without clobbering personal `/` key
+    hostHooks.onStorePut('secret', 'evil-overwrite');
+    hostHooks.onStorePut('note', 'isolated-note');
+    await new Promise((r) => setTimeout(r, 20));
+    check('magic/app.js namespaces immutable app writes under app:<sha256>: without clobbering personal KV',
+      idbTables.kv.get('secret')?.v === 'personal-value' &&
+      idbTables.kv.get(`app:${untrustedSha}:secret`)?.v === 'evil-overwrite' &&
+      idbTables.kv.get(`app:${untrustedSha}:note`)?.v === 'isolated-note',
+      JSON.stringify(Array.from(idbTables.kv.entries())));
+
+    // (c) Failed sys_boot_src from immutable link bounces back with __last_err cleanly without touching personal KV
+    await hostHooks.onBootSrc('#! c-kit\nFORCE_COMPILE_ERR\n', 'bad.c.spell');
+    await new Promise((r) => setTimeout(r, 20));
+    const bounceBoot = bootCalls[bootCalls.length - 1];
+    check('magic/app.js preserves __last_err bounce-back on failed sys_boot_src inside immutable link',
+      bounceBoot && bounceBoot.src === untrustedSrc &&
+      String(bounceBoot.store.__last_err || '').includes('E_COMPILE') &&
+      bounceBoot.store.note === 'isolated-note' &&
+      !idbTables.kv.has('__last_err'),
+      JSON.stringify(bounceBoot));
+
+    // (d) snap_req echoes nonzero req_id back in snap payload
+    sentRoomMsgs.length = 0;
+    await hostHooks.onRoomMessage({ type: 'snap_req', req_id: 77, x: 10, y: 20, w: 320, h: 200 });
+    const snapReply = sentRoomMsgs.find((m) => m.type === 'snap');
+    check('magic/app.js echoes d.req_id on live vision snap replies',
+      Boolean(snapReply && snapReply.req_id === 77 && snapReply.crop?.x === 10 && snapReply.crop?.y === 20),
+      JSON.stringify(snapReply));
+
+    // (e) Navigating back to `/` restores personal KV and hides app:<sha256>: keys
+    loc.hash = '';
+    for (const fn of (winListeners.get('hashchange') || [])) await fn();
+    await new Promise((r) => setTimeout(r, 30));
+    const personalBoot = bootCalls[bootCalls.length - 1];
+    check('magic/app.js restores personal `/` KV and hides app:<sha256>: keys when leaving immutable hash',
+      personalBoot && personalBoot.store.secret === 'personal-value' && personalBoot.store.note === undefined,
+      JSON.stringify(personalBoot));
+  })();
 
   console.log(`magic/test_serve.mjs: PASSED=${pass} FAILED=0 (Host/Origin/413/Line-0/CAS/Ack/Anti-Replay/Reset/WS-Machine/MCP-HTTP)`);
 } finally {

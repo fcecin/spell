@@ -60,10 +60,11 @@ export const MAGIC_PACK_ALLOWLIST = new Set([
   'xray.spell',
 ]);
 
-const KNOWN_PINS = ['surface', 'crt', 'compute', 'chan', 'cas', 'net', 'clock', 'proc'];
+const KNOWN_PINS = ['surface', 'crt', 'compute', 'chan', 'cas', 'store', 'net', 'clock', 'proc'];
 const LAYER_NAMES = new Set([
   'alias.spell',
   'amber-crt.spell',
+  'frame.spell',
   'interp.spell',
   'profile.spell',
   'sea.spell',
@@ -161,13 +162,13 @@ export function parseSpellMeta(source, opts = {}) {
     }
   }
 
-  // 3. Requested OCap pins (detected cleanly from Shimu `pins` / `pin` lookups or `#! sea` mounts)
+  // 3. Requested OCap pins (detected cleanly from Shimu `pins` / `pin` lookups, C-ABI helpers, or `#! sea` mounts)
   const pinSet = new Set();
   for (const p of KNOWN_PINS) {
     const re = new RegExp(`(?:get\\s+pins\\s+"${p}"|\\bpin\\s+"${p}"|\\bmount\\s+${p}\\b|with\\s+[^\\n]*\\b${p}\\b)`, 'm');
     if (re.test(src)) pinSet.add(p);
   }
-  if (stack.includes('c-wasm') || stack.includes('lua-wasm') || stack.includes('bf-wasm')) {
+  if (stack.includes('c-kit') || stack.includes('c-wasm') || stack.includes('lua-wasm') || stack.includes('bf-wasm')) {
     pinSet.add('compute');
     pinSet.add('surface');
   }
@@ -175,6 +176,10 @@ export function parseSpellMeta(source, opts = {}) {
     pinSet.add('surface');
     pinSet.add('chan');
   }
+  if (/\b(?:chan_send|chan_recv)\b/.test(src)) pinSet.add('chan');
+  if (/\b(?:store_get|store_put|store_del)\b/.test(src)) pinSet.add('store');
+  if (/\b(?:net_get|net_post|net_poll)\b/.test(src)) pinSet.add('net');
+  if (/\b(?:sys_boot|sys_boot_src)\b/.test(src)) pinSet.add('cas');
   const pins = Array.from(pinSet).sort();
 
   // 4. Kind classification
@@ -427,6 +432,7 @@ export function atlasFromSea(seaJson, sourceBase = '') {
     const nm = String(e.name || e.title || ('c-' + h.slice(0, 10) + '.spell'));
     const stack = Array.isArray(e.stack) ? e.stack.map(String) : [];
     const srcTag = base ? `blob:${base}/blob/${h}` : `blob:/blob/${h}`;
+    const pinList = Array.isArray(e.pins) ? uniqSorted(e.pins.map(String)) : [];
     if (!nodes[h]) {
       nodes[h] = {
         sha256: h,
@@ -437,7 +443,7 @@ export function atlasFromSea(seaJson, sourceBase = '') {
         sea_refs: [],
         parents: [],
         used_by: [],
-        pins: [],
+        pins: pinList,
         summary: e.title ? `${e.title} (room:${e.room || 'commons'})` : `#! ${stack.join(' -> ')}`,
         sources: [srcTag],
         room: e.room || 'commons',
@@ -445,6 +451,7 @@ export function atlasFromSea(seaJson, sourceBase = '') {
       };
     } else {
       nodes[h].names = uniqSorted([...nodes[h].names, nm]);
+      nodes[h].pins = uniqSorted([...nodes[h].pins, ...pinList]);
       nodes[h].sources = uniqSorted([...nodes[h].sources, srcTag]);
     }
   }

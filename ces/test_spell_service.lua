@@ -71,14 +71,56 @@ local function sha256_raw(msg)
   return table.concat(out)
 end
 
--- Mock CES environment
+-- Mock CES environment (with real coroutine-backed `ces.chan()` + deposit/sleep counters!)
 local kv_store = {}
 local kv_fail_mode = false
+local kv_put_calls = 0
+local kv_dep_total = 0
+local sleep_calls = 0
 local mock_now_us = 1700000000 * 1000000
 local OWNER_PK = string.rep("\xaa", 32)
 local OTHER_PK = string.rep("\xbb", 32)
 local PROG_PK  = string.rep("\x12", 32)
 local active_listener = nil
+
+local function make_mock_chan()
+  local ch = { queue = {}, closed = false, waiter = nil }
+  function ch:send(v)
+    if self.closed then return false end
+    if self.waiter then
+      local co = self.waiter
+      self.waiter = nil
+      local ok, err = coroutine.resume(co, v)
+      if not ok then error(err) end
+      return true
+    end
+    self.queue[#self.queue + 1] = v
+    return true
+  end
+  function ch:recv(timeout_ms)
+    if #self.queue > 0 then
+      return table.remove(self.queue, 1)
+    end
+    if self.closed then return nil, "closed" end
+    local co = coroutine.running()
+    if not co then return nil, "timeout" end
+    self.waiter = co
+    local val, err = coroutine.yield(self, timeout_ms)
+    self.waiter = nil
+    return val, err
+  end
+  function ch:close()
+    if self.closed then return end
+    self.closed = true
+    if self.waiter then
+      local co = self.waiter
+      self.waiter = nil
+      local ok, err = coroutine.resume(co, nil, "closed")
+      if not ok then error(err) end
+    end
+  end
+  return ch
+end
 
 _G.ces = {
   now = function() return mock_now_us end,
@@ -86,15 +128,18 @@ _G.ces = {
   owner_pubkey = function() return OWNER_PK end,
   program_pubkey = function() return PROG_PK end,
   every = function() return 1 end,
-  sleep = function() end,
+  sleep = function() sleep_calls = sleep_calls + 1 end,
+  chan = make_mock_chan,
   run = function() end,
   conn = {
     set_listener = function(l) active_listener = l end,
   },
   kv = {
     get = function(_, k) return kv_store[k] end,
-    put = function(_, k, v)
+    put = function(_, k, v, dep)
       if kv_fail_mode then return nil, "INSUFFICIENT_BALANCE" end
+      kv_put_calls = kv_put_calls + 1
+      kv_dep_total = kv_dep_total + (tonumber(dep) or 0)
       kv_store[k] = v
       return true, 2000000, #v
     end,
@@ -555,6 +600,369 @@ for i = 1, 25 do
   if r == 429 then got_429 = true; break end
 end
 check("token bucket enforces HTTP 429 rate limit", got_429)
+
+-- 12. Part 1 Security & Abuse Hardening (8 MiB / 50 ms LuaJIT)
+;(function()
+-- 12a. json_decode hard node cap (> 2048 -> "json too complex")
+local ok_2000, err_2000 = svc.json_decode("[" .. string.rep("1,", 1999) .. "1]")
+local bad_2050, err_2050 = svc.json_decode("[" .. string.rep("1,", 2049) .. "1]")
+check("json_decode enforces hard 2048-node cap (allows 2000, rejects 2050 with 'json too complex')",
+  type(ok_2000) == "table" and #ok_2000 == 2000 and bad_2050 == nil and err_2050 == "json too complex",
+  tostring(err_2050))
+
+-- 12b. json_esc_str contiguous substring round-trip (quotes, backslashes, tabs, newlines, control chars)
+local tr_str = 'hello "world" \\ path\tline1\nline2\r\x01clean-tail'
+local tr_dec = svc.json_decode(svc.json_encode({ s = tr_str }))
+check("json_esc_str contiguous-slice encoder round-trips cleanly",
+  type(tr_dec) == "table" and tr_dec.s == tr_str)
+
+-- 12c. validate_spell rejects non-whitespace C0 control bytes anywhere in spell body (allows \t \n \r)
+local ok_ws = svc.validate_spell("#! md\n\t# OK\r\nline\n")
+local bad_c0, err_c0 = svc.validate_spell("#! md\n# Line1\nbody\x07bell\n")
+local bad_esc, err_esc = svc.validate_spell("#! md\n# Line1\n\x1b[31mred\n")
+check("validate_spell rejects C0 control bytes in spell body while permitting \\t/\\n/\\r",
+  ok_ws == true and bad_c0 == nil and err_c0:find("E_BAD_HEADER", 1, true) ~= nil and bad_esc == nil and err_esc ~= nil,
+  tostring(err_c0))
+
+-- 12d. stage_put total byte cap (MAX_STAGE_BYTES = 1 MiB) evicts oldest entries
+local big_chunk = string.rep("x", 200000)
+for i = 1, 6 do
+  local sh = string.format("%064x", i)
+  svc.stage_put(sh, big_chunk)
+end
+local oldest_sh = string.format("%064x", 1)
+local newest_sh = string.format("%064x", 6)
+check("stage_put enforces MAX_STAGE_BYTES <= 1 MiB by evicting oldest entries",
+  svc.state.stage_bytes <= 1024 * 1024 and svc.state.stage[oldest_sh] == nil and svc.state.stage[newest_sh] == big_chunk,
+  "stage_bytes=" .. tostring(svc.state.stage_bytes))
+
+-- 12e. write_http_resp caps tx_backpressure retries (<= 25 retries = 250ms) and closes stalled conn
+local bp_conn = { id = 999999, closed = false, writes = 0 }
+function bp_conn:write(_) self.writes = self.writes + 1; return nil, "tx_backpressure" end
+function bp_conn:close() self.closed = true end
+sleep_calls = 0
+local bp_ok = svc.write_http_resp(bp_conn, { status = 200, headers = {}, body = "hello" }, false)
+check("write_http_resp caps tx_backpressure retries <= 25 (250ms), aborts, and closes conn",
+  bp_ok == false and sleep_calls == 25 and bp_conn.closed == true,
+  "sleeps=" .. tostring(sleep_calls) .. " closed=" .. tostring(bp_conn.closed))
+end)()
+
+;(function()
+-- 12f. perform_cast omits ws_msg.source when json_encode(ws_msg) > MAX_WS_FRAME (peer stays open!)
+mock_now_us = mock_now_us + 120 * 1000000
+local quote_src = "#! md\n" .. string.rep('"', 12200)
+local big_extras = {}
+for i = 1, 8 do
+  big_extras[string.rep("k" .. i, 600)] = "#! md\n# ex " .. i .. "\n"
+end
+local frames_before_omit = #decode_ws_frames(wsA)
+local st_om, _, bd_om = http_req("POST", "/m/" .. MID_A .. "/cast",
+  svc.json_encode({ source = quote_src, name = "quotes.md.spell", extra_spells = big_extras }),
+  { ["Content-Type"] = "application/json" })
+local frames_after_omit = decode_ws_frames(wsA)
+local omit_frame = frames_after_omit[#frames_after_omit]
+check("perform_cast omits ws_msg.source when encoded WS frame > 32 KiB and keeps peer alive",
+  st_om == 200 and not wsA.closed and #frames_after_omit > frames_before_omit and
+  omit_frame and omit_frame.type == "cast" and omit_frame.source == nil,
+  "status=" .. st_om .. " closed=" .. tostring(wsA.closed))
+
+-- 12g. /atlas serialized JSON cache hits on repeat GET and invalidates on publish / purge / sea_prune
+local hits_0 = svc.state.stats.atlas_cache_hits
+local st_c1, _, bd_c1 = http_req("GET", "/atlas")
+local hits_1 = svc.state.stats.atlas_cache_hits
+local st_c2, _, bd_c2 = http_req("GET", "/atlas")
+local hits_2 = svc.state.stats.atlas_cache_hits
+mock_now_us = mock_now_us + 1000000
+local pub_c = svc.json_decode(svc.on_l2call("publish " .. svc.json_encode({
+  source = "#! md\n# Cache Bust Test\n", name = "cache-bust.md.spell", title = "Cache Bust",
+}), { payer = OWNER_PK }))
+local st_c3, _, bd_c3 = http_req("GET", "/atlas")
+local hits_3 = svc.state.stats.atlas_cache_hits
+local atl_c3 = svc.json_decode(bd_c3)
+svc.on_l2call("purge " .. pub_c.sha256, { payer = OWNER_PK })
+local st_c4, _, bd_c4 = http_req("GET", "/atlas")
+local atl_c4 = svc.json_decode(bd_c4)
+check("/atlas cache serves repeat GETs in O(1) and invalidates on publish & purge",
+  st_c1 == 200 and st_c2 == 200 and bd_c1 == bd_c2 and
+  hits_1 == hits_0 and hits_2 == hits_1 + 1 and hits_3 == hits_2 and
+  st_c3 == 200 and atl_c3.nodes[pub_c.sha256] ~= nil and
+  st_c4 == 200 and atl_c4.nodes[pub_c.sha256] == nil,
+  "hits=" .. hits_0 .. "," .. hits_1 .. "," .. hits_2 .. "," .. hits_3)
+
+-- 12h. Decoupled cast vs publish rate limits, validate-before-consume, duplicate sha zero-charge, daily KV breaker
+mock_now_us = mock_now_us + 300 * 1000000
+-- Send 30 invalid publish requests -> must NOT consume any publish tokens!
+for i = 1, 30 do
+  local r_bad = http_req("POST", "/publish", svc.json_encode({ source = "invalid no shebang " .. i }), { ["Content-Type"] = "application/json" })
+  assert(r_bad == 400)
+end
+local pub_dup_src = "#! md\n# Idempotent Dup Test\n"
+local st_p1, _, bd_p1 = http_req("POST", "/publish", svc.json_encode({ source = pub_dup_src, name = "dup.md.spell" }), { ["Content-Type"] = "application/json" })
+local pj_1 = svc.json_decode(bd_p1)
+check("validate-before-consume: 30 invalid publishes consume 0 tokens (valid publish succeeds)", st_p1 == 200 and pj_1.ok == true, bd_p1)
+
+-- Exhaust publish bucket completely, then verify:
+-- (1) duplicate sha publish STILL returns 200 with 0 kv:put calls & 0 deposit!
+-- (2) ephemeral RAM cast STILL returns 200 (decoupled from publish bucket)!
+for i = 1, 20 do
+  http_req("POST", "/publish", svc.json_encode({ source = "#! md\n# DrainPub " .. i .. "\n" }), { ["Content-Type"] = "application/json" })
+end
+local st_pub_empty = http_req("POST", "/publish", svc.json_encode({ source = "#! md\n# NewAfterDrain\n" }), { ["Content-Type"] = "application/json" })
+local puts_before_dup, dep_before_dup = kv_put_calls, kv_dep_total
+local st_dup_ok, _, bd_dup_ok = http_req("POST", "/publish", svc.json_encode({ source = pub_dup_src, name = "dup.md.spell" }), { ["Content-Type"] = "application/json" })
+local dup_j = svc.json_decode(bd_dup_ok)
+local st_cast_ok = http_req("POST", "/m/" .. MID_A .. "/cast", svc.json_encode({ source = "#! md\n# Cast While Pub Drained\n" }), { ["Content-Type"] = "application/json" })
+check("decoupled cast/publish buckets + duplicate sha charges 0 KV writes/deposits/tokens",
+  st_pub_empty == 429 and st_dup_ok == 200 and dup_j.duplicate == true and
+  kv_put_calls == puts_before_dup and kv_dep_total == dep_before_dup and st_cast_ok == 200,
+  "pub_empty=" .. st_pub_empty .. " dup=" .. st_dup_ok .. " cast=" .. st_cast_ok)
+
+-- Daily KV deposit circuit breaker (`MAX_DAILY_KV_DEPOSITS = 256`)
+mock_now_us = mock_now_us + 300 * 1000000
+svc.state.kv_dep_count = 256
+local st_daily_429, _, bd_daily = http_req("POST", "/publish", svc.json_encode({ source = "#! md\n# Over Daily Breaker\n" }), { ["Content-Type"] = "application/json" })
+local st_daily_dup = http_req("POST", "/publish", svc.json_encode({ source = pub_dup_src }), { ["Content-Type"] = "application/json" })
+mock_now_us = mock_now_us + 86401 * 1000000
+local st_next_day = http_req("POST", "/publish", svc.json_encode({ source = "#! md\n# Next Day OK\n" }), { ["Content-Type"] = "application/json" })
+check("daily KV-deposit circuit breaker blocks new public publishes at 256, allows dups, resets next day",
+  st_daily_429 == 429 and bd_daily:find("E_DAILY_LIMIT", 1, true) ~= nil and st_daily_dup == 200 and st_next_day == 200,
+  "429=" .. st_daily_429 .. " dup=" .. st_daily_dup .. " next=" .. st_next_day)
+end)()
+
+;(function()
+-- 12i. Multiplayer caps: MAX_TOPICS_PER_WS = 4 (LRU eviction), MAX_CHAN_MSG_BYTES = 2048, chan rate <= 20/s
+mock_now_us = mock_now_us + 5 * 1000000
+local MID_T1 = "111111111111111111111111"
+local MID_T2 = "222222222222222222222222"
+local wsT1 = open_ws("/ws?m=" .. MID_T1)
+local wsT2 = open_ws("/ws?m=" .. MID_T2)
+-- wsT1 joins t1, t2, t3, t4, then t5 -> t1 must be LRU-evicted from wsT1!
+for i = 1, 5 do
+  local jw = svc.json_encode({ type = "chan_join", topic = "lru-t" .. i })
+  active_listener.on_data(wsT1, svc.u32be(#jw) .. jw)
+end
+-- wsT2 sends on lru-t1 (evicted from wsT1) and lru-t2 (still joined by wsT1)
+local f_t1_before = #decode_ws_frames(wsT1)
+local m_evicted = svc.json_encode({ type = "chan", topic = "lru-t1", msg = "should-not-arrive" })
+local m_kept = svc.json_encode({ type = "chan", topic = "lru-t2", msg = "should-arrive" })
+active_listener.on_data(wsT2, svc.u32be(#m_evicted) .. m_evicted)
+active_listener.on_data(wsT2, svc.u32be(#m_kept) .. m_kept)
+local f_t1_after = decode_ws_frames(wsT1)
+check("MAX_TOPICS_PER_WS = 4 LRU-evicts oldest topic (lru-t1 dropped, lru-t2 delivered)",
+  #f_t1_after == f_t1_before + 1 and f_t1_after[#f_t1_after].topic == "lru-t2" and f_t1_after[#f_t1_after].msg == "should-arrive",
+  "delta=" .. tostring(#f_t1_after - f_t1_before))
+
+-- MAX_CHAN_MSG_BYTES = 2048 drops 2049 B chan msg while relaying 2048 B chan msg
+mock_now_us = mock_now_us + 2 * 1000000
+local f_sz_before = #decode_ws_frames(wsT1)
+local m_big = svc.json_encode({ type = "chan", topic = "lru-t2", msg = string.rep("z", 2049) })
+local m_fit = svc.json_encode({ type = "chan", topic = "lru-t2", msg = string.rep("y", 2048) })
+active_listener.on_data(wsT2, svc.u32be(#m_big) .. m_big)
+active_listener.on_data(wsT2, svc.u32be(#m_fit) .. m_fit)
+local f_sz_after = decode_ws_frames(wsT1)
+check("MAX_CHAN_MSG_BYTES = 2048 drops 2049 B chan payload and delivers 2048 B payload",
+  #f_sz_after == f_sz_before + 1 and #f_sz_after[#f_sz_after].msg == 2048,
+  "delta=" .. tostring(#f_sz_after - f_sz_before))
+
+-- Per-socket chan rate <= 20 msg/s
+mock_now_us = mock_now_us + 2 * 1000000
+local f_rl_before = #decode_ws_frames(wsT1)
+for i = 1, 25 do
+  local cm = svc.json_encode({ type = "chan", topic = "lru-t2", msg = "m" .. i })
+  active_listener.on_data(wsT2, svc.u32be(#cm) .. cm)
+end
+local f_rl_after = #decode_ws_frames(wsT1)
+check("per-socket chan rate caps at <= 20 msg/s (25 sent -> 20 delivered)",
+  (f_rl_after - f_rl_before) == 20, "delivered=" .. tostring(f_rl_after - f_rl_before))
+
+active_listener.on_close(wsT1)
+active_listener.on_close(wsT2)
+end)()
+
+-- 13. Part 2: Single-call `look({x,y,w,h,refresh:true})` with coroutine `ces.chan()`, `seq == 0` blackout fix, & Web-of-Search!
+;(function()
+-- 13a. Async coroutine `look` with req_id + crop + seq == 0 (after sys_boot while mst.seq > 0!)
+local function start_async_http(method, path, body, hdrs)
+  local c = new_conn()
+  local h = {
+    method .. " " .. path .. " HTTP/1.1",
+    "Host: ces.pubcom.org",
+    "X-Forwarded-Proto: https",
+    "X-Forwarded-Prefix: /@demo/spell",
+  }
+  if hdrs then for k, v in pairs(hdrs) do h[#h + 1] = k .. ": " .. v end end
+  if body then h[#h + 1] = "Content-Length: " .. tostring(#body) end
+  local wire = table.concat(h, "\r\n") .. "\r\n\r\n" .. (body or "")
+  local co = coroutine.create(function()
+    active_listener.on_open(c)
+    active_listener.on_data(c, wire)
+  end)
+  local ok_r, err_r = coroutine.resume(co)
+  assert(ok_r, tostring(err_r))
+  return co, c
+end
+
+local prev_wsA_cnt = #decode_ws_frames(wsA)
+local co_look, conn_look = start_async_http("POST", "/m/" .. MID_A .. "/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 701, method = "tools/call",
+    params = { name = "look", arguments = { x = 100, y = 50, w = 320, h = 200, refresh = true } } }),
+  { ["Content-Type"] = "application/json" })
+check("single-call look parks on ces.chan() waiting for browser snap", coroutine.status(co_look) == "suspended")
+
+local cur_wsA_frames = decode_ws_frames(wsA)
+local req_f = cur_wsA_frames[#cur_wsA_frames]
+check("single-call look sent snap_req with nonzero req_id + crop",
+  #cur_wsA_frames > prev_wsA_cnt and req_f.type == "snap_req" and (tonumber(req_f.req_id) or 0) > 0 and req_f.x == 100 and req_f.y == 50)
+
+-- Simulate browser sys_boot: ack with seq == 0 + snap with seq == 0 & echoed req_id!
+local child_ack = svc.json_encode({
+  type = "ack", seq = 0, ok = true, name = "child-boot.c.spell", title = "Child Boot",
+  sha256 = mcast_inner.sha256, runtime = "wasm32", isolated_worker = true,
+})
+active_listener.on_data(wsA, svc.u32be(#child_ack) .. child_ack)
+
+local fresh_b64 = "LzlqLzRBQVFTS1pKUmdBQkFRQUFBUUFCQUFELzJnPT1C"
+local child_snap = svc.json_encode({
+  type = "snap", seq = 0, req_id = req_f.req_id, mime = "image/jpeg", w = 320, h = 200,
+  crop = { x = 100, y = 50, w = 320, h = 200 }, data = fresh_b64,
+})
+active_listener.on_data(wsA, svc.u32be(#child_snap) .. child_snap)
+check("WS snap with seq == 0 + req_id wakes parked look coroutine immediately", coroutine.status(co_look) == "dead")
+
+local look_raw = conn_look:output()
+local look_body = look_raw:sub((look_raw:find("\r\n\r\n", 1, true) or 1) + 4)
+local look_rpc = svc.json_decode(look_body)
+local look_j = svc.json_decode(look_rpc.result.content[1].text)
+check("single-call look returns fresh=true, crop_matched=true, seq=0 (no blackout!), and ack.name",
+  look_j.ok == true and look_j.has_image == true and look_j.fresh == true and look_j.crop_matched == true and
+  look_j.seq == 0 and look_j.current_name == "child-boot.c.spell" and
+  look_rpc.result.content[2] and look_rpc.result.content[2].data == fresh_b64, look_body)
+
+-- peek prefers mst.last_ack when mst.last_ack.seq == 0
+local _, _, bd_pk0 = http_req("POST", "/m/" .. MID_A .. "/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 702, method = "tools/call", params = { name = "peek", arguments = {} } }),
+  { ["Content-Type"] = "application/json" })
+local pk0 = svc.json_decode(svc.json_decode(bd_pk0).result.content[1].text)
+check("peek prefers mst.last_ack when mst.last_ack.seq == 0",
+  pk0.ok == true and pk0.seq == 0 and pk0.active_name == "child-boot.c.spell" and pk0.name == "child-boot.c.spell", bd_pk0)
+
+-- Last-tab ws.on_close wakes parked look waiter immediately!
+local MID_WAKE = "333333333333333333333333"
+local wsWake = open_ws("/ws?m=" .. MID_WAKE)
+local co_cl, conn_cl = start_async_http("POST", "/m/" .. MID_WAKE .. "/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 703, method = "tools/call", params = { name = "look", arguments = { refresh = true } } }),
+  { ["Content-Type"] = "application/json" })
+check("look on wsWake parks on ces.chan()", coroutine.status(co_cl) == "suspended")
+active_listener.on_close(wsWake)
+check("closing last tab wakes parked look waiter immediately", coroutine.status(co_cl) == "dead")
+local cl_raw = conn_cl:output()
+local cl_j = svc.json_decode(svc.json_decode(cl_raw:sub((cl_raw:find("\r\n\r\n", 1, true) or 1) + 4)).result.content[1].text)
+check("woken look after last-tab close reports fresh=false, connected_tabs=0",
+  cl_j.ok == true and cl_j.fresh == false and cl_j.connected_tabs == 0, cl_raw)
+end)()
+
+;(function()
+-- 13b. Web-of-Search: neutral instructions, schema enums, empty peek pointers, list_tongues.frame, pack layer guide_topic, published pins!
+check("initialize.instructions includes net_get/net_post/net_poll and neutral Web-of-Search pointers",
+  j_init.result.instructions:find("net_get", 1, true) ~= nil and
+  j_init.result.instructions:find("net_post", 1, true) ~= nil and
+  j_init.result.instructions:find("net_poll", 1, true) ~= nil and
+  j_init.result.instructions:find("Nothing is first class", 1, true) ~= nil, j_init.result.instructions)
+
+local t_rg, t_as = j_list.result.tools[1], j_list.result.tools[9]
+check("tools/list includes JSON Schema enums on read_guide.topic, atlas_search.kind, atlas_search.pin",
+  type(t_rg.inputSchema.properties.topic.enum) == "table" and #t_rg.inputSchema.properties.topic.enum == 8 and
+  type(t_as.inputSchema.properties.kind.enum) == "table" and #t_as.inputSchema.properties.kind.enum == 4 and
+  type(t_as.inputSchema.properties.pin.enum) == "table" and #t_as.inputSchema.properties.pin.enum == 9)
+
+local _, _, bd_lt = http_req("POST", "/m/" .. MID_A .. "/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 704, method = "tools/call", params = { name = "list_tongues", arguments = {} } }),
+  { ["Content-Type"] = "application/json" })
+local lt_j = svc.json_decode(svc.json_decode(bd_lt).result.content[1].text)
+local has_frame_layer = false
+for i = 1, #lt_j.composable_layers do if lt_j.composable_layers[i] == "frame" then has_frame_layer = true end end
+check("list_tongues.composable_layers includes 'frame'", has_frame_layer, bd_lt)
+
+local MID_EMPTY = "444444444444444444444444"
+local _, _, bd_pke = http_req("POST", "/m/" .. MID_EMPTY .. "/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 705, method = "tools/call", params = { name = "peek", arguments = {} } }),
+  { ["Content-Type"] = "application/json" })
+local pke = svc.json_decode(svc.json_decode(bd_pke).result.content[1].text)
+check("peek on default/empty machine returns active_name, sea_url, atlas_url, hint",
+  pke.ok == true and pke.empty == true and pke.active_name == "magic-home.spell" and
+  pke.sea_url == "https://ces.pubcom.org/@demo/spell/sea" and
+  pke.atlas_url == "https://ces.pubcom.org/@demo/spell/atlas" and
+  type(pke.hint) == "string" and #pke.hint > 0, bd_pke)
+
+-- Seed compact pack index with frame.spell + amber-crt.spell + md.spell to test layer search & classic guide_topic mapping
+local frame_sha = string.rep("f", 64)
+local amber_sha = string.rep("e", 64)
+svc.set_pack_index({
+  { h = frame_sha, n = "frame.spell", k = "layer", b = 2800, st = {}, p = {}, pins = { "cas", "surface" }, s = "Pure-canvas return frame layer" },
+  { h = amber_sha, n = "amber-crt.spell", k = "layer", b = 900, st = {}, p = {}, pins = { "surface" }, s = "IBM P3 amber phosphor" },
+})
+local _, _, bd_lay = http_req("POST", "/m/" .. MID_A .. "/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 706, method = "tools/call", params = { name = "atlas_search", arguments = { kind = "layer" } } }),
+  { ["Content-Type"] = "application/json" })
+local lay_j = svc.json_decode(svc.json_decode(bd_lay).result.content[1].text)
+check("atlas_search({ kind = 'layer' }) finds frame.spell",
+  lay_j.ok == true and lay_j.total == 2 and (lay_j.results[1].names[1] == "frame.spell" or lay_j.results[2].names[1] == "frame.spell"), bd_lay)
+
+local _, _, bd_fb_frame = http_req("POST", "/m/" .. MID_A .. "/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 707, method = "tools/call", params = { name = "fetch_blob", arguments = { sha256 = frame_sha } } }),
+  { ["Content-Type"] = "application/json" })
+local fb_frame = svc.json_decode(svc.json_decode(bd_fb_frame).result.content[1].text)
+local _, _, bd_ai_frame = http_req("POST", "/m/" .. MID_A .. "/mcp",
+  svc.json_encode({ jsonrpc = "2.0", id = 708, method = "tools/call", params = { name = "atlas_inspect", arguments = { ref = "frame" } } }),
+  { ["Content-Type"] = "application/json" })
+local ai_frame = svc.json_decode(svc.json_decode(bd_ai_frame).result.content[1].text)
+check("fetch_blob and atlas_inspect map pack layer 'frame' to guide_topic='classic'",
+  fb_frame.guide_topic == "classic" and ai_frame.guide_topic == "classic", bd_fb_frame .. " / " .. bd_ai_frame)
+
+-- Publish program with chan_send/store_put/net_get -> atlas_search({ pin = "chan" | "store" | "net" }) finds it!
+local pin_pub = svc.json_decode(svc.on_l2call("publish " .. svc.json_encode({
+  source = "#! c-kit\nint render(int t){ chan_send(\"hi\"); store_put(\"k\",\"v\"); net_get(\"https://ces.pubcom.org/service/spell/sea\"); return 0; }\n",
+  name = "pin-demo.c.spell", title = "Pin Demo",
+}), { payer = OWNER_PK }))
+local function has_pin_hit(pin_name)
+  local _, _, bd_p = http_req("POST", "/m/" .. MID_A .. "/mcp",
+    svc.json_encode({ jsonrpc = "2.0", id = 709, method = "tools/call", params = { name = "atlas_search", arguments = { pin = pin_name } } }),
+    { ["Content-Type"] = "application/json" })
+  local pj_p = svc.json_decode(svc.json_decode(bd_p).result.content[1].text)
+  for i = 1, #pj_p.results do
+    if pj_p.results[i].sha256 == pin_pub.sha256 then return true end
+  end
+  return false
+end
+check("atlas_search({ pin = 'chan' | 'store' | 'net' }) finds published program with inferred pins",
+  has_pin_hit("chan") and has_pin_hit("store") and has_pin_hit("net"))
+end)()
+
+-- 14. MAX_MACHINES idle-LRU eviction (> 30s idle evicted for newcomer; active machines protected!)
+;(function()
+active_listener.on_close(wsA)
+active_listener.on_close(wsB)
+mock_now_us = mock_now_us + 5 * 1000000
+local idle_ws = {}
+-- Open machine 1 at t0
+idle_ws[1] = open_ws("/ws?m=" .. string.format("a%023x", 1))
+-- Advance 20s and open machines 2..64 (so at t0+35s, machine 1 is idle 35s > 30s while 2..64 are idle 15s <= 30s!)
+mock_now_us = mock_now_us + 20 * 1000000
+for i = 2, 64 do
+  idle_ws[i] = open_ws("/ws?m=" .. string.format("a%023x", i))
+end
+mock_now_us = mock_now_us + 15 * 1000000
+local newcomer_ok = open_ws("/ws?m=" .. string.format("a%023x", 65))
+local nw_frames = decode_ws_frames(newcomer_ok)
+-- Now all 64 (machines 2..65) are active within 15s -> machine 66 must be rejected with E_FUEL!
+local newcomer_full = open_ws("/ws?m=" .. string.format("a%023x", 66))
+local nf_frames = decode_ws_frames(newcomer_full)
+check("MAX_MACHINES idle-LRU evicts oldest >30s idle machine for newcomer while protecting active machines",
+  idle_ws[1].closed == true and not idle_ws[2].closed and
+  nw_frames[1] and nw_frames[1].type == "welcome" and
+  newcomer_full.closed == true and nf_frames[1] and nf_frames[1].type == "error",
+  "evicted1=" .. tostring(idle_ws[1].closed) .. " nw=" .. tostring(nw_frames[1] and nw_frames[1].type) .. " full=" .. tostring(nf_frames[1] and nf_frames[1].type))
+end)()
 
 print(string.format("ces/test_spell_service.lua: PASSED=%d FAILED=%d (LuaJIT micro-tier CES service)", pass, fail))
 if fail > 0 then os.exit(1) end

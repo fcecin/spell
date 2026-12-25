@@ -352,7 +352,50 @@
     });
   }
 
-  const initialMachineKv = await loadAllMachineKv();
+  const rawKvMap = await loadAllMachineKv();
+  let activeStoreNamespace = '';
+  let syncingStoreMirror = false;
+  let transientLastErr = '';
+  const activeMirrorKeys = new Set();
+
+  function isAppNamespacedKey(rawKey) {
+    return /^app:[0-9a-f]{64}:/.test(rawKey);
+  }
+
+  function syncStoreNamespace(nextNs) {
+    activeStoreNamespace = nextNs;
+    syncingStoreMirror = true;
+    try {
+      for (const k of Array.from(activeMirrorKeys)) {
+        host.delStoreKey(k);
+      }
+      activeMirrorKeys.clear();
+      if (nextNs) {
+        for (const [rk, rv] of Object.entries(rawKvMap)) {
+          if (rk.startsWith(nextNs)) {
+            const lk = rk.slice(nextNs.length);
+            if (lk && lk !== '__last_err') {
+              host.setStoreKey(lk, rv);
+              activeMirrorKeys.add(lk);
+            }
+          }
+        }
+      } else {
+        for (const [rk, rv] of Object.entries(rawKvMap)) {
+          if (!isAppNamespacedKey(rk) && rk !== '__last_err') {
+            host.setStoreKey(rk, rv);
+            activeMirrorKeys.add(rk);
+          }
+        }
+      }
+      if (transientLastErr) {
+        host.setStoreKey('__last_err', transientLastErr);
+        activeMirrorKeys.add('__last_err');
+      }
+    } finally {
+      syncingStoreMirror = false;
+    }
+  }
 
   // Opt-in explicit CAS mirrors (from `?mirror=<https-url>` or loaded `?atlas=<https-url>` — zero stealth fallbacks!)
   const casMirrors = [];
@@ -496,6 +539,7 @@
       lastCastKey = '';
       bootStack.length = 0;
       viewingImmutable = false;
+      transientLastErr = '';
       try { if (location.hash) history.replaceState(null, '', location.pathname + location.search); } catch (_) {}
       await clearMachineState();
       await bootEmptyMachine();
@@ -576,13 +620,44 @@
     cloudStageEl: cloudStage,
     channelTopic: 'spell-magic-chan-v1',
     roomWsUrl: machineWsUrl,
-    initialStore: initialMachineKv,
+    initialStore: {},
     getViewport: currentViewport,
     onRoomStatus(up) { wsLiveState = Boolean(up); syncNavBar(); },
     onRoomMessage(d) { if (onMachineMsgRef) onMachineMsgRef(d); },
     onCasPut(hash, txt) { putRamCas(hash, txt); idbPut(hash, txt).catch(() => {}); },
-    onStorePut(k, v) { putMachineKv(k, v).catch(() => {}); },
-    onStoreDel(k) { delMachineKv(k).catch(() => {}); },
+    onStorePut(k, v) {
+      if (syncingStoreMirror) return;
+      const key = String(k);
+      const val = String(v);
+      activeMirrorKeys.add(key);
+      if (key === '__last_err') {
+        transientLastErr = val;
+        if (!activeStoreNamespace) {
+          rawKvMap[key] = val;
+          putMachineKv(key, val).catch(() => {});
+        }
+        return;
+      }
+      const rawKey = activeStoreNamespace ? (activeStoreNamespace + key) : key;
+      rawKvMap[rawKey] = val;
+      putMachineKv(rawKey, val).catch(() => {});
+    },
+    onStoreDel(k) {
+      if (syncingStoreMirror) return;
+      const key = String(k);
+      activeMirrorKeys.delete(key);
+      if (key === '__last_err') {
+        transientLastErr = '';
+        if (!activeStoreNamespace) {
+          delete rawKvMap[key];
+          delMachineKv(key).catch(() => {});
+        }
+        return;
+      }
+      const rawKey = activeStoreNamespace ? (activeStoreNamespace + key) : key;
+      delete rawKvMap[rawKey];
+      delMachineKv(rawKey).catch(() => {});
+    },
     onBootRef(ref) { if (bootRefHandler) bootRefHandler(ref); },
     onBootSrc(src, name) { if (bootSrcHandler) bootSrcHandler(src, name); },
     onBootBack() { if (bootBackHandler) bootBackHandler(); },
@@ -846,7 +921,7 @@
     } catch (_) { return null; }
   }
 
-  function sendLiveSnap(seq, crop) {
+  function sendLiveSnap(seq, crop, reqId = 0) {
     if (!machineWsUrl || !host || typeof host.sendRoomJson !== 'function') return false;
     const snap = captureSnapData(crop);
     if (!snap) return false;
@@ -858,6 +933,8 @@
       h: snap.h,
       data: snap.data,
     };
+    const rid = Math.floor(Number(reqId) || 0);
+    if (rid > 0) payload.req_id = rid;
     if (snap.crop) payload.crop = snap.crop;
     host.sendRoomJson(payload);
     return true;
@@ -922,6 +999,9 @@
       if (typeof host.setDefaultChanTopic === 'function') {
         host.setDefaultChanTopic('app:' + h);
       }
+
+      // Isolate persistent IDB_KV store by app:<sha256>: when viewing untrusted immutable links (#c=/#play=/#gh=)
+      syncStoreNamespace(viewingImmutable ? ('app:' + h + ':') : '');
 
       bootStarted = true;
       const res = await host.boot(src, name, myOverlay, neededCas);
@@ -1040,6 +1120,7 @@
 
   bootRefHandler = async (ref) => {
     const parent = snapshotParent();
+    transientLastErr = '';
     try {
       const got = await fetchRef(ref);
       const ok = await runSpell({ name: got.name, title: got.name, source: got.raw, persist: !viewingImmutable });
@@ -1067,6 +1148,7 @@
 
   bootSrcHandler = async (source, name) => {
     const parent = snapshotParent();
+    transientLastErr = '';
     try {
       const src = String(source || '');
       if (!src.startsWith('#!') || !H.extractShebangRef(src)) {
@@ -1178,6 +1260,7 @@
     lastCastKey = key;
     bootStack.length = 0;
     viewingImmutable = false;
+    transientLastErr = '';
     await runSpell(Object.assign({}, data, { source, persist: true }));
   }
 
@@ -1209,13 +1292,15 @@
           const crop = (Number(d.w) > 0 && Number(d.h) > 0)
             ? { x: Number(d.x) || 0, y: Number(d.y) || 0, w: Number(d.w), h: Number(d.h) }
             : null;
-          sendLiveSnap(curWorld.seq || 0, crop);
+          sendLiveSnap(curWorld.seq || 0, crop, Number(d.req_id) || 0);
         }
       } else if (d.type === 'last_failed') {
         reportErr('Skipped crashed run #' + d.seq + ' (' + d.name + '): ' + d.err);
       } else if (d.type === 'reset') {
         lastCastKey = '';
         bootStack.length = 0;
+        viewingImmutable = false;
+        transientLastErr = '';
         await clearMachineState();
         await bootEmptyMachine();
       }
@@ -1271,6 +1356,7 @@
 
   window.addEventListener('hashchange', async () => {
     try {
+      transientLastErr = '';
       if (location.hash.startsWith('#play=') || location.hash.startsWith('#c=') || location.hash.startsWith('#gh=')) {
         await bootFromHash(location.hash);
       } else {

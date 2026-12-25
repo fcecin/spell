@@ -22,6 +22,7 @@ import {
   buildRepoAtlas,
   inspectNode,
   mergeAtlases,
+  parseSpellMeta,
   resolveAtlasRef,
   sha256Text,
 } from '../host/atlas.mjs';
@@ -210,6 +211,8 @@ const MAX_WS_CLIENTS = 64;
 const MAX_WS_FRAME = 32768;
 const MAX_SNAP_B64 = 26000;
 const MAX_LIVE_SNAPS = 8;
+const MAX_SNAP_WAITERS = 16;
+const SNAP_WAIT_MS = 1500;
 const MAX_SEA_RING = 64;
 const BOOT_H_MAX = 4096;
 const MACHINE_RE = /^[a-f0-9]{16,32}$/;
@@ -219,10 +222,72 @@ const wsMachines = new Map();  // machineId -> Set<wsRec>
 const wsTopics = new Map();    // topic -> Set<wsRec>
 const machineCasts = new Map(); // machineId -> last cast object
 const machineAcks = new Map();  // machineId -> last browser ack object
-const machineSnaps = new Map(); // machineId -> { seq, mime, w, h, crop, data, ts_ms } (bounded LRU <= 8)
+const machineSnaps = new Map(); // machineId -> { seq, req_id, mime, w, h, crop, data, ts_ms } (bounded LRU <= 8)
+const snapWaiters = new Map();  // reqId -> { machineId, reqId, crop, resolve, timer }
 const seaRing = [];            // newest-first bounded ring of published programs (<= MAX_SEA_RING)
 const MCP_PROTOCOL_VERSION = '2025-03-26';
 let totalWsClients = 0;
+let nextSnapReqId = 0;
+
+function waitForMachineSnap(machineId, reqId, reqCrop) {
+  if (snapWaiters.size >= MAX_SNAP_WAITERS) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const entry = {
+      machineId,
+      reqId,
+      crop: reqCrop,
+      resolve(val) {
+        clearTimeout(entry.timer);
+        snapWaiters.delete(reqId);
+        resolve(val);
+      },
+      timer: null,
+    };
+    entry.timer = setTimeout(() => entry.resolve(null), SNAP_WAIT_MS);
+    entry.timer.unref?.();
+    snapWaiters.set(reqId, entry);
+  });
+}
+
+function wakeSnapWaiters(machineId, snap, reqId) {
+  if (reqId > 0 && snapWaiters.has(reqId)) {
+    const entry = snapWaiters.get(reqId);
+    if (entry.machineId === machineId) {
+      entry.resolve(snap);
+      return;
+    }
+  }
+  for (const entry of Array.from(snapWaiters.values())) {
+    if (entry.machineId !== machineId) continue;
+    if ((!entry.crop && !snap.crop) || (reqId === 0 && !entry.crop)) {
+      entry.resolve(snap);
+    }
+  }
+}
+
+function closeMachineSnapWaiters(machineId) {
+  for (const entry of Array.from(snapWaiters.values())) {
+    if (entry.machineId === machineId) entry.resolve(null);
+  }
+}
+
+const CLASSIC_GUIDE_MAP = {
+  frame: 'classic',
+  'amber-crt': 'classic',
+  profile: 'classic',
+  'wasm-jit': 'classic',
+  sea: 'classic',
+  basic: 'classic',
+  logo: 'classic',
+  md: 'classic',
+  'csv-sheet': 'classic',
+};
+
+function guideTopicForName(nm) {
+  const bare = String(nm || '').replace(/\.spell$/, '');
+  if (getGuideText(bare)) return bare;
+  return CLASSIC_GUIDE_MAP[bare] || null;
+}
 
 function storeMachineSnap(mid, snap) {
   machineSnaps.delete(mid);
@@ -234,7 +299,7 @@ function storeMachineSnap(mid, snap) {
 }
 
 function sanitizeAck(body) {
-  return {
+  const out = {
     seq: Number(body.seq) || 0,
     ok: Boolean(body.ok),
     err: body.err ? String(body.err).slice(0, 512) : '',
@@ -248,6 +313,12 @@ function sanitizeAck(body) {
     isolated_worker: Boolean(body.isolated_worker),
     ts_ms: Date.now(),
   };
+  if (typeof body.name === 'string' && body.name) out.name = body.name.slice(0, 64);
+  if (typeof body.title === 'string' && body.title) out.title = body.title.slice(0, 96);
+  if (typeof body.sha256 === 'string' && /^[0-9a-f]{64}$/.test(body.sha256)) out.sha256 = body.sha256;
+  if (Number(body.canvas_w) > 0) out.canvas_w = Math.floor(Number(body.canvas_w));
+  if (Number(body.canvas_h) > 0) out.canvas_h = Math.floor(Number(body.canvas_h));
+  return out;
 }
 
 const MCP_PROMPTS = [
@@ -261,55 +332,69 @@ const MCP_PROMPTS = [
 const MCP_TOOLS = [
   {
     name: 'read_guide',
-    description: 'Read exact SPELL/1 tongue ABIs and verified runnable examples. Start with topic="c-kit" for production apps/tools/OSes/IDEs/games (up to 1M px / dynamic viewport, 95-glyph font, 2D/gradient/round-rect, buttons/sliders, keyboard typing, store_*, sys_boot/sys_boot_src, chan_send/chan_recv multiplayer, multi-wave WebAudio snd_play). Topics: c-kit, overview, c-wasm, lua-wasm, coral-room, tracker, classic, all.',
-    inputSchema: { type: 'object', properties: { topic: { type: 'string' } } },
-  },
-  {
-    name: 'cast',
-    description: 'Validate a SPELL/1 program (#! <tongue>) and broadcast it live over WebSocket to the connected browser machine.',
+    description: 'Read exact SPELL/1 tongue ABIs, compiler rules, and runnable examples BEFORE your first cast. Start with topic="c-kit" for 60 FPS WASM32 programs (up to 1,048,576 px or dynamic viewport frame_w()==0, store_*, sys_boot/sys_boot_src, chan_send/chan_recv, net_get/net_post/net_poll, multi-wave snd_play).',
     inputSchema: {
       type: 'object',
       properties: {
-        source: { type: 'string', description: 'Full plain-text .spell source starting with #! <tongue>' },
-        ref: { type: 'string', description: 'Optional /c/<sha256> ref to boot' },
-        name: { type: 'string', description: 'Short filename, e.g. wave.c.spell' },
-        title: { type: 'string', description: 'Short label for this file' },
-        caption: { type: 'string', description: 'Optional 1-line note' },
-        extra_spells: { type: 'object', description: 'Optional helper tongue filename -> source map' },
+        topic: {
+          type: 'string',
+          enum: ['overview', 'c-kit', 'c-wasm', 'lua-wasm', 'coral-room', 'tracker', 'classic', 'all'],
+          description: 'Guide topic to read (start with "c-kit" for 60 FPS WASM32 programs).',
+        },
+      },
+    },
+  },
+  {
+    name: 'cast',
+    description: 'Validate inline SPELL/1 source (#! <tongue>) OR boot an immutable /c/<sha256> via ref live over WebSocket onto the connected browser machine.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        source: { type: 'string', description: 'Full plain-text .spell source starting with #! <tongue> (omit if using ref).' },
+        ref: { type: 'string', description: 'Optional immutable /c/<64-hex-sha256> reference to boot onto the machine.' },
+        name: { type: 'string', description: 'Short filename, e.g. wave.c.spell.' },
+        title: { type: 'string', description: 'Short human-readable label for this program.' },
+        caption: { type: 'string', description: 'Optional 1-line note.' },
+        extra_spells: { type: 'object', description: 'Optional map of helper filename -> source text.' },
       },
     },
   },
   {
     name: 'publish',
-    description: 'Seal a SPELL/1 program (or current machine program if source omitted) into local immutable CAS & Atlas, returning a shareable #c=<sha256> URL.',
+    description: 'Seal a SPELL/1 program (or this machine\'s currently cast program if source is omitted) into immutable CAS & World Map Atlas, returning a shareable #c=<sha256> URL.',
     inputSchema: {
       type: 'object',
       properties: {
-        source: { type: 'string' },
-        name: { type: 'string' },
-        title: { type: 'string' },
-        caption: { type: 'string' },
+        source: { type: 'string', description: 'Optional .spell source to publish (defaults to the machine\'s currently cast program).' },
+        name: { type: 'string', description: 'Short filename, e.g. sketch.c.spell.' },
+        title: { type: 'string', description: 'Human-readable title.' },
+        caption: { type: 'string', description: 'Short description for the World Map Atlas.' },
       },
     },
   },
   {
     name: 'look',
-    description: 'COMPUTER VISION: View the live rendered JPEG screenshot + WASM32 telemetry captured directly from the connected browser machine. Pass optional x,y,w,h with refresh=true for crisp 1:1 native-pixel zoom crops.',
+    description: 'COMPUTER VISION: View the live rendered JPEG screenshot + WASM32 telemetry captured directly from the connected browser machine. Pass refresh=true (or optional x, y, w, h with refresh=true) to capture and return a fresh frame or crisp 1:1 native-pixel zoom crop in a single call.',
     inputSchema: {
       type: 'object',
       properties: {
-        refresh: { type: 'boolean' },
-        x: { type: 'number' },
-        y: { type: 'number' },
-        w: { type: 'number' },
-        h: { type: 'number' },
+        refresh: { type: 'boolean', description: 'If true, requests and waits for a fresh screenshot from the connected browser tab in this same call.' },
+        x: { type: 'number', description: 'Optional 1:1 native-pixel crop left edge (0..2032).' },
+        y: { type: 'number', description: 'Optional 1:1 native-pixel crop top edge (0..1584).' },
+        w: { type: 'number', description: 'Optional crop width (16..2048; <=320 gives exact 1:1 pixels).' },
+        h: { type: 'number', description: 'Optional crop height (16..1600; <=200 gives exact 1:1 pixels).' },
       },
     },
   },
   {
     name: 'peek',
-    description: 'Inspect the machine current program, connected tab count, real browser WASM32 Worker ack telemetry, and full source.',
-    inputSchema: { type: 'object', properties: { include_image: { type: 'boolean' } } },
+    description: 'Inspect the machine\'s active program, connected tab count, real browser WASM32 Worker ack telemetry, and full source (or web-of-search orientation pointers when empty).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        include_image: { type: 'boolean', description: 'If true and a live browser snapshot exists, attach it as an MCP image block.' },
+      },
+    },
   },
   {
     name: 'sea',
@@ -317,40 +402,60 @@ const MCP_TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        limit: { type: 'number' },
-        latest_only: { type: 'boolean', description: 'If true, keep only the newest published entry per distinct filename' },
+        limit: { type: 'number', description: 'Maximum entries to return (1..64, default 20).' },
+        latest_only: { type: 'boolean', description: 'If true, keep only the newest published entry per distinct filename.' },
       },
     },
   },
   {
     name: 'fetch_blob',
     description: 'Read raw .spell source by 64-hex SHA-256.',
-    inputSchema: { type: 'object', properties: { sha256: { type: 'string' } }, required: ['sha256'] },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sha256: { type: 'string', description: '64-hex lowercase SHA-256 (or /c/<sha256>).' },
+      },
+      required: ['sha256'],
+    },
   },
   {
     name: 'list_tongues',
-    description: 'List built-in SPELL/1 tongues, 60 FPS WASM32 AOT compilers, multiplayer coral-room, and mounted pack info.',
+    description: 'List built-in SPELL/1 tongues, 60 FPS WASM32 AOT compilers, composable layers (including frame), OCap pins, and mounted pack info.',
     inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'atlas_search',
-    description: 'Search the content-indexed spell-atlas/1 World Map (repo + live published programs) by query, kind, parent tongue, or OCap pin. Results rank by relevance then newest updated_ms descending and include direct share_url.',
+    description: 'Search the content-indexed spell-atlas/1 World Map (mounted pack + published programs) by query, kind, parent tongue, or OCap pin. Results rank by relevance then newest updated_ms descending and include direct share_url.',
     inputSchema: {
       type: 'object',
       properties: {
-        query: { type: 'string' },
-        kind: { type: 'string' },
-        parent: { type: 'string' },
-        pin: { type: 'string' },
-        latest_only: { type: 'boolean', description: 'If true, keep only the newest published version for each distinct name' },
-        limit: { type: 'number' },
+        query: { type: 'string', description: 'Space-separated search tokens (name, hash prefix, summary, or tongue).' },
+        kind: {
+          type: 'string',
+          enum: ['tongue', 'layer', 'program', 'catalog'],
+          description: 'Optional node kind filter.',
+        },
+        parent: { type: 'string', description: 'Optional parent tongue name or sha256 (e.g. c-kit, c-wasm, coral-room).' },
+        pin: {
+          type: 'string',
+          enum: ['surface', 'crt', 'compute', 'chan', 'cas', 'store', 'net', 'clock', 'proc'],
+          description: 'Optional OCap pin filter.',
+        },
+        latest_only: { type: 'boolean', description: 'If true, keep only the newest published version for each distinct name.' },
+        limit: { type: 'number', description: 'Max results to return (1..100, default 30).' },
       },
     },
   },
   {
     name: 'atlas_inspect',
     description: 'Inspect a node in spell-atlas/1 by name or /c/<sha256>: returns metadata, #! parents, reverse used_by backlinks, closure, and source.',
-    inputSchema: { type: 'object', properties: { ref: { type: 'string' } }, required: ['ref'] },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ref: { type: 'string', description: 'Logical name (e.g. c-kit, frame), 64-hex sha256, /c/<sha256>, or >=8-char hex prefix.' },
+      },
+      required: ['ref'],
+    },
   },
   {
     name: 'atlas_packs',
@@ -371,7 +476,8 @@ function sendMcpJson(res, status, obj) {
 
 function handleMcpHttp(req, res, machineId, port) {
   const baseUrl = `http://${HOST}:${port}`;
-  readJsonBody(req, res, (rpc) => {
+  readJsonBody(req, res, async (rpc) => {
+    try {
     if (!rpc || typeof rpc !== 'object' || typeof rpc.method !== 'string') {
       sendMcpJson(res, 200, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
       return;
@@ -403,7 +509,7 @@ function handleMcpHttp(req, res, machineId, port) {
             prompts: { listChanged: false },
           },
           serverInfo: { name: 'spell', version: '0.4.0' },
-          instructions: `Personal SPELL/1 WASM32 machine '${machineId}' at ${baseUrl}/. Supports up to 1,048,576 px (or dynamic viewport frame_w()==0), persistent store_get/store_put, self-bootstrapping sys_boot/sys_boot_src, zero-room multiplayer chan_send/chan_recv (app:<sha256>), and multi-wave WebAudio snd_play. Call read_guide({topic:'c-kit'}) before your first cast, search the World Map via atlas_search({latest_only:true}), verify with peek and look, and call publish to mint a shareable #c=<sha256> link.`,
+          instructions: `Personal SPELL/1 WASM32 machine '${machineId}' (${baseUrl}/). Nothing is first class: every program, tongue, and composable layer is an equal immutable /c/<sha256> node in the web of search. Browse the World Map via atlas_search({latest_only:true}), sea({latest_only:true}), or atlas_inspect({ref}), and call read_guide({topic:'c-kit'}) before writing code. Runtime primitives: up to 1,048,576 px (or dynamic viewport frame_w()==0), persistent browser store_get/store_put/store_del, self-bootstrapping sys_boot('/c/<sha256>') & sys_boot_src(src, name), zero-room multiplayer chan_send/chan_recv (app:<sha256>), async HTTPS net_get/net_post/net_poll, keyboard on_char, and multi-wave WebAudio snd_play(hz, ms, wave, vol). Cast via cast({source}) or cast({ref:'/c/<sha256>'}), verify telemetry with peek, inspect the live canvas in a single call via look({refresh:true}) (or look({x,y,w,h,refresh:true}) for 1:1 native-pixel crops), and call publish to mint an immutable #c=<sha256> share link.`,
         },
       });
       return;
@@ -457,36 +563,91 @@ function handleMcpHttp(req, res, machineId, port) {
         return;
       }
       if (tname === 'look') {
-        const tabs = totalMachineTabs(machineId) + (machineId === 'local' ? clients.size : 0);
+        const initialWsTabs = totalMachineTabs(machineId);
         const cw = Math.floor(Number(args.w) || 0);
         const ch = Math.floor(Number(args.h) || 0);
         const hasCrop = cw > 0 && ch > 0;
-        const reqMsg = { type: 'snap_req', ts_ms: Date.now() };
-        if (hasCrop) {
-          reqMsg.x = Math.max(0, Math.min(2032, Math.floor(Number(args.x) || 0)));
-          reqMsg.y = Math.max(0, Math.min(1584, Math.floor(Number(args.y) || 0)));
-          reqMsg.w = Math.max(16, Math.min(2048, cw));
-          reqMsg.h = Math.max(16, Math.min(1600, ch));
-        }
+        const reqCrop = hasCrop
+          ? {
+            x: Math.max(0, Math.min(2032, Math.floor(Number(args.x) || 0))),
+            y: Math.max(0, Math.min(1584, Math.floor(Number(args.y) || 0))),
+            w: Math.max(16, Math.min(2048, cw)),
+            h: Math.max(16, Math.min(1600, ch)),
+          }
+          : null;
+        const existingSnap = machineSnaps.get(machineId) || null;
+        const wantFresh = args.refresh === true || hasCrop || !existingSnap;
         let refreshSent = false;
-        if ((args.refresh === true || hasCrop) && totalMachineTabs(machineId) > 0) {
+        let fresh = false;
+        let reqId = 0;
+        let snap = existingSnap;
+
+        if (wantFresh && initialWsTabs > 0) {
+          reqId = ++nextSnapReqId;
+          const reqMsg = Object.assign({ type: 'snap_req', req_id: reqId, ts_ms: Date.now() }, reqCrop || {});
+          const waitP = waitForMachineSnap(machineId, reqId, reqCrop);
           broadcastMachineWs(machineId, reqMsg);
           refreshSent = true;
+          const gotSnap = await waitP;
+          if (gotSnap) {
+            snap = gotSnap;
+            fresh = true;
+          } else {
+            snap = machineSnaps.get(machineId) || null;
+            fresh = Boolean(snap && snap.req_id === reqId);
+          }
         }
+
+        const tabs = totalMachineTabs(machineId) + (machineId === 'local' ? clients.size : 0);
+        const st = machineId === 'local' ? readJsonFile(STATE_FILE) : machineCasts.get(machineId);
         const ack = machineAcks.get(machineId) || (machineId === 'local' ? readJsonFile(ACK_FILE) : null);
-        const snap = machineSnaps.get(machineId);
-        if (!snap && totalMachineTabs(machineId) > 0 && !refreshSent) {
-          broadcastMachineWs(machineId, reqMsg);
-          refreshSent = true;
+        const currentName = (ack && ack.seq === 0 && ack.name)
+          || (st && st.name)
+          || (ack && ack.name)
+          || 'magic-home.spell';
+
+        let cropMatched = false;
+        if (snap) {
+          if (hasCrop) {
+            if (snap.crop) {
+              cropMatched = (fresh && snap.req_id === reqId)
+                || (snap.crop.x === reqCrop.x && snap.crop.y === reqCrop.y && snap.crop.w === reqCrop.w && snap.crop.h === reqCrop.h);
+            }
+          } else {
+            cropMatched = !snap.crop;
+          }
         }
+
         if (!snap) {
-          toolRes({ ok: true, has_image: false, machine_id: machineId, connected_tabs: tabs, refresh_requested: refreshSent, last_ack: ack || undefined }, false);
+          toolRes({
+            ok: true,
+            has_image: false,
+            fresh: false,
+            crop_matched: false,
+            machine_id: machineId,
+            connected_tabs: tabs,
+            refresh_requested: refreshSent,
+            current_name: currentName,
+            last_ack: ack || undefined,
+          }, false);
           return;
         }
         toolRes({
-          ok: true, has_image: true, machine_id: machineId, connected_tabs: tabs, seq: snap.seq, w: snap.w, h: snap.h, mime: snap.mime,
+          ok: true,
+          has_image: true,
+          fresh,
+          crop_matched: cropMatched,
+          machine_id: machineId,
+          connected_tabs: tabs,
+          seq: snap.seq,
+          w: snap.w,
+          h: snap.h,
+          mime: snap.mime,
           crop: snap.crop || undefined,
-          age_ms: Math.max(0, Date.now() - snap.ts_ms), refresh_requested: refreshSent, last_ack: ack || undefined,
+          age_ms: Math.max(0, Date.now() - snap.ts_ms),
+          refresh_requested: refreshSent,
+          current_name: currentName,
+          last_ack: ack || undefined,
         }, false, snap);
         return;
       }
@@ -521,11 +682,46 @@ function handleMcpHttp(req, res, machineId, port) {
         const ack = machineAcks.get(machineId) || (machineId === 'local' ? readJsonFile(ACK_FILE) : null);
         const snap = args.include_image === true ? machineSnaps.get(machineId) : null;
         const tabs = totalMachineTabs(machineId) + (machineId === 'local' ? clients.size : 0);
-        if (!st || !st.source) {
-          toolRes({ ok: true, empty: true, machine_id: machineId, connected_tabs: tabs, has_image: machineSnaps.has(machineId), last_ack: ack || undefined }, false, snap);
-        } else {
-          toolRes(Object.assign({}, st, { ok: true, empty: false, machine_id: machineId, connected_tabs: tabs, has_image: machineSnaps.has(machineId), last_ack: ack || undefined }), false, snap);
+        const isDefault = (!st || !st.sha256) && (!ack || !ack.name || ack.name === 'magic-home.spell');
+        if (isDefault) {
+          toolRes({
+            ok: true,
+            empty: true,
+            machine_id: machineId,
+            active_name: 'magic-home.spell',
+            connected_tabs: tabs,
+            has_image: machineSnaps.has(machineId),
+            sea_url: `${baseUrl}/sea`,
+            atlas_url: `${baseUrl}/atlas`,
+            hint: "Machine is on its default cartridge. Call atlas_search({latest_only:true}) or sea({latest_only:true}) to browse published programs, read_guide({topic:'c-kit'}) before casting, or cast({source|ref}) to boot a program live.",
+            last_ack: ack || undefined,
+          }, false, snap);
+          return;
         }
+        const preferAck = Boolean(ack && ack.seq === 0 && (ack.name || ack.sha256));
+        const out = preferAck ? {} : Object.assign({}, st || {});
+        if (preferAck) {
+          if (ack.name) out.name = ack.name;
+          if (ack.title) out.title = ack.title;
+          if (ack.sha256) {
+            out.sha256 = ack.sha256;
+            out.true_name = '/c/' + ack.sha256;
+          }
+          out.seq = 0;
+        }
+        out.ok = true;
+        out.empty = false;
+        out.machine_id = machineId;
+        out.active_name = out.name || (ack && ack.name) || 'magic-home.spell';
+        out.connected_tabs = tabs;
+        out.has_image = machineSnaps.has(machineId);
+        if (ack) out.last_ack = ack;
+        if (!out.source && out.sha256 && /^[0-9a-f]{64}$/.test(out.sha256)) {
+          const fp = path.join(CAS_DIR, out.sha256);
+          const raw = fs.existsSync(fp) ? fs.readFileSync(fp, 'utf8') : getRepoAtlasBundle().sourceBySha.get(out.sha256);
+          if (typeof raw === 'string') out.source = raw;
+        }
+        toolRes(out, false, snap);
         return;
       }
       if (tname === 'sea') {
@@ -540,7 +736,12 @@ function handleMcpHttp(req, res, machineId, port) {
         const fp = path.join(CAS_DIR, sha);
         let src = fs.existsSync(fp) ? fs.readFileSync(fp, 'utf8') : getRepoAtlasBundle().sourceBySha.get(sha);
         if (src === undefined) { toolRes({ ok: false, err: 'E_NOT_FOUND' }, true); return; }
-        toolRes({ ok: true, sha256: sha, true_name: '/c/' + sha, share_url: `${baseUrl}/#c=${sha}`, bytes: Buffer.byteLength(src, 'utf8'), source: src }, false);
+        const node = getRepoAtlasBundle().atlas.nodes[sha];
+        const nm1 = (node && Array.isArray(node.names) && node.names[0]) || '';
+        const gtopic = guideTopicForName(nm1);
+        const resp = { ok: true, sha256: sha, true_name: '/c/' + sha, share_url: `${baseUrl}/#c=${sha}`, bytes: Buffer.byteLength(src, 'utf8'), source: src };
+        if (gtopic) resp.guide_topic = gtopic;
+        toolRes(resp, false);
         return;
       }
       if (tname === 'list_tongues') {
@@ -554,7 +755,7 @@ function handleMcpHttp(req, res, machineId, port) {
           pack_ref: b.magicPack.ref,
           fast_aot_tongues: ['c-kit', 'c-wasm', 'lua-wasm', 'bf-wasm'],
           multiplayer_tongues: ['coral-room', 'sea'],
-          composable_layers: ['amber-crt', 'profile', 'wasm-jit', 'interp', 'alias', 'sea'],
+          composable_layers: ['frame', 'amber-crt', 'profile', 'wasm-jit', 'interp', 'alias', 'sea'],
           pins: ['surface', 'compute', 'chan', 'cas', 'store', 'net', 'clock', 'proc'],
         }, false);
         return;
@@ -576,6 +777,9 @@ function handleMcpHttp(req, res, machineId, port) {
           if (fs.existsSync(fp)) src = fs.readFileSync(fp, 'utf8');
         }
         if (src !== undefined) res.source = src;
+        const nm1 = (res.node && Array.isArray(res.node.names) && res.node.names[0]) || '';
+        const gtopic = guideTopicForName(nm1);
+        if (gtopic) res.guide_topic = gtopic;
         toolRes(res, false);
         return;
       }
@@ -595,6 +799,11 @@ function handleMcpHttp(req, res, machineId, port) {
       return;
     }
     sendMcpJson(res, 200, { jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found: ' + m } });
+    } catch (e) {
+      if (!res.headersSent) {
+        sendMcpJson(res, 200, { jsonrpc: '2.0', id: (rpc && rpc.id) ?? null, error: { code: -32603, message: String(e && e.message || e) } });
+      }
+    }
   });
 }
 
@@ -693,6 +902,7 @@ function recordSeaEntry(next, baseUrl) {
     caption: next.caption || '',
     bytes: next.bytes,
     stack: next.stack,
+    pins: Array.isArray(next.pins) ? next.pins : [],
     updated_ms: next.updated_ms,
   });
   if (seaRing.length > MAX_SEA_RING) seaRing.length = MAX_SEA_RING;
@@ -914,19 +1124,13 @@ function commitPublish(body, actualPort) {
   validateSpellLine0(src);
   const tref = writeCasBlob(src);
   const sha = tref.slice(3);
-  const lines = src.split('\n');
-  const stack = [];
-  for (let i = 0; i < lines.length && i < 8; i++) {
-    const ln = lines[i].trim();
-    if (!ln.startsWith('#!')) break;
-    const rest = ln.slice(2).trim();
-    if (rest) stack.push(rest.split(/[ \t]+/)[0]);
-  }
+  const name = String(body.name || 'program.spell');
+  const meta = parseSpellMeta(src, { name });
   const baseUrl = `http://${HOST}:${actualPort}`;
   const rec = {
     updated_ms: Date.now(),
-    name: String(body.name || 'program.spell'),
-    title: String(body.title || body.name || 'program'),
+    name,
+    title: String(body.title || name || 'program'),
     caption: String(body.caption || ''),
     sha256: sha,
     true_name: tref,
@@ -934,13 +1138,96 @@ function commitPublish(body, actualPort) {
     blob_url: `${baseUrl}/blob/${sha}`,
     share_url: `${baseUrl}/#c=${sha}`,
     bytes: Buffer.byteLength(src, 'utf8'),
-    stack,
+    stack: meta.stack,
+    pins: meta.pins,
   };
   recordSeaEntry(rec, baseUrl);
   return Object.assign({ ok: true }, rec);
 }
 
 function commitCast(body, actualPort, machineId = 'local') {
+  const rawRef = (typeof body.ref === 'string' && (!body.source || String(body.source).length === 0))
+    ? body.ref.trim()
+    : '';
+  if (rawRef) {
+    const sha = rawRef.replace(/^(\/c\/|blob\/|stage\/)/, '');
+    if (!/^[0-9a-f]{64}$/.test(sha)) {
+      throw new Error('E_BAD_HEADER: ref must be /c/<64-hex-sha256>');
+    }
+    const fp = path.join(CAS_DIR, sha);
+    const bundle = getRepoAtlasBundle();
+    const resolvedSrc = fs.existsSync(fp) ? fs.readFileSync(fp, 'utf8') : bundle.sourceBySha.get(sha);
+    const atlasNode = bundle.atlas.nodes[sha];
+    const prev = machineId === 'local' ? readJsonFile(STATE_FILE) : machineCasts.get(machineId);
+    const prevSeq = (prev && typeof prev.seq === 'number') ? prev.seq : 0;
+    const defaultName = (atlasNode && atlasNode.names && atlasNode.names[0]) || `c-${sha.slice(0, 10)}.spell`;
+    const name = String(body.name || defaultName).slice(0, 64);
+    const title = String(body.title || name).slice(0, 96);
+    const caption = String(body.caption || '').slice(0, 200);
+    const stack = resolvedSrc ? parseSpellMeta(resolvedSrc, { name }).stack : [];
+    const next = {
+      machine_id: machineId,
+      seq: prevSeq + 1,
+      updated_ms: Date.now(),
+      name,
+      title,
+      caption,
+      source: resolvedSrc,
+      sha256: sha,
+      true_name: '/c/' + sha,
+      ref: '/c/' + sha,
+      bytes: resolvedSrc ? Buffer.byteLength(resolvedSrc, 'utf8') : 0,
+      stack,
+      extra_spells: {},
+      published_url: String(body.published_url || ''),
+    };
+    machineCasts.set(machineId, next);
+    machineAcks.delete(machineId);
+    machineSnaps.delete(machineId);
+    const wsPayload = {
+      type: 'cast',
+      machine_id: machineId,
+      seq: next.seq,
+      sha256: sha,
+      true_name: '/c/' + sha,
+      ref: '/c/' + sha,
+      name: next.name,
+      title: next.title,
+      caption: next.caption,
+      published_url: next.published_url,
+    };
+    if (resolvedSrc && Buffer.byteLength(resolvedSrc, 'utf8') <= 12288) {
+      wsPayload.source = resolvedSrc;
+    }
+    let notified = 0;
+    if (machineId === 'local') {
+      atomicWriteJson(STATE_FILE, next);
+      lastStateHash = crypto.createHash('sha256').update(JSON.stringify(next), 'utf8').digest('hex');
+      try {
+        const st = fs.statSync(STATE_FILE);
+        lastStatSig = `${st.mtimeMs}:${st.size}`;
+      } catch {}
+      if (clients.size > 0 || totalWsClients > 0) deliveredAtBySeq.set(next.seq, Date.now());
+      broadcastEvent('cast', next);
+      notified = clients.size + broadcastAllMachinesWs(wsPayload);
+    } else {
+      notified = broadcastMachineWs(machineId, wsPayload);
+    }
+    return {
+      ok: true,
+      machine_id: machineId,
+      seq: next.seq,
+      sha256: sha,
+      true_name: '/c/' + sha,
+      ref: '/c/' + sha,
+      bytes: next.bytes,
+      stack: next.stack,
+      notified_tabs: notified,
+      glass_clients: notified,
+      glass_url: `http://${HOST}:${actualPort}/`,
+    };
+  }
+
   const src = String(body.source || '');
   validateSpellLine0(src);
   const extraRaw = (body.extra_spells && typeof body.extra_spells === 'object') ? body.extra_spells : {};
@@ -1216,13 +1503,18 @@ const server = http.createServer((req, res) => {
   if (/^\/(c|blob|stage)\/[0-9a-f]{64}$/.test(u.pathname)) {
     const h = u.pathname.slice(u.pathname.lastIndexOf('/') + 1);
     const fp = path.join(CAS_DIR, h);
-    if (fs.existsSync(fp)) {
+    let data = fs.existsSync(fp) ? fs.readFileSync(fp) : null;
+    if (data === null) {
+      const repoSrc = getRepoAtlasBundle().sourceBySha.get(h);
+      if (repoSrc !== undefined) data = Buffer.from(repoSrc, 'utf8');
+    }
+    if (data !== null) {
       res.writeHead(200, {
         'Content-Type': u.pathname.startsWith('/c/') ? 'application/octet-stream' : 'text/plain; charset=utf-8',
         'Cache-Control': u.pathname.startsWith('/stage/') ? 'no-store' : 'public, max-age=31536000, immutable',
         'X-Content-Type-Options': 'nosniff',
       });
-      res.end(fs.readFileSync(fp));
+      res.end(data);
       return;
     }
     res.writeHead(404, { 'Content-Type': 'text/plain' });
@@ -1273,7 +1565,10 @@ server.on('upgrade', (req, socket) => {
       leaveAllWsTopics(this);
       totalWsClients = Math.max(0, totalWsClients - 1);
       set.delete(this);
-      if (set.size === 0) wsMachines.delete(mid);
+      if (set.size === 0) {
+        wsMachines.delete(mid);
+        closeMachineSnapWaiters(mid);
+      }
       try { socket.destroy(); } catch {}
     },
   };
@@ -1350,7 +1645,8 @@ server.on('upgrade', (req, socket) => {
             const cur = machineCasts.get(mid);
             const curSeq = (cur && Number(cur.seq)) || 0;
             const seq = Math.max(0, Math.floor(Number(msg.seq) || 0));
-            if (seq === curSeq || curSeq === 0) {
+            if (seq === 0 || seq === curSeq || curSeq === 0) {
+              const reqId = Math.max(0, Math.floor(Number(msg.req_id) || 0));
               const scrop = (msg.crop && typeof msg.crop === 'object' && Number(msg.crop.w) > 0 && Number(msg.crop.h) > 0)
                 ? {
                   x: Math.max(0, Math.min(2048, Math.floor(Number(msg.crop.x) || 0))),
@@ -1359,14 +1655,16 @@ server.on('upgrade', (req, socket) => {
                   h: Math.max(16, Math.min(1600, Math.floor(Number(msg.crop.h)))),
                 }
                 : null;
-              storeMachineSnap(mid, {
-                seq, mime,
+              const snapObj = {
+                seq, req_id: reqId, mime,
                 w: Math.max(16, Math.min(640, Math.floor(Number(msg.w) || 320))),
                 h: Math.max(16, Math.min(400, Math.floor(Number(msg.h) || 200))),
                 crop: scrop,
                 data,
                 ts_ms: Date.now(),
-              });
+              };
+              storeMachineSnap(mid, snapObj);
+              wakeSnapWaiters(mid, snapObj, reqId);
             }
           }
         }

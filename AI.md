@@ -1,20 +1,23 @@
 # AI.md — Cold-Start Operational Manual for `spell`
 
-> **STOP:** Do **NOT** read `docs/philosophy/`, `docs/audits/`, or `lab/` unless the user explicitly asks for history. Everything you need to run, deploy, and control live 60 FPS `.spell` browser rooms is on this page.
+> **STOP:** Do **NOT** read `docs/philosophy/`, `docs/audits/`, or `lab/` unless the user explicitly asks for history. Everything you need to connect, discover, build, inspect, and publish live 60 FPS `.spell` browser programs is on this page.
 
 ---
 
 ## 1. Three Ways to Connect
 
-### A. Zero-Install Live Room (Already Running on CES — No Clone Needed)
-- Human opens any room URL in a browser: `https://ces.pubcom.org/service/spell/r/<room>` (e.g. `commons`, `arcade`, or any `^[a-z0-9-]{1,32}$` slug; swap packs with `?pack=/c/<sha256>`).
-- Connect any Streamable HTTP MCP (`2025-03-26`) client to:
-  `https://ces.pubcom.org/service/spell/r/<room>/mcp`
-- Or call plain HTTP directly:
+### A. Zero-Install Live Machine (Already Running on CES — No Clone Needed)
+- Human opens `https://ces.pubcom.org/service/spell/` in a browser (swap packs with `?pack=/c/<sha256>`, or open any immutable share link at `/#c=<sha256>`, `/#play=...`, or `/#gh=...`).
+- Each browser automatically mints a private persistent `<machine-id>` (`^[a-f0-9]{16,32}$`) shown in the slim collapsible bottom **Navigator Bar** (MCP URL with one-click Copy, `← Back` boot-stack navigation, Reset, and collapse toggle).
+- Connect any Streamable HTTP MCP (`2025-03-26`) client to the machine's MCP URL:
+  `https://ces.pubcom.org/service/spell/m/<machine-id>/mcp`
+- Plain HTTP endpoints:
   - `GET  https://ces.pubcom.org/service/spell/agent.json`
-  - `GET  https://ces.pubcom.org/service/spell/atlas` (content-indexed `spell-atlas/1` DAG of mounted pack + live room files)
-  - `POST https://ces.pubcom.org/service/spell/r/<room>/cast` (`{"source":"#! ...","name":"app.spell"}`)
-  - `GET  https://ces.pubcom.org/service/spell/r/<room>/state` (active file + connected browser peer count + real WASM32 Worker `last_ack`)
+  - `GET  https://ces.pubcom.org/service/spell/atlas` (content-indexed `spell-atlas/1` DAG of mounted pack + published programs)
+  - `GET  https://ces.pubcom.org/service/spell/sea?latest=1` (published immutable catalog, newest entry per filename)
+  - `POST https://ces.pubcom.org/service/spell/publish` (`{"source":"#! ...","name":"app.spell","title":"..."}` -> returns permanent `/#c=<sha256>` `share_url`)
+  - `POST https://ces.pubcom.org/service/spell/m/<machine-id>/cast` (`{"source":"#! ...","name":"app.spell"}` or `{"ref":"/c/<sha256>"}`, ephemeral RAM cable, 0 KV rent)
+  - `GET  https://ces.pubcom.org/service/spell/blob/<sha256>` (immutable published `.spell` source)
 
 ### B. Self-Deploy Your Own Zero-VPS CES Instance (Zero Pre-Existing Credits Needed)
 Any machine can deploy and fund its own `spell` instance on a public CES server (`ces.pubcom.org:53830` or any CES node). **`shimu -x ces` automatically mines RandomX PoW credits when your local wallet balance is below the required amount** — you do not need pre-existing credits or a VPS.
@@ -33,72 +36,86 @@ Any machine can deploy and fund its own `spell` instance on a public CES server 
 ./dev.sh deploy-ces --dry-run
 
 # 4. Deploy live (auto-mines PoW as needed; any /c/ file already on the server deduplicates for 0 cr):
-#    Default service deposit is 100M (1.00 cr), enough for multi-wake + room storage.
+#    Default service deposit is 100M (1.00 cr).
 #    Note: omit --alias on shared servers unless picking your own unique slug (e.g. --alias my-spell).
 ./dev.sh deploy-ces --live --service spell
 
 # 5. Optional: keep your service & pins topped up automatically in the background:
 ./dev.sh shimu -x ces pilot on
-# Or manually top up an existing service later:
+# Or manually top up / upgrade code & pack in place (preserving wallet & ces.kv):
 ./dev.sh shimu -x ces service fund spell 100M
-# Or upgrade code/pack in place (preserving wallet & ces.kv):
 ./dev.sh deploy-ces --live --service spell [--fund 100M]
 ```
 
 ### C. Local Dev Server (`127.0.0.1:4319`)
 ```sh
 ./dev.sh bootstrap                     # Once on a clean clone without shimu on PATH
-./dev.sh magic                         # Starts http://127.0.0.1:4319/ (zero-chrome canvas + WS rooms + HTTP MCP)
-# Connect via Streamable HTTP MCP: http://127.0.0.1:4319/r/commons/mcp
+./dev.sh magic                         # Starts http://127.0.0.1:4319/ (canvas + Navigator Bar + WS + HTTP MCP)
+# Connect via Streamable HTTP MCP: http://127.0.0.1:4319/m/<machine-id>/mcp (or /mcp)
 # Or via local stdio MCP (set MAGIC_URL to target a remote CES service):
 ./dev.sh shimu --mcp magic/mcp.shimu
 MAGIC_URL=https://ces.pubcom.org/service/spell ./dev.sh shimu --mcp magic/mcp.shimu
 ```
 
-Every room HTML page embeds an invisible `<script type="application/json" id="magic-agent-manifest">` with its exact `mcp_url`, `cast_url`, `state_url`, `agent_url`, and mounted `/c/<pack>` hash. The canvas itself has **zero HTML buttons or overlays** — every pixel belongs to the running `.spell` program.
+Every page embeds `<script type="application/json" id="magic-agent-manifest">` with its exact `machine_id`, `mcp_url`, `publish_url`, `atlas_url`, `sea_url`, `agent_url`, and mounted `/c/<pack>` hash. Only the collapsible slim bottom **Navigator Bar** lives in host HTML; every pixel of the canvas belongs to the running `.spell` program.
 
 ---
 
-## 2. MCP Tools, Vision & Content-Indexed Atlas
+## 2. MCP Tools (11), Single-Call Vision & Web-of-Search Atlas
 
-Remote Streamable HTTP (`/r/<room>/mcp`) implements full MCP `2025-03-26` (`tools/*`, `resources/*` for `spell://guide/*`, and `prompts/*`) and exposes 10 tools:
-- `read_guide` — `{ topic? }`: read exact verified tongue ABIs, integer-only compiler rules, keycodes, and runnable examples (`overview`, `c-wasm`, `lua-wasm`, `coral-room`, `tracker`, `classic`, `all`).
-- `cast` — `{ source, name?, title?, caption?, room?, extra_spells? }`: validate Line 0 (`#!`), store in the room, and broadcast live over WebSocket to all connected Chrome tabs.
-- `look` — `{ room?, refresh? }`: **multimodal computer vision** — returns the live rendered `320×200` JPEG screenshot captured directly from the connected browser CRT tab as an MCP `image` block alongside WASM32 telemetry.
-- `peek` — `{ room?, include_image? }`: read active room file, live peer count, real browser WASM32 Worker `last_ack` (`ok`, `err`, `runtime`, `isolated_worker`, `bloom_ms`, `lineage`, `pins`), and source.
-- `sea` — `{ limit? }`: list recent files in the service's bounded 64-entry index.
-- `fetch_blob` — `{ sha256 }`: read raw `.spell` text stored under a 64-hex SHA-256.
-- `list_tongues` — `{}`: list built-in compilers, multiplayer tongues, `/atlas` endpoint, and mounted `/c/<pack>` URL.
-- `atlas_search` — `{ query?, kind?, parent?, pin?, limit? }`: search the merged `spell-atlas/1` World Map (mounted `spell-pack/1` + live room casts) by name, hash prefix, kind (`tongue`/`layer`/`program`), parent tongue, or OCap pin.
-- `atlas_inspect` — `{ ref }`: inspect any node by name or `/c/<sha256>` (metadata, `#!` parents, reverse `used_by` backlinks, sourcing URLs, and live `source` when in working memory).
+Nothing is first class on `/`: every program, tongue, and composable layer is an equal immutable `/c/<sha256>` node discovered through the World Map.
+
+Streamable HTTP (`/m/<machine-id>/mcp`) implements MCP `2025-03-26` (`tools/*`, `resources/*` for `spell://guide/*`, and `prompts/*`) and exposes **11 tools**:
+- `read_guide` — `{ topic? }`: exact verified tongue ABIs, integer-only compiler rules, keycodes, and runnable examples (`overview`, `c-kit`, `c-wasm`, `lua-wasm`, `coral-room`, `tracker`, `classic`, `all`). Start with `topic: "c-kit"`.
+- `cast` — `{ source?, ref?, name?, title?, caption?, extra_spells? }`: validate inline `#!` source (<= 192 KiB) or boot an immutable `/c/<sha256>` via `ref` live onto this machine over WebSocket (ephemeral RAM cable, 0 KV rent; persisted in the browser's `IndexedDB`).
+- `publish` — `{ source?, name?, title?, caption? }`: seal inline `source` (or this machine's currently cast program) to immutable storage and the World Map Atlas, returning a permanent shareable `/#c=<sha256>` `share_url`.
+- `look` — `{ refresh?, x?, y?, w?, h? }`: **single-call multimodal computer vision** — returns the live rendered JPEG screenshot from the connected browser tab as an MCP `image` block alongside WASM32 telemetry (`fresh`, `crop_matched`, `seq`, `w`, `h`, `crop`, `last_ack`). Pass `refresh: true` (or `x, y, w, h, refresh: true` for crisp 1:1 native-pixel zoom crops up to `2048x1600`) to wait for and receive the fresh frame in one call.
+- `peek` — `{ include_image? }`: read active machine program, connected tab count, real browser WASM32 Worker `last_ack` (`ok`, `err`, `canvas_w`, `canvas_h`, `runtime`, `isolated_worker`, `bloom_ms`, `lineage`, `pins`), and source (or orientation pointers `active_name`, `sea_url`, `atlas_url`, `hint` on an empty/default machine).
+- `sea` — `{ limit?, latest_only? }`: list published immutable programs in the bounded 64-entry catalog (newest first, with `share_url`; `latest_only: true` keeps newest per filename).
+- `fetch_blob` — `{ sha256 }`: read raw `.spell` text stored under a 64-hex SHA-256 (or pack `guide_topic` + `pack_url` pointer).
+- `list_tongues` — `{}`: list built-in AOT compilers, multiplayer tongues, composable layers (`frame`, `amber-crt`, `profile`, `wasm-jit`, `interp`, `alias`, `sea`), OCap pins, `/atlas`, and mounted `/c/<pack>` URL.
+- `atlas_search` — `{ query?, kind?, parent?, pin?, latest_only?, limit? }`: search the merged `spell-atlas/1` World Map (mounted `spell-pack/1` + published programs) by tokens, `kind` (`tongue|layer|program|catalog`), `parent`, or OCap `pin` (`surface|crt|compute|chan|cas|store|net|clock|proc`).
+- `atlas_inspect` — `{ ref }`: inspect any node by name or `/c/<sha256>` (metadata, `#!` parents, reverse `used_by` backlinks, `share_url`, sourcing URLs, and source or `guide_topic`).
 - `atlas_packs` — `{}`: list mounted immutable `/c/<sha256>` URLs (`wasm`, `host`, `pack`), `/atlas` URL, and mirrors.
 
-Local CLI tools: `./dev.sh atlas [build|search|inspect|closure|verify|pack|merge]` builds, searches, merges, and verifies `spell-atlas/1` catalogs and deterministic `spell-pack/1` bundles offline. Local stdio MCP (`magic/mcp.shimu`) adds `seal`, `publish_ces` (seals transitive `/c/` closure via `ces commons put`), `open_room` (`#! sea` / `shimu -x lichen room new`), and `reset`.
+Local CLI tools: `./dev.sh atlas [build|search|inspect|closure|verify|pack|merge]` builds, searches, merges, and verifies `spell-atlas/1` catalogs and deterministic `spell-pack/1` bundles offline.
 
-Optional browser URL parameters: `?pack=/c/<sha256>` swaps the mounted `spell-pack/1` bundle; `?atlas=<url>` and `?mirror=<https-origin>` add opt-in SHA-256-verified sourcing mirrors (cached persistently in browser `IndexedDB` `spell-cas-v1`).
+Optional browser URL parameters: `?pack=/c/<sha256>` swaps the mounted `spell-pack/1` bundle; `?atlas=<url>` and `?mirror=<https-origin>` add opt-in SHA-256-verified sourcing mirrors (cached persistently in browser `IndexedDB` `spell-cas-v1`). Immutable links (`#c=`, `#play=`, `#gh=`) isolate their persistent `store_*` disk under `app:<sha256>:` so untrusted links cannot read or overwrite the user's personal `/` storage.
 
 ---
 
 ## 3. Fast Recipes (60 FPS Client-Side WASM32 AOT)
 
-1. **60 Hz Pixel Program (`#! c-wasm`):**
-   - `int fb[256000];` (`640×400` RGBA32 little-endian: `(-16777216) | (r&255) | ((g&255)<<8) | ((b&255)<<16)`).
-   - Required export: `int render(int tick)`. Optional exports: `int frame_w(void)`, `int frame_h(void)`, `int init(void)`, `int tick(void)`, `int on_key(int code)` (`1=Up 2=Dn 3=Lt 4=Rt 5=Space 6=R 7=P`), `int on_mouse(int act, int x, int y)`.
-   - Exported C functions MUST have `<= 6` params and NOT start with `_`.
+1. **60 Hz Application & Game Stdlib (`#! c-kit`, Recommended):**
+   - Stacked over `#! c-wasm` with zero runtime overhead: `int fb[1048576];` (up to `1,048,576` RGBA32 pixels — `640x400` default, `1280x720`/`1280x800`, or **dynamic native viewport** via `int frame_w(void) { return 0; }` + optional `int on_resize(int w, int h)`).
+   - Pre-injected 95-glyph 5x7 font (`draw_text`, `draw_text_center`, `draw_int`), clipped 2D/gradient/round-rect/alpha primitives (`rgb`, `clear_fb`, `fill_rect`, `fill_grad_v`, `fill_round_rect`, `draw_line`, `fill_circle`), immediate-mode UI (`ui_panel`, `ui_button`, `ui_slider`, auto-tracked `mx`/`my`/`mdown`/`mclicked`), fixed-point math (`ksin`, `kcos`, `isqrt`, `krand`).
+   - Hardware primitives (available in both `#! c-kit` and `#! c-wasm`):
+     - **Persistent browser disk:** `store_get(key, out, cap)`, `store_put(key, val)`, `store_del(key)`.
+     - **Zero-room 60 FPS multiplayer:** `chan_send(msg)`, `chan_recv(out, cap)` (automatically scoped to `app:<sha256>` across all tabs running the same hash).
+     - **Async HTTPS networking:** `net_get(url)`, `net_post(url, body)`, `net_poll(req_id, out, cap)` (JS host origin allowlist & SSRF guard).
+     - **Multi-wave polyphonic WebAudio:** `snd_play(hz, ms, wave, vol)` (`wave`: `0=square 1=sine 2=triangle 3=sawtooth 4=noise`; up to 16 voices/frame) and `snd_beep(hz, ms)`.
+     - **Self-bootstrapping & clipboard:** `sys_boot("/c/<sha256>")`, `sys_boot_src(src, name)` (compile errors bounce back to parent with `__last_err`), `sys_back()`, `sys_copy(text)`.
+     - **Full input:** `on_char(int ch)` (ASCII `32..126` + `8/9/13/27/127`), `on_key(int code)`, `on_mouse` / `on_mouse_btn`.
+   - Integer-only C99 rules: NO `float`/`double`, NO `switch`/`case`, NO 2D arrays, NO `#include`, `<= 6` params per function.
    ```c
-   #! c-wasm
+   #! c-kit
+   int frame_w(void) { return 0; } // dynamic native viewport (or fixed W*H <= 1048576)
    int render(int t) {
-     for (int y = 0; y < 400; y++)
-       for (int x = 0; x < 640; x++)
-         fb[y * 640 + x] = (-16777216) | ((x + t) & 255) | ((y & 255) << 8) | (140 << 16);
+     clear_fb(rgb(12, 15, 22));
+     ui_panel(16, 16, CK_W - 32, CK_H - 32, "LIVE C-KIT", rgb(18, 22, 30), rgb(48, 60, 80), rgb(92, 225, 230));
+     if (ui_button(32, 52, 96, 24, "CHIME", 0)) snd_play(440, 120, 1, 60);
      return 0;
    }
    ```
-2. **60 Hz Lua-Subset Program (`#! lua-wasm`):**
-   - Integer-only Lua-like subset compiled to C99 → WASM32 (`fb[y * w + x] = rgba(r, g, b)`, default `160×100`, override with `frame_w()` / `frame_h()`).
-3. **Multiplayer Shared Pixel Board (`#! coral-room`):**
-   - Body lines: `x y #rrggbb` (`0..39`, `0..19`). Syncs live across all browser tabs in the room over WebSocket `chan`.
-4. **Composable `#!` Layers:** `#! amber-crt`, `#! profile`, `#! interp`, `#! sea` (multi-window Local Cloud).
+2. **Bare-Metal 60 Hz C99 (`#! c-wasm`):**
+   - `int fb[1048576];` (`W * H <= 1048576`, RGBA32 little-endian: `(-16777216) | (r&255) | ((g&255)<<8) | ((b&255)<<16)`). Required export: `int render(int t)`. Shares all `store_*`, `chan_*`, `net_*`, `snd_play`, `sys_boot*`, and input hooks above.
+3. **60 Hz Lua-Subset (`#! lua-wasm`):**
+   - Integer-only Lua subset compiled to C99 -> WASM32 (`fb[256000]`, `W * H <= 256000`, default `160x100`, override with `frame_w()` / `frame_h()`).
+4. **Multiplayer Shared Pixel Board (`#! coral-room`) & Synth (`#! tracker`):**
+   - `#! coral-room` body lines: `x y #rrggbb` (`0..39`, `0..19`), auto-synced across peers by app SHA-256 over WebSocket `chan`.
+   - `#! tracker`: 4-channel 16-step WebAudio chiptune sequencer.
+5. **Composable `#!` Layers:**
+   - `#! frame` (pure-canvas `<- BACK` return frame layer stackable above any inline spell or `/c/<sha256>` ref), `#! amber-crt`, `#! profile`, `#! wasm-jit`, `#! interp`, `#! alias`, `#! sea` (multi-window Local Cloud).
 
 For exact `SPELL/1` syntax & error rules, read [`spec/SPELL-1.md`](spec/SPELL-1.md) only if needed.
 
@@ -106,4 +123,4 @@ For exact `SPELL/1` syntax & error rules, read [`spec/SPELL-1.md`](spec/SPELL-1.
 
 ## 4. Honest Boundary (Refuse Custodial SaaS)
 
-`spell` + `CES` are for **public, shareable, client-side WASM32 programs, live WebSocket rooms, and content-addressed `/c/` packs** running at **0% server app CPU**. They are **not** for custodial multi-tenant SaaS backends, private server-side SQL databases, or secret server business logic. Never write private user data to public CES `/c/` or room storage.
+`spell` + `CES` are for **public, shareable, client-side WASM32 programs, ephemeral machine cables, orthogonal WebSocket `chan` topics, and content-addressed `/c/` packs** running at **0% server app CPU**. They are **not** for custodial multi-tenant SaaS backends, private server-side SQL databases, or secret server business logic. Never write private user data to public CES `/c/` or published Sea storage.
