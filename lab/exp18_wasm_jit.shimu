@@ -163,21 +163,23 @@
          (str/contains? (to-str ((get m "lineage"))) "amber-crt.spell")
          (str/contains? (to-str ((get m "lineage"))) "wasm-jit.spell"))))
 
-; 10. Silent Phosphor Horizon (`magic-home.spell` -> `#! magic-room` -> `#! c-wasm`) compiles & executes cleanly!
+; 10. Bare-metal empty machine screen (`magic-home.spell` -> `#! c-kit` -> `#! c-wasm`) compiles & executes cleanly!
 (let ((h-wasm nil)
       (exec-comp (fn (cmd args)
                    (cond ((= cmd "has-exec?") true)
                          ((= cmd "compile-c") (let ((bs (cc/compile (to-str (nth args 0)) (map "target" "wasm32" "preamble" false)))) (set! h-wasm bs) bs))
-                         ((= cmd "compile") (map "id" "h1" "bytes" (len (nth args 0)) "exports" (list "get_fb" "fb_bytes" "init" "render" "on_mouse")))
-                         ((= cmd "call") (if (= (nth args 1) "fb_bytes") 1024000 0))
+                         ((= cmd "compile") (map "id" "h1" "bytes" (len (nth args 0)) "exports" (list "get_fb" "fb_bytes" "frame_w" "render" "ckit_set_dim" "ckit_mouse" "ckit_end_frame")))
+                         ((= cmd "call") (if (= (nth args 1) "fb_bytes") 4194304 0))
                          (else nil)))))
-  (let ((mh (boot/load "magic-home.spell" (map "crt" (vmsdk/pin HW_REF) "compute" exec-comp "clock" CLOCK_PIN) SPELLS)))
-    (check "magic-home compiles silent Phosphor Horizon to valid \\x00asm" (valid-wasm? h-wasm))
-    (check "magic-home lineage is c-wasm -> magic-room -> magic-home"
-           (= ((get mh "lineage")) (list "c-wasm.spell" "magic-room.spell" "magic-home.spell")))
+  (let ((src (str "#! c-kit\n#define MACHINE_MCP_URL \"https://ces.pubcom.org/service/spell/m/0123456789abcdef/mcp\"\n"
+                  (str/slice (fs/read (path/join SPELLS "magic-home.spell")) 9 (str/len (fs/read (path/join SPELLS "magic-home.spell"))))))
+        (mh (boot/run src "magic-home.spell" (map "crt" (vmsdk/pin HW_REF) "compute" exec-comp "clock" CLOCK_PIN) SPELLS)))
+    (check "magic-home compiles bare-metal machine screen to valid \\x00asm" (valid-wasm? h-wasm))
+    (check "magic-home lineage is c-wasm -> c-kit -> magic-home"
+           (= ((get mh "lineage")) (list "c-wasm.spell" "c-kit.spell" "magic-home.spell")))
     (let ((r (node-exec-wasm h-wasm
-               "const fs=require('fs');const b=fs.readFileSync(process.argv[1]);const inst=new WebAssembly.Instance(new WebAssembly.Module(b),{wasi_snapshot_preview1:{proc_exit:()=>{},fd_write:()=>0,fd_read:()=>0,fd_close:()=>0,fd_seek:()=>0}});const e=inst.exports;e.init();e.render(0);e.on_mouse(2,320,180);e.render(5);const p=e.get_fb();const fb=new Uint32Array(e.memory.buffer,p,640*400);let diff=0;for(let i=0;i<fb.length;i++)if(fb[i]!==fb[0])diff++;console.log(diff>1000?'OK':'BAD:'+diff);")))
-      (check (str "magic-home Phosphor Horizon executes in real WebAssembly and lights trace (" r ")")
+               "const fs=require('fs');const b=fs.readFileSync(process.argv[1]);const inst=new WebAssembly.Instance(new WebAssembly.Module(b),{wasi_snapshot_preview1:{proc_exit:()=>{},fd_write:()=>0,fd_read:()=>0,fd_close:()=>0,fd_seek:()=>0}});const e=inst.exports;e.ckit_set_dim(640,400);e.render(0);const p=e.get_fb();const fb=new Uint32Array(e.memory.buffer,p,640*400);let diff=0;for(let i=0;i<fb.length;i++)if(fb[i]!==fb[0])diff++;console.log(diff>100?'OK':'BAD:'+diff);")))
+      (check (str "magic-home bare-metal machine screen executes in real WebAssembly and draws MCP URL (" r ")")
              (or (= r "OK") (= r "SKIP"))))))
 
 (vmsdk/close! HW)

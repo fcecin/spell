@@ -1,2 +1,34 @@
-#! magic-room
-horizon
+#! c-kit
+/* Bare-metal empty machine state: shows ONLY this machine's private MCP cable. */
+#ifndef MACHINE_MCP_URL
+#define MACHINE_MCP_URL ""
+#endif
+
+int copied_ticks = 0;
+int frame_w(void) { return 0; }
+
+int render(int t) {
+  clear_fb(rgb(11, 12, 14));
+  const char *url = MACHINE_MCP_URL;
+  int cy = CK_H / 2;
+  if (url[0] != 0) {
+    int sc = (CK_W >= 900) ? 2 : 1;
+    int tw = draw_text_w(url, sc);
+    if (tw > CK_W - 48 && sc > 1) { sc = 1; tw = draw_text_w(url, 1); }
+    int ux = (CK_W - tw) / 2;
+    int uy = cy - (7 * sc) / 2;
+    int hov = ui_hit(ux - 16, uy - 12, tw + 32, 7 * sc + 24);
+    if (hov) stroke_rect(ux - 14, uy - 10, tw + 28, 7 * sc + 20, rgb(56, 62, 74));
+    draw_text(ux, uy, url, hov ? rgb(240, 244, 250) : rgb(186, 194, 206), sc);
+    if (mclicked) {
+      sys_copy(url);
+      copied_ticks = 90;
+    }
+    if (copied_ticks > 0) {
+      copied_ticks--;
+      const char *msg = "copied";
+      draw_text((CK_W - draw_text_w(msg, 1)) / 2, uy + 7 * sc + 18, msg, rgb(126, 214, 152), 1);
+    }
+  }
+  return 0;
+}

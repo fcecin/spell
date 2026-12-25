@@ -2,8 +2,10 @@
 
 Welcome to **`spell`**, an experimental public laboratory and [Shimu](https://github.com/fcecin/shimu) extension. Read this before doing anything.
 
-## 0. No Compat. No Warranty. No Release. No Limits.
+## 0. No Compat. No Permission Bubble. More Action, Less Design.
 - **Zero backward compatibility.** Do not preserve deprecated pins, redundant wrappers, legacy wire formats, or SemVer ceremony for imaginary users. When a sharper, smaller, cleaner primitive exists, break and collapse straight to it.
+- **Zero permission bubble.** `spell` exists outside corporate software ritual and confirmation-seeking hesitation. When you see the thing, **do the thing** — implement, test, commit, deploy, and show the result instead of pausing to ask permission.
+- **More is better in terms of action; less is more in terms of design.** Ship concrete working metal relentlessly while ruthlessly deleting concept explosion, fake screens, and redundant layers.
 - **No warranty, no release promises, no artificial limits.** This is a living computing experiment, not an enterprise product. Fix real engineering physics ruthlessly; never pad the codebase with compatibility shims.
 
 ## 1. Write Everything Down (Zero Hidden `local/` Folders)

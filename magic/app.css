@@ -17,9 +17,9 @@
   }
   .glass-shell {
     position: relative;
-    width: min(100vw, calc(100vh * 1.6));
-    height: min(100vh, calc(100vw / 1.6));
-    background: #050504;
+    width: min(100vw, calc(100vh * var(--crt-ar, 1.6)));
+    height: min(100vh, calc(100vw / var(--crt-ar, 1.6)));
+    background: #0b0c0e;
     overflow: hidden;
   }
   .glass-shell.hidden-for-cloud { display: none; }

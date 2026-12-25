@@ -256,6 +256,12 @@
     let vmSecret = '';
     let vmCallSeq = 0;
     let castCasStore = new Map();
+    let machineStore = new Map();
+    let machineStoreBytes = 0;
+    const MAX_STORE_KEYS = 256;
+    const MAX_STORE_VAL_BYTES = 65536;
+    const MAX_STORE_TOTAL_BYTES = 2 * 1024 * 1024;
+    let viewport = { w: 1280, h: 800 };
     let wasmInstances = new Map();
 
     function callHarness(op, argForms) {
@@ -291,7 +297,7 @@
 
     function copyBlitFrame(sid, rec, ptr, w, h, rampArg) {
       if (!rec || !rec.inst.exports.memory) throw new Error('E_WASM_MEM: missing memory');
-      if (w <= 0 || h <= 0 || w > 1280 || h > 800) {
+      if (w <= 0 || h <= 0 || w > 2048 || h > 1600 || (w * h) > 1048576) {
         throw new Error('E_WASM_OOB: invalid blit dimensions ' + w + 'x' + h);
       }
       const byteLen = w * h * 4;
@@ -446,6 +452,14 @@
           if (txt) outOps.push({ kind: 'surface_copy', sid: String(args[0]), text: txt });
           return true;
         }
+        if (cmd === 'viewport') {
+          return [viewport.w, viewport.h];
+        }
+        if (cmd === 'boot' && args.length >= 2) {
+          const ref = String(args[1] || '').replace(/[\r\n\x00-\x1f\x7f]/g, '').trim().slice(0, 256);
+          if (ref) outOps.push({ kind: 'surface_boot', sid: String(args[0]), ref });
+          return true;
+        }
         if (cmd === 'present') return true;
         if (cmd === 'poll' && args.length >= 1) {
           const q = surfaceEvents.get(String(args[0]));
@@ -519,6 +533,55 @@
         return null;
       },
 
+      store(cmd, arg) {
+        const args = Array.isArray(arg) ? arg : [];
+        if (cmd === 'get' && args.length >= 1) {
+          const k = String(args[0] || '');
+          return machineStore.has(k) ? machineStore.get(k) : null;
+        }
+        if (cmd === 'put' && args.length >= 2) {
+          const k = String(args[0] || '').slice(0, 128);
+          const v = String(args[1] ?? '');
+          if (!k || k.indexOf('\x00') >= 0 || v.indexOf('\x00') >= 0) return false;
+          const vBytes = enc.encode(v).length;
+          if (vBytes > MAX_STORE_VAL_BYTES) return false;
+          const prev = machineStore.has(k) ? enc.encode(machineStore.get(k)).length : 0;
+          if (!machineStore.has(k) && machineStore.size >= MAX_STORE_KEYS) return false;
+          if (machineStoreBytes - prev + vBytes > MAX_STORE_TOTAL_BYTES) return false;
+          machineStore.set(k, v);
+          machineStoreBytes = machineStoreBytes - prev + vBytes;
+          outOps.push({ kind: 'store_put', key: k, val: v });
+          return true;
+        }
+        if (cmd === 'del' && args.length >= 1) {
+          const k = String(args[0] || '');
+          if (machineStore.has(k)) {
+            machineStoreBytes = Math.max(0, machineStoreBytes - enc.encode(machineStore.get(k)).length);
+            machineStore.delete(k);
+            outOps.push({ kind: 'store_del', key: k });
+          }
+          return true;
+        }
+        if (cmd === 'list') {
+          return Array.from(machineStore.keys()).sort();
+        }
+        if (cmd === 'pack') {
+          const out = [];
+          const keys = Array.from(machineStore.keys()).sort();
+          for (const k of keys) {
+            const kb = enc.encode(k);
+            const vb = enc.encode(machineStore.get(k) || '');
+            if (out.length + kb.length + 1 + vb.length + 1 > 65534) break;
+            for (let i = 0; i < kb.length; i++) out.push(kb[i]);
+            out.push(0);
+            for (let i = 0; i < vb.length; i++) out.push(vb[i]);
+            out.push(0);
+          }
+          return out;
+        }
+        return null;
+      },
+
       compute(cmd, arg) {
         const args = Array.isArray(arg) ? arg : [];
         if (cmd === 'cc_get' && args.length > 0) {
@@ -582,6 +645,18 @@
           }
           new DataView(buf).setInt32(ptr, Number(args[2]) | 0, true);
           return true;
+        }
+        if (cmd === 'write-bytes' && args.length >= 3) {
+          const rec = wasmInstances.get(String(args[0]));
+          if (!rec || !rec.inst.exports.memory) return false;
+          const ptr = Number(args[1]) | 0;
+          const src = Array.isArray(args[2]) ? args[2] : Array.from(enc.encode(String(args[2] || '')));
+          const mem = new Uint8Array(rec.inst.exports.memory.buffer);
+          if (ptr < 0 || ptr + src.length > mem.length) {
+            throw new Error('E_WASM_OOB: write-bytes out of bounds at ' + ptr);
+          }
+          for (let i = 0; i < src.length; i++) mem[ptr + i] = src[i] & 255;
+          return src.length;
         }
         return null;
       },
@@ -712,6 +787,23 @@
         payload = msg.payload;
         forceJs = Boolean(msg.forceJs);
         allowLayerOverride = Boolean(msg.allowLayerOverride);
+        if (msg.viewport && Number(msg.viewport.w) >= 64 && Number(msg.viewport.h) >= 64) {
+          viewport = {
+            w: Math.min(2048, Math.floor(Number(msg.viewport.w))),
+            h: Math.min(1600, Math.floor(Number(msg.viewport.h))),
+          };
+        }
+        if (msg.store && typeof msg.store === 'object') {
+          machineStore = new Map();
+          machineStoreBytes = 0;
+          for (const [sk, sv] of Object.entries(msg.store)) {
+            if (typeof sv !== 'string' || !sk || machineStore.size >= MAX_STORE_KEYS) continue;
+            const vb = enc.encode(sv).length;
+            if (vb > MAX_STORE_VAL_BYTES || machineStoreBytes + vb > MAX_STORE_TOTAL_BYTES) continue;
+            machineStore.set(sk.slice(0, 128), sv);
+            machineStoreBytes += vb;
+          }
+        }
         for (const [k, v] of Object.entries(payload.spells || {})) {
           if (typeof v !== 'string') throw new Error('E_BAD_PACK: non-string spell entry ' + k);
           baseSpells[k] = v;
@@ -738,6 +830,12 @@
       }
 
       if (msg.cmd === 'boot') {
+        if (msg.viewport && Number(msg.viewport.w) >= 64 && Number(msg.viewport.h) >= 64) {
+          viewport = {
+            w: Math.min(2048, Math.floor(Number(msg.viewport.w))),
+            h: Math.min(1600, Math.floor(Number(msg.viewport.h))),
+          };
+        }
         const src = String(msg.source || '');
         const name = String(msg.name || 'dream.spell');
         const castExtras = Object.assign({}, msg.extraSpells || {});
@@ -790,6 +888,14 @@
 
       if (msg.cmd === 'mouse') {
         callHarness('mouse', `${encodeShimuStr(msg.action || 'down')} ${Number(msg.button) | 0} ${Number(msg.x) | 0} ${Number(msg.y) | 0}`);
+        return { ok: true, ...drainOutput() };
+      }
+
+      if (msg.cmd === 'resize') {
+        const rw = Math.max(64, Math.min(2048, Math.floor(Number(msg.w) || viewport.w)));
+        const rh = Math.max(64, Math.min(1600, Math.floor(Number(msg.h) || viewport.h)));
+        viewport = { w: rw, h: rh };
+        try { callHarness('resize', `${rw} ${rh}`); } catch (_) {}
         return { ok: true, ...drainOutput() };
       }
 

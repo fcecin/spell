@@ -578,6 +578,15 @@
              (if browser-host
                (do (hc "surface" "copy" (list sid (to-str (nth av 0)))) true)
                false))
+            ((= cmd "viewport")
+             (if browser-host
+               (let ((vp (try (hc "surface" "viewport" (list sid)) (catch _ nil))))
+                 (if (and (list? vp) (>= (len vp) 2)) vp (list 640 400)))
+               (list (get s "w" 640) (get s "h" 400))))
+            ((and (= cmd "boot") (>= (len av) 1))
+             (if browser-host
+               (do (hc "surface" "boot" (list sid (to-str (nth av 0)))) true)
+               false))
             ((= cmd "present")
              (if browser-host
                (hc "surface" "present" (list sid))

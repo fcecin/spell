@@ -386,6 +386,57 @@ int render(int t) {
   check('#! c-kit ckit_end_frame clears mclicked so button fires once per click (clicks stays 1)',
     px1[0] === 0 && px1[1] === 255 && px1[2] === 0 && nextStep.beeps.length === 0,
     `rgb=${px1[0]},${px1[1]},${px1[2]} beeps=${JSON.stringify(nextStep.beeps)}`);
+
+  // Dynamic pixel-perfect viewport (`frame_w() == 0` -> 1280x800 + resize -> 960x600) + persistent `store` + `sys_boot`
+  const osWriterSrc = `#! c-kit
+int frame_w(void) { return 0; }
+int init(void) { store_put("os.apps", "studio,synth,logic"); return 0; }
+int render(int t) {
+  clear_fb(rgb(12, 14, 18));
+  if (mclicked) sys_boot("/c/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+  return 0;
+}
+`;
+  const osBoot = await core.handle({ cmd: 'boot', name: 'os_writer.c.spell', source: osWriterSrc, viewport: { w: 1280, h: 800 } });
+  const osFrame = osBoot.frames.find((f) => f.sid === 's0');
+  check('frame_w()==0 boots at pixel-perfect native viewport (1280x800)',
+    Boolean(osFrame && osFrame.w === 1280 && osFrame.h === 800),
+    osFrame ? `${osFrame.w}x${osFrame.h}` : 'no frame');
+  check('store_put emits persistent store_put op for IndexedDB',
+    osBoot.ops.some((o) => o.kind === 'store_put' && o.key === 'os.apps' && o.val === 'studio,synth,logic'),
+    JSON.stringify(osBoot.ops));
+
+  await core.handle({ cmd: 'resize', w: 960, h: 600 });
+  const rzStep = await core.handle({ cmd: 'step', doTick: false });
+  const rzFrame = rzStep.frames.find((f) => f.sid === 's0');
+  check('resize hook dynamically adapts pixel-perfect framebuffer to 960x600',
+    Boolean(rzFrame && rzFrame.w === 960 && rzFrame.h === 600),
+    rzFrame ? `${rzFrame.w}x${rzFrame.h}` : 'no frame');
+
+  await core.handle({ cmd: 'mouse', action: 'down', button: 1, x: 40, y: 40 });
+  const bootOpStep = await core.handle({ cmd: 'step', doTick: false });
+  check('sys_boot emits surface_boot op to chain-boot another /c/<sha256> program',
+    bootOpStep.ops.some((o) => o.kind === 'surface_boot' && o.ref.startsWith('/c/aaaa')),
+    JSON.stringify(bootOpStep.ops));
+
+  const osReaderSrc = `#! c-kit
+int ok_read = 0;
+int init(void) {
+  char buf[64];
+  int n = store_get("os.apps", buf, 64);
+  if (n == 18 && buf[0] == 's' && buf[17] == 'c') ok_read = 1;
+  return 0;
+}
+int render(int t) {
+  fill_rect(0, 0, 8, 8, ok_read ? rgb(0, 220, 120) : rgb(220, 0, 0));
+  return 0;
+}
+`;
+  const readerBoot = await core.handle({ cmd: 'boot', name: 'os_reader.c.spell', source: osReaderSrc });
+  const rpx = new Uint8ClampedArray(readerBoot.frames.find((f) => f.sid === 's0').buf);
+  check('store_get synchronously reads persisted machine disk across separate spell boots',
+    rpx[0] === 0 && rpx[1] === 220 && rpx[2] === 120,
+    `rgb=${rpx[0]},${rpx[1]},${rpx[2]}`);
 }
 
 // ---- 7. Tier-0 JS Fallback: Repeated Boots + `suggestSymbol` Zero Secret Leak + Full Ambient Sealing ----

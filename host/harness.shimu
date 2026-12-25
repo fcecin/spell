@@ -100,7 +100,7 @@
                        (let ((bs (_cc csrc (map "target" "wasm32" "preamble" false))))
                          (try (_hc "compute" "cc_put" (_list csrc bs)) (catch _ nil))
                          bs))))
-                  ((or (_eq cmd "compile") (_eq cmd "call") (_eq cmd "read") (_eq cmd "write-i32") (_eq cmd "drop"))
+                  ((or (_eq cmd "compile") (_eq cmd "call") (_eq cmd "read") (_eq cmd "write-i32") (_eq cmd "write-bytes") (_eq cmd "drop"))
                    (_hc "compute" cmd av))
                   (else (_error (_str "E_NO_PIN: compute command '" cmd "' not permitted")))))
               nil))
@@ -110,10 +110,16 @@
                                                   "clock" clock-pin)))
           (root-surf ((get surf-mgr "open!") (map "w" 640 "h" 400 "title" "Root" "root" true) true))
           (proc-pin  ((get proc-mgr "make-pin") false))
+          (store-pin (fn (cmd av)
+                       (cond
+                         ((or (_eq cmd "get") (_eq cmd "put") (_eq cmd "del") (_eq cmd "list") (_eq cmd "pack"))
+                          (_hc "store" cmd av))
+                         (else (_error (_str "store pin: unknown command '" cmd "'"))))))
           (base-pins (map "surface" root-surf
                           "crt"     crt-pin
                           "chan"    chan-pin
                           "cas"     cas-pin
+                          "store"   store-pin
                           "net"     (get net-obj "pin")
                           "clock"   clock-pin))
           (pins      (let ((p1 (assoc base-pins "proc" proc-pin)))
@@ -178,6 +184,11 @@
             (let ((tev (_v-translate hw (map "type" "mouse" "action" act "button" btn "x" wx "y" wy))))
               ((get m "hook!") "mouse" (_list act btn (get tev "vx" 0) (get tev "vy" 0)))))))
 
+      (defn do-resize! (w h)
+        (let ((m (active-machine)))
+          (when (_not (nil? m))
+            (try ((get m "hook!") "resize" (_list w h)) (catch _ nil)))))
+
       (defn do-step! (do-tick)
         (set! hw (assoc hw "ticks" (+ (get hw "ticks" 0) 1)))
         (let ((m (active-machine)))
@@ -197,8 +208,9 @@
             ((_eq op "boot")  (do-boot! (_nth av 0) (_nth av 1)))
             ((_eq op "step")  (do-step! (_nth av 0)))
             ((_eq op "key")   (do-key! (_nth av 0) (_nth av 1) (_nth av 2)))
-            ((_eq op "mouse") (do-mouse! (_nth av 0) (_nth av 1) (_nth av 2) (_nth av 3)))
-            ((_eq op "xray")  (do-xray!))
+            ((_eq op "mouse")  (do-mouse! (_nth av 0) (_nth av 1) (_nth av 2) (_nth av 3)))
+            ((_eq op "resize") (do-resize! (_nth av 0) (_nth av 1)))
+            ((_eq op "xray")   (do-xray!))
             ((_eq op "net")   (do-net! (_nth av 0) (_nth av 1) (_nth av 2) (_nth av 3) (_nth av 4) (_nth av 5)))
             (else (_error "E_NO_PIN: unknown host op"))))))
 

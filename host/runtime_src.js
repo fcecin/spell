@@ -322,6 +322,20 @@
       : (typeof location !== 'undefined' && location.protocol === 'file:');
     const audio = opts.audio || createAudio();
     const onCasPut = opts.onCasPut || null;
+    const storeMirror = Object.assign({}, opts.initialStore || {});
+    const onStorePut = (k, v) => {
+      storeMirror[k] = v;
+      if (opts.onStorePut) opts.onStorePut(k, v);
+    };
+    const onStoreDel = (k) => {
+      delete storeMirror[k];
+      if (opts.onStoreDel) opts.onStoreDel(k);
+    };
+    const onBootRef = opts.onBootRef || null;
+    const getViewport = opts.getViewport || (() => ({
+      w: (typeof window !== 'undefined' && window.innerWidth) ? window.innerWidth : 1280,
+      h: (typeof window !== 'undefined' && window.innerHeight) ? window.innerHeight : 800,
+    }));
     const onWasmMeta = opts.onWasmMeta || null;
     const onDirty = opts.onDirty || (() => {});
 
@@ -474,6 +488,17 @@
       const targetCtx = frame.sid === 's0' ? rootCtx : (surf && surf.ctx);
       const targetCanvas = frame.sid === 's0' ? canvas : (surf && surf.canvas);
       if (!targetCtx || !targetCanvas) return;
+      if (frame.sid === 's0') {
+        const wantW = (frame.w > 640 || frame.h > 400) ? frame.w : 640;
+        const wantH = (frame.w > 640 || frame.h > 400) ? frame.h : 400;
+        if (targetCanvas.width !== wantW || targetCanvas.height !== wantH) {
+          targetCanvas.width = wantW;
+          targetCanvas.height = wantH;
+        }
+        if (crtFrameEl && crtFrameEl.style) {
+          crtFrameEl.style.setProperty('--crt-ar', String(wantW / wantH));
+        }
+      }
       const rgba = new Uint8ClampedArray(frame.buf);
       if (frame.w === targetCanvas.width && frame.h === targetCanvas.height) {
         targetCtx.putImageData(new ImageData(rgba, frame.w, frame.h), 0, 0);
@@ -585,6 +610,12 @@
               lastGestureMs = -1e9;
               navigator.clipboard.writeText(String(op.text)).catch(() => {});
             }
+          } else if (op.kind === 'surface_boot' && onBootRef && op.ref) {
+            setTimeout(() => onBootRef(String(op.ref)), 0);
+          } else if (op.kind === 'store_put' && onStorePut) {
+            onStorePut(op.key, op.val);
+          } else if (op.kind === 'store_del' && onStoreDel) {
+            onStoreDel(op.key);
           } else if (op.kind === 'cas_put' && onCasPut) {
             onCasPut(op.hash, op.text);
           }
@@ -717,13 +748,17 @@
       }
     }
 
-    const initMsg = {
-      cmd: 'init',
-      payload,
-      wasmDeflateB64,
-      forceJs,
-      allowLayerOverride,
-    };
+    function buildInitMsg() {
+      return {
+        cmd: 'init',
+        payload,
+        wasmDeflateB64,
+        forceJs,
+        allowLayerOverride,
+        viewport: getViewport(),
+        store: Object.assign({}, storeMirror),
+      };
+    }
 
     async function initFallbackCore(myGen) {
       terminateWorker();
@@ -737,7 +772,7 @@
         }
       }
       fallbackCore = root.__SPELL_CREATE_CORE__((ev) => handleAsyncEvent(ev, myGen));
-      const initRes = await callWorker(initMsg, 15000);
+      const initRes = await callWorker(buildInitMsg(), 15000);
       runtime = initRes.runtime || 'js';
       return initRes;
     }
@@ -774,7 +809,7 @@
           };
           isolatedWorker = true;
           // Push `init` to the FRONT of rpcQueue so preserved `boot` RPCs never outrun `init`!
-          const initRes = await callWorker(initMsg, 15000, true);
+          const initRes = await callWorker(buildInitMsg(), 15000, true);
           runtime = initRes.runtime || 'js';
           return initRes;
         }
@@ -861,6 +896,7 @@
             name,
             extraSpells: extraSpells || {},
             cas: casObj || {},
+            viewport: getViewport(),
           }, bootTimeoutMs, false, true);
         } finally {
           if (myBoot === bootSeq) bootingInFlight = false;
@@ -878,6 +914,9 @@
       sendMouse(action, button, x, y) {
         if (action === 'down') lastGestureMs = performance.now();
         return callWorker({ cmd: 'mouse', action, button, x, y }, stepTimeoutMs);
+      },
+      sendResize(w, h) {
+        return callWorker({ cmd: 'resize', w, h }, stepTimeoutMs);
       },
       toggleXray() {
         return callWorker({ cmd: 'toggle_xray' }, bootTimeoutMs);
