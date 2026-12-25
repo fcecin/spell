@@ -171,12 +171,12 @@
           const osc = audioCtx.createOscillator();
           const gain = audioCtx.createGain();
           osc.type = 'square';
-          osc.frequency.value = Math.max(60, Math.min(4000, Number(freq) || 440));
+          osc.frequency.value = Math.max(30, Math.min(8000, Number(freq) || 440));
           gain.gain.value = 0.045;
           osc.connect(gain); gain.connect(audioCtx.destination);
           const now = audioCtx.currentTime;
           osc.start(now);
-          osc.stop(now + Math.max(0.01, Math.min(0.25, (Number(ms) || 25) / 1000)));
+          osc.stop(now + Math.max(0.01, Math.min(1.0, (Number(ms) || 25) / 1000)));
         } catch (_) {}
       },
     };

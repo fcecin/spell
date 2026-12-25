@@ -241,8 +241,8 @@
     (defn beep! (hw freq-hz dur-ms)
       (let ((cb (get hw "on_beep" nil))
             (aud (get hw "audio" nil))
-            (f (max 60 (min 4000 (to-int freq-hz))))
-            (ms (max 5 (min 250 (to-int dur-ms)))))
+            (f (max 30 (min 8000 (to-int freq-hz))))
+            (ms (max 5 (min 1000 (to-int dur-ms)))))
         (cond
           ((fn? cb) (cb f ms))
           ((and (not (nil? aud)) (fn? _aud-write))

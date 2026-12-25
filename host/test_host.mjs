@@ -353,6 +353,39 @@ check('isAllowedNetUrl permits ces.pubcom.org',
   check('#! sea broken window error propagates in meta.errors',
     Array.isArray(brokenSea.meta.errors) && brokenSea.meta.errors.length > 0,
     JSON.stringify(brokenSea.meta));
+
+  // Regression: `#! c-kit` non-underscore WASM exports (`ckit_mouse`, `ckit_end_frame`, `snd_drain_*`)
+  // deliver 0-indexed `mbtn`, trigger `ui_button` on click, and drain `snd_beep(55, 180)` into `beeps`!
+  const ckitBtnSrc = `#! c-kit
+int clicks = 0; int saw_btn = -1;
+int render(int t) {
+  clear_fb(rgb(10, 10, 10));
+  if (ui_button(20, 20, 100, 40, "CLICK", clicks > 0)) {
+    clicks++;
+    saw_btn = mbtn;
+    snd_beep(55, 180);
+  }
+  fill_rect(0, 0, 8, 8, (clicks == 1 && saw_btn == 0) ? rgb(0, 255, 0) : rgb(255, 0, 0));
+  return 0;
+}
+`;
+  await core.handle({ cmd: 'boot', name: 'ckit_btn.c.spell', source: ckitBtnSrc });
+  await core.handle({ cmd: 'mouse', action: 'down', button: 1, x: 50, y: 35 });
+  const clickStep = await core.handle({ cmd: 'step', doTick: true });
+  const clickFrame = clickStep.frames.find((f) => f.sid === 's0');
+  const px0 = clickFrame ? new Uint8ClampedArray(clickFrame.buf) : null;
+  check('#! c-kit ui_button click sets mclicked & 0-indexed mbtn==0 and paints green',
+    Boolean(px0 && px0[0] === 0 && px0[1] === 255 && px0[2] === 0),
+    px0 ? `rgb=${px0[0]},${px0[1]},${px0[2]}` : 'no frame');
+  check('#! c-kit snd_beep(55, 180) drains into worker beeps array (30..8000 Hz)',
+    Array.isArray(clickStep.beeps) && clickStep.beeps.some((b) => b[0] === 55 && b[1] === 180),
+    JSON.stringify(clickStep.beeps));
+  await core.handle({ cmd: 'mouse', action: 'up', button: 1, x: 50, y: 35 });
+  const nextStep = await core.handle({ cmd: 'step', doTick: true });
+  const px1 = new Uint8ClampedArray(nextStep.frames.find((f) => f.sid === 's0').buf);
+  check('#! c-kit ckit_end_frame clears mclicked so button fires once per click (clicks stays 1)',
+    px1[0] === 0 && px1[1] === 255 && px1[2] === 0 && nextStep.beeps.length === 0,
+    `rgb=${px1[0]},${px1[1]},${px1[2]} beeps=${JSON.stringify(nextStep.beeps)}`);
 }
 
 // ---- 7. Tier-0 JS Fallback: Repeated Boots + `suggestSymbol` Zero Secret Leak + Full Ambient Sealing ----

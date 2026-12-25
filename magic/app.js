@@ -675,6 +675,7 @@
   }
   canvas.addEventListener('keydown', (e) => sendKey('down', e));
   canvas.addEventListener('keyup', (e) => sendKey('up', e));
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
   canvas.addEventListener('pointerdown', (e) => {
     if (paused || !curWorld) return;
     unlockAudio();
@@ -710,12 +711,22 @@
     await runSpell(Object.assign({}, data, { source }));
   }
 
+  let roomWelcomeSeen = false;
+  let homeFallbackTimer = null;
+  function clearHomeFallback() {
+    if (homeFallbackTimer) { clearTimeout(homeFallbackTimer); homeFallbackTimer = null; }
+  }
+
   onRoomMsgRef = async (d) => {
     try {
       if (d.type === 'welcome') {
+        roomWelcomeSeen = true;
+        clearHomeFallback();
         if (!safeMode && !bootedFromHash && d.current) await applyIncomingRun(d.current);
-        else if (curWorld) scheduleSnap(castGen, curWorld.seq || 0, 300);
+        else if (!curWorld) await bootHomeSpell();
+        else scheduleSnap(castGen, curWorld.seq || 0, 300);
       } else if (d.type === 'cast') {
+        clearHomeFallback();
         await applyIncomingRun(d);
       } else if (d.type === 'snap_req') {
         if (curWorld && !paused) {
@@ -725,8 +736,11 @@
           sendLiveSnap(curWorld.seq || 0, crop);
         }
       } else if (d.type === 'last_failed') {
+        clearHomeFallback();
+        if (!curWorld) await bootHomeSpell();
         reportErr('Skipped crashed run #' + d.seq + ' (' + d.name + '): ' + d.err);
       } else if (d.type === 'reset') {
+        clearHomeFallback();
         lastCastKey = '';
         await bootHomeSpell();
       }
@@ -735,7 +749,7 @@
     }
   };
 
-  // ---- Boot from URL Hash OR Default Pack Entry (`?safe` skips room replay) ----
+  // ---- Boot from URL Hash OR Room Welcome (No Green CRT Flash Before Room App!) ----
   let bootedInitial = false;
   let initialErr = '';
   const hash = location.hash || '';
@@ -756,7 +770,15 @@
     } catch (e) { initialErr = String(e && e.message || e); }
   }
   if (!bootedInitial) {
-    await bootHomeSpell();
+    if (roomWsUrl && !safeMode && !roomWelcomeSeen) {
+      // Wait briefly for room `welcome` so populated rooms boot straight into their app with zero CRT flash
+      homeFallbackTimer = setTimeout(() => {
+        homeFallbackTimer = null;
+        if (!curWorld) bootHomeSpell();
+      }, 1500);
+    } else {
+      await bootHomeSpell();
+    }
     if (initialErr) reportErr(initialErr);
   }
 
