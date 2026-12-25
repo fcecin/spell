@@ -1,0 +1,1476 @@
+#! c-kit
+/* ============================================================================
+ * canvas-jam.c.spell -- 1280x800 Zero-Room Collaborative Mural Studio
+ *
+ * Open the same #c=<sha256> URL in 2..N browsers: zero login, zero room codes,
+ * live 60 FPS collaborative painting + glowing peer cursors over `chan`.
+ *
+ * Wire Protocol (ASCII over chan_send / chan_recv):
+ *   S <pid> <tool> <x0> <y0> <x1> <y1> <col_idx> <size>   stroke / stamp
+ *   P <pid> <x> <y> <col_idx>                             live cursor presence
+ *   C <pid>                                               clear canvas
+ *   H <pid> <col_idx>                                     presence heartbeat
+ * ============================================================================ */
+
+#define ART_W 1176
+#define ART_H 684
+#define ART_PX 804384
+#define MAX_PEERS 8
+#define MAX_SPARKS 64
+#define MAX_LOG 160
+#define PEER_TTL 480
+
+/* Full-bleed studio artboard + 2-level pixel snapshot undo stack (~2.41 MiB static RAM).
+ * Each byte packs 4-bit anti-aliased ink coverage (high nibble 1..15) + 4-bit swatch (0..15).
+ * 0 = unpainted darkroom board. Blits branchlessly at 60 FPS through `art_lut[256]`. */
+unsigned char art[ART_PX];
+unsigned char undo0[ART_PX];
+unsigned char undo1[ART_PX];
+int undo_depth = 0;
+
+/* 16 curated dark-atelier studio swatches (R, G, B triples + packed RGB32 + 256-entry AA LUT) */
+int pal_r[16] = { 244, 242, 252, 248, 232, 138,  46,  62,  68, 104, 168, 236, 246, 216, 132,  48 };
+int pal_g[16] = { 241,  78, 128, 178, 224, 224, 198, 214, 152, 108, 112,  86, 158, 184, 146,  56 };
+int pal_b[16] = { 232,  62, 108,  52,  78,  92, 134, 230, 246, 244, 248, 178, 196, 146, 172,  74 };
+int pal_col[16];
+int art_lut[256];
+int pal_hz[16] = { 523, 587, 659, 784, 880, 1046, 523, 587, 659, 784, 880, 987, 659, 587, 440, 330 };
+
+/* Local studio state */
+int my_pid = 0;
+int my_cursor_col = 7;
+int cur_tool = 0;       /* 0=Brush 1=Line 2=Spray 3=Stamp 4=Pick 5=Erase */
+int prev_draw_tool = 0;
+int cur_col = 7;        /* Default Cyan */
+int brush_sz = 4;       /* 1..12 */
+int sym_mode = 0;       /* 0=Off 1=Mirror X 2=Mirror XY */
+int stamp_kind = 0;     /* 0=Star 1=Ring 2=Spark */
+int show_grid = 1;
+int tick_cnt = 0;
+int saved_flash = 0;
+int last_remote_snd = -100;
+int rng_state = 133791;
+
+/* Docked frame geometry (~86% viewport dedicated to artboard) */
+int top_h = 38;
+int left_w = 62;
+int bot_h = 54;
+int board_x = 80;
+int board_y = 50;
+
+/* Local painting & presence state */
+int painting = 0;
+int drag_x0 = 0;
+int drag_y0 = 0;
+int last_px = 0;
+int last_py = 0;
+int prev_mx = -1;
+int prev_my = -1;
+int presence_cd = 0;
+int hb_cd = 0;
+
+/* Remote peer presence + smooth Bezier curve continuity state */
+int peer_pid[MAX_PEERS];
+int peer_x[MAX_PEERS];
+int peer_y[MAX_PEERS];
+int peer_tx[MAX_PEERS];
+int peer_ty[MAX_PEERS];
+int peer_col[MAX_PEERS];
+int peer_seen[MAX_PEERS];
+int peer_pulse[MAX_PEERS];
+int peer_sx[MAX_PEERS];
+int peer_sy[MAX_PEERS];
+int peer_smx[MAX_PEERS];
+int peer_smy[MAX_PEERS];
+int peer_ssz[MAX_PEERS];
+int peer_stick[MAX_PEERS];
+
+/* Live stroke sparks */
+int sp_x[MAX_SPARKS];
+int sp_y[MAX_SPARKS];
+int sp_vx[MAX_SPARKS];
+int sp_vy[MAX_SPARKS];
+int sp_life[MAX_SPARKS];
+int sp_col[MAX_SPARKS];
+
+/* Compact local stroke log for IndexedDB autosave/restore */
+int log_n = 0;
+int log_cleared = 0;
+int log_tool[MAX_LOG];
+int log_x0[MAX_LOG];
+int log_y0[MAX_LOG];
+int log_x1[MAX_LOG];
+int log_y1[MAX_LOG];
+int log_col[MAX_LOG];
+int log_sz[MAX_LOG];
+
+char wire_buf[160];
+char recv_buf[160];
+char save_buf[4000];
+
+int frame_w(void) { return 0; }
+
+int cj_rand(void) {
+  rng_state = (rng_state * 1103515245 + 12345) & 2147483647;
+  return (rng_state >> 16) & 32767;
+}
+
+const char *tool_label(int t) {
+  if (t == 0) return "BRUSH";
+  if (t == 1) return "LINE";
+  if (t == 2) return "SPRAY";
+  if (t == 3) return "STAMP";
+  if (t == 4) return "PICK";
+  return "ERASE";
+}
+
+const char *sym_label(int m) {
+  if (m == 1) return "MIR X";
+  if (m == 2) return "MIR XY";
+  return "1X";
+}
+
+const char *stamp_label(int k) {
+  if (k == 1) return "RING";
+  if (k == 2) return "SPARK";
+  return "STAR";
+}
+
+/* ---- Deterministic integer ASCII formatting & parsing ---- */
+int buf_add_ch(char *b, int pos, int cap, int ch) {
+  if (pos < cap - 1) { b[pos] = (char)ch; pos++; }
+  b[pos] = 0;
+  return pos;
+}
+
+int buf_add_str(char *b, int pos, int cap, const char *s) {
+  int i = 0;
+  while (s[i] != 0 && pos < cap - 1) { b[pos++] = s[i++]; }
+  b[pos] = 0;
+  return pos;
+}
+
+int buf_add_int(char *b, int pos, int cap, int v) {
+  char tmp[16];
+  int n = 0;
+  if (v < 0) { pos = buf_add_ch(b, pos, cap, '-'); v = -v; }
+  if (v == 0) return buf_add_ch(b, pos, cap, '0');
+  while (v > 0 && n < 14) { tmp[n++] = (char)('0' + (v % 10)); v /= 10; }
+  while (n > 0) { n--; pos = buf_add_ch(b, pos, cap, tmp[n]); }
+  return pos;
+}
+
+int buf_add_hex4(char *b, int pos, int cap, int v) {
+  for (int sh = 12; sh >= 0; sh -= 4) {
+    int d = (v >> sh) & 15;
+    int ch = (d < 10) ? ('0' + d) : ('A' + (d - 10));
+    pos = buf_add_ch(b, pos, cap, ch);
+  }
+  return pos;
+}
+
+int parse_skip(const char *s, int p) {
+  while (s[p] == ' ' || s[p] == '\t' || s[p] == ',' || s[p] == ';') p++;
+  return p;
+}
+
+int parse_int_val = 0;
+int parse_int(const char *s, int p) {
+  p = parse_skip(s, p);
+  int neg = 0;
+  if (s[p] == '-') { neg = 1; p++; }
+  int v = 0;
+  int got = 0;
+  while (s[p] >= '0' && s[p] <= '9') { v = v * 10 + (s[p] - '0'); p++; got = 1; }
+  if (!got) { parse_int_val = 0; return -1; }
+  parse_int_val = neg ? -v : v;
+  return p;
+}
+
+int parse_hex4(const char *s, int p) {
+  p = parse_skip(s, p);
+  int v = 0;
+  int n = 0;
+  while (n < 4) {
+    int c = (unsigned char)s[p];
+    int d = -1;
+    if (c >= '0' && c <= '9') d = c - '0';
+    else if (c >= 'A' && c <= 'F') d = 10 + (c - 'A');
+    else if (c >= 'a' && c <= 'f') d = 10 + (c - 'a');
+    else break;
+    v = (v << 4) | d;
+    p++;
+    n++;
+  }
+  if (n == 0) { parse_int_val = 0; return -1; }
+  parse_int_val = v;
+  return p;
+}
+
+/* ---- Layout computation ---- */
+void cj_layout(void) {
+  top_h = 38;
+  left_w = 62;
+  bot_h = 54;
+  int stage_w = CK_W - left_w;
+  int stage_h = CK_H - top_h - bot_h;
+  board_x = left_w + (stage_w - ART_W) / 2;
+  board_y = top_h + (stage_h - ART_H) / 2;
+  if (board_x < left_w + 10) board_x = left_w + 10;
+  if (board_y < top_h + 10) board_y = top_h + 10;
+}
+
+/* ---- Rounded bordered box & idempotent glow ---- */
+int g_box_r = 6;
+void draw_rbox(int x, int y, int w, int h, int bg, int brd) {
+  int r = g_box_r;
+  fill_round_rect(x, y, w, h, r, brd);
+  if (w > 2 && h > 2) {
+    int ir = (r > 1) ? (r - 1) : 0;
+    fill_round_rect(x + 1, y + 1, w - 2, h - 2, ir, bg);
+  }
+}
+
+void px_glow(int x, int y, int r, int g, int b) {
+  if (x < 0 || x >= CK_W || y < 0 || y >= CK_H) return;
+  int idx = y * CK_W + x;
+  int dst = fb[idx];
+  int dr = dst & 255;
+  int dg = (dst >> 8) & 255;
+  int db = (dst >> 16) & 255;
+  if (r > dr) dr = r;
+  if (g > dg) dg = g;
+  if (b > db) db = b;
+  fb[idx] = rgb(dr, dg, db);
+}
+
+/* ---- Undo pixel snapshot stack ---- */
+void undo_push(void) {
+  for (int i = 0; i < ART_PX; i++) {
+    undo1[i] = undo0[i];
+    undo0[i] = art[i];
+  }
+  if (undo_depth < 2) undo_depth++;
+}
+
+void undo_pop(void) {
+  if (undo_depth <= 0) return;
+  for (int i = 0; i < ART_PX; i++) {
+    art[i] = undo0[i];
+    undo0[i] = undo1[i];
+  }
+  undo_depth--;
+  snd_play(440, 28, 2, 20);
+  snd_play(330, 38, 1, 16);
+}
+
+/* ---- Sparks for live collaborative feedback ---- */
+void spawn_spark(int ax, int ay, int col_idx, int count) {
+  for (int k = 0; k < count; k++) {
+    for (int i = 0; i < MAX_SPARKS; i++) {
+      if (sp_life[i] <= 0) {
+        int ang = cj_rand() & 255;
+        int spd = 1 + (cj_rand() % 4);
+        sp_x[i] = ax * 16;
+        sp_y[i] = ay * 16;
+        sp_vx[i] = (kcos(ang) * spd) >> 6;
+        sp_vy[i] = (ksin(ang) * spd) >> 6;
+        sp_life[i] = 14 + (cj_rand() % 14);
+        sp_col[i] = iclamp(col_idx, 0, 15);
+        break;
+      }
+    }
+  }
+}
+
+/* ---- 16-Level Subpixel Anti-Aliased Ink Rasterizer ---- */
+void art_ink_px(int x, int y, int col_idx, int cov) {
+  if (x < 0 || x >= ART_W || y < 0 || y >= ART_H) return;
+  int idx = y * ART_W + x;
+  if (col_idx < 0) {
+    /* Eraser reduces ink coverage smoothly */
+    int cur = art[idx] >> 4;
+    int nc = cur - cov;
+    if (nc <= 0) art[idx] = 0;
+    else art[idx] = (unsigned char)((nc << 4) | (art[idx] & 15));
+    return;
+  }
+  if (cov <= 0) return;
+  if (cov > 15) cov = 15;
+  int prev = art[idx];
+  int prev_cov = prev >> 4;
+  int prev_col = prev & 15;
+  /* Core ink overwrites cleanly; feathered edge blends gently without eating solid strokes below */
+  if (prev_cov == 0 || prev_col == col_idx) {
+    int nc = (cov > prev_cov) ? cov : prev_cov;
+    art[idx] = (unsigned char)((nc << 4) | col_idx);
+  } else if (cov >= 11 || cov > prev_cov) {
+    art[idx] = (unsigned char)((cov << 4) | col_idx);
+  }
+}
+
+/* Subpixel AA circular brush dab: (cx4, cy4) & rad4 in quarter-pixels (4 = 1.0 px)! */
+void art_dab_q4(int cx4, int cy4, int rad4, int col_idx) {
+  if (rad4 < 3) rad4 = 3;
+  int bx0 = (cx4 - rad4 - 4) >> 2;
+  int bx1 = (cx4 + rad4 + 7) >> 2;
+  int by0 = (cy4 - rad4 - 4) >> 2;
+  int by1 = (cy4 + rad4 + 7) >> 2;
+  if (bx0 < 0) bx0 = 0; if (bx1 >= ART_W) bx1 = ART_W - 1;
+  if (by0 < 0) by0 = 0; if (by1 >= ART_H) by1 = ART_H - 1;
+  int outer4 = rad4 + 4;
+  int o2 = outer4 * outer4;
+  for (int py = by0; py <= by1; py++) {
+    int dy4 = (py * 4 + 2) - cy4;
+    int dy2 = dy4 * dy4;
+    for (int px = bx0; px <= bx1; px++) {
+      int dx4 = (px * 4 + 2) - cx4;
+      int d2 = dx4 * dx4 + dy2;
+      if (d2 < o2) {
+        int dist4 = isqrt(d2);
+        int cov = ((outer4 - dist4) * 15) / 6;
+        if (cov > 0) art_ink_px(px, py, col_idx, cov);
+      }
+    }
+  }
+}
+
+/* Smooth anti-aliased tapered capsule segment in quarter-pixel coordinates! */
+int g_r0_q4 = 16;
+int g_r1_q4 = 16;
+void art_stroke_aa_q4(int x0_4, int y0_4, int x1_4, int y1_4, int col_idx) {
+  int dx = x1_4 - x0_4;
+  int dy = y1_4 - y0_4;
+  int dist4 = isqrt(dx * dx + dy * dy);
+  int steps = dist4 / 3;
+  if (steps < 1) steps = 1;
+  if (steps > 800) steps = 800;
+  for (int i = 0; i <= steps; i++) {
+    int cx4 = x0_4 + (dx * i) / steps;
+    int cy4 = y0_4 + (dy * i) / steps;
+    int r4 = g_r0_q4 + ((g_r1_q4 - g_r0_q4) * i) / steps;
+    art_dab_q4(cx4, cy4, r4, col_idx);
+  }
+}
+
+void art_stroke_line(int x0, int y0, int x1, int y1, int r, int col_idx) {
+  int r4 = iclamp(r, 1, 16) * 4;
+  g_r0_q4 = r4;
+  g_r1_q4 = r4;
+  art_stroke_aa_q4(x0 * 4 + 2, y0 * 4 + 2, x1 * 4 + 2, y1 * 4 + 2, col_idx);
+}
+
+/* Smooth quadratic Bezier curve with continuous subpixel radius taper! */
+int g_bz_col = 0;
+int g_bz_r0 = 12;
+int g_bz_r1 = 12;
+void art_quad_bezier(int x0, int y0, int cx, int cy, int x1, int y1) {
+  int d0 = iabs(cx - x0) + iabs(cy - y0);
+  int d1 = iabs(x1 - cx) + iabs(y1 - cy);
+  int steps = iclamp((d0 + d1) / 3, 8, 96);
+  int px4 = x0 * 4 + 2;
+  int py4 = y0 * 4 + 2;
+  int pr4 = g_bz_r0;
+  for (int i = 1; i <= steps; i++) {
+    int inv = steps - i;
+    int w0 = inv * inv;
+    int w1 = 2 * inv * i;
+    int w2 = i * i;
+    int den = steps * steps;
+    int nx4 = ((w0 * x0 + w1 * cx + w2 * x1) * 4) / den + 2;
+    int ny4 = ((w0 * y0 + w1 * cy + w2 * y1) * 4) / den + 2;
+    int nr4 = g_bz_r0 + ((g_bz_r1 - g_bz_r0) * i) / steps;
+    g_r0_q4 = pr4;
+    g_r1_q4 = nr4;
+    art_stroke_aa_q4(px4, py4, nx4, ny4, g_bz_col);
+    px4 = nx4; py4 = ny4; pr4 = nr4;
+  }
+}
+
+/* Smooth AA calligraphic ribbon arc with natural pressure swell and silk-tapered ends */
+int g_apply_sz = 4;
+void art_calligraphy_arc(int cx, int cy, int rx_a, int ry_a, int a0, int a1) {
+  int col_idx = g_apply_sz;
+  int steps = iabs(a1 - a0);
+  if (steps < 16) steps = 16;
+  if (steps > 120) steps = 120;
+  int px4 = 0; int py4 = 0; int pr4 = 4;
+  for (int i = 0; i <= steps; i++) {
+    int a = a0 + ((a1 - a0) * i) / steps;
+    int x4 = cx * 4 + ((kcos(a & 255) * rx_a) >> 8);
+    int y4 = cy * 4 + ((ksin(a & 255) * ry_a) >> 8);
+    /* Smooth sin-bell pressure envelope: tapered 1px tips swelling to 5px lush mid-stroke */
+    int ph = (i * 128) / steps;
+    int bell = ksin(ph);
+    int r4 = 3 + ((bell * 16) >> 10);
+    if (i > 0) {
+      g_r0_q4 = pr4;
+      g_r1_q4 = r4;
+      art_stroke_aa_q4(px4, py4, x4, y4, col_idx);
+    }
+    px4 = x4; py4 = y4; pr4 = r4;
+  }
+}
+
+void art_spray(int cx, int cy, int r, int col_idx, int seed) {
+  int rad = r * 3 + 5;
+  int dots = r * 5 + 14;
+  int st = (seed * 747796405 + 289133645) & 2147483647;
+  for (int i = 0; i < dots; i++) {
+    st = (st * 1103515245 + 12345) & 2147483647;
+    int ang = (st >> 16) & 255;
+    st = (st * 1103515245 + 12345) & 2147483647;
+    int u = (st >> 16) % (rad + 1);
+    int v = (st >> 8) % (rad + 1);
+    int dist = (u < v) ? u : v;
+    int dx = (kcos(ang) * dist) >> 10;
+    int dy = (ksin(ang) * dist) >> 10;
+    int cov = iclamp(15 - (dist * 10) / (rad + 1), 4, 15);
+    art_ink_px(cx + dx, cy + dy, col_idx, cov);
+    if (r >= 6 && (i & 3) == 0) art_ink_px(cx + dx + 1, cy + dy, col_idx, cov >> 1);
+  }
+}
+
+void art_ring_aa(int cx, int cy, int rad, int thick, int col_idx) {
+  int r_out4 = (rad + thick) * 4 + 4;
+  int r_in4 = (rad - thick) * 4 - 4;
+  if (r_in4 < 0) r_in4 = 0;
+  int bound = rad + thick + 2;
+  int cx4 = cx * 4 + 2;
+  int cy4 = cy * 4 + 2;
+  int mid4 = rad * 4;
+  int half4 = thick * 4 + 2;
+  for (int dy = -bound; dy <= bound; dy++) {
+    int py = cy + dy;
+    if (py < 0 || py >= ART_H) continue;
+    int dy4 = (py * 4 + 2) - cy4;
+    for (int dx = -bound; dx <= bound; dx++) {
+      int px = cx + dx;
+      if (px < 0 || px >= ART_W) continue;
+      int dx4 = (px * 4 + 2) - cx4;
+      int d2 = dx4 * dx4 + dy4 * dy4;
+      if (d2 <= r_out4 * r_out4 && d2 >= r_in4 * r_in4) {
+        int d4 = isqrt(d2);
+        int edge = iabs(d4 - mid4);
+        int cov = ((half4 - edge) * 15) / 5;
+        if (cov > 0) art_ink_px(px, py, col_idx, cov);
+      }
+    }
+  }
+}
+
+void art_stamp(int cx, int cy, int kind, int sz, int col_idx) {
+  int rad = 10 + sz * 4;
+  int th = (sz >= 6) ? 2 : 1;
+  if (kind == 0) {
+    int pts = 8;
+    int px0 = 0; int py0 = 0;
+    int fx = 0; int fy = 0;
+    for (int i = 0; i < pts * 2; i++) {
+      int ang = (i * 256) / (pts * 2);
+      int rr = (i & 1) ? (rad * 42) / 100 : rad;
+      int vx = cx + ((kcos(ang) * rr) >> 10);
+      int vy = cy + ((ksin(ang) * rr) >> 10);
+      if (i == 0) { fx = vx; fy = vy; }
+      else art_stroke_line(px0, py0, vx, vy, th, col_idx);
+      px0 = vx; py0 = vy;
+    }
+    art_stroke_line(px0, py0, fx, fy, th, col_idx);
+    art_dab_q4(cx * 4 + 2, cy * 4 + 2, (th + 2) * 4, col_idx);
+  } else if (kind == 1) {
+    art_ring_aa(cx, cy, rad, th, col_idx);
+    art_ring_aa(cx, cy, (rad * 55) / 100, 1, col_idx);
+    art_dab_q4(cx * 4 + 2, cy * 4 + 2, (th + 1) * 4, col_idx);
+  } else {
+    for (int i = 0; i < 12; i++) {
+      int ang = (i * 256) / 12;
+      int r0 = (i & 1) ? rad / 3 : rad / 5;
+      int r1 = (i & 1) ? (rad * 72) / 100 : rad;
+      int x0 = cx + ((kcos(ang) * r0) >> 10);
+      int y0 = cy + ((ksin(ang) * r0) >> 10);
+      int x1 = cx + ((kcos(ang) * r1) >> 10);
+      int y1 = cy + ((ksin(ang) * r1) >> 10);
+      art_stroke_line(x0, y0, x1, y1, th, col_idx);
+    }
+    art_dab_q4(cx * 4 + 2, cy * 4 + 2, (th + 1) * 4, col_idx);
+  }
+}
+
+void apply_stroke_ex(int tool, int x0, int y0, int x1, int y1, int col_idx) {
+  int sz = iclamp(g_apply_sz, 1, 12);
+  int ci = (tool == 5) ? -1 : iclamp(col_idx, 0, 15);
+  if (tool == 0 || tool == 1 || tool == 5) {
+    int r = (tool == 5) ? (sz + 3) : sz;
+    art_stroke_line(x0, y0, x1, y1, r, ci);
+  } else if (tool == 2) {
+    art_spray(x1, y1, sz, ci, (x0 * 31 + y0 * 17 + x1 * 13 + y1 * 7 + sz));
+  } else if (tool == 3) {
+    int sk = iclamp(x1, 0, 2);
+    art_stamp(x0, y0, sk, sz, ci);
+  }
+}
+
+/* ---- Pre-seeded lush anti-aliased ink calligraphy gesture on fresh canvas ---- */
+void seed_centerpiece(void) {
+  for (int i = 0; i < ART_PX; i++) art[i] = 0;
+  int cx = ART_W / 2;
+  int cy = ART_H / 2;
+
+  /* Quiet drafting corner registration marks */
+  int m = 28;
+  art_stroke_line(m, m, m + 18, m, 1, 15);
+  art_stroke_line(m, m, m, m + 18, 1, 15);
+  art_stroke_line(ART_W - m, m, ART_W - m - 18, m, 1, 15);
+  art_stroke_line(ART_W - m, m, ART_W - m, m + 18, 1, 15);
+  art_stroke_line(m, ART_H - m, m + 18, ART_H - m, 1, 15);
+  art_stroke_line(m, ART_H - m, m, ART_H - m - 18, 1, 15);
+  art_stroke_line(ART_W - m, ART_H - m, ART_W - m - 18, ART_H - m, 1, 15);
+  art_stroke_line(ART_W - m, ART_H - m, ART_W - m, ART_H - m - 18, 1, 15);
+
+  /* Soft charcoal ink under-sweep (silky anti-aliased!) */
+  g_apply_sz = 15;
+  art_calligraphy_arc(cx, cy, 250, 190, 22, 134);
+  art_calligraphy_arc(cx, cy, 250, 190, 152, 246);
+
+  /* Lush vermilion & golden amber brush ribbons */
+  g_apply_sz = 1;
+  art_calligraphy_arc(cx - 42, cy + 16, 224, 156, 136, 242);
+  g_apply_sz = 3;
+  art_calligraphy_arc(cx - 22, cy + 30, 192, 132, 148, 236);
+
+  /* Counter-sweeping cyan & cerulean ink waves */
+  g_apply_sz = 7;
+  art_calligraphy_arc(cx + 48, cy - 16, 236, 162, 10, 118);
+  g_apply_sz = 8;
+  art_calligraphy_arc(cx + 28, cy - 30, 202, 136, 20, 108);
+
+  /* Sweeping warm pearl diagonal calligraphy gesture (smooth Bezier S-curve) */
+  g_bz_col = 0; g_bz_r0 = 4; g_bz_r1 = 16;
+  art_quad_bezier(cx - 260, cy + 110, cx - 80, cy + 145, cx + 10, cy - 8);
+  g_bz_col = 0; g_bz_r0 = 16; g_bz_r1 = 4;
+  art_quad_bezier(cx + 10, cy - 8, cx + 102, cy - 152, cx + 266, cy - 108);
+
+  /* Soft atmospheric airbrush mist accents */
+  art_spray(cx - 178, cy - 106, 8, 2, 41);
+  art_spray(cx + 188, cy + 88, 8, 6, 87);
+  art_spray(cx + 116, cy - 134, 6, 11, 19);
+
+  /* Crisp AA focal ink rings */
+  art_ring_aa(cx - 88, cy - 42, 34, 2, 1);
+  art_dab_q4((cx - 88) * 4 + 2, (cy - 42) * 4 + 2, 42, 3);
+  art_ring_aa(cx + 98, cy + 46, 26, 2, 7);
+  art_dab_q4((cx + 98) * 4 + 2, (cy + 46) * 4 + 2, 26, 0);
+  g_apply_sz = 4;
+}
+
+/* ---- Local persistence (IndexedDB via store_put / store_get) ---- */
+void save_prefs(void) {
+  int p = 0;
+  p = buf_add_int(wire_buf, p, 160, cur_col);
+  p = buf_add_ch(wire_buf, p, 160, ' ');
+  p = buf_add_int(wire_buf, p, 160, brush_sz);
+  p = buf_add_ch(wire_buf, p, 160, ' ');
+  p = buf_add_int(wire_buf, p, 160, cur_tool);
+  p = buf_add_ch(wire_buf, p, 160, ' ');
+  p = buf_add_int(wire_buf, p, 160, sym_mode);
+  p = buf_add_ch(wire_buf, p, 160, ' ');
+  p = buf_add_int(wire_buf, p, 160, show_grid);
+  p = buf_add_ch(wire_buf, p, 160, ' ');
+  p = buf_add_int(wire_buf, p, 160, stamp_kind);
+  store_put("cj_pref", wire_buf);
+}
+
+void save_strokes_disk(void) {
+  int p = 0;
+  if (log_cleared) p = buf_add_str(save_buf, p, 3960, "C;");
+  int start = 0;
+  if (log_n > 110) start = log_n - 110;
+  for (int i = start; i < log_n; i++) {
+    if (p > 3880) break;
+    p = buf_add_int(save_buf, p, 3960, log_tool[i]);
+    p = buf_add_ch(save_buf, p, 3960, ',');
+    p = buf_add_int(save_buf, p, 3960, log_x0[i]);
+    p = buf_add_ch(save_buf, p, 3960, ',');
+    p = buf_add_int(save_buf, p, 3960, log_y0[i]);
+    p = buf_add_ch(save_buf, p, 3960, ',');
+    p = buf_add_int(save_buf, p, 3960, log_x1[i]);
+    p = buf_add_ch(save_buf, p, 3960, ',');
+    p = buf_add_int(save_buf, p, 3960, log_y1[i]);
+    p = buf_add_ch(save_buf, p, 3960, ',');
+    p = buf_add_int(save_buf, p, 3960, log_col[i]);
+    p = buf_add_ch(save_buf, p, 3960, ',');
+    p = buf_add_int(save_buf, p, 3960, log_sz[i]);
+    p = buf_add_ch(save_buf, p, 3960, ';');
+  }
+  store_put("cj_log", save_buf);
+  saved_flash = 70;
+}
+
+void log_push(int tool, int x0, int y0, int x1, int y1, int col) {
+  int sz = g_apply_sz;
+  if (log_n >= MAX_LOG) {
+    for (int i = 1; i < MAX_LOG; i++) {
+      log_tool[i - 1] = log_tool[i];
+      log_x0[i - 1] = log_x0[i];
+      log_y0[i - 1] = log_y0[i];
+      log_x1[i - 1] = log_x1[i];
+      log_y1[i - 1] = log_y1[i];
+      log_col[i - 1] = log_col[i];
+      log_sz[i - 1] = log_sz[i];
+    }
+    log_n = MAX_LOG - 1;
+  }
+  log_tool[log_n] = tool;
+  log_x0[log_n] = x0;
+  log_y0[log_n] = y0;
+  log_x1[log_n] = x1;
+  log_y1[log_n] = y1;
+  log_col[log_n] = col;
+  log_sz[log_n] = sz;
+  log_n++;
+}
+
+void restore_from_disk(void) {
+  int plen = store_get("cj_pref", recv_buf, 160);
+  if (plen > 0) {
+    int p = parse_int(recv_buf, 0);
+    if (p >= 0) { cur_col = iclamp(parse_int_val, 0, 15); p = parse_int(recv_buf, p); }
+    if (p >= 0) { brush_sz = iclamp(parse_int_val, 1, 12); p = parse_int(recv_buf, p); }
+    if (p >= 0) { cur_tool = iclamp(parse_int_val, 0, 5); p = parse_int(recv_buf, p); }
+    if (p >= 0) { sym_mode = iclamp(parse_int_val, 0, 2); p = parse_int(recv_buf, p); }
+    if (p >= 0) { show_grid = iclamp(parse_int_val, 0, 1); p = parse_int(recv_buf, p); }
+    if (p >= 0) { stamp_kind = iclamp(parse_int_val, 0, 2); }
+  }
+  int llen = store_get("cj_log", save_buf, 4000);
+  if (llen > 0) {
+    int p = 0;
+    if (save_buf[0] == 'C') {
+      for (int i = 0; i < ART_PX; i++) art[i] = 0;
+      log_cleared = 1;
+      p = 2;
+    }
+    while (p >= 0 && p < llen && save_buf[p] != 0) {
+      int t0, x0, y0, x1, y1, c0, s0;
+      p = parse_int(save_buf, p); if (p < 0) break; t0 = parse_int_val;
+      p = parse_int(save_buf, p); if (p < 0) break; x0 = parse_int_val;
+      p = parse_int(save_buf, p); if (p < 0) break; y0 = parse_int_val;
+      p = parse_int(save_buf, p); if (p < 0) break; x1 = parse_int_val;
+      p = parse_int(save_buf, p); if (p < 0) break; y1 = parse_int_val;
+      p = parse_int(save_buf, p); if (p < 0) break; c0 = parse_int_val;
+      p = parse_int(save_buf, p); if (p < 0) break; s0 = parse_int_val;
+      g_apply_sz = iclamp(s0, 1, 12);
+      apply_stroke_ex(t0, x0, y0, x1, y1, c0);
+      log_push(t0, x0, y0, x1, y1, c0);
+      while (p < llen && (save_buf[p] == ';' || save_buf[p] == ' ')) p++;
+    }
+  }
+}
+
+/* ---- Zero-Room Multiplayer Wire Protocol ---- */
+void send_stroke_wire(int tool, int x0, int y0, int x1, int y1, int col) {
+  int p = 0;
+  p = buf_add_str(wire_buf, p, 160, "S ");
+  p = buf_add_hex4(wire_buf, p, 160, my_pid);
+  p = buf_add_ch(wire_buf, p, 160, ' ');
+  p = buf_add_int(wire_buf, p, 160, tool);
+  p = buf_add_ch(wire_buf, p, 160, ' ');
+  p = buf_add_int(wire_buf, p, 160, x0);
+  p = buf_add_ch(wire_buf, p, 160, ' ');
+  p = buf_add_int(wire_buf, p, 160, y0);
+  p = buf_add_ch(wire_buf, p, 160, ' ');
+  p = buf_add_int(wire_buf, p, 160, x1);
+  p = buf_add_ch(wire_buf, p, 160, ' ');
+  p = buf_add_int(wire_buf, p, 160, y1);
+  p = buf_add_ch(wire_buf, p, 160, ' ');
+  p = buf_add_int(wire_buf, p, 160, col);
+  p = buf_add_ch(wire_buf, p, 160, ' ');
+  p = buf_add_int(wire_buf, p, 160, g_apply_sz);
+  chan_send(wire_buf);
+}
+
+void send_presence_wire(int ax, int ay) {
+  int p = 0;
+  p = buf_add_str(wire_buf, p, 160, "P ");
+  p = buf_add_hex4(wire_buf, p, 160, my_pid);
+  p = buf_add_ch(wire_buf, p, 160, ' ');
+  p = buf_add_int(wire_buf, p, 160, ax);
+  p = buf_add_ch(wire_buf, p, 160, ' ');
+  p = buf_add_int(wire_buf, p, 160, ay);
+  p = buf_add_ch(wire_buf, p, 160, ' ');
+  p = buf_add_int(wire_buf, p, 160, my_cursor_col);
+  chan_send(wire_buf);
+}
+
+void send_clear_wire(void) {
+  int p = 0;
+  p = buf_add_str(wire_buf, p, 160, "C ");
+  p = buf_add_hex4(wire_buf, p, 160, my_pid);
+  chan_send(wire_buf);
+}
+
+void send_heartbeat_wire(void) {
+  int p = 0;
+  p = buf_add_str(wire_buf, p, 160, "H ");
+  p = buf_add_hex4(wire_buf, p, 160, my_pid);
+  p = buf_add_ch(wire_buf, p, 160, ' ');
+  p = buf_add_int(wire_buf, p, 160, my_cursor_col);
+  chan_send(wire_buf);
+}
+
+void commit_one_stroke(int tool, int x0, int y0, int x1, int y1, int col) {
+  apply_stroke_ex(tool, x0, y0, x1, y1, col);
+  send_stroke_wire(tool, x0, y0, x1, y1, col);
+  log_push(tool, x0, y0, x1, y1, col);
+}
+
+void commit_sym_stroke(int tool, int x0, int y0, int x1, int y1, int col) {
+  g_apply_sz = brush_sz;
+  commit_one_stroke(tool, x0, y0, x1, y1, col);
+  if (sym_mode >= 1) {
+    int mx0 = ART_W - 1 - x0;
+    int mx1 = (tool == 3) ? x1 : (ART_W - 1 - x1);
+    commit_one_stroke(tool, mx0, y0, mx1, y1, col);
+  }
+  if (sym_mode == 2) {
+    int my0 = ART_H - 1 - y0;
+    int my1 = (tool == 3) ? y1 : (ART_H - 1 - y1);
+    int mx0 = ART_W - 1 - x0;
+    int mx1 = (tool == 3) ? x1 : (ART_W - 1 - x1);
+    commit_one_stroke(tool, x0, my0, x1, my1, col);
+    commit_one_stroke(tool, mx0, my0, mx1, my1, col);
+  }
+}
+
+int touch_peer(int pid, int col, int is_new_out) {
+  int slot = -1;
+  int oldest = 0;
+  int oldest_t = 2147483647;
+  for (int i = 0; i < MAX_PEERS; i++) {
+    if (peer_pid[i] == pid && peer_seen[i] > 0 && (tick_cnt - peer_seen[i]) <= PEER_TTL) {
+      slot = i;
+      break;
+    }
+    if (peer_seen[i] <= 0 || (tick_cnt - peer_seen[i]) > PEER_TTL) {
+      if (slot < 0) slot = i;
+    }
+    if (peer_seen[i] < oldest_t) { oldest_t = peer_seen[i]; oldest = i; }
+  }
+  if (slot < 0) slot = oldest;
+  int was_active = (peer_pid[slot] == pid && peer_seen[slot] > 0 && (tick_cnt - peer_seen[slot]) <= PEER_TTL);
+  peer_pid[slot] = pid;
+  peer_col[slot] = iclamp(col, 0, 15);
+  peer_seen[slot] = tick_cnt;
+  if (!was_active) {
+    peer_x[slot] = ART_W / 2;
+    peer_y[slot] = ART_H / 2;
+    peer_tx[slot] = ART_W / 2;
+    peer_ty[slot] = ART_H / 2;
+    peer_pulse[slot] = 36;
+    peer_stick[slot] = -9999;
+    if (is_new_out) {
+      snd_play(523, 70, 1, 22);
+      snd_play(659, 95, 1, 18);
+    }
+  }
+  return slot;
+}
+
+void poll_chan(void) {
+  for (int iter = 0; iter < 32; iter++) {
+    int n = chan_recv(recv_buf, 160);
+    if (n <= 0) break;
+    int kind = (unsigned char)recv_buf[0];
+    int p = parse_hex4(recv_buf, 1);
+    if (p < 0) continue;
+    int pid = parse_int_val & 65535;
+    if (pid == my_pid) {
+      my_pid = ((my_pid * 25173 + tick_cnt * 13849 + mx * 37 + my * 97 + 17) & 65535);
+      if (my_pid < 4096) my_pid += 4096;
+      continue;
+    }
+    if (kind == 'S') {
+      int tool, x0, y0, x1, y1, col, sz;
+      p = parse_int(recv_buf, p); if (p < 0) continue; tool = parse_int_val;
+      p = parse_int(recv_buf, p); if (p < 0) continue; x0 = parse_int_val;
+      p = parse_int(recv_buf, p); if (p < 0) continue; y0 = parse_int_val;
+      p = parse_int(recv_buf, p); if (p < 0) continue; x1 = parse_int_val;
+      p = parse_int(recv_buf, p); if (p < 0) continue; y1 = parse_int_val;
+      p = parse_int(recv_buf, p); if (p < 0) continue; col = iclamp(parse_int_val, 0, 15);
+      p = parse_int(recv_buf, p); if (p < 0) continue; sz = iclamp(parse_int_val, 1, 12);
+      int sl = touch_peer(pid, col, 1);
+      g_apply_sz = sz;
+      /* Smooth Bezier curve spline across chained remote brush segments (zero polygonal elbows!) */
+      if (tool == 0 && (tick_cnt - peer_stick[sl]) <= 24 &&
+          iabs(x0 - peer_sx[sl]) <= 4 && iabs(y0 - peer_sy[sl]) <= 4) {
+        int midx = (x0 + x1) >> 1;
+        int midy = (y0 + y1) >> 1;
+        g_bz_col = col;
+        g_bz_r0 = peer_ssz[sl] * 4;
+        g_bz_r1 = sz * 4;
+        art_quad_bezier(peer_smx[sl], peer_smy[sl], x0, y0, midx, midy);
+        /* Also extend gently to current live tip so stroke touches cursor with 0px gap */
+        g_r0_q4 = sz * 4;
+        g_r1_q4 = iclamp(sz * 4 - 2, 4, 48);
+        art_stroke_aa_q4(midx * 4 + 2, midy * 4 + 2, x1 * 4 + 2, y1 * 4 + 2, col);
+        peer_smx[sl] = midx;
+        peer_smy[sl] = midy;
+      } else if (tool == 0) {
+        int midx = (x0 + x1) >> 1;
+        int midy = (y0 + y1) >> 1;
+        g_r0_q4 = iclamp(sz * 3, 4, 48);
+        g_r1_q4 = sz * 4;
+        art_stroke_aa_q4(x0 * 4 + 2, y0 * 4 + 2, midx * 4 + 2, midy * 4 + 2, col);
+        peer_smx[sl] = midx;
+        peer_smy[sl] = midy;
+      } else {
+        apply_stroke_ex(tool, x0, y0, x1, y1, col);
+      }
+      peer_sx[sl] = x1;
+      peer_sy[sl] = y1;
+      peer_ssz[sl] = sz;
+      peer_stick[sl] = tick_cnt;
+
+      int cx = (tool == 3) ? x0 : x1;
+      int cy = (tool == 3) ? y0 : y1;
+      peer_tx[sl] = iclamp(cx, 0, ART_W - 1);
+      peer_ty[sl] = iclamp(cy, 0, ART_H - 1);
+      peer_pulse[sl] = 30;
+      spawn_spark(peer_tx[sl], peer_ty[sl], col, 4);
+      if (tick_cnt - last_remote_snd >= 18) {
+        snd_play(pal_hz[col], 26, 1, 11);
+        last_remote_snd = tick_cnt;
+      }
+    } else if (kind == 'P') {
+      int px, py, col;
+      p = parse_int(recv_buf, p); if (p < 0) continue; px = parse_int_val;
+      p = parse_int(recv_buf, p); if (p < 0) continue; py = parse_int_val;
+      p = parse_int(recv_buf, p); if (p < 0) continue; col = iclamp(parse_int_val, 0, 15);
+      int sl = touch_peer(pid, col, 1);
+      peer_tx[sl] = iclamp(px, 0, ART_W - 1);
+      peer_ty[sl] = iclamp(py, 0, ART_H - 1);
+    } else if (kind == 'C') {
+      undo_push();
+      for (int i = 0; i < ART_PX; i++) art[i] = 0;
+      int sl = touch_peer(pid, 1, 1);
+      peer_pulse[sl] = 40;
+      snd_play(310, 55, 2, 18);
+      snd_play(220, 75, 1, 15);
+    } else if (kind == 'H') {
+      int col = 7;
+      p = parse_int(recv_buf, p);
+      if (p >= 0) col = iclamp(parse_int_val, 0, 15);
+      touch_peer(pid, col, 1);
+    }
+  }
+}
+
+int count_active_peers(void) {
+  int c = 0;
+  for (int i = 0; i < MAX_PEERS; i++) {
+    if (peer_seen[i] > 0 && (tick_cnt - peer_seen[i]) <= PEER_TTL) c++;
+  }
+  return c;
+}
+
+/* ---- Initialization & Hooks ---- */
+int init(void) {
+  int br = 11; int bg = 14; int bb = 20;
+  art_lut[0] = rgb(br, bg, bb);
+  for (int c = 0; c < 16; c++) {
+    pal_col[c] = rgb(pal_r[c], pal_g[c], pal_b[c]);
+    for (int cov = 1; cov <= 15; cov++) {
+      int rr = br + ((pal_r[c] - br) * cov) / 15;
+      int gg = bg + ((pal_g[c] - bg) * cov) / 15;
+      int bb2 = bb + ((pal_b[c] - bb) * cov) / 15;
+      art_lut[(cov << 4) | c] = rgb(rr, gg, bb2);
+    }
+  }
+  for (int i = 0; i < MAX_PEERS; i++) {
+    peer_seen[i] = -9999; peer_pid[i] = 0; peer_stick[i] = -9999;
+  }
+  for (int i = 0; i < MAX_SPARKS; i++) sp_life[i] = 0;
+
+  int salt = 48271;
+  int slen = store_get("cj_salt", recv_buf, 64);
+  if (slen > 0 && parse_int(recv_buf, 0) >= 0) salt = parse_int_val;
+  salt = (salt * 1664525 + 1013904223) & 2147483647;
+  rng_state = salt ^ (krand() << 7) ^ 0x5A17;
+  buf_add_int(wire_buf, 0, 64, salt);
+  store_put("cj_salt", wire_buf);
+
+  my_pid = ((cj_rand() ^ (salt >> 8)) & 65535);
+  if (my_pid < 4096) my_pid += 4096;
+  my_cursor_col = 1 + (cj_rand() % 11);
+
+  cj_layout();
+  seed_centerpiece();
+  restore_from_disk();
+  tick_cnt = 10;
+  send_heartbeat_wire();
+  return 0;
+}
+
+int on_resize(int w, int h) {
+  cj_layout();
+  return 0;
+}
+
+int on_key(int code) {
+  if (code == '1') { cur_tool = 0; prev_draw_tool = 0; snd_play(620, 20, 2, 18); save_prefs(); }
+  else if (code == '2') { cur_tool = 1; prev_draw_tool = 1; snd_play(675, 20, 2, 18); save_prefs(); }
+  else if (code == '3') { cur_tool = 2; prev_draw_tool = 2; snd_play(730, 20, 2, 18); save_prefs(); }
+  else if (code == '4') { cur_tool = 3; prev_draw_tool = 3; snd_play(785, 20, 2, 18); save_prefs(); }
+  else if (code == '5') { cur_tool = 4; snd_play(840, 20, 2, 18); save_prefs(); }
+  else if (code == '6') { cur_tool = 5; snd_play(560, 20, 2, 18); save_prefs(); }
+  else if (code == '[' || code == '-') { brush_sz = iclamp(brush_sz - 1, 1, 12); snd_play(400 + brush_sz * 25, 16, 1, 14); save_prefs(); }
+  else if (code == ']' || code == '=' || code == '+') { brush_sz = iclamp(brush_sz + 1, 1, 12); snd_play(400 + brush_sz * 25, 16, 1, 14); save_prefs(); }
+  else if (code == 'm' || code == 'M') { sym_mode = (sym_mode + 1) % 3; snd_play(580 + sym_mode * 90, 26, 2, 18); save_prefs(); }
+  else if (code == 9 || code == 'g' || code == 'G') { show_grid = 1 - show_grid; snd_play(500, 18, 1, 14); save_prefs(); }
+  else if (code == 'z' || code == 'Z') { undo_pop(); }
+  else if (code == 10 || code == 'c' || code == 'C') {
+    undo_push();
+    for (int i = 0; i < ART_PX; i++) art[i] = 0;
+    log_n = 0; log_cleared = 1;
+    send_clear_wire();
+    save_strokes_disk();
+    snd_play(320, 55, 2, 20); snd_play(220, 75, 1, 16);
+  }
+  return 0;
+}
+
+int tick(void) {
+  tick_cnt++;
+  if (saved_flash > 0) saved_flash--;
+  poll_chan();
+
+  for (int i = 0; i < MAX_PEERS; i++) {
+    if (peer_seen[i] > 0 && (tick_cnt - peer_seen[i]) <= PEER_TTL) {
+      peer_x[i] += (peer_tx[i] - peer_x[i]) / 2;
+      peer_y[i] += (peer_ty[i] - peer_y[i]) / 2;
+      if (iabs(peer_tx[i] - peer_x[i]) <= 2) peer_x[i] = peer_tx[i];
+      if (iabs(peer_ty[i] - peer_y[i]) <= 2) peer_y[i] = peer_ty[i];
+      if (peer_pulse[i] > 0) peer_pulse[i]--;
+    }
+  }
+
+  for (int i = 0; i < MAX_SPARKS; i++) {
+    if (sp_life[i] > 0) {
+      sp_x[i] += sp_vx[i];
+      sp_y[i] += sp_vy[i];
+      sp_life[i]--;
+    }
+  }
+
+  if (presence_cd > 0) presence_cd--;
+  int ax = mx - board_x;
+  int ay = my - board_y;
+  int in_board = (ax >= 0 && ax < ART_W && ay >= 0 && ay < ART_H);
+  if (in_board && (mx != prev_mx || my != prev_my) && presence_cd <= 0) {
+    send_presence_wire(ax, ay);
+    presence_cd = 4;
+    prev_mx = mx;
+    prev_my = my;
+  }
+
+  hb_cd++;
+  if (hb_cd >= 180) {
+    hb_cd = 0;
+    send_heartbeat_wire();
+  }
+  return 0;
+}
+
+/* ---- Bespoke Studio Icons, Peer Cursors & Controls ---- */
+void draw_tool_icon(int t, int cx, int cy, int col) {
+  if (t == 0) {
+    draw_line(cx - 7, cy + 7, cx + 6, cy - 6, col);
+    draw_line(cx - 6, cy + 7, cx + 7, cy - 6, col);
+    draw_line(cx - 7, cy + 6, cx + 6, cy - 7, col);
+    fill_circle(cx - 6, cy + 6, 3, col);
+  } else if (t == 1) {
+    draw_line(cx - 7, cy + 6, cx + 7, cy - 6, col);
+    draw_line(cx - 7, cy + 7, cx + 7, cy - 5, col);
+    fill_circle(cx - 7, cy + 6, 2, col);
+    fill_circle(cx + 7, cy - 6, 2, col);
+  } else if (t == 2) {
+    fill_circle(cx, cy, 2, col);
+    px_set(cx - 6, cy - 4, col); px_set(cx - 4, cy - 7, col); px_set(cx + 5, cy - 5, col);
+    px_set(cx + 7, cy - 1, col); px_set(cx + 4, cy + 5, col); px_set(cx - 5, cy + 5, col);
+    px_set(cx - 7, cy + 1, col); px_set(cx + 1, cy - 7, col); px_set(cx - 1, cy + 7, col);
+    px_set(cx + 6, cy + 4, col);
+  } else if (t == 3) {
+    draw_line(cx, cy - 8, cx, cy + 8, col);
+    draw_line(cx - 8, cy, cx + 8, cy, col);
+    draw_line(cx - 5, cy - 5, cx + 5, cy + 5, col);
+    draw_line(cx - 5, cy + 5, cx + 5, cy - 5, col);
+    fill_circle(cx, cy, 2, col);
+  } else if (t == 4) {
+    draw_line(cx - 6, cy + 6, cx + 3, cy - 3, col);
+    draw_line(cx - 5, cy + 6, cx + 4, cy - 3, col);
+    draw_line(cx + 1, cy - 5, cx + 6, cy, col);
+    fill_circle(cx + 6, cy - 6, 3, col);
+    px_set(cx - 7, cy + 7, col);
+  } else {
+    fill_round_rect(cx - 7, cy - 5, 14, 10, 2, col);
+    fill_rect(cx - 5, cy - 3, 5, 6, rgb(20, 24, 32));
+  }
+}
+
+void draw_peer_cursor(int sx, int sy, int pid, int col_idx, int pulse) {
+  int r = pal_r[col_idx];
+  int g = pal_g[col_idx];
+  int b = pal_b[col_idx];
+  int c = pal_col[col_idx];
+
+  /* Luminous idempotent breathing radial aura */
+  int glow_r = 18 + (pulse >> 1);
+  int g2 = glow_r * glow_r;
+  int boost = (pulse > 0) ? 165 : 110;
+  for (int dy = -glow_r; dy <= glow_r; dy++) {
+    for (int dx = -glow_r; dx <= glow_r; dx++) {
+      int d2 = dx * dx + dy * dy;
+      if (d2 <= g2) {
+        int f = ((g2 - d2) * boost) / (g2 + 1);
+        px_glow(sx + dx, sy + dy, (r * f) >> 8, (g * f) >> 8, (b * f) >> 8);
+      }
+    }
+  }
+  if (pulse > 0) draw_circle(sx, sy, 8 + ((32 - pulse) >> 1), c);
+
+  /* Crisp pointer nib with dark contrast shadow */
+  for (int row = 0; row < 13; row++) {
+    int w = (row < 9) ? (row + 1) : (13 - row);
+    px_set(sx + w, sy + row + 1, rgb(6, 8, 12));
+    for (int col = 0; col < w; col++) {
+      int pcol = (col == 0 || row == 0 || col == w - 1) ? rgb(252, 254, 255) : c;
+      px_set(sx + col, sy + row, pcol);
+    }
+  }
+
+  /* Compact symmetrically padded rounded peer ID tag */
+  char tag[8];
+  tag[0] = '#';
+  buf_add_hex4(tag, 1, 8, pid);
+  int tw = draw_text_w(tag, 1);
+  int pw = tw + 12;
+  int tx = sx + 13;
+  int ty = sy + 11;
+  if (tx + pw > board_x + ART_W) tx = sx - pw - 4;
+  if (ty + 17 > board_y + ART_H) ty = sy - 19;
+  g_box_r = 4;
+  draw_rbox(tx, ty, pw, 16, rgb(12, 15, 22), c);
+  draw_text(tx + 6, ty + 5, tag, rgb(246, 250, 255), 1);
+}
+
+void draw_preview_line(int x0, int y0, int x1, int y1, int col) {
+  int dx = iabs(x1 - x0);
+  int sx = x0 < x1 ? 1 : -1;
+  int dy = -iabs(y1 - y0);
+  int sy = y0 < y1 ? 1 : -1;
+  int err = dx + dy;
+  int steps = 0;
+  while (steps < 2048) {
+    if ((steps & 3) < 2) px_set(board_x + x0, board_y + y0, col);
+    if (x0 == x1 && y0 == y1) break;
+    int e2 = err * 2;
+    if (e2 >= dy) { err += dy; x0 += sx; }
+    if (e2 <= dx) { err += dx; y0 += sy; }
+    steps++;
+  }
+}
+
+void draw_dock_btn(int x, int y, int w, int h, const char *lbl, int active) {
+  int hov = ui_hit(x, y, w, h);
+  int bg = active ? rgb(26, 52, 70) : (hov ? rgb(32, 38, 52) : rgb(22, 26, 35));
+  int brd = active ? rgb(72, 214, 236) : (hov ? rgb(74, 86, 112) : rgb(40, 48, 64));
+  int fg = active ? rgb(244, 250, 255) : (hov ? rgb(232, 238, 248) : rgb(164, 176, 198));
+  g_box_r = 5;
+  draw_rbox(x, y, w, h, bg, brd);
+  draw_text_center(x + w / 2, y + (h - 7) / 2, lbl, fg, 1);
+}
+
+/* Custom sleek brush slider with actual draggable circular thumb handle */
+int draw_size_slider(int x, int y, int w, int val, int col) {
+  int hov = ui_hit(x - 6, y - 6, w + 12, 24);
+  if (hov && mdown) {
+    int rel = iclamp(mx - x, 0, w);
+    val = 1 + ((rel * 11 + w / 2) / w);
+  }
+  val = iclamp(val, 1, 12);
+  int knob_x = x + ((val - 1) * w) / 11;
+  int cy = y + 6;
+  fill_round_rect(x, cy - 2, w, 5, 2, rgb(28, 34, 46));
+  if (knob_x > x) fill_round_rect(x, cy - 2, knob_x - x, 5, 2, col);
+  fill_circle(knob_x, cy, hov ? 7 : 6, rgb(246, 250, 255));
+  fill_circle(knob_x, cy, 4, col);
+  return val;
+}
+
+/* ---- Main 60 FPS Render & Interaction ---- */
+int render(int t) {
+  cj_layout();
+
+  int ax = mx - board_x;
+  int ay = my - board_y;
+  int in_board = (ax >= 0 && ax < ART_W && ay >= 0 && ay < ART_H);
+
+  /* ---- Artboard Interactive Painting ---- */
+  if (in_board && mclicked) {
+    if (cur_tool == 4) {
+      int pv = art[ay * ART_W + ax];
+      if ((pv >> 4) > 0) {
+        cur_col = pv & 15;
+        snd_play(pal_hz[cur_col], 45, 1, 22);
+        cur_tool = prev_draw_tool;
+        save_prefs();
+      } else {
+        snd_play(240, 25, 2, 14);
+      }
+    } else if (cur_tool == 3) {
+      undo_push();
+      commit_sym_stroke(3, ax, ay, stamp_kind, 0, cur_col);
+      spawn_spark(ax, ay, cur_col, 6);
+      snd_play(520, 42, 2, 22);
+      snd_play(780, 62, 1, 16);
+      save_strokes_disk();
+    } else {
+      undo_push();
+      painting = 1;
+      drag_x0 = ax;
+      drag_y0 = ay;
+      last_px = ax;
+      last_py = ay;
+      if (cur_tool == 0 || cur_tool == 2 || cur_tool == 5) {
+        commit_sym_stroke(cur_tool, ax, ay, ax, ay, cur_col);
+        snd_play(cur_tool == 5 ? 260 : 480, 14, 1, 10);
+      }
+    }
+  } else if (painting && mdown) {
+    int cx = iclamp(ax, 0, ART_W - 1);
+    int cy = iclamp(ay, 0, ART_H - 1);
+    if (cur_tool == 0 || cur_tool == 5) {
+      if (cx != last_px || cy != last_py) {
+        commit_sym_stroke(cur_tool, last_px, last_py, cx, cy, cur_col);
+        last_px = cx;
+        last_py = cy;
+      }
+    } else if (cur_tool == 2) {
+      if ((tick_cnt & 1) == 0) {
+        commit_sym_stroke(2, last_px, last_py, cx, cy, cur_col);
+        last_px = cx;
+        last_py = cy;
+      }
+    }
+  } else if (painting && !mdown) {
+    int cx = iclamp(ax, 0, ART_W - 1);
+    int cy = iclamp(ay, 0, ART_H - 1);
+    if (cur_tool == 1) {
+      commit_sym_stroke(1, drag_x0, drag_y0, cx, cy, cur_col);
+      spawn_spark(cx, cy, cur_col, 4);
+      snd_play(600, 26, 2, 16);
+    }
+    painting = 0;
+    save_strokes_disk();
+  }
+
+  /* ---- 1. Quiet Matte Desk Surround ---- */
+  clear_fb(rgb(13, 15, 20));
+  fill_rect(0, top_h, left_w, CK_H - top_h - bot_h, rgb(17, 20, 27));
+  fill_rect(left_w, top_h, 1, CK_H - top_h - bot_h, rgb(36, 43, 58));
+
+  /* ---- 2. Generous Studio Artboard (~86% of Viewport) ---- */
+  int vis_w = ART_W;
+  int vis_h = ART_H;
+  if (board_x + vis_w > CK_W - 8) vis_w = (CK_W - 8) - board_x;
+  if (board_y + vis_h > CK_H - bot_h - 8) vis_h = (CK_H - bot_h - 8) - board_y;
+
+  fill_rect(board_x + 4, board_y + 4, vis_w, vis_h, rgb(6, 8, 12));
+  stroke_rect(board_x - 2, board_y - 2, vis_w + 4, vis_h + 4, rgb(40, 48, 66));
+  stroke_rect(board_x - 1, board_y - 1, vis_w + 2, vis_h + 2, rgb(20, 25, 36));
+
+  if (board_y - 7 > top_h) {
+    for (int gx = 0; gx <= vis_w; gx += 32) {
+      int maj = ((gx & 127) == 0);
+      fill_rect(board_x + gx, board_y - (maj ? 6 : 4), 1, maj ? 4 : 2, maj ? rgb(76, 90, 118) : rgb(38, 46, 62));
+    }
+  }
+  if (board_x - 7 > left_w) {
+    for (int gy = 0; gy <= vis_h; gy += 32) {
+      int maj = ((gy & 127) == 0);
+      fill_rect(board_x - (maj ? 6 : 4), board_y + gy, maj ? 4 : 2, 1, maj ? rgb(76, 90, 118) : rgb(38, 46, 62));
+    }
+  }
+
+  /* Fast branchless 256-entry Anti-Aliased LUT blit */
+  for (int y = 0; y < vis_h; y++) {
+    int fb_row = (board_y + y) * CK_W + board_x;
+    int art_row = y * ART_W;
+    for (int x = 0; x < vis_w; x++) {
+      fb[fb_row + x] = art_lut[art[art_row + x]];
+    }
+  }
+
+  /* Sparse drafting grid overlay only on unpainted pixels */
+  if (show_grid) {
+    int bg_g1 = rgb(17, 22, 32);
+    int bg_g2 = rgb(24, 31, 46);
+    for (int y = 0; y < vis_h; y += 32) {
+      int gc = ((y & 127) == 0) ? bg_g2 : bg_g1;
+      int fb_row = (board_y + y) * CK_W + board_x;
+      int art_row = y * ART_W;
+      for (int x = 0; x < vis_w; x++) {
+        if ((art[art_row + x] >> 4) == 0) fb[fb_row + x] = gc;
+      }
+    }
+    for (int x = 0; x < vis_w; x += 32) {
+      int gc = ((x & 127) == 0) ? bg_g2 : bg_g1;
+      for (int y = 0; y < vis_h; y++) {
+        if ((art[y * ART_W + x] >> 4) == 0) fb[(board_y + y) * CK_W + board_x + x] = gc;
+      }
+    }
+  }
+
+  if (sym_mode >= 1) {
+    int sx = board_x + ART_W / 2;
+    for (int y = 0; y < vis_h; y += 6) fill_rect(sx, board_y + y, 1, 3, rgb(62, 168, 196));
+  }
+  if (sym_mode == 2) {
+    int sy = board_y + ART_H / 2;
+    for (int x = 0; x < vis_w; x += 6) fill_rect(board_x + x, sy, 3, 1, rgb(62, 168, 196));
+  }
+
+  if (painting && cur_tool == 1) {
+    int cx = iclamp(ax, 0, ART_W - 1);
+    int cy = iclamp(ay, 0, ART_H - 1);
+    int pc = pal_col[cur_col];
+    draw_preview_line(drag_x0, drag_y0, cx, cy, pc);
+    if (sym_mode >= 1) draw_preview_line(ART_W - 1 - drag_x0, drag_y0, ART_W - 1 - cx, cy, pc);
+    if (sym_mode == 2) {
+      draw_preview_line(drag_x0, ART_H - 1 - drag_y0, cx, ART_H - 1 - cy, pc);
+      draw_preview_line(ART_W - 1 - drag_x0, ART_H - 1 - drag_y0, ART_W - 1 - cx, ART_H - 1 - cy, pc);
+    }
+  }
+
+  if (in_board && ax < vis_w && ay < vis_h) {
+    int cr = (cur_tool == 5) ? (brush_sz + 3) : ((cur_tool == 2) ? (brush_sz * 3 + 4) : ((cur_tool == 3) ? (10 + brush_sz * 4) : brush_sz));
+    int cc = (cur_tool == 5) ? rgb(244, 120, 120) : rgb(230, 240, 250);
+    if (cr < 3) cr = 3;
+    draw_circle(board_x + ax, board_y + ay, cr, cc);
+    if (sym_mode >= 1) draw_circle(board_x + (ART_W - 1 - ax), board_y + ay, cr, rgb(80, 190, 210));
+    if (sym_mode == 2) {
+      draw_circle(board_x + ax, board_y + (ART_H - 1 - ay), cr, rgb(80, 190, 210));
+      draw_circle(board_x + (ART_W - 1 - ax), board_y + (ART_H - 1 - ay), cr, rgb(80, 190, 210));
+    }
+  }
+
+  for (int i = 0; i < MAX_SPARKS; i++) {
+    if (sp_life[i] > 0) {
+      int sx = board_x + (sp_x[i] >> 4);
+      int sy = board_y + (sp_y[i] >> 4);
+      int ci = sp_col[i];
+      int f = iclamp(sp_life[i] * 11, 30, 255);
+      px_glow(sx, sy, (pal_r[ci] * f) >> 8, (pal_g[ci] * f) >> 8, (pal_b[ci] * f) >> 8);
+      px_glow(sx + 1, sy, (pal_r[ci] * f) >> 9, (pal_g[ci] * f) >> 9, (pal_b[ci] * f) >> 9);
+      px_glow(sx, sy + 1, (pal_r[ci] * f) >> 9, (pal_g[ci] * f) >> 9, (pal_b[ci] * f) >> 9);
+    }
+  }
+
+  for (int i = 0; i < MAX_PEERS; i++) {
+    if (peer_seen[i] > 0 && (tick_cnt - peer_seen[i]) <= PEER_TTL) {
+      int sx = board_x + iclamp(peer_x[i], 0, vis_w - 1);
+      int sy = board_y + iclamp(peer_y[i], 0, vis_h - 1);
+      draw_peer_cursor(sx, sy, peer_pid[i], peer_col[i], peer_pulse[i]);
+    }
+  }
+
+  /* ---- 3. Minimal Slim Top Bar ---- */
+  fill_grad_v(0, 0, CK_W, top_h, rgb(23, 27, 36), rgb(16, 19, 26));
+  fill_rect(0, top_h - 1, CK_W, 1, rgb(38, 46, 62));
+
+  fill_round_rect(14, 10, 7, 7, 2, pal_col[1]);
+  fill_round_rect(23, 10, 7, 7, 2, pal_col[3]);
+  fill_round_rect(14, 19, 7, 7, 2, pal_col[7]);
+  fill_round_rect(23, 19, 7, 7, 2, pal_col[11]);
+  draw_text(40, 12, "CANVAS JAM", rgb(234, 240, 250), 2);
+
+  if (cur_tool == 3) {
+    int st_x = 186;
+    for (int k = 0; k < 3; k++) {
+      draw_dock_btn(st_x + k * 56, 8, 50, 22, stamp_label(k), stamp_kind == k);
+      if (ui_hit(st_x + k * 56, 8, 50, 22) && mclicked) {
+        stamp_kind = k;
+        snd_play(640 + k * 70, 24, 2, 18);
+        save_prefs();
+      }
+    }
+  } else if (in_board && ax < vis_w && ay < vis_h) {
+    char xy_s[24];
+    int xp = buf_add_int(xy_s, 0, 24, ax);
+    xp = buf_add_str(xy_s, xp, 24, ", ");
+    buf_add_int(xy_s, xp, 24, ay);
+    draw_text(188, 16, xy_s, rgb(104, 118, 144), 1);
+  }
+
+  if (saved_flash > 0) {
+    g_box_r = 5;
+    draw_rbox(366, 9, 54, 20, rgb(18, 42, 34), rgb(56, 188, 128));
+    draw_text_center(393, 16, "SAVED", rgb(134, 244, 186), 1);
+  }
+
+  int remote_n = count_active_peers();
+  int online_n = remote_n + 1;
+  char obuf[28];
+  int op = buf_add_int(obuf, 0, 28, online_n);
+  buf_add_str(obuf, op, 28, (online_n == 1) ? " PEER ONLINE" : " PEERS ONLINE");
+  int otw = draw_text_w(obuf, 1);
+  int badge_w = 12 + 8 + 8 + otw + 12;
+  int badge_x = CK_W - badge_w - 14;
+  int badge_bg = (remote_n > 0) ? rgb(16, 42, 36) : rgb(19, 24, 34);
+  int badge_brd = (remote_n > 0) ? rgb(62, 206, 144) : rgb(52, 66, 92);
+  g_box_r = 11;
+  draw_rbox(badge_x, 8, badge_w, 22, badge_bg, badge_brd);
+  fill_circle(badge_x + 15, 19, ((tick_cnt >> 4) & 1) ? 4 : 3,
+    (remote_n > 0) ? rgb(88, 246, 170) : rgb(92, 196, 238));
+  draw_text(badge_x + 28, 16, obuf, (remote_n > 0) ? rgb(168, 252, 208) : rgb(184, 210, 236), 1);
+
+  int pip_x = badge_x - 16;
+  fill_circle(pip_x, 19, 4, pal_col[my_cursor_col]);
+  draw_circle(pip_x, 19, 5, rgb(228, 236, 248));
+  pip_x -= 15;
+  for (int i = 0; i < MAX_PEERS; i++) {
+    if (peer_seen[i] > 0 && (tick_cnt - peer_seen[i]) <= PEER_TTL) {
+      fill_circle(pip_x, 19, 4, pal_col[peer_col[i]]);
+      pip_x -= 13;
+    }
+  }
+
+  /* ---- 4. Compact Vertical Left Tool Strip ---- */
+  int bx = 8;
+  int bw = left_w - 16;
+  for (int i = 0; i < 6; i++) {
+    int by = top_h + 14 + i * 62;
+    int act = (cur_tool == i);
+    int hov = ui_hit(bx, by, bw, 54);
+    int bg = act ? rgb(26, 52, 70) : (hov ? rgb(30, 36, 48) : rgb(21, 25, 34));
+    int brd = act ? pal_col[cur_col] : (hov ? rgb(72, 84, 108) : rgb(38, 45, 60));
+    int ic = act ? rgb(248, 252, 255) : (hov ? rgb(224, 232, 246) : rgb(154, 166, 190));
+    g_box_r = 7;
+    draw_rbox(bx, by, bw, 54, bg, brd);
+    draw_tool_icon(i, bx + bw / 2, by + 20, ic);
+    draw_text_center(bx + bw / 2, by + 39, tool_label(i), act ? rgb(244, 250, 255) : rgb(138, 150, 174), 1);
+    if (hov && mclicked) {
+      cur_tool = i;
+      if (i <= 3) prev_draw_tool = i;
+      snd_play(620 + i * 55, 22, 2, 18);
+      save_prefs();
+    }
+  }
+
+  int my0 = top_h + 404;
+  fill_rect(10, my0 - 10, bw - 4, 1, rgb(34, 41, 56));
+  for (int m = 0; m < 3; m++) {
+    int by = my0 + m * 34;
+    draw_dock_btn(bx, by, bw, 28, sym_label(m), sym_mode == m);
+    if (ui_hit(bx, by, bw, 28) && mclicked) {
+      sym_mode = m;
+      snd_play(560 + m * 85, 24, 2, 18);
+      save_prefs();
+    }
+  }
+
+  int gy_btn = CK_H - bot_h - 42;
+  fill_rect(10, gy_btn - 10, bw - 4, 1, rgb(34, 41, 56));
+  draw_dock_btn(bx, gy_btn, bw, 28, "GRID", show_grid);
+  if (ui_hit(bx, gy_btn, bw, 28) && mclicked) {
+    show_grid = 1 - show_grid;
+    snd_play(show_grid ? 540 : 420, 18, 1, 15);
+    save_prefs();
+  }
+
+  /* ---- 5. Unified Bottom Studio Palette, Size Slider & Action Dock ---- */
+  int dy = CK_H - bot_h;
+  fill_grad_v(0, dy, CK_W, bot_h, rgb(21, 25, 34), rgb(15, 18, 25));
+  fill_rect(0, dy, CK_W, 1, rgb(40, 48, 64));
+
+  int sw_x0 = 16;
+  int sw_w = 34;
+  int sw_h = 32;
+  int sw_gap = 6;
+  int sw_y = dy + (bot_h - sw_h) / 2;
+  for (int i = 0; i < 16; i++) {
+    int sx = sw_x0 + i * (sw_w + sw_gap);
+    int hov = ui_hit(sx, sw_y, sw_w, sw_h);
+    if (i == cur_col) {
+      fill_round_rect(sx, sw_y, sw_w, sw_h, 7, rgb(248, 250, 255));
+      fill_round_rect(sx + 2, sw_y + 2, sw_w - 4, sw_h - 4, 5, rgb(14, 17, 24));
+      fill_round_rect(sx + 4, sw_y + 4, sw_w - 8, sw_h - 8, 4, pal_col[i]);
+    } else if (hov) {
+      g_box_r = 6;
+      draw_rbox(sx, sw_y, sw_w, sw_h, pal_col[i], rgb(206, 216, 236));
+    } else {
+      g_box_r = 6;
+      draw_rbox(sx, sw_y, sw_w, sw_h, pal_col[i], rgb(34, 41, 56));
+    }
+    if (hov && mclicked) {
+      cur_col = i;
+      if (cur_tool == 5 || cur_tool == 4) cur_tool = prev_draw_tool;
+      snd_play(pal_hz[i], 38, 1, 20);
+      save_prefs();
+    }
+  }
+
+  int sep1 = sw_x0 + 16 * (sw_w + sw_gap) + 12;
+  fill_rect(sep1, dy + 11, 1, bot_h - 22, rgb(40, 48, 64));
+
+  int pv_x = sep1 + 26;
+  int pv_y = dy + bot_h / 2;
+  g_box_r = 6;
+  draw_rbox(pv_x - 16, pv_y - 16, 32, 32, rgb(11, 14, 20), rgb(40, 48, 64));
+  fill_circle(pv_x, pv_y, iclamp(brush_sz, 1, 12), (cur_tool == 5) ? rgb(240, 120, 120) : pal_col[cur_col]);
+
+  int sl_x = pv_x + 30;
+  int sl_w = 180;
+  int old_sz = brush_sz;
+  brush_sz = draw_size_slider(sl_x, pv_y - 6, sl_w, brush_sz, pal_col[cur_col]);
+  if (brush_sz != old_sz) {
+    snd_play(380 + brush_sz * 24, 14, 1, 12);
+    save_prefs();
+  }
+  char sz_s[12];
+  int sp = buf_add_int(sz_s, 0, 12, brush_sz);
+  buf_add_str(sz_s, sp, 12, " PX");
+  draw_text(sl_x + sl_w + 16, pv_y - 3, sz_s, rgb(216, 224, 240), 1);
+
+  int clr_w = 78;
+  int clr_x = CK_W - clr_w - 16;
+  int clr_y = dy + (bot_h - 32) / 2;
+  int clr_hov = ui_hit(clr_x, clr_y, clr_w, 32);
+  g_box_r = 6;
+  draw_rbox(clr_x, clr_y, clr_w, 32,
+    clr_hov ? rgb(92, 34, 42) : rgb(48, 22, 28),
+    clr_hov ? rgb(246, 112, 118) : rgb(138, 58, 68));
+  draw_text_center(clr_x + clr_w / 2, clr_y + 12, "CLEAR", rgb(252, 214, 216), 1);
+  if (clr_hov && mclicked) {
+    undo_push();
+    for (int i = 0; i < ART_PX; i++) art[i] = 0;
+    log_n = 0;
+    log_cleared = 1;
+    send_clear_wire();
+    save_strokes_disk();
+    snd_play(320, 55, 2, 22);
+    snd_play(220, 75, 1, 18);
+  }
+
+  int und_w = 90;
+  int und_x = clr_x - und_w - 10;
+  char ulbl[16];
+  int up = buf_add_str(ulbl, 0, 16, "UNDO (");
+  up = buf_add_int(ulbl, up, 16, undo_depth);
+  buf_add_ch(ulbl, up, 16, ')');
+  draw_dock_btn(und_x, clr_y, und_w, 32, ulbl, undo_depth > 0);
+  if (ui_hit(und_x, clr_y, und_w, 32) && mclicked && undo_depth > 0) {
+    undo_pop();
+  }
+
+  return 0;
+}
