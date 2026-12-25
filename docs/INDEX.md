@@ -77,7 +77,8 @@ Canonical current state is summarized in [**`CURRENT.md`**](CURRENT.md), backed 
 
 ## 3. Cold Isolated Audits (`audits/`)
 
-27 quarantined specialist reviews across 10 rounds ([`docs/audits/`](audits/)), including Round 10 ([`audit10_spell1_spec_and_kernel.md`](audits/audit10_spell1_spec_and_kernel.md) and [`audit10_ribosome_and_black_hole.md`](audits/audit10_ribosome_and_black_hole.md)).
+- [**`audits/11-CURRENT-STACK-COLD-AUDIT.md`**](audits/11-CURRENT-STACK-COLD-AUDIT.md) — **Current-Stack Cold Adversarial Audit (`GO`: 9.0 / 9.0 / 9.0 / 9.8).** Three-pass audit of the live 8-pin Worker + `#! rio` + Native Desktop Host + Magic Shell + CES LuaJIT Service + Autonomous `[AI]` Citizens + Flagship Worlds stack (`BLOCKED` @ `fdd6fe0` → `CONDITIONAL GO` @ `227ce9c` → **`GO`** @ `583c573`; all 20 findings + 4 residuals + 3 low items closed).
+- Historical archive: 27 quarantined specialist reviews across 10 earlier rounds ([`docs/audits/`](audits/)), including Round 10 ([`audit10_spell1_spec_and_kernel.md`](audits/audit10_spell1_spec_and_kernel.md) and [`audit10_ribosome_and_black_hole.md`](audits/audit10_ribosome_and_black_hole.md)).
 
 ## 4. Runnable Prototypes (`../lab/`)
 

@@ -1587,6 +1587,9 @@
           '(set! __host_dispatch _dispatch)',
           `(set! ${vmDispatchSym} _dispatch)\n        (set! __host_dispatch (fn (& _) (_error "E_NO_PIN: host dispatch sealed")))`,
         );
+      if (sealedHarness === String(payload.harness) || !sealedHarness.includes(`(set! ${vmDispatchSym} _dispatch)`)) {
+        throw new Error('E_SEAL: harness dispatch seal failed');
+      }
       runJson(sealedHarness);
       runJson(`(__host_init_harness ${JSON.stringify(vmSecret)})`);
     }
