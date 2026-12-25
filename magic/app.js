@@ -369,6 +369,16 @@
 
   let bootRefHandler = null;
   let bootSrcHandler = null;
+  const BOOT_BAR_H = 26;
+  const bootStack = [];
+  let bootBarEl = null;
+  function currentViewport() {
+    const barH = bootStack.length > 0 ? BOOT_BAR_H : 0;
+    return {
+      w: Math.max(320, Math.floor(window.innerWidth || 1280)),
+      h: Math.max(200, Math.floor((window.innerHeight || 800) - barH)),
+    };
+  }
   const host = await H.createHost({
     payload: PAYLOAD,
     wasmDeflateB64: WASM_DEFLATE_B64,
@@ -380,10 +390,7 @@
     channelTopic: 'spell-magic-chan-v1',
     roomWsUrl: machineWsUrl,
     initialStore: initialMachineKv,
-    getViewport: () => ({
-      w: Math.max(320, Math.floor(window.innerWidth || 1280)),
-      h: Math.max(200, Math.floor(window.innerHeight || 800)),
-    }),
+    getViewport: currentViewport,
     onRoomMessage(d) { if (onMachineMsgRef) onMachineMsgRef(d); },
     onCasPut(hash, txt) { putRamCas(hash, txt); idbPut(hash, txt).catch(() => {}); },
     onStorePut(k, v) { putMachineKv(k, v).catch(() => {}); },
@@ -801,7 +808,52 @@
     return Promise.resolve(false);
   }
 
-  const bootStack = [];
+  function prettyBootName(rec) {
+    const raw = String((rec && (rec.title || rec.name)) || '').trim();
+    if (!raw || /^c-[0-9a-f]{8,}(\.spell)?$/i.test(raw)) return 'previous';
+    return raw.replace(/(\.c)?\.spell$/i, '');
+  }
+  function triggerBootBack() {
+    if (bootStack.length === 0) return;
+    if (history.state && Number(history.state.spellBootDepth) > 0) {
+      try { history.back(); return; } catch (_) {}
+    }
+    popBootParent().catch(handleRuntimeError);
+  }
+  function syncBootBar() {
+    if (typeof document === 'undefined' || !document.body) return;
+    if (bootStack.length === 0) {
+      document.documentElement.style.removeProperty('--boot-bar-h');
+      if (bootBarEl && bootBarEl.parentNode) bootBarEl.parentNode.removeChild(bootBarEl);
+      bootBarEl = null;
+      return;
+    }
+    document.documentElement.style.setProperty('--boot-bar-h', BOOT_BAR_H + 'px');
+    const parent = bootStack[bootStack.length - 1];
+    const parentLbl = prettyBootName(parent);
+    const childLbl = prettyBootName(curWorld);
+    if (!bootBarEl) {
+      bootBarEl = document.createElement('div');
+      bootBarEl.id = 'boot-return-bar';
+      bootBarEl.className = 'boot-return-bar';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.id = 'boot-return-btn';
+      btn.className = 'boot-return-btn';
+      btn.addEventListener('click', () => triggerBootBack());
+      const cur = document.createElement('span');
+      cur.className = 'boot-return-cur';
+      const hint = document.createElement('span');
+      hint.className = 'boot-return-hint';
+      hint.textContent = 'Shift+Esc / Back';
+      bootBarEl.appendChild(btn);
+      bootBarEl.appendChild(cur);
+      bootBarEl.appendChild(hint);
+      document.body.insertBefore(bootBarEl, document.body.firstChild);
+    }
+    bootBarEl.children[0].textContent = parentLbl === 'previous' ? '← Back' : ('← Return to ' + parentLbl);
+    bootBarEl.children[1].textContent = childLbl && childLbl !== 'previous' ? ('running ' + childLbl) : '';
+  }
   function snapshotParent() {
     if (!curWorld || !curWorld.source) return null;
     return {
@@ -816,11 +868,17 @@
     if (!parent) return;
     bootStack.push(parent);
     if (bootStack.length > 16) bootStack.shift();
+    syncBootBar();
+    const vp = currentViewport();
+    if (curWorld && typeof host.sendResize === 'function') {
+      host.sendResize(vp.w, vp.h).then(() => { dirty = true; }).catch(() => {});
+    }
     try { history.pushState({ spellBootDepth: bootStack.length }, ''); } catch (_) {}
   }
   async function popBootParent() {
     if (bootStack.length === 0) return false;
     const prev = bootStack.pop();
+    syncBootBar();
     viewingImmutable = Boolean(prev.viewingImmutable);
     return runSpell({
       name: prev.name,
@@ -916,10 +974,7 @@
     if (e.key === 'Escape' && e.shiftKey && bootStack.length > 0) {
       e.preventDefault();
       e.stopPropagation();
-      if (history.state && Number(history.state.spellBootDepth) > 0) {
-        try { history.back(); return; } catch (_) {}
-      }
-      popBootParent().catch(handleRuntimeError);
+      triggerBootBack();
     }
   }, true);
   canvas.addEventListener('keydown', (e) => {
@@ -948,10 +1003,8 @@
     resizeTimer = setTimeout(() => {
       resizeTimer = null;
       if (!paused && curWorld && typeof host.sendResize === 'function') {
-        host.sendResize(
-          Math.max(320, Math.floor(window.innerWidth || 1280)),
-          Math.max(200, Math.floor(window.innerHeight || 800))
-        ).then(() => { dirty = true; }).catch(() => {});
+        const vp = currentViewport();
+        host.sendResize(vp.w, vp.h).then(() => { dirty = true; }).catch(() => {});
       }
     }, 80);
   });
@@ -975,6 +1028,7 @@
     if (!source) return;
     lastCastKey = key;
     bootStack.length = 0;
+    syncBootBar();
     viewingImmutable = false;
     await runSpell(Object.assign({}, data, { source, persist: true }));
   }
@@ -1014,6 +1068,7 @@
       } else if (d.type === 'reset') {
         lastCastKey = '';
         bootStack.length = 0;
+        syncBootBar();
         await clearMachineState();
         await bootEmptyMachine();
       }

@@ -1,5 +1,5 @@
 #! c-kit
-/* Bare-metal empty machine state: shows ONLY this machine's private MCP cable. */
+/* Bare-metal empty machine: private MCP cable + quiet zero-dead-end starters. */
 #ifndef MACHINE_MCP_URL
 #define MACHINE_MCP_URL ""
 #endif
@@ -7,27 +7,57 @@
 int copied_ticks = 0;
 int frame_w(void) { return 0; }
 
+int draw_chip(int x, int y, int w, int h, const char *lbl) {
+  int hov = ui_hit(x, y, w, h);
+  fill_round_rect(x, y, w, h, 4, hov ? rgb(26, 32, 44) : rgb(17, 20, 26));
+  stroke_rect(x, y, w, h, hov ? rgb(98, 198, 218) : rgb(42, 48, 60));
+  draw_text_center(x + w / 2, y + (h - 7) / 2, lbl, hov ? rgb(242, 246, 252) : rgb(172, 182, 198), 1);
+  return (hov && mclicked) ? 1 : 0;
+}
+
 int render(int t) {
   clear_fb(rgb(11, 12, 14));
   const char *url = MACHINE_MCP_URL;
-  int cy = CK_H / 2;
+  int cy = CK_H / 2 - 22;
   if (url[0] != 0) {
     int sc = (CK_W >= 900) ? 2 : 1;
     int tw = draw_text_w(url, sc);
-    if (tw > CK_W - 48 && sc > 1) { sc = 1; tw = draw_text_w(url, 1); }
+    if (tw > CK_W - 64 && sc > 1) { sc = 1; tw = draw_text_w(url, 1); }
     int ux = (CK_W - tw) / 2;
     int uy = cy - (7 * sc) / 2;
-    int hov = ui_hit(ux - 16, uy - 12, tw + 32, 7 * sc + 24);
-    if (hov) stroke_rect(ux - 14, uy - 10, tw + 28, 7 * sc + 20, rgb(56, 62, 74));
-    draw_text(ux, uy, url, hov ? rgb(240, 244, 250) : rgb(186, 194, 206), sc);
-    if (mclicked) {
+    int bx = ux - 18;
+    int by = uy - 12;
+    int bw = tw + 36;
+    int bh = 7 * sc + 24;
+    int hov = ui_hit(bx, by, bw, bh);
+    fill_round_rect(bx, by, bw, bh, 5, hov ? rgb(20, 24, 32) : rgb(15, 17, 21));
+    stroke_rect(bx, by, bw, bh, copied_ticks > 0 ? rgb(94, 196, 134) : (hov ? rgb(98, 198, 218) : rgb(38, 44, 56)));
+    draw_text(ux, uy, url, hov ? rgb(244, 248, 252) : rgb(204, 212, 224), sc);
+    if (hov && mclicked) {
       sys_copy(url);
-      copied_ticks = 90;
+      snd_play(660, 40, 1, 24);
+      copied_ticks = 110;
     }
+    int sub_y = by + bh + 14;
     if (copied_ticks > 0) {
       copied_ticks--;
-      const char *msg = "copied";
-      draw_text((CK_W - draw_text_w(msg, 1)) / 2, uy + 7 * sc + 18, msg, rgb(126, 214, 152), 1);
+      draw_text_center(CK_W / 2, sub_y, "copied MCP URL to clipboard", rgb(126, 218, 158), 1);
+    } else {
+      draw_text_center(CK_W / 2, sub_y, "click URL to copy  -  connect your AI agent via MCP", rgb(116, 126, 142), 1);
+    }
+
+    int row_y = sub_y + 38;
+    int cw = 118;
+    int ch = 26;
+    int gap = 14;
+    int rx = CK_W / 2 - (cw * 2 + gap) / 2;
+    if (draw_chip(rx, row_y, cw, ch, "Graphite OS")) {
+      snd_play(520, 45, 1, 24);
+      sys_boot("/c/7f31a49e962137656f31910617bcb2ee4059c48f2775d6f4b7d1cd944213567a");
+    }
+    if (draw_chip(rx + cw + gap, row_y, cw, ch, "Spell IDE")) {
+      snd_play(580, 45, 1, 24);
+      sys_boot("/c/6887a21ebc8b4f4d5889905e001a3f961087ed861e54e90b37bb92495070e58d");
     }
   }
   return 0;
