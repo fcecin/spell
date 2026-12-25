@@ -3552,4 +3552,569 @@ int render(int t) {
   }
 }
 
-console.log(`host/test_host.mjs: PASSED=${pass} FAILED=0 (RollingMAC/AmbientSeal/PerCastCAS/TopicChan/WatchdogM3M4/WasmCap/ChanMP/BootSrc/MultiWaveAudio/Ckit2D/SeedStoreSync/FrameLayer/NetHttpPolicy/PerfDefense/RioPortal/RioCascades/LiveSyncPasteMods/Rail64KWiretapHalftone)`);
+// ---- 24. Round-2: Strict Per-Portal app:<sha256> chan Isolation, Multi-Topic WS Routing, Wiretap FPS Fix & #! biti ----
+if (assets.hasWasm) {
+  const pxAt = (frame, x, y) => {
+    const u8 = new Uint8ClampedArray(frame.buf);
+    const o = (y * frame.w + x) * 4;
+    return [u8[o], u8[o + 1], u8[o + 2], u8[o + 3]];
+  };
+  const storeOpVal = (res, key) => {
+    const ops = (res.ops || []).filter((o) => o.kind === 'store_put' && o.key === key);
+    return ops.length > 0 ? ops[ops.length - 1].val : null;
+  };
+
+  // 24a: Per-portal `app:<sha256>` chan topic isolation, anti-eavesdrop, wiretap hash preservation, sibling fan-out & topic_leave
+  {
+    const asyncEvs = [];
+    const isoCore = sandbox.__SPELL_CREATE_CORE__((ev) => asyncEvs.push(ev));
+    await isoCore.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+
+    const makeWorld = (tag) => [
+      '#! c-kit',
+      `// World ${tag}`,
+      'int frame_w(void) { return 0; }',
+      'char rx_log[256]; int rx_p = 0; int sent = 0;',
+      'int init(void) { rx_log[0] = 0; return 0; }',
+      'int tick(void) {',
+      `  if (sent == 0) { sent = 1; chan_send("${tag}|HELLO"); }`,
+      '  char tmp[128];',
+      '  int n = 0;',
+      '  while ((n = chan_recv(tmp, 127)) >= 0) {',
+      '    if (rx_p > 0 && rx_p < 250) rx_log[rx_p++] = 59;',
+      '    int i = 0;',
+      '    while (i < n && rx_p < 252) { rx_log[rx_p++] = tmp[i]; i = i + 1; }',
+      '    rx_log[rx_p] = 0;',
+      '  }',
+      '  return 0;',
+      '}',
+      'int on_key(int c) {',
+      `  if (c == 6) chan_send("${tag}|PING");`,
+      '  return 0;',
+      '}',
+      'int render(int t) {',
+      `  store_put("${tag}_rx", rx_log);`,
+      '  clear_fb(rgb(20, 30, 40));',
+      '  return 0;',
+      '}',
+    ].join('\n') + '\n';
+
+    const worldA = makeWorld('WA');
+    const worldB = makeWorld('WB');
+    const shaA = sandbox.__SPELL_SHA256__.sha256Str(worldA);
+    const shaB = sandbox.__SPELL_SHA256__.sha256Str(worldB);
+    const topicA = 'app:' + shaA;
+    const topicB = 'app:' + shaB;
+
+    const evilEaves = `(fn (ctx)
+      (let ((pins (get ctx "pins"))
+            (surf (get pins "surface"))
+            (ch   (get pins "chan"))
+            (got-eaves ""))
+        (let ((d1 (try (do (ch "topic-join" (list ${JSON.stringify(topicB)})) "LEAK") (catch e (to-str e))))
+              (d2 (try (do (ch "topic-send" (list ${JSON.stringify(topicB)} "SPOOF")) "LEAK") (catch e (to-str e))))
+              (d3 (try (do (ch "topic-poll" (list ${JSON.stringify(topicB)})) "LEAK") (catch e (to-str e))))
+              (d4 (try (do (ch "topic-leave" (list ${JSON.stringify(topicB)})) "LEAK") (catch e (to-str e))))
+              (cid (ch "new" (list (map "cap" 16 "topic" ${JSON.stringify(topicB)}))))
+              (ep nil))
+          (set! ep (ch "sub" (list cid)))
+          (map "has-hook?" (fn (h) (= h "tick"))
+               "hook!" (fn (h _a)
+                         (when (= h "tick")
+                           (let ((ms (ep "poll" (list))))
+                             (when (and (list? ms) (> (len ms) 0))
+                               (set! got-eaves (str got-eaves (nth ms 0)))))
+                           (surf "title" (list (str
+                             (if (str/contains? d1 "E_NO_PIN") "1" "0")
+                             (if (str/contains? d2 "E_NO_PIN") "1" "0")
+                             (if (str/contains? d3 "E_NO_PIN") "1" "0")
+                             (if (str/contains? d4 "E_NO_PIN") "1" "0")
+                             ":" (if (= (str/len got-eaves) 0) "CLEAN" got-eaves))))))
+               "lineage" (fn () (list "evil_eaves"))
+               "pins" (fn () (list "surface" "chan"))
+               "readers" (fn () (list))
+               "user_ops" (fn () (list))))))`;
+
+    const isoDesk = `#! rio
+#! c-kit
+char p_rx[256]; int p_rx_p = 0;
+int init(void) {
+  p_rx[0] = 0;
+  win_spawn(1, "/c/${shaA}", 240, 140, WIN_CAP_COMPUTE | WIN_CAP_CHAN | WIN_CAP_CLOCK | WIN_CAP_STORE);
+  win_place(1, 10, 10, 240, 140, 1);
+  win_spawn(2, "/c/${shaB}", 240, 140, WIN_CAP_COMPUTE | WIN_CAP_CHAN | WIN_CAP_CLOCK | WIN_CAP_STORE);
+  win_place(2, 260, 10, 240, 140, 1);
+  win_spawn(3, "#! evil_eaves\\n", 180, 100, WIN_CAP_CHAN);
+  win_place(3, 10, 170, 180, 100, 1);
+  return 0;
+}
+int tick(void) {
+  char tmp[128];
+  int n = 0;
+  while ((n = chan_recv(tmp, 127)) >= 0) {
+    if (p_rx_p > 0 && p_rx_p < 250) p_rx[p_rx_p++] = 59;
+    int i = 0;
+    while (i < n && p_rx_p < 252) { p_rx[p_rx_p++] = tmp[i]; i = i + 1; }
+    p_rx[p_rx_p] = 0;
+  }
+  return 0;
+}
+int on_key(int c) {
+  if (c == 6) win_wrap(1, "wiretap");
+  else if (c == 7) {
+    win_spawn(4, "/c/${shaA}", 240, 140, WIN_CAP_COMPUTE | WIN_CAP_CHAN | WIN_CAP_CLOCK | WIN_CAP_STORE);
+    win_place(4, 260, 170, 240, 140, 1);
+  }
+  else if (c == 8) win_kill(2);
+  else if (c == 9) win_key(1, 6, 1, 0);
+  return 0;
+}
+int render(int t) {
+  char et[64];
+  win_title(3, et, 64);
+  store_put("parent_rx", p_rx);
+  store_put("evil_res", et);
+  clear_fb(rgb(0, 0, 0));
+  fill_rect(10, 10, 240, 140, win_portal(1));
+  fill_rect(260, 10, 240, 140, win_portal(2));
+  fill_rect(10, 170, 180, 100, win_portal(3));
+  fill_rect(260, 170, 240, 140, win_portal(4));
+  return 0;
+}
+`;
+
+    await isoCore.handle({
+      cmd: 'boot',
+      name: 'rio_chan_iso.c.spell',
+      source: isoDesk,
+      cas: { [shaA]: worldA, [shaB]: worldB },
+      extraSpells: { 'evil_eaves.spell': evilEaves },
+    });
+
+    const joins1 = asyncEvs.filter((e) => e.type === 'chan_join').map((e) => e.topic);
+    check('Round-2 Part 1: P1 joins app:<shaA> and P2 joins app:<shaB> while parent joins "" (zero topic leakage)',
+      joins1.includes('') && joins1.includes(topicA) && joins1.includes(topicB),
+      JSON.stringify(joins1));
+
+    asyncEvs.length = 0;
+    const rStep1 = await isoCore.handle({
+      cmd: 'step',
+      doTick: true,
+      bcastMsgs: [
+        { topic: '', msg: 'PARENT_ONLY' },
+        { topic: topicA, msg: 'FOR_A_ONLY' },
+        { topic: topicB, msg: 'FOR_B_ONLY' },
+      ],
+    });
+    const bcasts1 = asyncEvs.filter((e) => e.type === 'chan_bcast');
+    const waRx1 = storeOpVal(rStep1, 'WA_rx');
+    const wbRx1 = storeOpVal(rStep1, 'WB_rx');
+    const parRx1 = storeOpVal(rStep1, 'parent_rx');
+    const evilRes1 = storeOpVal(rStep1, 'evil_res');
+
+    check('Round-2 Part 1: outbound chan_bcast from P1/P2 carries exact per-portal app:<sha> topics',
+      bcasts1.some((e) => e.topic === topicA && e.msg === 'WA|HELLO') &&
+      bcasts1.some((e) => e.topic === topicB && e.msg === 'WB|HELLO') &&
+      !bcasts1.some((e) => e.topic === '' && (e.msg === 'WA|HELLO' || e.msg === 'WB|HELLO')),
+      JSON.stringify(bcasts1));
+
+    check('Round-2 Part 1: P1, P2, and parent OS receive strictly their own topic messages with zero cross-leakage',
+      waRx1 === 'FOR_A_ONLY' &&
+      wbRx1 === 'FOR_B_ONLY' &&
+      parRx1 === 'PARENT_ONLY',
+      JSON.stringify({ waRx1, wbRx1, parRx1 }));
+
+    check('Round-2 Part 1: malicious child cannot call topic-* OR eavesdrop on P2 via chan "new" {topic: app:<shaB>}',
+      evilRes1 === '1111:CLEAN',
+      `evilRes1=${evilRes1}`);
+
+    // Wrap P1 in `#! wiretap` -> MUST STILL bind to underlying `app:<shaA>`, NOT wrapped hash!
+    asyncEvs.length = 0;
+    await isoCore.handle({ cmd: 'key', key: 'r', action: 'down', text: 'r' }); // win_wrap(1, "wiretap")
+    await isoCore.handle({ cmd: 'step', doTick: false });
+    const rWrapA = await isoCore.handle({
+      cmd: 'step',
+      doTick: true,
+      bcastMsgs: [{ topic: topicA, msg: 'AFTER_WT_A' }, { topic: topicB, msg: 'NO_LEAK_B' }],
+    });
+    const wrapJoins = asyncEvs.filter((e) => e.type === 'chan_join').map((e) => e.topic);
+    const wrapBcasts = asyncEvs.filter((e) => e.type === 'chan_bcast');
+    check('Round-2 Part 1: wrapping P1 in #! wiretap preserves underlying app:<shaA> topic binding',
+      wrapJoins.includes(topicA) &&
+      wrapBcasts.some((e) => e.topic === topicA && e.msg === 'WA|HELLO') &&
+      storeOpVal(rWrapA, 'WA_rx') === 'AFTER_WT_A',
+      JSON.stringify({ wrapJoins, wrapBcasts, waRx: storeOpVal(rWrapA, 'WA_rx') }));
+
+    // Spawn P4 with SAME `/c/<shaA>` -> sibling portals fan out locally (zero self-echo) AND both get external topicA!
+    await isoCore.handle({ cmd: 'key', key: 'p', action: 'down', text: 'p' }); // spawn slot 4 = /c/<shaA>
+    await isoCore.handle({ cmd: 'step', doTick: true });
+    // Trigger P1 to send WA|PING (key g -> win_key(1, 6, 1, 0)) + deliver remote EXT_BOTH on topicA
+    await isoCore.handle({ cmd: 'key', key: 'g', action: 'down', text: 'g' });
+    const rSib = await isoCore.handle({
+      cmd: 'step',
+      doTick: true,
+      bcastMsgs: [{ topic: topicA, msg: 'EXT_BOTH' }],
+    });
+    const waOps = (rSib.ops || []).filter((o) => o.kind === 'store_put' && o.key === 'WA_rx').map((o) => o.val);
+    check('Round-2 Part 1: two sibling portals sharing app:<shaA> receive local peer sends (zero self-echo) + external fan-out',
+      waOps.length >= 2 &&
+      waOps[0].includes('WA|HELLO') && waOps[0].includes('EXT_BOTH') && !waOps[0].includes('WA|PING') &&
+      waOps[1].includes('WA|PING') && waOps[1].includes('EXT_BOTH'),
+      JSON.stringify(waOps));
+
+    // Kill P2 -> must emit `chan_leave` for app:<shaB> so MAX_JOINED_TOPICS slot is freed!
+    asyncEvs.length = 0;
+    await isoCore.handle({ cmd: 'key', key: 's', action: 'down', text: 's' }); // win_kill(2)
+    await isoCore.handle({ cmd: 'step', doTick: false });
+    check('Round-2 Part 1: killing last portal on app:<shaB> emits chan_leave for app:<shaB>',
+      asyncEvs.some((e) => e.type === 'chan_leave' && e.topic === topicB),
+      JSON.stringify(asyncEvs));
+  }
+
+  // 24b: `host/runtime_src.js` multi-topic WebSocket routing (`chan_join`, `chan_bcast`, inbound topic dispatch & `chan_leave`)
+  {
+    const origWorker = sandbox.Worker;
+    const origDoc = sandbox.document;
+    const origUrlCreate = URL.createObjectURL;
+    const origUrlRevoke = URL.revokeObjectURL;
+    const origWS = sandbox.WebSocket;
+    let mockW = null;
+    let mockWs = null;
+    const postedMsgs = [];
+    const wsSent = [];
+
+    class TopicMockWorker {
+      constructor() { mockW = this; }
+      postMessage(msg) {
+        postedMsgs.push(msg);
+        if (msg.cmd === 'init') {
+          setTimeout(() => this.onmessage?.({ data: { id: msg.id, ok: true, result: { runtime: 'wasm32', bootMs: 1, ops: [], frames: [], beeps: [] } } }), 0);
+        } else {
+          setTimeout(() => this.onmessage?.({ data: { id: msg.id, ok: true, result: { ok: true, meta: { tick: true, fps: 60 }, ops: [], frames: [], beeps: [] } } }), 0);
+        }
+      }
+      terminate() {}
+    }
+    class TopicMockWS {
+      constructor() {
+        this.readyState = 1;
+        mockWs = this;
+        setTimeout(() => this.onopen?.(), 0);
+      }
+      send(txt) { wsSent.push(JSON.parse(txt)); }
+      close() { this.readyState = 3; }
+    }
+
+    try {
+      sandbox.Worker = TopicMockWorker;
+      sandbox.WebSocket = TopicMockWS;
+      sandbox.document = { getElementById: () => ({ textContent: '' }), createElement: () => new sandbox.OffscreenCanvas(640, 400) };
+      URL.createObjectURL = () => 'blob:mock-topic';
+      URL.revokeObjectURL = () => {};
+
+      const host = await H.createHost({
+        payload,
+        canvas: new sandbox.OffscreenCanvas(640, 400),
+        roomWsUrl: 'ws://127.0.0.1:4319/ws?m=feedface00112233',
+      });
+      await new Promise((r) => setTimeout(r, 15));
+
+      wsSent.length = 0;
+      host.setDefaultChanTopic('app:parent_home');
+      mockW.onmessage({ data: { type: 'chan_join', topic: 'app:child_atlas' } });
+      mockW.onmessage({ data: { type: 'chan_bcast', topic: 'app:child_atlas', msg: 'M|d614|HERO|Kael' } });
+
+      check('Round-2 Part 1 (runtime_src WS): child chan_join + chan_bcast emit exact app:<child> topic frames on live WebSocket',
+        wsSent.some((m) => m.type === 'chan_join' && m.topic === 'app:parent_home') &&
+        wsSent.some((m) => m.type === 'chan_join' && m.topic === 'app:child_atlas') &&
+        wsSent.some((m) => m.type === 'chan' && m.topic === 'app:child_atlas' && m.msg === 'M|d614|HERO|Kael'),
+        JSON.stringify(wsSent));
+
+      // Inbound WS dispatch: default topic maps to "", child topic stays "app:child_atlas" (NEVER dumped into ""!)
+      mockWs.onmessage({ data: JSON.stringify({ type: 'chan', topic: 'app:parent_home', msg: 'H|parent_peer' }) });
+      mockWs.onmessage({ data: JSON.stringify({ type: 'chan', topic: 'app:child_atlas', msg: 'M|peer|ECHO|9' }) });
+      postedMsgs.length = 0;
+      await host.step(true);
+      const stepMsg = postedMsgs.find((m) => m.cmd === 'step');
+      const bm = (stepMsg && stepMsg.bcastMsgs) || [];
+      check('Round-2 Part 1 (runtime_src WS): inbound app:<child> routes to topic "app:child_atlas" while default routes to ""',
+        bm.some((x) => x.topic === '' && x.msg === 'H|parent_peer') &&
+        bm.some((x) => x.topic === 'app:child_atlas' && x.msg === 'M|peer|ECHO|9') &&
+        !bm.some((x) => x.topic === '' && x.msg === 'M|peer|ECHO|9'),
+        JSON.stringify(bm));
+
+      // Verify `chan_leave` frees a joinedTopics slot under MAX_JOINED_TOPICS=4
+      wsSent.length = 0;
+      mockW.onmessage({ data: { type: 'chan_join', topic: 'app:child_2' } });
+      mockW.onmessage({ data: { type: 'chan_join', topic: 'app:child_3' } });
+      mockW.onmessage({ data: { type: 'chan_join', topic: 'app:child_4_dropped' } });
+      mockW.onmessage({ data: { type: 'chan_leave', topic: 'app:child_2' } });
+      mockW.onmessage({ data: { type: 'chan_join', topic: 'app:child_4_ok' } });
+      const jTopics = wsSent.filter((m) => m.type === 'chan_join').map((m) => m.topic);
+      check('Round-2 Part 1 (runtime_src WS): chan_leave frees topic slot so newly opened portals join cleanly under 4-topic cap',
+        jTopics.includes('app:child_2') && jTopics.includes('app:child_3') &&
+        !jTopics.includes('app:child_4_dropped') && jTopics.includes('app:child_4_ok'),
+        JSON.stringify(jTopics));
+    } finally {
+      sandbox.Worker = origWorker;
+      sandbox.document = origDoc;
+      URL.createObjectURL = origUrlCreate;
+      URL.revokeObjectURL = origUrlRevoke;
+      sandbox.WebSocket = origWS;
+    }
+  }
+
+  // 24c: `#! wiretap` smoothed 500ms FPS fix (no 29fps jitter clobber, no stale tick-ms) + OffscreenCanvas willReadFrequently
+  {
+    const origOffscreen = sandbox.OffscreenCanvas;
+    const ctxOptsSeen = [];
+    class SpyOffscreen extends origOffscreen {
+      getContext(kind, opts) {
+        ctxOptsSeen.push({ kind, opts });
+        return super.getContext(kind, opts);
+      }
+    }
+    try {
+      sandbox.OffscreenCanvas = SpyOffscreen;
+      const wtFpsCore = sandbox.__SPELL_CREATE_CORE__(() => {});
+      await wtFpsCore.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+
+      // Deterministic mock-clock test of `wiretap.spell` directly through a Shimu wrapper!
+      const fpsHarness = `(fn (ctx)
+        (let ((pins (get ctx "pins"))
+              (surf (get pins "surface"))
+              (sub-boot (get ctx "boot"))
+              (fake-ms 1000)
+              (mock-clock (fn (cmd _a) (if (or (= cmd "mono-ms") (= cmd "now")) fake-ms 0)))
+              (child-src "(fn (c) (map \\"has-hook?\\" (fn (h) (or (= h \\"tick\\") (= h \\"draw\\"))) \\"hook!\\" (fn (h _a) (if (= h \\"tick\\") (set! fake-ms (+ fake-ms 2)) (set! fake-ms (+ fake-ms 1)))) \\"lineage\\" (fn () (list \\"dummy\\"))))"))
+          (let ((wt (sub-boot (str "#! wiretap\\n#! dummy_fps\\n") "wt_fps_test" (assoc pins "clock" mock-clock))))
+            ; Run 31 frames at steady 17ms cadence (510ms -> ~59fps)
+            (let ((i 0))
+              (while (< i 31)
+                (set! fake-ms (+ 1000 (* i 17)))
+                ((get wt "hook!") "tick" (list))
+                ((get wt "hook!") "draw" (list))
+                (set! i (+ i 1))))
+            (let ((fps-steady ((get wt "reg") "wt_fps")))
+              ; Now inject a single 34ms jitter frame (previously clobbered cur-fps straight to 29!)
+              (set! fake-ms (+ 1000 (* 30 17) 34))
+              ((get wt "hook!") "draw" (list)) ; draw-only frame (no tick!) -> work-ms must NOT double-count stale tick-ms
+              (let ((fps-after-jitter ((get wt "reg") "wt_fps"))
+                    (ms-draw-only ((get wt "reg") "wt_ms")))
+                (surf "title" (list (str fps-steady ":" fps-after-jitter ":" ms-draw-only))))))
+          (map "has-hook?" (fn (_) false) "hook!" (fn (_ _) nil)
+               "lineage" (fn () (list "fps_harness")) "pins" (fn () (list "surface"))
+               "readers" (fn () (list)) "user_ops" (fn () (list)))))`;
+      const dummyChild = `(fn (c)
+        (let ((clk (get (get c "pins") "clock")))
+          (map "has-hook?" (fn (h) (or (= h "tick") (= h "draw")))
+               "hook!" (fn (_h _a) nil)
+               "lineage" (fn () (list "dummy_fps"))
+               "pins" (fn () (list "surface" "clock"))
+               "readers" (fn () (list))
+               "user_ops" (fn () (list)))))`;
+
+      const rFps = await wtFpsCore.handle({
+        cmd: 'boot',
+        name: 'wt_fps_harness.spell',
+        source: '#! fps_harness\n',
+        extraSpells: { 'fps_harness.spell': fpsHarness, 'dummy_fps.spell': dummyChild },
+      });
+      const titleOp = (rFps.ops || []).find((o) => o.kind === 'surface_title');
+      const parts = String(titleOp?.title || '').split(':').map(Number);
+      check('Round-2 Part 2: #! wiretap locks smoothed 500ms FPS (~59fps) and does NOT clobber to 29fps on single 34ms jitter frame',
+        parts.length === 3 && parts[0] >= 58 && parts[0] <= 60 && parts[1] === parts[0] && parts[2] === 0,
+        `title=${titleOp?.title}`);
+
+      // Verify embedded 2D OffscreenCanvas requests `{ willReadFrequently: true }` (eliminates Chrome GPU readback 30fps cliff)
+      const wtPortalDesk = `#! rio
+#! c-kit
+int init(void) {
+  win_spawn(1, "#! wiretap\\n#! c-kit\\nint render(int t){clear_fb(rgb(0,0,0));return 0;}\\n", 260, 140, WIN_CAP_COMPUTE | WIN_CAP_CLOCK);
+  win_place(1, 10, 10, 260, 140, 1);
+  return 0;
+}
+int render(int t) { clear_fb(rgb(0,0,0)); fill_rect(10, 10, 260, 140, win_portal(1)); return 0; }
+`;
+      ctxOptsSeen.length = 0;
+      await wtFpsCore.handle({ cmd: 'boot', name: 'wt_off_opts.c.spell', source: wtPortalDesk });
+      await wtFpsCore.handle({ cmd: 'step', doTick: true });
+      check('Round-2 Part 2: worker_src.js requests OffscreenCanvas 2D context with { willReadFrequently: true } for portal overlays',
+        ctxOptsSeen.some((c) => c.kind === '2d' && c.opts && c.opts.willReadFrequently === true),
+        JSON.stringify(ctxOptsSeen));
+    } finally {
+      sandbox.OffscreenCanvas = origOffscreen;
+    }
+  }
+
+  // 24d: Tier-S Seed #3 `#! biti` — crisp 8x8 serigraph familiar, chan/mouse/slow-frame reactions, portal stacking & magic-home +BITI
+  {
+    const origOffscreen = sandbox.OffscreenCanvas;
+    try {
+      sandbox.OffscreenCanvas = undefined; // verify draw2dSoftware composites Biti's crisp pixels in portals too!
+      const bitiCore = sandbox.__SPELL_CREATE_CORE__(() => {});
+      await bitiCore.handle({ cmd: 'init', payload, wasmDeflateB64: assets.wasmDeflateB64, forceJs: false, allowLayerOverride: false });
+
+      const bitiChild = [
+        '#! c-kit',
+        'int frame_w(void) { return 0; }',
+        'int clicks = 0; int last_mx = -1; int last_my = -1;',
+        'int tick(void) {',
+        '  char tmp[128];',
+        '  while (chan_recv(tmp, 128) >= 0) {}',
+        '  return 0;',
+        '}',
+        'int on_mouse(int act, int x, int y) {',
+        '  if (act == 1) { clicks = clicks + 1; last_mx = x; last_my = y; }',
+        '  return 0;',
+        '}',
+        'int render(int t) {',
+        '  char b[32]; b[0] = (char)(48 + (clicks % 10)); b[1] = 0;',
+        '  store_put("child_clicks", b);',
+        '  clear_fb(rgb(30, 50, 70));',
+        '  return 0;',
+        '}',
+      ].join('\n') + '\n';
+
+      // 1. Standalone `#! biti` on s0: crisp sprite colors + M| -> "rift!", P| -> "peer!", O| -> "omen!", C| -> "card!" + mouse passthrough -> "hi"
+      await bitiCore.handle({ cmd: 'boot', name: 'biti_solo.c.spell', source: '#! biti\n' + bitiChild });
+
+      const rM = await bitiCore.handle({ cmd: 'step', doTick: true, bcastMsgs: [{ topic: '', msg: 'M|d614|RIFT|7' }] });
+      const mCmds = (rM.ops || []).filter((o) => o.kind === 'surface_draw' && o.sid === 's0').flatMap((o) => o.cmds || []);
+      const mTexts = mCmds.filter((c) => c[0] === 'text').map((c) => c[3]);
+      check('Round-2 Part 3: #! biti renders crisp serigraph sprite (#1b1818/#f0b034/#f4fafc) & reacts M| -> "rift!"',
+        mCmds.some((c) => c[0] === 'rect' && c[5] === '#1b1818') &&
+        mCmds.some((c) => c[0] === 'rect' && c[5] === '#f0b034') &&
+        mCmds.some((c) => c[0] === 'rect' && c[5] === '#f4fafc') &&
+        mTexts.includes('rift!'),
+        JSON.stringify({ mTexts, rects: mCmds.length }));
+
+      const rP = await bitiCore.handle({ cmd: 'step', doTick: true, bcastMsgs: [{ topic: '', msg: 'P|peer|42' }] });
+      const rO = await bitiCore.handle({ cmd: 'step', doTick: true, bcastMsgs: [{ topic: '', msg: 'O|oracle|9' }] });
+      const rC = await bitiCore.handle({ cmd: 'step', doTick: true, bcastMsgs: [{ topic: '', msg: 'C|card|3' }] });
+      const textsOf = (res) => (res.ops || []).filter((o) => o.kind === 'surface_draw' && o.sid === 's0').flatMap((o) => o.cmds || []).filter((c) => c[0] === 'text').map((c) => c[3]);
+      check('Round-2 Part 3: #! biti reacts to P| -> "peer!", O| -> "omen!", C| -> "card!"',
+        textsOf(rP).includes('peer!') && textsOf(rO).includes('omen!') && textsOf(rC).includes('card!'),
+        JSON.stringify({ p: textsOf(rP), o: textsOf(rO), c: textsOf(rC) }));
+
+      // Mouse click near Biti (auto-vp 1280x800 -> bottom-left around x=32, y=788) triggers "hi" AND forwards click to child!
+      await bitiCore.handle({ cmd: 'mouse', action: 'down', button: 1, x: 32, y: 788 });
+      const rHi = await bitiCore.handle({ cmd: 'step', doTick: true });
+      check('Round-2 Part 3: #! biti reacts to nearby mouse with "hi" and forwards clicks cleanly to child (zero swallowing)',
+        textsOf(rHi).includes('hi') && storeOpVal(rHi, 'child_clicks') === '1',
+        JSON.stringify({ texts: textsOf(rHi), clicks: storeOpVal(rHi, 'child_clicks') }));
+
+      // Slow frame (> 35ms via mock clock) triggers "heavy" thought bubble!
+      const heavyHarness = `(fn (ctx)
+        (let ((pins (get ctx "pins"))
+              (surf (get pins "surface"))
+              (sub-boot (get ctx "boot"))
+              (calls 0)
+              (mock-clock (fn (cmd _a)
+                            (if (or (= cmd "mono-ms") (= cmd "now"))
+                              (do (set! calls (+ calls 1)) (+ 1000 (if (>= calls 2) 42 0)))
+                              0))))
+          (let ((bt (sub-boot "#! biti\\n#! slow_child\\n" "biti_heavy" (assoc pins "clock" mock-clock))))
+            ((get bt "hook!") "tick" (list))
+            ((get bt "hook!") "draw" (list))
+            (surf "title" (list (to-str ((get bt "reg") "biti_say")))))
+          (map "has-hook?" (fn (_) false) "hook!" (fn (_ _) nil)
+               "lineage" (fn () (list "heavy_h")) "pins" (fn () (list "surface"))
+               "readers" (fn () (list)) "user_ops" (fn () (list)))))`;
+      const slowChild = `(fn (c)
+        (map "has-hook?" (fn (h) (or (= h "tick") (= h "draw")))
+             "hook!" (fn (_h _a) nil)
+             "lineage" (fn () (list "slow_child")) "pins" (fn () (list "surface"))
+             "readers" (fn () (list)) "user_ops" (fn () (list))))`;
+      const rHeavy = await bitiCore.handle({
+        cmd: 'boot', name: 'biti_heavy.spell', source: '#! heavy_h\n',
+        extraSpells: { 'heavy_h.spell': heavyHarness, 'slow_child.spell': slowChild },
+      });
+      const hTitle = (rHeavy.ops || []).find((o) => o.kind === 'surface_title');
+      check('Round-2 Part 3: #! biti reacts to slow frame (> 35ms) with "heavy" thought pill',
+        hTitle && hTitle.title === 'heavy',
+        JSON.stringify(hTitle));
+
+      // 2. Inside `#! rio` portal: `win_wrap(1, "biti")` renders familiar pixels, reacts to app:<sha> M| packet, and stacks with wiretap & halftone!
+      const shaBitiChild = sandbox.__SPELL_SHA256__.sha256Str(bitiChild);
+      const bitiDesk = `#! rio
+#! c-kit
+int init(void) {
+  win_spawn(1, "/c/${shaBitiChild}", 460, 260, WIN_CAP_COMPUTE | WIN_CAP_CHAN | WIN_CAP_CLOCK | WIN_CAP_STORE);
+  win_place(1, 20, 20, 460, 260, 1);
+  return 0;
+}
+int on_key(int c) {
+  if (c == 6) win_wrap(1, "biti");
+  else if (c == 7) win_wrap(1, "wiretap");
+  else if (c == 8) win_wrap(1, "halftone");
+  else if (c == 9) win_mouse(1, 1, 0, 32, 248);
+  return 0;
+}
+int render(int t) {
+  char lb[256];
+  win_lineage(1, lb, 256);
+  store_put("b1_lin", lb);
+  clear_fb(rgb(0, 0, 0));
+  fill_rect(20, 20, 460, 260, win_portal(1));
+  return 0;
+}
+`;
+      await bitiCore.handle({ cmd: 'boot', name: 'rio_biti_test.c.spell', source: bitiDesk, cas: { [shaBitiChild]: bitiChild } });
+      await bitiCore.handle({ cmd: 'key', key: 'r', action: 'down', text: 'r' }); // +biti
+      await bitiCore.handle({ cmd: 'step', doTick: false });
+      const rBitiP = await bitiCore.handle({
+        cmd: 'step',
+        doTick: true,
+        bcastMsgs: [{ topic: 'app:' + shaBitiChild, msg: 'M|d614|RIFT|99' }],
+      });
+      const fBitiP = rBitiP.frames.find((f) => f.sid === 's0');
+      // Search Biti's bottom-left patrol box inside portal (portal x=20..120, child bottom y=20+14+246-40..20+14+246)
+      let foundSaffron = false, foundInk = false, foundVellum = false;
+      for (let py = 20 + 14 + 246 - 44; py < 20 + 14 + 246; py++) {
+        for (let px = 20 + 10; px < 20 + 80; px++) {
+          const c = pxAt(fBitiP, px, py);
+          if (c[0] === 240 && c[1] === 176 && c[2] === 52) foundSaffron = true;
+          if (c[0] === 27 && c[1] === 24 && c[2] === 24) foundInk = true;
+          if (c[0] === 244 && c[1] === 250 && c[2] === 252) foundVellum = true;
+        }
+      }
+      check('Round-2 Part 3: win_wrap(1, "biti") renders crisp saffron/vellum/ink familiar pixels inside #! rio portal',
+        storeOpVal(rBitiP, 'b1_lin') === 'biti -> c-kit -> c-wasm' &&
+        foundSaffron && foundInk && foundVellum,
+        JSON.stringify({ lin: storeOpVal(rBitiP, 'b1_lin'), foundSaffron, foundInk, foundVellum }));
+
+      // Forwarded mouse click inside embedded portal reaches child cleanly!
+      await bitiCore.handle({ cmd: 'key', key: 'g', action: 'down', text: 'g' }); // win_mouse(1, 1, 0, 32, 248)
+      const rBitiClick = await bitiCore.handle({ cmd: 'step', doTick: true });
+      check('Round-2 Part 3: #! biti inside #! rio portal forwards mouse clicks to child without swallowing',
+        storeOpVal(rBitiClick, 'child_clicks') === '1',
+        `clicks=${storeOpVal(rBitiClick, 'child_clicks')}`);
+
+      // Stack wiretap + halftone on top of biti -> `halftone -> wiretap -> biti -> c-kit -> c-wasm`!
+      await bitiCore.handle({ cmd: 'key', key: 'p', action: 'down', text: 'p' }); // +wiretap
+      await bitiCore.handle({ cmd: 'step', doTick: false });
+      await bitiCore.handle({ cmd: 'key', key: 's', action: 'down', text: 's' }); // +halftone
+      const rBitiStack = await bitiCore.handle({ cmd: 'step', doTick: true });
+      check('Round-2 Part 3: #! biti stacks cleanly with #! wiretap and #! halftone inside #! rio',
+        storeOpVal(rBitiStack, 'b1_lin') === 'halftone -> wiretap -> biti -> c-kit -> c-wasm',
+        `lin=${storeOpVal(rBitiStack, 'b1_lin')}`);
+
+      // Verify `magic-home.spell` boots cleanly with `+BITI` wired into `layers_init_canonical` & veil UI
+      const rHome = await bitiCore.handle({
+        cmd: 'boot',
+        name: 'magic-home.spell',
+        source: payload.spells['magic-home.spell'],
+      });
+      check('Round-2 Part 3: magic-home.spell compiles & boots cleanly with +BITI wired into [SRC] inspect & canonical layers',
+        Array.isArray(rHome.meta?.errors) && rHome.meta.errors.length === 0 &&
+        payload.spells['magic-home.spell'].includes('+BITI') &&
+        payload.spells['magic-home.spell'].includes('layer_upsert("biti"'),
+        JSON.stringify(rHome.meta?.errors));
+    } finally {
+      sandbox.OffscreenCanvas = origOffscreen;
+    }
+  }
+}
+
+console.log(`host/test_host.mjs: PASSED=${pass} FAILED=0 (RollingMAC/AmbientSeal/PerCastCAS/TopicChan/WatchdogM3M4/WasmCap/ChanMP/BootSrc/MultiWaveAudio/Ckit2D/SeedStoreSync/FrameLayer/NetHttpPolicy/PerfDefense/RioPortal/RioCascades/LiveSyncPasteMods/Rail64KWiretapHalftone/RioChanIsoBiti)`);

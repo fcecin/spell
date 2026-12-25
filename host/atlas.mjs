@@ -29,6 +29,7 @@ export const MAGIC_PACK_ALLOWLIST = new Set([
   'basic.spell',
   'bf.spell',
   'bf-wasm.spell',
+  'biti.spell',
   'cloud-monitor.spell',
   'coral-room.spell',
   'crt-rt.spell',
@@ -67,6 +68,7 @@ const KNOWN_PINS = ['surface', 'crt', 'compute', 'chan', 'cas', 'store', 'net', 
 const LAYER_NAMES = new Set([
   'alias.spell',
   'amber-crt.spell',
+  'biti.spell',
   'frame.spell',
   'halftone.spell',
   'interp.spell',
@@ -81,6 +83,7 @@ const TONGUE_NAMES = new Set([
   'basic.spell',
   'bf.spell',
   'bf-wasm.spell',
+  'biti.spell',
   'cloud-monitor.spell',
   'coral-room.spell',
   'crt-rt.spell',
@@ -744,7 +747,7 @@ export function exportCompactIndex(atlas) {
       n: (nd.names && nd.names[0]) || ('c-' + nd.sha256.slice(0, 10) + '.spell'),
       k: nd.kind || 'program',
       b: Number(nd.bytes) || 0,
-      s: String(nd.summary || '').slice(0, 48),
+      s: String(nd.summary || '').slice(0, 40),
     };
     if (Array.isArray(nd.stack) && nd.stack.length > 0) row.st = nd.stack;
     if (Array.isArray(nd.parents) && nd.parents.length > 0) row.p = nd.parents;

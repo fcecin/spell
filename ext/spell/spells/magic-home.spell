@@ -648,6 +648,7 @@ int layers_init_canonical(void){
   layer_upsert("amber-crt","Amber CRT Phosphor","amber-crt",6839);
   layer_upsert("halftone","Serigraph Halftone","halftone",4096);
   layer_upsert("wiretap","OCap Pin Wiretap","wiretap",5120);
+  layer_upsert("biti","Serigraph Familiar","biti",10925);
   layer_upsert("profile","Live Frame Profiler","profile",8880);
   layer_upsert("frame","Return Frame Chrome","frame",4840);
   return l_count;
@@ -1009,7 +1010,7 @@ int portal_wrap_apply(int w,const char *layer){
   if(!is_portal(w)||!wm_open[w])return -1;
   int p=w-WIN_PORTAL_BASE,slot=p+1;
   if(!layer||!layer[0]){win_wrap(slot,"");p_wrap_mask[p]=0;p_wrap_extra[p]=0;if(veil_cache_slot==slot)veil_cache_slot=0;tap_snd(-12);return vessel_shock(100,0);}
-  int bit=s_eqi(layer,"amber-crt")?1:(s_eqi(layer,"halftone")?2:(s_eqi(layer,"wiretap")?4:(s_eqi(layer,"profile")?8:(s_eqi(layer,"frame")?16:0))));
+  int bit=s_eqi(layer,"amber-crt")?1:(s_eqi(layer,"halftone")?2:(s_eqi(layer,"wiretap")?4:(s_eqi(layer,"profile")?8:(s_eqi(layer,"frame")?16:(s_eqi(layer,"biti")?32:0)))));
   win_wrap(slot,layer);if(bit)p_wrap_mask[p]^=bit;else p_wrap_extra[p]=iclamp(p_wrap_extra[p]+1,0,4);
   if(veil_cache_slot==slot)veil_cache_slot=0;tap_snd(28);return vessel_shock(120,1);
 }
@@ -1243,7 +1244,7 @@ int grim_quick_petname(const char *nm,const char *sha,const char *ttl){
 int grim_wrap_layer_idx(int li){
   int tw=find_target_portal_win();if(tw<WIN_PORTAL_BASE){term_push("wrap: open a portal first",3);return tap_snd(-18);}
   const char *ln=l_name+li*32,*ls=l_sha+li*68,*arg=ln;
-  if(!s_eqi(ln,"amber-crt")&&!s_eqi(ln,"halftone")&&!s_eqi(ln,"wiretap")&&!s_eqi(ln,"profile")&&!s_eqi(ln,"frame")&&s_len(ls)>=64){sb_rst();sb_s("/c/");sb_s(ls);arg=sb;}
+  if(!s_eqi(ln,"amber-crt")&&!s_eqi(ln,"halftone")&&!s_eqi(ln,"wiretap")&&!s_eqi(ln,"biti")&&!s_eqi(ln,"profile")&&!s_eqi(ln,"frame")&&s_len(ls)>=64){sb_rst();sb_s("/c/");sb_s(ls);arg=sb;}
   portal_wrap_apply(tw,arg);return tp2("wrapped with #! ",ln,2);
 }
 int grim_build_items(int *kinds,int *idxs){
@@ -1488,10 +1489,11 @@ int render_portal_veil(int w,int p,int slot,int cx,int cy,int cw,int ch,int ena)
   veil_cap_btn(p,ox2+74,oy2,50,"PROC_RO",WIN_CAP_PROC_RO,bfl);
 
   y=oy2+22;c_text(px,y+5,"#!  ",c_fg_mut);
-  int lx=px+34,wm=p_wrap_mask[p],lw=(pw<356),lx2=lw?lx:(lx+195),ly2=lw?(y+20):y;
+  int lx=px+34,wm=p_wrap_mask[p],lw=(pw<376),lx2=lw?lx:(lx+236),ly2=lw?(y+20):y;
   if(c_btn(lx,y,68,17,"+AMBER-CRT",((wm&1)?4:0)|bfl))portal_wrap_apply(w,"amber-crt");
   if(c_btn(lx+71,y,62,17,"+HALFTONE",((wm&2)?2:0)|bfl))portal_wrap_apply(w,"halftone");
   if(c_btn(lx+136,y,56,17,"+WIRETAP",((wm&4)?1:0)|bfl))portal_wrap_apply(w,"wiretap");
+  if(c_btn(lx+195,y,38,17,"+BITI",((wm&32)?4:0)|bfl))portal_wrap_apply(w,"biti");
   if(c_btn(lx2,ly2,56,17,"+PROFILE",((wm&8)?16:0)|bfl))portal_wrap_apply(w,"profile");
   if(c_btn(lx2+59,ly2,46,17,"UNWRAP",bfl))portal_wrap_apply(w,"");
 
