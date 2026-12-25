@@ -711,9 +711,9 @@
     const resetBtn = document.createElement('button');
     resetBtn.type = 'button';
     resetBtn.id = 'spell-nav-reset';
-    resetBtn.className = 'spell-nav-btn hidden';
-    resetBtn.textContent = 'Home';
-    resetBtn.title = 'Return personal machine to SPELL/OS home';
+    resetBtn.className = 'spell-nav-btn';
+    resetBtn.textContent = 'Reset';
+    resetBtn.title = 'Clear saved browser machine state & boot fresh SPELL/OS';
     resetBtn.addEventListener('click', async () => {
       lastCastKey = '';
       bootStack.length = 0;
@@ -725,6 +725,10 @@
       try { if (location.hash) history.replaceState(null, '', location.pathname + location.search); } catch (_) {}
       await clearMachineState();
       await clearPreviousMachineState();
+      if (Object.prototype.hasOwnProperty.call(rawKvMap, 'os_mat')) {
+        delete rawKvMap['os_mat'];
+        idbKvDel('os_mat').catch(() => {});
+      }
       await bootEmptyMachine();
       syncNavBar();
     });
@@ -787,8 +791,7 @@
     navEls.tabBack.style.display = hasBack ? 'inline' : 'none';
     navEls.worldLbl.textContent = prettyNavName(curWorld);
     navEls.led.classList.toggle('live', wsLiveState);
-    const showReset = Boolean(curWorld && curWorld.name !== 'magic-home.spell');
-    navEls.resetBtn.classList.toggle('hidden', !showReset);
+    navEls.resetBtn.classList.remove('hidden');
   }
 
   mountNavBar();
@@ -1945,10 +1948,17 @@
       if (crashedSha) {
         bootedInitial = await triggerLkgFallback(crashedSha);
       } else if (saved && saved.source) {
-        bootedInitial = await runSpell(Object.assign({}, saved, { persist: false, lkgTrack: true }));
-        if (!bootedInitial) {
-          const badSha = saved.sha256 || H.sha256Str(saved.source);
-          bootedInitial = await triggerLkgFallback(badSha);
+        const latestHome = packSpells['magic-home.spell'] || '';
+        const isStaleStockHome = saved.name === 'magic-home.spell' && latestHome && saved.source !== latestHome;
+        if (isStaleStockHome) {
+          await clearMachineState();
+          await clearPreviousMachineState();
+        } else {
+          bootedInitial = await runSpell(Object.assign({}, saved, { persist: false, lkgTrack: true }));
+          if (!bootedInitial) {
+            const badSha = saved.sha256 || H.sha256Str(saved.source);
+            bootedInitial = await triggerLkgFallback(badSha);
+          }
         }
       }
     } catch (e) { initialErr = String(e && e.message || e); }
