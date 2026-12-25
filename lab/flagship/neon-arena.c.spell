@@ -1,0 +1,1620 @@
+#! c-kit
+/* ============================================================================
+ * neon-arena.c.spell -- 1280x800 Real-Time 60 FPS P2P Gravity Air-Hockey Arena
+ *
+ * Open alone: instant 60 FPS match vs smart reactive CPU striker.
+ * Open the same #c=<sha256> URL in a 2nd browser tab: zero-room P2P duel!
+ *
+ * Wire Protocol (ASCII over chan_send / chan_recv):
+ *   H <pid>                                                       heartbeat
+ *   U <px> <py> <vx> <vy> <lx> <ly> <score_l> <score_r>           host 20 Hz
+ *   R <rx> <ry>                                                   guest 20 Hz
+ * ============================================================================ */
+
+/* Canonical fixed-point arena space (resolution-independent across peers!) */
+#define VW 1000
+#define VH 600
+#define FP 16
+#define VW_F 16000
+#define VH_F 9600
+#define PUCK_R 20
+#define MAL_R 34
+#define CORNER_R 44
+#define GOAL_HALF 106
+#define WIN_SCORE 7
+#define PEER_TIMEOUT 180
+
+#define TRAIL_N 26
+#define SPARK_N 64
+#define WAVE_N 10
+
+/* 7-segment scoreboard bitmasks (bits: 0=top 1=tr 2=br 3=bot 4=bl 5=tl 6=mid) */
+int seg_mask[10] = { 63, 6, 91, 79, 102, 109, 125, 7, 127, 111 };
+
+/* Screen projection rectangle (balanced clearance from HUD divider & bottom edge) */
+int ar_x = 64;
+int ar_y = 94;
+int ar_w = 1152;
+int ar_h = 668;
+int top_h = 66;
+int bot_pad = 26;
+
+/* Active render clip bounds for court-contained puck glow/trail */
+int clip_x0 = 68;
+int clip_x1 = 1212;
+int clip_y0 = 98;
+int clip_y1 = 758;
+int clip_gy0 = 320;
+int clip_gy1 = 540;
+
+/* Identity & P2P netcode state */
+int my_pid = 0;
+int peer_pid = 0;
+int peer_last_tick = -9999;
+int p2p_active = 0;
+int was_p2p = 0;
+int is_host = 1;
+int tick_cnt = 0;
+int rng_st = 918273;
+
+/* Physics state (fixed-point * 16 in VW x VH) */
+int puck_x = 8000;
+int puck_y = 4800;
+int puck_vx = 140;
+int puck_vy = 76;
+int puck_owner = 0;   /* 0=neutral 1=left cyan 2=right magenta */
+
+int lx = 2240;
+int ly = 4800;
+int lvx = 0;
+int lvy = 0;
+int l_target_x = 2240;
+int l_target_y = 4800;
+int l_flash = 0;
+
+int rx = 13760;
+int ry = 4800;
+int rvx = 0;
+int rvy = 0;
+int r_target_x = 13760;
+int r_target_y = 4800;
+int r_flash = 0;
+
+/* Scores, streaks, modes, and timers */
+int score_l = 0;
+int score_r = 0;
+int win_streak = 0;
+int best_streak = 0;
+int total_wins = 0;
+int match_over = 0;
+int match_winner = 0;
+int goal_pause = 0;
+int goal_side = 0;
+int grav_on = 1;
+int grav_cd = 0;
+int grav_excite = 0;
+
+/* Input control state (seamless Mouse + WASD / Arrows) */
+int use_kbd = 0;
+int kbd_vx = 0;
+int kbd_vy = 0;
+int kbd_hold = 0;
+int prev_mx = -1;
+int prev_my = -1;
+
+/* Screen juice: localized rail impact burst, camera shake, trails, sparks, waves */
+int shake_t = 0;
+int shake_m = 0;
+int hit_wx = 0;
+int hit_wy = 0;
+int hit_wflash = 0;
+int hit_wr = 180;
+int hit_wg = 245;
+int hit_wb = 255;
+
+int tr_x[TRAIL_N];
+int tr_y[TRAIL_N];
+int tr_col[TRAIL_N];
+int tr_gen[TRAIL_N];
+int cur_tr_gen = 1;
+int tr_head = 0;
+
+int sp_x[SPARK_N];
+int sp_y[SPARK_N];
+int sp_vx[SPARK_N];
+int sp_vy[SPARK_N];
+int sp_life[SPARK_N];
+int sp_r[SPARK_N];
+int sp_g[SPARK_N];
+int sp_b[SPARK_N];
+
+int wv_x[WAVE_N];
+int wv_y[WAVE_N];
+int wv_rad[WAVE_N];
+int wv_max[WAVE_N];
+int wv_life[WAVE_N];
+int wv_r[WAVE_N];
+int wv_g[WAVE_N];
+int wv_b[WAVE_N];
+
+char wire_out[128];
+char wire_in[128];
+
+int frame_w(void) { return 0; }
+
+int na_rand(void) {
+  rng_st = (rng_st * 1103515245 + 12345) & 2147483647;
+  return (rng_st >> 16) & 32767;
+}
+
+/* ---- Crisp rounded bordered box & idempotent max-glow pixels ---- */
+int g_rbox_r = 8;
+void draw_rbox(int x, int y, int w, int h, int bg, int brd) {
+  int r = g_rbox_r;
+  fill_round_rect(x, y, w, h, r, brd);
+  if (w > 2 && h > 2) {
+    int ir = (r > 1) ? (r - 1) : 0;
+    fill_round_rect(x + 1, y + 1, w - 2, h - 2, ir, bg);
+  }
+}
+
+void px_glow(int x, int y, int r, int g, int b) {
+  if (x < 0 || x >= CK_W || y < 0 || y >= CK_H) return;
+  int idx = y * CK_W + x;
+  int dst = fb[idx];
+  int dr = dst & 255;
+  int dg = (dst >> 8) & 255;
+  int db = (dst >> 16) & 255;
+  if (r > dr) dr = r;
+  if (g > dg) dg = g;
+  if (b > db) db = b;
+  fb[idx] = rgb(dr, dg, db);
+}
+
+/* Strictly court-contained glow: prevents puck/trail bloom leaking past solid walls */
+void px_glow_court(int x, int y, int r, int g, int b) {
+  if (y < clip_y0 || y >= clip_y1) return;
+  int in_goal_y = (y >= clip_gy0 && y <= clip_gy1);
+  if (!in_goal_y && (x < clip_x0 || x >= clip_x1)) return;
+  if (in_goal_y && (x < clip_x0 - 15 || x >= clip_x1 + 15)) return;
+  px_glow(x, y, r, g, b);
+}
+
+/* ---- Deterministic integer ASCII formatting & parsing ---- */
+int str_add_ch(char *b, int p, int cap, int ch) {
+  if (p < cap - 1) { b[p] = (char)ch; p++; }
+  b[p] = 0;
+  return p;
+}
+
+int str_add_s(char *b, int p, int cap, const char *s) {
+  int i = 0;
+  while (s[i] != 0 && p < cap - 1) { b[p++] = s[i++]; }
+  b[p] = 0;
+  return p;
+}
+
+int str_add_i(char *b, int p, int cap, int v) {
+  char tmp[16];
+  int n = 0;
+  if (v < 0) { p = str_add_ch(b, p, cap, '-'); v = -v; }
+  if (v == 0) return str_add_ch(b, p, cap, '0');
+  while (v > 0 && n < 14) { tmp[n++] = (char)('0' + (v % 10)); v /= 10; }
+  while (n > 0) { n--; p = str_add_ch(b, p, cap, tmp[n]); }
+  return p;
+}
+
+int p_val = 0;
+int parse_i(const char *s, int p) {
+  while (s[p] == ' ' || s[p] == '\t') p++;
+  int neg = 0;
+  if (s[p] == '-') { neg = 1; p++; }
+  int v = 0;
+  int ok = 0;
+  while (s[p] >= '0' && s[p] <= '9') { v = v * 10 + (s[p] - '0'); p++; ok = 1; }
+  if (!ok) { p_val = 0; return -1; }
+  p_val = neg ? -v : v;
+  return p;
+}
+
+/* ---- Screen layout with balanced 14px cabinet clearance ---- */
+void na_layout(void) {
+  top_h = (CK_H >= 640) ? 66 : 54;
+  bot_pad = (CK_H >= 640) ? 28 : 18;
+  int pad_x = (CK_W >= 960) ? 62 : 34;
+  int pad_top = 28;
+  int avail_w = CK_W - pad_x * 2;
+  int avail_h = CK_H - top_h - pad_top - bot_pad;
+  if (avail_w < 300) avail_w = 300;
+  if (avail_h < 180) avail_h = 180;
+  if (avail_w * 3 > avail_h * 5) {
+    ar_h = avail_h;
+    ar_w = (avail_h * 5) / 3;
+  } else {
+    ar_w = avail_w;
+    ar_h = (avail_w * 3) / 5;
+  }
+  ar_x = (CK_W - ar_w) / 2;
+  ar_y = top_h + pad_top + (avail_h - ar_h) / 2;
+}
+
+int v2sx(int vx_f) { return ar_x + ((vx_f / FP) * ar_w) / VW; }
+int v2sy(int vy_f) { return ar_y + ((vy_f / FP) * ar_h) / VH; }
+int s2vx(int sx) { return iclamp(((sx - ar_x) * VW) / ar_w, 0, VW) * FP; }
+int s2vy(int sy) { return iclamp(((sy - ar_y) * VH) / ar_h, 0, VH) * FP; }
+
+/* ---- Persistent stats ---- */
+void save_stats(void) {
+  int p = 0;
+  p = str_add_i(wire_out, p, 128, best_streak);
+  p = str_add_ch(wire_out, p, 128, ' ');
+  p = str_add_i(wire_out, p, 128, total_wins);
+  p = str_add_ch(wire_out, p, 128, ' ');
+  str_add_i(wire_out, p, 128, grav_on);
+  store_put("na_stats", wire_out);
+}
+
+void load_stats(void) {
+  int n = store_get("na_stats", wire_in, 128);
+  if (n > 0) {
+    int p = parse_i(wire_in, 0);
+    if (p >= 0) { best_streak = iclamp(p_val, 0, 999); p = parse_i(wire_in, p); }
+    if (p >= 0) { total_wins = iclamp(p_val, 0, 9999); p = parse_i(wire_in, p); }
+    if (p >= 0) { grav_on = iclamp(p_val, 0, 1); }
+  }
+}
+
+/* ---- VFX spawners ---- */
+int g_fx_r = 255;
+int g_fx_g = 220;
+int g_fx_b = 120;
+
+void set_fx_rgb(int r, int g, int b) { g_fx_r = r; g_fx_g = g; g_fx_b = b; }
+
+void trigger_wall_flash(int vx_f, int vy_f, int r, int g, int b) {
+  hit_wx = vx_f;
+  hit_wy = vy_f;
+  hit_wflash = 16;
+  hit_wr = r;
+  hit_wg = g;
+  hit_wb = b;
+  cur_tr_gen++; /* Cleanly break comet trail on wall bounce (zero rebound ghost wart!) */
+}
+
+void spawn_sparks(int vx_f, int vy_f, int cnt, int spd_scale) {
+  for (int k = 0; k < cnt; k++) {
+    for (int i = 0; i < SPARK_N; i++) {
+      if (sp_life[i] <= 0) {
+        int ang = na_rand() & 255;
+        int sp = (38 + (na_rand() % 105)) * spd_scale / 10;
+        sp_x[i] = vx_f;
+        sp_y[i] = vy_f;
+        sp_vx[i] = (kcos(ang) * sp) >> 10;
+        sp_vy[i] = (ksin(ang) * sp) >> 10;
+        sp_life[i] = 16 + (na_rand() % 18);
+        sp_r[i] = g_fx_r;
+        sp_g[i] = g_fx_g;
+        sp_b[i] = g_fx_b;
+        break;
+      }
+    }
+  }
+}
+
+void spawn_wave(int vx_f, int vy_f, int max_r, int life) {
+  for (int i = 0; i < WAVE_N; i++) {
+    if (wv_life[i] <= 0) {
+      wv_x[i] = vx_f;
+      wv_y[i] = vy_f;
+      wv_rad[i] = 10;
+      wv_max[i] = max_r;
+      wv_life[i] = life;
+      wv_r[i] = g_fx_r;
+      wv_g[i] = g_fx_g;
+      wv_b[i] = g_fx_b;
+      break;
+    }
+  }
+}
+
+/* ---- Procedural Multi-Waveform Audio ---- */
+void sfx_wall(int spd) {
+  int hz = iclamp(105 + spd / 4, 100, 260);
+  int vol = iclamp(28 + spd / 8, 28, 62);
+  snd_play(hz, 52, 1, vol);
+  snd_play(920, 18, 4, vol >> 1);
+}
+
+void sfx_paddle(int spd) {
+  int hz = iclamp(300 + spd, 280, 960);
+  int vol = iclamp(34 + spd / 7, 34, 68);
+  snd_play(hz, 46, 2, vol);
+  snd_play(hz * 2, 28, 3, vol >> 1);
+}
+
+void sfx_goal(int i_scored) {
+  if (i_scored) {
+    snd_play(523, 85, 2, 52);
+    snd_play(659, 95, 1, 46);
+    snd_play(784, 120, 2, 48);
+    snd_play(1046, 170, 1, 40);
+  } else {
+    snd_play(293, 95, 3, 42);
+    snd_play(246, 110, 1, 46);
+    snd_play(185, 170, 2, 48);
+  }
+}
+
+/* ---- Serve & Reset ---- */
+void reset_puck(int dir) {
+  puck_x = VW_F / 2;
+  puck_y = VH_F / 2;
+  int sy = (na_rand() & 1) ? 62 : -62;
+  if (dir == 0) dir = (na_rand() & 1) ? 1 : -1;
+  puck_vx = dir * 116;
+  puck_vy = sy;
+  puck_owner = 0;
+  cur_tr_gen++;
+  for (int i = 0; i < TRAIL_N; i++) {
+    tr_x[i] = puck_x; tr_y[i] = puck_y; tr_col[i] = 0; tr_gen[i] = cur_tr_gen;
+  }
+}
+
+void reset_match(void) {
+  score_l = 0;
+  score_r = 0;
+  match_over = 0;
+  match_winner = 0;
+  goal_pause = 28;
+  goal_side = 0;
+  lx = 2240; ly = VH_F / 2; l_target_x = lx; l_target_y = ly;
+  rx = VW_F - 2240; ry = VH_F / 2; r_target_x = rx; r_target_y = ry;
+  reset_puck(0);
+}
+
+/* ---- P2P Zero-Room Messaging ---- */
+void send_hello(void) {
+  int p = str_add_s(wire_out, 0, 128, "H ");
+  str_add_i(wire_out, p, 128, my_pid);
+  chan_send(wire_out);
+}
+
+void send_host_state(void) {
+  int p = str_add_s(wire_out, 0, 128, "U ");
+  p = str_add_i(wire_out, p, 128, puck_x); p = str_add_ch(wire_out, p, 128, ' ');
+  p = str_add_i(wire_out, p, 128, puck_y); p = str_add_ch(wire_out, p, 128, ' ');
+  p = str_add_i(wire_out, p, 128, puck_vx); p = str_add_ch(wire_out, p, 128, ' ');
+  p = str_add_i(wire_out, p, 128, puck_vy); p = str_add_ch(wire_out, p, 128, ' ');
+  p = str_add_i(wire_out, p, 128, lx); p = str_add_ch(wire_out, p, 128, ' ');
+  p = str_add_i(wire_out, p, 128, ly); p = str_add_ch(wire_out, p, 128, ' ');
+  p = str_add_i(wire_out, p, 128, score_l); p = str_add_ch(wire_out, p, 128, ' ');
+  str_add_i(wire_out, p, 128, score_r);
+  chan_send(wire_out);
+}
+
+void send_guest_pos(void) {
+  int p = str_add_s(wire_out, 0, 128, "R ");
+  p = str_add_i(wire_out, p, 128, rx); p = str_add_ch(wire_out, p, 128, ' ');
+  str_add_i(wire_out, p, 128, ry);
+  chan_send(wire_out);
+}
+
+void on_goal_fx(int side) {
+  goal_side = side;
+  goal_pause = 68;
+  shake_t = 18;
+  shake_m = 6;
+  cur_tr_gen++;
+  int gx = (side == 1) ? (VW_F - 120) : 120;
+  int gy = VH_F / 2;
+  if (side == 1) set_fx_rgb(66, 232, 252);
+  else set_fx_rgb(252, 86, 152);
+  spawn_sparks(gx, gy, 34, 18);
+  spawn_wave(gx, gy, 180, 26);
+  spawn_wave(gx, gy, 110, 18);
+
+  int my_side = is_host ? 1 : 2;
+  sfx_goal(side == my_side);
+
+  if (score_l >= WIN_SCORE || score_r >= WIN_SCORE) {
+    match_over = 1;
+    match_winner = (score_l >= WIN_SCORE) ? 1 : 2;
+    if (match_winner == my_side) {
+      win_streak++;
+      total_wins++;
+      if (win_streak > best_streak) best_streak = win_streak;
+      save_stats();
+    } else {
+      win_streak = 0;
+    }
+  }
+}
+
+void poll_net(void) {
+  for (int it = 0; it < 24; it++) {
+    int n = chan_recv(wire_in, 128);
+    if (n <= 0) break;
+    int kind = (unsigned char)wire_in[0];
+    if (kind == 'H') {
+      int p = parse_i(wire_in, 1);
+      if (p < 0) continue;
+      int pid = p_val;
+      if (pid == my_pid) {
+        my_pid = ((my_pid * 25173 + tick_cnt * 13849 + mx * 41 + 97) & 65535) + 1000;
+        send_hello();
+        continue;
+      }
+      peer_pid = pid;
+      peer_last_tick = tick_cnt;
+    } else if (kind == 'R') {
+      if (p2p_active && is_host) {
+        int p = parse_i(wire_in, 1); if (p < 0) continue; int nx = p_val;
+        p = parse_i(wire_in, p); if (p < 0) continue; int ny = p_val;
+        r_target_x = iclamp(nx, VW_F / 2 + MAL_R * FP, VW_F - MAL_R * FP);
+        r_target_y = iclamp(ny, MAL_R * FP, VH_F - MAL_R * FP);
+        peer_last_tick = tick_cnt;
+      }
+    } else if (kind == 'U') {
+      if (p2p_active && !is_host) {
+        int px, py, vx, vy, nlx, nly, nsl, nsr;
+        int p = parse_i(wire_in, 1); if (p < 0) continue; px = p_val;
+        p = parse_i(wire_in, p); if (p < 0) continue; py = p_val;
+        p = parse_i(wire_in, p); if (p < 0) continue; vx = p_val;
+        p = parse_i(wire_in, p); if (p < 0) continue; vy = p_val;
+        p = parse_i(wire_in, p); if (p < 0) continue; nlx = p_val;
+        p = parse_i(wire_in, p); if (p < 0) continue; nly = p_val;
+        p = parse_i(wire_in, p); if (p < 0) continue; nsl = p_val;
+        p = parse_i(wire_in, p); if (p < 0) continue; nsr = p_val;
+
+        int dv = iabs(vx - puck_vx) + iabs(vy - puck_vy);
+        if (dv > 130 && goal_pause <= 0) {
+          set_fx_rgb(130, 236, 255);
+          spawn_sparks(px, py, 10, 12);
+          spawn_wave(px, py, 64, 14);
+          sfx_paddle(isqrt(vx * vx + vy * vy));
+        }
+
+        puck_x = iclamp(px, 0, VW_F);
+        puck_y = iclamp(py, 0, VH_F);
+        puck_vx = vx;
+        puck_vy = vy;
+        l_target_x = iclamp(nlx, MAL_R * FP, VW_F / 2 - MAL_R * FP);
+        l_target_y = iclamp(nly, MAL_R * FP, VH_F - MAL_R * FP);
+        if (nsl > score_l) { score_l = nsl; score_r = nsr; on_goal_fx(1); }
+        else if (nsr > score_r) { score_l = nsl; score_r = nsr; on_goal_fx(2); }
+        else {
+          if (nsl == 0 && nsr == 0 && (score_l > 0 || score_r > 0)) {
+            match_over = 0; match_winner = 0; goal_pause = 0;
+          }
+          score_l = nsl; score_r = nsr;
+        }
+        peer_last_tick = tick_cnt;
+      }
+    }
+  }
+
+  p2p_active = (peer_pid > 0 && (tick_cnt - peer_last_tick) <= PEER_TIMEOUT) ? 1 : 0;
+  if (p2p_active) {
+    is_host = (my_pid >= peer_pid) ? 1 : 0;
+    if (!was_p2p) {
+      was_p2p = 1;
+      reset_match();
+      snd_play(440, 70, 1, 38);
+      snd_play(659, 80, 2, 34);
+      snd_play(880, 110, 1, 36);
+    }
+  } else {
+    is_host = 1;
+    if (was_p2p) {
+      was_p2p = 0;
+      snd_play(392, 70, 1, 28);
+      snd_play(293, 95, 2, 24);
+    }
+  }
+}
+
+/* ---- Mallet-Puck Elastic Collision ---- */
+void collide_mallet(int mx_f, int my_f, int mvx, int mvy, int side) {
+  int dx = (puck_x - mx_f) / FP;
+  int dy = (puck_y - my_f) / FP;
+  int min_d = PUCK_R + MAL_R;
+  int d2 = dx * dx + dy * dy;
+  if (d2 >= min_d * min_d) return;
+
+  int dist = isqrt(d2);
+  if (dist < 1) { dx = (side == 1) ? 1 : -1; dy = 0; dist = 1; }
+  int nx = (dx * 256) / dist;
+  int ny = (dy * 256) / dist;
+
+  int overlap = (min_d - dist + 1) * FP;
+  puck_x += (nx * overlap) >> 8;
+  puck_y += (ny * overlap) >> 8;
+
+  int rvx_p = puck_vx - mvx;
+  int rvy_p = puck_vy - mvy;
+  int vn = (rvx_p * nx + rvy_p * ny) >> 8;
+  if (vn < 0) {
+    int imp = (-vn * 185) / 100;
+    puck_vx += (nx * imp) >> 8;
+    puck_vy += (ny * imp) >> 8;
+  }
+  puck_vx += (mvx * 45) / 100 + (nx * 46) / 256;
+  puck_vy += (mvy * 45) / 100 + (ny * 46) / 256;
+
+  int spd = isqrt(puck_vx * puck_vx + puck_vy * puck_vy);
+  int max_spd = 310;
+  int min_spd = 96;
+  if (spd > max_spd) {
+    puck_vx = (puck_vx * max_spd) / spd;
+    puck_vy = (puck_vy * max_spd) / spd;
+    spd = max_spd;
+  } else if (spd < min_spd && spd > 0) {
+    puck_vx = (puck_vx * min_spd) / spd;
+    puck_vy = (puck_vy * min_spd) / spd;
+    spd = min_spd;
+  }
+
+  puck_owner = side;
+  if (side == 1) { l_flash = 16; set_fx_rgb(72, 236, 255); }
+  else { r_flash = 16; set_fx_rgb(252, 92, 158); }
+
+  int hit_x = mx_f + ((nx * MAL_R * FP) >> 8);
+  int hit_y = my_f + ((ny * MAL_R * FP) >> 8);
+  int cnt = iclamp(10 + spd / 20, 10, 22);
+  spawn_sparks(hit_x, hit_y, cnt, iclamp(9 + spd / 28, 9, 18));
+  spawn_wave(hit_x, hit_y, iclamp(48 + spd / 4, 48, 120), 16);
+  if (spd > 180) { shake_t = 7; shake_m = 3; }
+  sfx_paddle(spd);
+}
+
+void collide_corner(int ccx, int ccy, int side) {
+  int dx = (puck_x - ccx) / FP;
+  int dy = (puck_y - ccy) / FP;
+  int max_d = CORNER_R - PUCK_R;
+  int d2 = dx * dx + dy * dy;
+  if (d2 <= max_d * max_d) return;
+  int dist = isqrt(d2);
+  if (dist < 1) return;
+  int nx = (-dx * 256) / dist;
+  int ny = (-dy * 256) / dist;
+  puck_x = ccx + ((dx * max_d * FP) / dist);
+  puck_y = ccy + ((dy * max_d * FP) / dist);
+  int vn = (puck_vx * nx + puck_vy * ny) >> 8;
+  if (vn < 0) {
+    int imp = (-vn * 194) / 100;
+    puck_vx += (nx * imp) >> 8;
+    puck_vy += (ny * imp) >> 8;
+    if (side == 1) { set_fx_rgb(66, 226, 248); trigger_wall_flash(puck_x, puck_y, 120, 240, 255); }
+    else { set_fx_rgb(252, 86, 152); trigger_wall_flash(puck_x, puck_y, 255, 130, 192); }
+    spawn_sparks(puck_x, puck_y, 8, 10);
+    sfx_wall(iabs(vn));
+  }
+}
+
+/* ---- Smart Reactive CPU Striker ---- */
+void step_ai_striker(void) {
+  int half_x = VW_F / 2 + MAL_R * FP + 96;
+  int max_x = VW_F - MAL_R * FP - 180;
+  int goal_guard_x = VW_F - 1720;
+  int tx = goal_guard_x;
+  int ty = VH_F / 2;
+
+  if (puck_x > VW_F / 2 - 400) {
+    if (puck_x < rx + 240) {
+      int lead_y = puck_y + puck_vy * 6;
+      if (lead_y < MAL_R * FP) lead_y = MAL_R * FP + (MAL_R * FP - lead_y);
+      if (lead_y > VH_F - MAL_R * FP) lead_y = (VH_F - MAL_R * FP) * 2 - lead_y;
+      tx = iclamp(puck_x - 160, half_x, max_x);
+      ty = iclamp(lead_y, MAL_R * FP + 64, VH_F - MAL_R * FP - 64);
+    } else {
+      tx = max_x;
+      ty = (puck_y < VH_F / 2) ? (puck_y + 920) : (puck_y - 920);
+    }
+  } else {
+    tx = goal_guard_x + (ksin(tick_cnt * 2) >> 2);
+    ty = VH_F / 2 + ((puck_y - VH_F / 2) * 58) / 100;
+  }
+
+  int dx = tx - rx;
+  int dy = ty - ry;
+  int max_step = (puck_x > VW_F / 2) ? 168 : 112;
+  int d = isqrt((dx / 4) * (dx / 4) + (dy / 4) * (dy / 4)) * 4;
+  int ox = rx; int oy = ry;
+  if (d > max_step && d > 0) {
+    rx += (dx * max_step) / d;
+    ry += (dy * max_step) / d;
+  } else {
+    rx = tx;
+    ry = ty;
+  }
+  rx = iclamp(rx, half_x, VW_F - MAL_R * FP);
+  ry = iclamp(ry, MAL_R * FP, VH_F - MAL_R * FP);
+  rvx = rx - ox;
+  rvy = ry - oy;
+}
+
+/* ---- Local Player Input ---- */
+void step_local_player(int side) {
+  int ox = (side == 1) ? lx : rx;
+  int oy = (side == 1) ? ly : ry;
+  int nx = ox;
+  int ny = oy;
+
+  if (mx != prev_mx || my != prev_my) {
+    prev_mx = mx;
+    prev_my = my;
+    if (mx >= ar_x - 40 && mx <= ar_x + ar_w + 40 && my >= ar_y - 20 && my <= ar_y + ar_h + 20) {
+      use_kbd = 0;
+    }
+  }
+
+  if (use_kbd) {
+    if (kbd_hold > 0) {
+      nx += kbd_vx;
+      ny += kbd_vy;
+      kbd_hold--;
+      if (kbd_hold <= 3) { kbd_vx = (kbd_vx * 7) / 10; kbd_vy = (kbd_vy * 7) / 10; }
+    }
+  } else {
+    int tx = s2vx(mx);
+    int ty = s2vy(my);
+    int dx = tx - ox;
+    int dy = ty - oy;
+    int step_x = (dx * 55) / 100;
+    int step_y = (dy * 55) / 100;
+    int cap = 265;
+    step_x = iclamp(step_x, -cap, cap);
+    step_y = iclamp(step_y, -cap, cap);
+    nx = ox + step_x;
+    ny = oy + step_y;
+  }
+
+  if (side == 1) {
+    nx = iclamp(nx, MAL_R * FP, VW_F / 2 - MAL_R * FP);
+    ny = iclamp(ny, MAL_R * FP, VH_F - MAL_R * FP);
+    lvx = nx - ox; lvy = ny - oy;
+    lx = nx; ly = ny;
+  } else {
+    nx = iclamp(nx, VW_F / 2 + MAL_R * FP, VW_F - MAL_R * FP);
+    ny = iclamp(ny, MAL_R * FP, VH_F - MAL_R * FP);
+    rvx = nx - ox; rvy = ny - oy;
+    rx = nx; ry = ny;
+  }
+}
+
+/* ---- Authoritative 4x Sub-Stepped Arena Physics ---- */
+void step_physics(void) {
+  if (match_over) return;
+  if (goal_pause > 0) {
+    goal_pause--;
+    if (goal_pause == 1) reset_puck(goal_side == 1 ? 1 : -1);
+    return;
+  }
+
+  int pr = PUCK_R * FP;
+  int cr = CORNER_R * FP;
+  int goal_top = (VH / 2 - GOAL_HALF) * FP;
+  int goal_bot = (VH / 2 + GOAL_HALF) * FP;
+
+  for (int sub = 0; sub < 4; sub++) {
+    if (grav_on) {
+      int gx = (VW_F / 2 - puck_x) / FP;
+      int gy = (VH_F / 2 - puck_y) / FP;
+      int d2 = gx * gx + gy * gy;
+      if (d2 > 800 && d2 < 42000) {
+        int dist = isqrt(d2);
+        int pull = 3600 / (dist + 34);
+        puck_vx += (gx * pull) / (dist * 12 + 1);
+        puck_vy += (gy * pull) / (dist * 12 + 1);
+        if (d2 < 14000 && grav_excite < 24) grav_excite += 2;
+        if (d2 < 3600 && grav_cd <= 0) {
+          snd_play(240 + (dist & 127), 44, 1, 12);
+          grav_cd = 26;
+        }
+      }
+    }
+
+    puck_x += puck_vx / 4;
+    puck_y += puck_vy / 4;
+
+    if (puck_y < pr) {
+      puck_y = pr;
+      if (puck_vy < 0) {
+        puck_vy = -((puck_vy * 96) / 100);
+        int spd = iabs(puck_vy);
+        if (puck_x < VW_F / 2) { set_fx_rgb(92, 234, 255); trigger_wall_flash(puck_x, 0, 120, 240, 255); }
+        else { set_fx_rgb(252, 112, 174); trigger_wall_flash(puck_x, 0, 255, 136, 198); }
+        spawn_sparks(puck_x, pr, iclamp(6 + spd / 24, 6, 15), 10);
+        spawn_wave(puck_x, pr, 44, 12);
+        sfx_wall(spd);
+      }
+    } else if (puck_y > VH_F - pr) {
+      puck_y = VH_F - pr;
+      if (puck_vy > 0) {
+        puck_vy = -((puck_vy * 96) / 100);
+        int spd = iabs(puck_vy);
+        if (puck_x < VW_F / 2) { set_fx_rgb(92, 234, 255); trigger_wall_flash(puck_x, VH_F, 120, 240, 255); }
+        else { set_fx_rgb(252, 112, 174); trigger_wall_flash(puck_x, VH_F, 255, 136, 198); }
+        spawn_sparks(puck_x, VH_F - pr, iclamp(6 + spd / 24, 6, 15), 10);
+        spawn_wave(puck_x, VH_F - pr, 44, 12);
+        sfx_wall(spd);
+      }
+    }
+
+    int in_goal_y = (puck_y > goal_top + pr / 2 && puck_y < goal_bot - pr / 2);
+    if (puck_x < pr) {
+      if (in_goal_y) {
+        if (puck_x < -pr / 2) { score_r++; on_goal_fx(2); return; }
+      } else {
+        puck_x = pr;
+        if (puck_vx < 0) {
+          puck_vx = -((puck_vx * 96) / 100);
+          int spd = iabs(puck_vx);
+          set_fx_rgb(66, 226, 248);
+          trigger_wall_flash(0, puck_y, 120, 242, 255);
+          spawn_sparks(pr, puck_y, iclamp(6 + spd / 24, 6, 15), 10);
+          sfx_wall(spd);
+        }
+      }
+    } else if (puck_x > VW_F - pr) {
+      if (in_goal_y) {
+        if (puck_x > VW_F + pr / 2) { score_l++; on_goal_fx(1); return; }
+      } else {
+        puck_x = VW_F - pr;
+        if (puck_vx > 0) {
+          puck_vx = -((puck_vx * 96) / 100);
+          int spd = iabs(puck_vx);
+          set_fx_rgb(252, 86, 152);
+          trigger_wall_flash(VW_F, puck_y, 255, 134, 196);
+          spawn_sparks(VW_F - pr, puck_y, iclamp(6 + spd / 24, 6, 15), 10);
+          sfx_wall(spd);
+        }
+      }
+    }
+
+    if (puck_x < cr && puck_y < cr) collide_corner(cr, cr, 1);
+    else if (puck_x > VW_F - cr && puck_y < cr) collide_corner(VW_F - cr, cr, 2);
+    else if (puck_x < cr && puck_y > VH_F - cr) collide_corner(cr, VH_F - cr, 1);
+    else if (puck_x > VW_F - cr && puck_y > VH_F - cr) collide_corner(VW_F - cr, VH_F - cr, 2);
+
+    collide_mallet(lx, ly, lvx, lvy, 1);
+    collide_mallet(rx, ry, rvx, rvy, 2);
+  }
+
+  if ((tick_cnt & 3) == 0) {
+    puck_vx = (puck_vx * 996) / 1000;
+    puck_vy = (puck_vy * 996) / 1000;
+  }
+  int spd = isqrt(puck_vx * puck_vx + puck_vy * puck_vy);
+  if (spd < 20 && goal_pause <= 0) {
+    puck_vx += (puck_x < VW_F / 2) ? 14 : -14;
+    puck_vy += (puck_y < VH_F / 2) ? 10 : -10;
+  }
+}
+
+/* ---- Lifecycle Hooks ---- */
+int init(void) {
+  int salt = 31337;
+  int n = store_get("na_salt", wire_in, 64);
+  if (n > 0 && parse_i(wire_in, 0) >= 0) salt = p_val;
+  salt = (salt * 1664525 + 1013904223) & 2147483647;
+  rng_st = salt ^ (krand() << 5) ^ 0x4A91;
+  str_add_i(wire_out, 0, 64, salt);
+  store_put("na_salt", wire_out);
+
+  my_pid = ((na_rand() ^ (salt >> 7)) & 32767) + 1000;
+  load_stats();
+  na_layout();
+  for (int i = 0; i < SPARK_N; i++) sp_life[i] = 0;
+  for (int i = 0; i < WAVE_N; i++) wv_life[i] = 0;
+  reset_match();
+  goal_pause = 0;
+  puck_vx = 148;
+  puck_vy = -86;
+  tick_cnt = 10;
+  send_hello();
+  return 0;
+}
+
+int on_resize(int w, int h) {
+  na_layout();
+  return 0;
+}
+
+int on_key(int code) {
+  int step = 175;
+  if (code == 1 || code == 11) { use_kbd = 1; kbd_vy = -step; kbd_hold = 10; }
+  else if (code == 2 || code == 8) { use_kbd = 1; kbd_vy = step; kbd_hold = 10; }
+  else if (code == 3 || code == 12) { use_kbd = 1; kbd_vx = -step; kbd_hold = 10; }
+  else if (code == 4 || code == 13) { use_kbd = 1; kbd_vx = step; kbd_hold = 10; }
+  else if (code == 5) {
+    if (match_over && is_host) { reset_match(); snd_play(520, 45, 2, 32); }
+  } else if (code == 6) {
+    if (is_host) { reset_match(); snd_play(440, 45, 2, 28); }
+  } else if (code == 9) {
+    grav_on = 1 - grav_on;
+    save_stats();
+    snd_play(grav_on ? 540 : 320, 40, 1, 26);
+  }
+  return 0;
+}
+
+int tick(void) {
+  tick_cnt++;
+  if (shake_t > 0) shake_t--;
+  if (l_flash > 0) l_flash--;
+  if (r_flash > 0) r_flash--;
+  if (hit_wflash > 0) hit_wflash--;
+  if (grav_cd > 0) grav_cd--;
+  if (grav_excite > 0) grav_excite--;
+
+  poll_net();
+  if (tick_cnt % 30 == 0) send_hello();
+
+  if (is_host) {
+    step_local_player(1);
+    if (p2p_active) {
+      int ox = rx; int oy = ry;
+      rx += (r_target_x - rx) / 2;
+      ry += (r_target_y - ry) / 2;
+      rvx = rx - ox; rvy = ry - oy;
+    } else {
+      step_ai_striker();
+    }
+    step_physics();
+    if (p2p_active && (tick_cnt % 3 == 0)) send_host_state();
+  } else {
+    step_local_player(2);
+    lx += (l_target_x - lx) / 2;
+    ly += (l_target_y - ly) / 2;
+    if (goal_pause > 0) {
+      goal_pause--;
+    } else if (!match_over) {
+      puck_x = iclamp(puck_x + puck_vx, PUCK_R * FP, VW_F - PUCK_R * FP);
+      puck_y = iclamp(puck_y + puck_vy, PUCK_R * FP, VH_F - PUCK_R * FP);
+    }
+    if (tick_cnt % 3 == 0) send_guest_pos();
+  }
+
+  tr_x[tr_head] = puck_x;
+  tr_y[tr_head] = puck_y;
+  tr_col[tr_head] = puck_owner;
+  tr_gen[tr_head] = cur_tr_gen;
+  tr_head = (tr_head + 1) % TRAIL_N;
+
+  for (int i = 0; i < SPARK_N; i++) {
+    if (sp_life[i] > 0) {
+      sp_x[i] += sp_vx[i];
+      sp_y[i] += sp_vy[i];
+      sp_vx[i] = (sp_vx[i] * 93) / 100;
+      sp_vy[i] = (sp_vy[i] * 93) / 100;
+      sp_life[i]--;
+    }
+  }
+
+  for (int i = 0; i < WAVE_N; i++) {
+    if (wv_life[i] > 0) {
+      wv_rad[i] += (wv_max[i] - wv_rad[i]) / 4 + 3;
+      wv_life[i]--;
+    }
+  }
+  return 0;
+}
+
+/* Smooth SDF anti-aliased filled disc (zero cardinal pimples; fast interior skip!) */
+void fill_circle_aa(int cx, int cy, int rad, int col) {
+  if (rad <= 0) return;
+  int r = col & 255; int g = (col >> 8) & 255; int b = (col >> 16) & 255;
+  int bound = rad + 1;
+  int inner = (rad > 2) ? (rad - 2) : 0;
+  int in2 = inner * inner;
+  int out2 = (rad + 1) * (rad + 1);
+  int rad16 = rad * 16;
+  for (int dy = -bound; dy <= bound; dy++) {
+    int py = cy + dy;
+    if (py < 0 || py >= CK_H) continue;
+    int dy2 = dy * dy;
+    int row = py * CK_W;
+    for (int dx = -bound; dx <= bound; dx++) {
+      int px = cx + dx;
+      if (px < 0 || px >= CK_W) continue;
+      int d2 = dx * dx + dy2;
+      if (d2 <= in2) {
+        fb[row + px] = col;
+      } else if (d2 <= out2) {
+        int d16 = isqrt(d2 * 256);
+        int cov = iclamp(((rad16 + 8 - d16) * 255) / 16, 0, 255);
+        if (cov >= 250) fb[row + px] = col;
+        else if (cov > 0) px_blend(px, py, r, g, b, cov);
+      }
+    }
+  }
+}
+
+/* Smooth quadratic-squared exponential-like glow halo (ZERO hard outer cutoff!) */
+void draw_glow_disc(int cx, int cy, int rad, int r, int g, int b) {
+  int r2 = rad * rad;
+  for (int dy = -rad; dy <= rad; dy++) {
+    int py = cy + dy;
+    if (py >= 0 && py < CK_H) {
+      for (int dx = -rad; dx <= rad; dx++) {
+        int d2 = dx * dx + dy * dy;
+        if (d2 < r2) {
+          int t = ((r2 - d2) * 256) / r2;
+          int f = (t * t * 150) >> 16;
+          if (f > 0) px_glow(cx + dx, py, (r * f) >> 8, (g * f) >> 8, (b * f) >> 8);
+        }
+      }
+    }
+  }
+}
+
+void draw_glow_disc_court(int cx, int cy, int rad, int r, int g, int b) {
+  int r2 = rad * rad;
+  for (int dy = -rad; dy <= rad; dy++) {
+    int py = cy + dy;
+    if (py >= clip_y0 && py < clip_y1) {
+      for (int dx = -rad; dx <= rad; dx++) {
+        int d2 = dx * dx + dy * dy;
+        if (d2 < r2) {
+          int t = ((r2 - d2) * 256) / r2;
+          int f = (t * t * 165) >> 16;
+          if (f > 0) px_glow_court(cx + dx, py, (r * f) >> 8, (g * f) >> 8, (b * f) >> 8);
+        }
+      }
+    }
+  }
+}
+
+void draw_aa_ring(int cx, int cy, int rad, int r, int g, int b) {
+  if (rad <= 2) return;
+  int r_out = rad + 2;
+  int r_in = rad - 2;
+  int ro2 = r_out * r_out;
+  int ri2 = r_in * r_in;
+  int scale = g_fx_r;
+  int rad16 = rad * 16;
+  for (int dy = -r_out; dy <= r_out; dy++) {
+    int py = cy + dy;
+    if (py < 0 || py >= CK_H) continue;
+    int dy2 = dy * dy;
+    for (int dx = -r_out; dx <= r_out; dx++) {
+      int d2 = dx * dx + dy2;
+      if (d2 <= ro2 && d2 >= ri2) {
+        int d16 = isqrt(d2 * 256);
+        int err = iabs(d16 - rad16);
+        if (err < 26) {
+          int f = ((26 - err) * scale) / 26;
+          px_glow(cx + dx, py, (r * f) >> 8, (g * f) >> 8, (b * f) >> 8);
+        }
+      }
+    }
+  }
+}
+
+void draw_crease_arc(int cx, int cy, int rad, int dir, int r, int g) {
+  int b = g_fx_b;
+  int r_out = rad + 3;
+  int r_in = rad - 3;
+  int ro2 = r_out * r_out;
+  int ri2 = r_in * r_in;
+  int rad16 = rad * 16;
+  for (int dy = -r_out; dy <= r_out; dy++) {
+    int py = cy + dy;
+    if (py < 0 || py >= CK_H) continue;
+    int dy2 = dy * dy;
+    for (int dx = 0; dx <= r_out; dx++) {
+      int d2 = dx * dx + dy2;
+      if (d2 <= ro2 && d2 >= ri2) {
+        int d16 = isqrt(d2 * 256);
+        int err = iabs(d16 - rad16);
+        if (err < 34) {
+          int f = ((34 - err) * 185) / 34;
+          px_glow(cx + dir * dx, py, (r * f) >> 8, (g * f) >> 8, (b * f) >> 8);
+        }
+      }
+    }
+  }
+}
+
+/* Unified seamless rounded-rect floor gradient strictly inside inner rail */
+void draw_rink_floor_seamless(int x, int y, int w, int h, int rad, int thick) {
+  int r_in = rad - thick;
+  if (r_in < 1) r_in = 1;
+  int r2 = r_in * r_in;
+  int denom = (h > 1) ? (h - 1) : 1;
+  for (int row = thick; row < h - thick; row++) {
+    int py = y + row;
+    if (py < 0 || py >= CK_H) continue;
+    int cr = 13 + ((9 - 13) * row) / denom;
+    int cg = 19 + ((13 - 19) * row) / denom;
+    int cb = 31 + ((22 - 31) * row) / denom;
+    int col = rgb(cr, cg, cb);
+    int inset = thick;
+    if (row < rad) {
+      int dy = rad - row;
+      int dx = isqrt(r2 - dy * dy);
+      inset = rad - dx;
+    } else if (row >= h - rad) {
+      int dy = row - (h - 1 - rad);
+      int dx = isqrt(r2 - dy * dy);
+      inset = rad - dx;
+    }
+    int x0 = iclamp(x + inset, 0, CK_W);
+    int x1 = iclamp(x + w - inset, 0, CK_W);
+    int base = py * CK_W;
+    for (int px = x0; px < x1; px++) fb[base + px] = col;
+  }
+}
+
+/* Bilateral SDF neon tube around ALL 4 straight walls + ALL 4 AA corners + smooth center blend! */
+void draw_rink_rails_and_glow(int x, int y, int w, int h, int rad, int thick) {
+  int mid = x + w / 2;
+  int r1 = 56;  int g1 = 224; int b1 = 248; /* Saturated electric cyan */
+  int r2 = 252; int g2 = 84;  int b2 = 148; /* Vivid hot magenta */
+  int c1 = rgb(r1, g1, b1);
+  int c2 = rgb(r2, g2, b2);
+
+  int g_half_px = (GOAL_HALF * ar_h) / VH;
+  int my = y + h / 2;
+  int gy0 = my - g_half_px;
+  int gy1 = my + g_half_px;
+  int blend_half = 24;
+
+  /* 1. Bilateral neon bloom (BOTH inward into floor AND outward into dark bezel!) */
+  for (int k = 1; k <= 6; k++) {
+    int f_in = 84 - k * 13;
+    int f_out = 68 - k * 11;
+    int ri1 = (r1 * f_in) >> 8; int gi1 = (g1 * f_in) >> 8; int bi1 = (b1 * f_in) >> 8;
+    int ri2 = (r2 * f_in) >> 8; int gi2 = (g2 * f_in) >> 8; int bi2 = (b2 * f_in) >> 8;
+    int ro1 = (r1 * f_out) >> 8; int go1 = (g1 * f_out) >> 8; int bo1 = (b1 * f_out) >> 8;
+    int ro2 = (r2 * f_out) >> 8; int go2 = (g2 * f_out) >> 8; int bo2 = (b2 * f_out) >> 8;
+    for (int px = x + rad; px < x + w - rad; px++) {
+      int rr_i, gg_i, bb_i, rr_o, gg_o, bb_o;
+      if (px <= mid - blend_half) {
+        rr_i = ri1; gg_i = gi1; bb_i = bi1; rr_o = ro1; gg_o = go1; bb_o = bo1;
+      } else if (px >= mid + blend_half) {
+        rr_i = ri2; gg_i = gi2; bb_i = bi2; rr_o = ro2; gg_o = go2; bb_o = bo2;
+      } else {
+        int u = ((px - (mid - blend_half)) * 256) / (blend_half * 2);
+        rr_i = ilerp(ri1, ri2, u); gg_i = ilerp(gi1, gi2, u); bb_i = ilerp(bi1, bi2, u);
+        rr_o = ilerp(ro1, ro2, u); gg_o = ilerp(go1, go2, u); bb_o = ilerp(bo1, bo2, u);
+      }
+      px_glow(px, y + thick - 1 + k, rr_i, gg_i, bb_i);
+      px_glow(px, y - k, rr_o, gg_o, bb_o);
+      px_glow(px, y + h - thick - k, rr_i, gg_i, bb_i);
+      px_glow(px, y + h - 1 + k, rr_o, gg_o, bb_o);
+    }
+    for (int py = y + rad; py < gy0; py++) {
+      px_glow(x + thick - 1 + k, py, ri1, gi1, bi1);
+      px_glow(x - k, py, ro1, go1, bo1);
+      px_glow(x + w - thick - k, py, ri2, gi2, bi2);
+      px_glow(x + w - 1 + k, py, ro2, go2, bo2);
+    }
+    for (int py = gy1; py < y + h - rad; py++) {
+      px_glow(x + thick - 1 + k, py, ri1, gi1, bi1);
+      px_glow(x - k, py, ro1, go1, bo1);
+      px_glow(x + w - thick - k, py, ri2, gi2, bi2);
+      px_glow(x + w - 1 + k, py, ro2, go2, bo2);
+    }
+  }
+
+  /* 2. Straight rail bodies with smooth 48px gradient bridge across x=mid (ZERO 1px seam!) */
+  fill_rect(x + rad, y, (mid - blend_half) - (x + rad), thick, c1);
+  fill_rect(mid + blend_half, y, (x + w - rad) - (mid + blend_half), thick, c2);
+  fill_rect(x + rad, y + h - thick, (mid - blend_half) - (x + rad), thick, c1);
+  fill_rect(mid + blend_half, y + h - thick, (x + w - rad) - (mid + blend_half), thick, c2);
+  for (int px = mid - blend_half; px < mid + blend_half; px++) {
+    int u = ((px - (mid - blend_half)) * 256) / (blend_half * 2);
+    int mc = rgb(ilerp(r1, r2, u), ilerp(g1, g2, u), ilerp(b1, b2, u));
+    fill_rect(px, y, 1, thick, mc);
+    fill_rect(px, y + h - thick, 1, thick, mc);
+  }
+
+  if (gy0 > y + rad) {
+    fill_rect(x, y + rad, thick, gy0 - (y + rad), c1);
+    fill_rect(x + w - thick, y + rad, thick, gy0 - (y + rad), c2);
+  }
+  if (y + h - rad > gy1) {
+    fill_rect(x, gy1, thick, (y + h - rad) - gy1, c1);
+    fill_rect(x + w - thick, gy1, thick, (y + h - rad) - gy1, c2);
+  }
+
+  /* 3. True bilateral SDF anti-aliased rounded corners (silky outer + inner edge & bloom!) */
+  int r_mid16 = rad * 16 - (thick * 8);
+  int hw16 = thick * 8;        /* 32 = 2.0 px half-thickness */
+  int aa_end16 = hw16 + 16;    /* 1.0 px smooth AA fringe */
+  int bloom_end16 = hw16 + 96; /* 6.0 px bilateral glow halo */
+  int span = rad + 6;
+  for (int dy = 0; dy <= span; dy++) {
+    for (int dx = 0; dx <= span; dx++) {
+      int d16 = isqrt((dx * dx + dy * dy) * 256);
+      int err16 = iabs(d16 - r_mid16);
+      if (err16 <= bloom_end16) {
+        int lx_p = x + rad - dx;
+        int rx_p = x + w - 1 - rad + dx;
+        int ty_p = y + rad - dy;
+        int by_p = y + h - 1 - rad + dy;
+        if (err16 <= hw16 - 6) {
+          px_set(lx_p, ty_p, c1); px_set(rx_p, ty_p, c2);
+          px_set(lx_p, by_p, c1); px_set(rx_p, by_p, c2);
+        } else if (err16 <= aa_end16) {
+          int cov = 255 - ((err16 - (hw16 - 6)) * 180) / 22;
+          if (cov < 75) cov = 75;
+          px_glow(lx_p, ty_p, (r1 * cov) >> 8, (g1 * cov) >> 8, (b1 * cov) >> 8);
+          px_glow(rx_p, ty_p, (r2 * cov) >> 8, (g2 * cov) >> 8, (b2 * cov) >> 8);
+          px_glow(lx_p, by_p, (r1 * cov) >> 8, (g1 * cov) >> 8, (b1 * cov) >> 8);
+          px_glow(rx_p, by_p, (r2 * cov) >> 8, (g2 * cov) >> 8, (b2 * cov) >> 8);
+        } else {
+          int f = ((bloom_end16 - err16) * 76) / 80;
+          int rr1 = (r1 * f) >> 8; int gg1 = (g1 * f) >> 8; int bb1 = (b1 * f) >> 8;
+          int rr2 = (r2 * f) >> 8; int gg2 = (g2 * f) >> 8; int bb2 = (b2 * f) >> 8;
+          px_glow(lx_p, ty_p, rr1, gg1, bb1); px_glow(rx_p, ty_p, rr2, gg2, bb2);
+          px_glow(lx_p, by_p, rr1, gg1, bb1); px_glow(rx_p, by_p, rr2, gg2, bb2);
+        }
+      }
+    }
+  }
+}
+
+/* Exact symmetrical 7-segment arcade scoreboard digit: unlit recesses drawn UNDER bloom! */
+void draw_seg_digit(int x, int y, int d, int r, int g, int b) {
+  int m = seg_mask[iclamp(d, 0, 9)];
+  int on = rgb(r, g, b);
+  int off = rgb(22, 28, 42);
+  /* 1. Recessed dark unlit segments first (underneath neon bloom — zero dark hole punchout!) */
+  if (!(m & 1))  fill_round_rect(x + 4, y + 0, 16, 4, 2, off);
+  if (!(m & 2))  fill_round_rect(x + 20, y + 6, 4, 12, 2, off);
+  if (!(m & 4))  fill_round_rect(x + 20, y + 24, 4, 12, 2, off);
+  if (!(m & 8))  fill_round_rect(x + 4, y + 38, 16, 4, 2, off);
+  if (!(m & 16)) fill_round_rect(x + 0, y + 24, 4, 12, 2, off);
+  if (!(m & 32)) fill_round_rect(x + 0, y + 6, 4, 12, 2, off);
+  if (!(m & 64)) fill_round_rect(x + 4, y + 19, 16, 4, 2, off);
+  /* 2. Soft exponential neon bloom over smoked glass */
+  draw_glow_disc(x + 12, y + 21, 28, r, g, b);
+  /* 3. Crisp bright lit LED segments on top */
+  if (m & 1)  fill_round_rect(x + 4, y + 0, 16, 4, 2, on);
+  if (m & 2)  fill_round_rect(x + 20, y + 6, 4, 12, 2, on);
+  if (m & 4)  fill_round_rect(x + 20, y + 24, 4, 12, 2, on);
+  if (m & 8)  fill_round_rect(x + 4, y + 38, 16, 4, 2, on);
+  if (m & 16) fill_round_rect(x + 0, y + 24, 4, 12, 2, on);
+  if (m & 32) fill_round_rect(x + 0, y + 6, 4, 12, 2, on);
+  if (m & 64) fill_round_rect(x + 4, y + 19, 16, 4, 2, on);
+}
+
+/* True subpixel 4x fixed-point analytical capsule SDF: ZERO staircase shelves, court-clipped! */
+int g_cap_r0_q4 = 8;
+int g_cap_r1_q4 = 40;
+int g_cap_i0 = 40;
+int g_cap_i1 = 180;
+int g_cap_cr = 252;
+int g_cap_cg = 106;
+int g_cap_cb = 172;
+void draw_plasma_capsule_q4(int x0_4, int y0_4, int x1_4, int y1_4) {
+  int rmax4 = (g_cap_r0_q4 > g_cap_r1_q4) ? g_cap_r0_q4 : g_cap_r1_q4;
+  int minx = ((x0_4 < x1_4 ? x0_4 : x1_4) - rmax4 - 4) >> 2;
+  int maxx = ((x0_4 > x1_4 ? x0_4 : x1_4) + rmax4 + 7) >> 2;
+  int miny = ((y0_4 < y1_4 ? y0_4 : y1_4) - rmax4 - 4) >> 2;
+  int maxy = ((y0_4 > y1_4 ? y0_4 : y1_4) + rmax4 + 7) >> 2;
+  if (minx < clip_x0) minx = clip_x0;
+  if (maxx >= clip_x1) maxx = clip_x1 - 1;
+  if (miny < clip_y0) miny = clip_y0;
+  if (maxy >= clip_y1) maxy = clip_y1 - 1;
+
+  int dx4 = x1_4 - x0_4;
+  int dy4 = y1_4 - y0_4;
+  int len2 = dx4 * dx4 + dy4 * dy4;
+  if (len2 == 0) return;
+
+  for (int py = miny; py <= maxy; py++) {
+    int wy4 = (py * 4 + 2) - y0_4;
+    for (int px = minx; px <= maxx; px++) {
+      int wx4 = (px * 4 + 2) - x0_4;
+      int t256 = 256;
+      if (len2 > 0) {
+        t256 = ((wx4 * dx4 + wy4 * dy4) * 256) / len2;
+        if (t256 < 0) t256 = 0;
+        else if (t256 > 256) t256 = 256;
+      }
+      int proj_x4 = x0_4 + ((dx4 * t256) >> 8);
+      int proj_y4 = y0_4 + ((dy4 * t256) >> 8);
+      int ex4 = (px * 4 + 2) - proj_x4;
+      int ey4 = (py * 4 + 2) - proj_y4;
+      int rad4 = g_cap_r0_q4 + (((g_cap_r1_q4 - g_cap_r0_q4) * t256) >> 8);
+      if (rad4 < 4) rad4 = 4;
+      int r2 = rad4 * rad4;
+      int d2 = ex4 * ex4 + ey4 * ey4;
+      if (d2 < r2) {
+        int inten = g_cap_i0 + (((g_cap_i1 - g_cap_i0) * t256) >> 8);
+        int fall = ((r2 - d2) * inten) / r2;
+        int core = (d2 * 3 < r2) ? ((fall * 2) / 3) : 0;
+        int rr = iclamp(((g_cap_cr * fall) >> 8) + core, 0, 255);
+        int gg = iclamp(((g_cap_cg * fall) >> 8) + core, 0, 255);
+        int bb = iclamp(((g_cap_cb * fall) >> 8) + core, 0, 255);
+        px_glow_court(px, py, rr, gg, bb);
+      }
+    }
+  }
+}
+
+void draw_striker(int sx, int sy, int rad, int side, int flash, int is_you) {
+  int r = (side == 1) ? 56 : 252;
+  int g = (side == 1) ? 224 : 84;
+  int b = (side == 1) ? 248 : 148;
+  int main_c = rgb(r, g, b);
+  int bright_c = (side == 1) ? rgb(192, 248, 255) : rgb(255, 194, 224);
+  int deep_c = (side == 1) ? rgb(14, 52, 68) : rgb(64, 18, 42);
+
+  draw_glow_disc_court(sx, sy, rad + 26 + (flash >> 1), r, g, b);
+  if (is_you) {
+    g_fx_r = 125;
+    draw_aa_ring(sx, sy, rad + 7, r, g, b);
+  }
+  fill_circle_aa(sx, sy, rad, flash > 0 ? rgb(248, 252, 255) : main_c);
+  fill_circle_aa(sx, sy, rad - 4, rgb(18, 24, 36));
+  fill_circle_aa(sx, sy, rad - 8, deep_c);
+  g_fx_r = 220;
+  draw_aa_ring(sx, sy, rad - 8, r, g, b);
+  fill_circle_aa(sx, sy, (rad * 42) / 100, main_c);
+  fill_circle_aa(sx, sy, (rad * 26) / 100, bright_c);
+  fill_circle_aa(sx - 3, sy - 3, iclamp((rad * 10) / 100, 3, 5), rgb(255, 255, 255));
+}
+
+void draw_hdr_btn(int x, int y, int w, int h, const char *lbl, int active) {
+  int hov = ui_hit(x, y, w, h);
+  int bg = active ? rgb(22, 48, 66) : (hov ? rgb(32, 40, 56) : rgb(19, 24, 34));
+  int brd = active ? rgb(66, 214, 238) : (hov ? rgb(82, 98, 128) : rgb(42, 52, 70));
+  int fg = active ? rgb(224, 250, 255) : (hov ? rgb(236, 242, 252) : rgb(156, 170, 194));
+  g_rbox_r = 6;
+  draw_rbox(x, y, w, h, bg, brd);
+  draw_text_center(x + w / 2, y + (h - 7) / 2, lbl, fg, 1);
+}
+
+/* ---- Main 60 FPS Render ---- */
+int render(int t) {
+  na_layout();
+
+  int shx = 0; int shy = 0;
+  if (shake_t > 0) {
+    int mag = (shake_m * shake_t) / 18 + 1;
+    shx = ((na_rand() % (mag * 2 + 1)) - mag);
+    shy = ((na_rand() % (mag * 2 + 1)) - mag);
+  }
+  int cx0 = ar_x + shx;
+  int cy0 = ar_y + shy;
+  int mid_x = cx0 + ar_w / 2;
+  int mid_y = cy0 + ar_h / 2;
+  int cr_px = (CORNER_R * ar_w) / VW;
+  int rail_t = 4;
+  int g_half_px = (GOAL_HALF * ar_h) / VH;
+  int gy0 = mid_y - g_half_px;
+  int gy1 = mid_y + g_half_px;
+
+  /* Set strict court clip bounds for puck/trail/striker bloom */
+  clip_x0 = cx0 + rail_t;
+  clip_x1 = cx0 + ar_w - rail_t;
+  clip_y0 = cy0 + rail_t;
+  clip_y1 = cy0 + ar_h - rail_t;
+  clip_gy0 = gy0;
+  clip_gy1 = gy1;
+
+  /* ---- 1. Deep Obsidian Surround ---- */
+  fill_grad_v(0, 0, CK_W, CK_H, rgb(10, 13, 20), rgb(6, 8, 13));
+
+  /* ---- 2. Wide Physical Table Housing ---- */
+  int house_pad_x = 26;
+  int house_pad_y = 14;
+  int outer_r = cr_px + house_pad_y;
+  g_rbox_r = outer_r;
+  draw_rbox(cx0 - house_pad_x, cy0 - house_pad_y, ar_w + house_pad_x * 2, ar_h + house_pad_y * 2,
+    rgb(18, 23, 35), rgb(44, 56, 78));
+
+  /* Unified seamless per-row floor gradient strictly inside inner rounded-rect */
+  draw_rink_floor_seamless(cx0, cy0, ar_w, ar_h, cr_px, rail_t);
+
+  /* Gravitationally warped air-table hole matrix */
+  int dot_base_r = 26; int dot_base_g = 38; int dot_base_b = 62;
+  for (int gy = 30; gy < ar_h - 18; gy += 34) {
+    for (int gx = 30; gx < ar_w - 18; gx += 34) {
+      int px = cx0 + gx;
+      int py = cy0 + gy;
+      if (grav_on) {
+        int dx = mid_x - px;
+        int dy = mid_y - py;
+        int d2 = dx * dx + dy * dy;
+        if (d2 > 600 && d2 < 52000) {
+          int dist = isqrt(d2);
+          int pull = 2800 / (dist + 48);
+          px += (dx * pull) / (dist + 1);
+          py += (dy * pull) / (dist + 1);
+          int glow = iclamp(165 - dist / 2, 0, 140);
+          px_glow(px, py, dot_base_r + (glow >> 1), dot_base_g + (glow * 2) / 3, dot_base_b + glow);
+        } else if (d2 >= 52000) {
+          px_set(px, py, rgb(dot_base_r, dot_base_g, dot_base_b));
+        }
+      } else {
+        px_set(px, py, rgb(dot_base_r, dot_base_g, dot_base_b));
+      }
+    }
+  }
+
+  /* Subtle court dividing lines & offensive zones */
+  fill_rect(mid_x - 1, cy0 + rail_t, 2, ar_h - rail_t * 2, rgb(28, 42, 64));
+  for (int y = cy0 + 14; y < cy0 + ar_h - 14; y += 16) {
+    fill_rect(mid_x, y, 1, 8, rgb(62, 98, 138));
+  }
+  int z_off = ar_w / 4;
+  fill_rect(cx0 + z_off, cy0 + rail_t, 1, ar_h - rail_t * 2, rgb(19, 36, 50));
+  fill_rect(cx0 + ar_w - z_off, cy0 + rail_t, 1, ar_h - rail_t * 2, rgb(44, 22, 42));
+
+  /* Thick anti-aliased glowing goal creases */
+  int crease_r = (GOAL_HALF * ar_h) / VH + 18;
+  g_fx_b = 248;
+  draw_crease_arc(cx0 + rail_t, mid_y, crease_r, 1, 56, 224);
+  g_fx_b = 148;
+  draw_crease_arc(cx0 + ar_w - rail_t, mid_y, crease_r, -1, 252, 84);
+
+  /* Anti-aliased Center Faceoff Ring & Reactive Sheared Gravity Well */
+  int ring_r = (96 * ar_h) / VH;
+  g_fx_r = 120;
+  draw_aa_ring(mid_x, mid_y, ring_r, 82, 128, 196);
+
+  if (grav_on) {
+    int ex = grav_excite * 3;
+    draw_glow_disc(mid_x, mid_y, 76 + (grav_excite >> 1), 98 + ex, 132 + ex, 248);
+
+    for (int arm = 0; arm < 3; arm++) {
+      int base_a = (tick_cnt * (3 + (grav_excite > 0 ? 2 : 0)) + arm * 85) & 255;
+      for (int s = 0; s < 34; s++) {
+        int a = (base_a + s * 2) & 255;
+        int rr = 14 + (s * (ring_r - 18)) / 34;
+        int ox = mid_x + ((kcos(a) * rr) >> 10);
+        int oy = mid_y + ((ksin(a) * rr) >> 10);
+        int fade = 220 - (s * 6);
+        int r0 = ((arm == 1 ? 196 : 96) * fade) >> 8;
+        int g0 = ((arm == 1 ? 132 : 210) * fade) >> 8;
+        int b0 = (255 * fade) >> 8;
+        px_glow(ox, oy, r0, g0, b0);
+        px_glow(ox + 1, oy, r0 >> 1, g0 >> 1, b0 >> 1);
+        px_glow(ox, oy + 1, r0 >> 1, g0 >> 1, b0 >> 1);
+      }
+    }
+    int pr1 = 20 + ((tick_cnt * 2) % (ring_r - 20));
+    g_fx_r = iclamp(145 - (pr1 * 115) / ring_r + ex, 24, 215);
+    draw_aa_ring(mid_x, mid_y, ring_r - pr1 + 16, 128, 176, 255);
+    fill_circle_aa(mid_x, mid_y, 5, rgb(212, 236, 255));
+  } else {
+    fill_circle_aa(mid_x, mid_y, 6, rgb(46, 64, 92));
+  }
+
+  /* ---- 3. Recessed Goal Pockets (Exact Post Symmetry, Smooth Continuous Light Gradient) ---- */
+  int gp_w = 16;
+
+  /* Smooth continuous recessed light gradient strictly inside goal mouth (zero comb lines!) */
+  for (int x = 0; x < 24; x++) {
+    int t = ((24 - x) * 256) / 24;
+    int f = (t * t * 76) >> 16;
+    if (f > 0) {
+      int lr = (56 * f) >> 8; int lg = (224 * f) >> 8; int lb = (248 * f) >> 8;
+      int rr = (252 * f) >> 8; int rg = (84 * f) >> 8; int rb = (148 * f) >> 8;
+      for (int y = gy0 + 7; y <= gy1 - 7; y++) {
+        px_glow(cx0 + rail_t + x, y, lr, lg, lb);
+        px_glow(cx0 + ar_w - rail_t - 1 - x, y, rr, rg, rb);
+      }
+    }
+  }
+
+  /* Recessed goal troughs aligned exactly to post centers (gy0..gy1), rungs flush to back wall */
+  int g_box_h = gy1 - gy0 + 1;
+  fill_rect(cx0 - gp_w, gy0, gp_w + 3, g_box_h, rgb(7, 20, 28));
+  fill_rect(cx0 + ar_w - 3, gy0, gp_w + 3, g_box_h, rgb(28, 10, 22));
+  for (int y = gy0 + 12; y <= gy1 - 12; y += 12) {
+    fill_rect(cx0 - gp_w + 1, y, gp_w + 1, 1, rgb(34, 114, 140));
+    fill_rect(cx0 + ar_w - 2, y, gp_w + 1, 1, rgb(140, 40, 82));
+  }
+  stroke_rect(cx0 - gp_w, gy0, gp_w + 3, g_box_h, rgb(56, 224, 248));
+  stroke_rect(cx0 + ar_w - 3, gy0, gp_w + 3, g_box_h, rgb(252, 84, 148));
+
+  draw_rink_rails_and_glow(cx0, cy0, ar_w, ar_h, cr_px, rail_t);
+
+  /* Localized white-hot rail impact burst (never washes out entire half of rink!) */
+  if (hit_wflash > 0) {
+    int hx = v2sx(hit_wx) + shx;
+    int hy = v2sy(hit_wy) + shy;
+    int hr = 18 + hit_wflash;
+    int f = iclamp(hit_wflash * 16, 40, 255);
+    draw_glow_disc(hx, hy, hr, (hit_wr * f) >> 8, (hit_wg * f) >> 8, (hit_wb * f) >> 8);
+  }
+
+  /* Illuminated SDF anti-aliased goal posts aligned directly on rail/pocket center */
+  fill_circle_aa(cx0 + 2, gy0, 6, rgb(184, 248, 255));
+  fill_circle_aa(cx0 + 2, gy1, 6, rgb(184, 248, 255));
+  fill_circle_aa(cx0 + ar_w - 2, gy0, 6, rgb(255, 192, 224));
+  fill_circle_aa(cx0 + ar_w - 2, gy1, 6, rgb(255, 192, 224));
+
+  /* ---- 4. Anti-Aliased Shockwave Rings ---- */
+  for (int i = 0; i < WAVE_N; i++) {
+    if (wv_life[i] > 0) {
+      int wx = v2sx(wv_x[i]) + shx;
+      int wy = v2sy(wv_y[i]) + shy;
+      int wr = (wv_rad[i] * ar_w) / VW;
+      g_fx_r = iclamp(wv_life[i] * 12, 20, 220);
+      draw_aa_ring(wx, wy, wr, wv_r[i], wv_g[i], wv_b[i]);
+    }
+  }
+
+  /* ---- 5. Subpixel Continuous Tapered Capsule SDF Plasma Puck Ribbon & Puck ---- */
+  int puck_rad = iclamp((PUCK_R * ar_w) / VW, 11, 28);
+  int mal_rad = iclamp((MAL_R * ar_w) / VW, 18, 46);
+
+  if (goal_pause <= 0 || goal_pause > 40) {
+    int prev_tx4 = 0; int prev_ty4 = 0;
+    int prev_r4 = 4; int prev_i = 0;
+    int prev_gen = -1;
+    for (int i = 0; i < TRAIL_N; i++) {
+      int idx = (tr_head + i) % TRAIL_N;
+      int g_id = tr_gen[idx];
+      /* Compute exact quarter-pixel screen coordinates for buttery subpixel slope! */
+      int tx4 = (cx0 + ((tr_x[idx] / 4) * ar_w) / VW) + 0;
+      tx4 = (cx0 * 4) + ((tr_x[idx] * ar_w) / (VW * 4));
+      int ty4 = (cy0 * 4) + ((tr_y[idx] * ar_h) / (VH * 4));
+      int tr_r4 = (puck_rad * 4 * (i + 1)) / (TRAIL_N + 2);
+      int inten = (i * 215) / TRAIL_N;
+      /* Only render current post-bounce trajectory cleanly (zero rebound ghost wart!) */
+      if (g_id == cur_tr_gen && prev_gen == cur_tr_gen && i > 0) {
+        int trc = tr_col[idx];
+        g_cap_cr = (trc == 1) ? 72 : ((trc == 2) ? 252 : 252);
+        g_cap_cg = (trc == 1) ? 232 : ((trc == 2) ? 106 : 216);
+        g_cap_cb = (trc == 1) ? 252 : ((trc == 2) ? 172 : 108);
+        g_cap_r0_q4 = prev_r4; g_cap_r1_q4 = tr_r4;
+        g_cap_i0 = prev_i; g_cap_i1 = inten;
+        draw_plasma_capsule_q4(prev_tx4, prev_ty4, tx4, ty4);
+      }
+      prev_tx4 = tx4; prev_ty4 = ty4;
+      prev_r4 = tr_r4; prev_i = inten;
+      prev_gen = g_id;
+    }
+
+    int px = v2sx(puck_x) + shx;
+    int py = v2sy(puck_y) + shy;
+    int pr_r = (puck_owner == 1) ? 92 : ((puck_owner == 2) ? 255 : 255);
+    int pr_g = (puck_owner == 1) ? 240 : ((puck_owner == 2) ? 132 : 226);
+    int pr_b = (puck_owner == 1) ? 255 : ((puck_owner == 2) ? 196 : 122);
+    draw_glow_disc_court(px, py, puck_rad + 22, pr_r, pr_g, pr_b);
+    fill_circle_aa(px, py, puck_rad, rgb(pr_r, pr_g, pr_b));
+    fill_circle_aa(px, py, puck_rad - 4, rgb(255, 248, 214));
+    fill_circle_aa(px, py, puck_rad / 2, rgb(255, 255, 255));
+  }
+
+  /* ---- 6. Strikers ---- */
+  draw_striker(v2sx(lx) + shx, v2sy(ly) + shy, mal_rad, 1, l_flash, is_host);
+  draw_striker(v2sx(rx) + shx, v2sy(ry) + shy, mal_rad, 2, r_flash, !is_host);
+
+  /* ---- 7. Velocity-Scaled Impact Sparks (Court-Contained) ---- */
+  for (int i = 0; i < SPARK_N; i++) {
+    if (sp_life[i] > 0) {
+      int sx = v2sx(sp_x[i]) + shx;
+      int sy = v2sy(sp_y[i]) + shy;
+      int f = iclamp(sp_life[i] * 12, 40, 255);
+      int sr = (sp_r[i] * f) >> 8;
+      int sg = (sp_g[i] * f) >> 8;
+      int sb = (sp_b[i] * f) >> 8;
+      px_glow_court(sx, sy, sr, sg, sb);
+      px_glow_court(sx + 1, sy, sr, sg, sb);
+      px_glow_court(sx, sy + 1, sr, sg, sb);
+      px_glow_court(sx + 1, sy + 1, f, f, f);
+    }
+  }
+
+  /* ---- 8. Goal & Match Over Overlays ---- */
+  if (match_over) {
+    int ow = 360; int oh = 148;
+    int ox = mid_x - ow / 2; int oy = mid_y - oh / 2;
+    int wcol = (match_winner == 1) ? rgb(66, 232, 252) : rgb(252, 88, 154);
+    g_rbox_r = 12;
+    draw_rbox(ox, oy, ow, oh, rgb(12, 16, 26), wcol);
+    const char *win_s = (match_winner == 1) ? "CYAN WINS" : "MAGENTA WINS";
+    draw_text_center(mid_x, oy + 26, win_s, wcol, 2);
+    char sc_line[32];
+    int sp = str_add_i(sc_line, 0, 32, score_l);
+    sp = str_add_s(sc_line, sp, 32, "  -  ");
+    str_add_i(sc_line, sp, 32, score_r);
+    draw_text_center(mid_x, oy + 62, sc_line, rgb(242, 246, 255), 2);
+    if (is_host) {
+      draw_hdr_btn(mid_x - 84, oy + 100, 168, 32, "PLAY AGAIN  [SPACE]", 1);
+      if (ui_hit(mid_x - 84, oy + 100, 168, 32) && mclicked) {
+        reset_match();
+        snd_play(520, 48, 2, 34);
+      }
+    } else {
+      draw_text_center(mid_x, oy + 110, "WAITING FOR REMATCH", rgb(154, 168, 194), 1);
+    }
+  } else if (goal_pause > 14 && goal_side > 0) {
+    int gw = 216; int gh = 54;
+    int gx = mid_x - gw / 2; int gy = mid_y - gh / 2;
+    int gcol = (goal_side == 1) ? rgb(66, 232, 252) : rgb(252, 88, 154);
+    g_rbox_r = 10;
+    draw_rbox(gx, gy, gw, gh, rgb(12, 16, 26), gcol);
+    draw_text_center(mid_x, gy + 16, "GOAL!", gcol, 3);
+  }
+
+  /* ---- 9. Balanced Diegetic Arcade Scoreboard Band ---- */
+  fill_grad_v(0, 0, CK_W, top_h, rgb(19, 24, 35), rgb(10, 13, 20));
+  fill_rect(0, top_h - 1, CK_W, 1, rgb(36, 45, 64));
+
+  /* Left chassis nameplate balancing right-hand hardware switches */
+  fill_round_rect(22, 22, 4, 22, 2, rgb(56, 224, 248));
+  fill_round_rect(28, 22, 4, 22, 2, rgb(252, 84, 148));
+  draw_text(40, 26, "NEON ARENA", rgb(214, 224, 242), 2);
+
+  int hmid = CK_W / 2;
+
+  const char *mode_s = p2p_active ? "LIVE P2P DUEL" : "SOLO VS AI";
+  int mtw = draw_text_w(mode_s, 1);
+  int pill_w = 13 + 8 + 7 + mtw + 13; /* Exact symmetric 13px left & right padding */
+  int pill_x = hmid - pill_w / 2;
+  int p_bg = p2p_active ? rgb(15, 44, 38) : rgb(18, 25, 39);
+  int p_brd = p2p_active ? rgb(64, 222, 154) : rgb(62, 134, 196);
+  int p_dot = p2p_active ? rgb(92, 252, 176) : rgb(86, 214, 248);
+  g_rbox_r = 12;
+  draw_rbox(pill_x, 12, pill_w, 26, p_bg, p_brd);
+  fill_circle_aa(pill_x + 17, 25, ((tick_cnt >> 4) & 1) ? 4 : 3, p_dot);
+  draw_text(pill_x + 28, 22, mode_s, p2p_active ? rgb(172, 255, 216) : rgb(192, 228, 252), 1);
+
+  char sub_s[36];
+  int sub_p = 0;
+  if (p2p_active) {
+    sub_p = str_add_s(sub_s, sub_p, 36, "PEER #");
+    str_add_i(sub_s, sub_p, 36, peer_pid);
+  } else {
+    sub_p = str_add_s(sub_s, sub_p, 36, "STREAK ");
+    sub_p = str_add_i(sub_s, sub_p, 36, win_streak);
+    sub_p = str_add_s(sub_s, sub_p, 36, "  BEST ");
+    str_add_i(sub_s, sub_p, 36, best_streak);
+  }
+  draw_text_center(hmid, 46, sub_s, rgb(116, 132, 160), 1);
+
+  int dig_off = 128;
+  int l_dig_x = hmid - dig_off - 24;
+  int r_dig_x = hmid + dig_off;
+  draw_seg_digit(l_dig_x, 12, score_l, 76, 236, 255);
+
+  const char *l_lbl = p2p_active ? (is_host ? "YOU" : "HOST") : "YOU";
+  draw_text(l_dig_x - 20 - draw_text_w(l_lbl, 1), 17, l_lbl, rgb(84, 224, 248), 1);
+  for (int i = 0; i < WIN_SCORE; i++) {
+    int px = (l_dig_x - 20 - WIN_SCORE * 15) + i * 15 + 4;
+    g_rbox_r = 2;
+    draw_rbox(px, 34, 11, 10,
+      i < score_l ? rgb(66, 228, 252) : rgb(20, 30, 44),
+      i < score_l ? rgb(174, 248, 255) : rgb(40, 54, 76));
+  }
+
+  draw_seg_digit(r_dig_x, 12, score_r, 255, 96, 162);
+
+  const char *r_lbl = p2p_active ? (is_host ? "PEER" : "YOU") : "CPU";
+  int r_pip_x = r_dig_x + 44;
+  draw_text(r_pip_x, 17, r_lbl, rgb(252, 104, 166), 1);
+  for (int i = 0; i < WIN_SCORE; i++) {
+    int px = r_pip_x + i * 15;
+    g_rbox_r = 2;
+    draw_rbox(px, 34, 11, 10,
+      i < score_r ? rgb(252, 86, 152) : rgb(36, 20, 34),
+      i < score_r ? rgb(255, 184, 218) : rgb(70, 40, 60));
+  }
+
+  int gx_btn = CK_W - 180;
+  draw_hdr_btn(gx_btn, 19, 86, 26, grav_on ? "GRAV ON" : "GRAV OFF", grav_on);
+  if (ui_hit(gx_btn, 19, 86, 26) && mclicked) {
+    grav_on = 1 - grav_on;
+    save_stats();
+    snd_play(grav_on ? 540 : 320, 42, 1, 28);
+  }
+  int rx_btn = CK_W - 84;
+  draw_hdr_btn(rx_btn, 19, 64, 26, "RESET", 0);
+  if (ui_hit(rx_btn, 19, 64, 26) && mclicked && is_host) {
+    reset_match();
+    snd_play(440, 42, 2, 28);
+  }
+
+  return 0;
+}
