@@ -1070,12 +1070,18 @@ export function synthesizeWishSpell(rawWish) {
 
 // ---- Sandboxed `shimu` (`boot.shimu` + `cc/compile` WASM32) Verification ----
 function buildIsolatedShimuEnv(tmpDir) {
-  return {
+  const env = {
     PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
     HOME: tmpDir,
     TMPDIR: tmpDir,
     LANG: 'C.UTF-8',
   };
+  const nativeBin = process.env.SHIMU_NATIVE_BIN
+    || (process.env.HOME ? path.join(process.env.HOME, '.local', 'bin', 'shimu-native') : '');
+  if (nativeBin && fs.existsSync(nativeBin)) {
+    env.SHIMU_NATIVE_BIN = nativeBin;
+  }
+  return env;
 }
 
 export async function compileSpellWithShimu(source, name = 'citizen.c.spell', shimuBin = resolveShimuBin()) {
