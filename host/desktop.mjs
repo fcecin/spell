@@ -39,6 +39,13 @@ const PIGMENT_CALLSIGNS = [
 ];
 const MAX_NET_BYTES = 262144;
 const MAX_CAS_BYTES = 1048576;
+export const MAX_DISK_CAS_BYTES = 64 * 1024 * 1024;
+export const MAX_STORE_KEY_BYTES = 128;
+export const MAX_STORE_VAL_BYTES = 4095;
+export const MAX_STORE_TOTAL_BYTES = 65536;
+const MAX_STORE_KEYS_PER_NS = 256;
+const STORE_FLUSH_DEBOUNCE_MS = 250;
+const FORBIDDEN_STORE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const MAX_INFLIGHT_NET = 4;
 const MAX_JOINED_TOPICS = 4;
 
@@ -385,11 +392,98 @@ function draw2dOntoRgba(rgba, w, h, cmds, ramp) {
 }
 
 // ---- Sovereign Identity & Persistent Local Store ----
-function writeJsonAtomic(filePath, obj, mode = 0o644) {
+function writeJsonAtomic(filePath, obj, mode = 0o600) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + '\n', { mode });
-  fs.renameSync(tmp, filePath);
+  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + '\n', { mode });
+    fs.chmodSync(tmp, mode);
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch (_) {}
+    throw err;
+  }
+}
+
+function isForbiddenStoreKey(k) {
+  return !k || typeof k !== 'string' || FORBIDDEN_STORE_KEYS.has(k) || k.includes('\x00');
+}
+
+function storeNsStats(kv, ns) {
+  let total = 0;
+  let count = 0;
+  for (const [rk, rv] of Object.entries(kv)) {
+    if (typeof rv !== 'string') continue;
+    if (ns) {
+      if (!rk.startsWith(ns)) continue;
+      const lk = rk.slice(ns.length);
+      total += enc.encode(lk).byteLength + enc.encode(rv).byteLength;
+      count++;
+    } else {
+      if (rk.startsWith('app:') || rk.startsWith('pack:')) continue;
+      total += enc.encode(rk).byteLength + enc.encode(rv).byteLength;
+      count++;
+    }
+  }
+  return { total, count };
+}
+
+export function applyStorePut(kv, ns, rawKey, rawVal) {
+  const key = String(rawKey ?? '');
+  const val = String(rawVal ?? '');
+  if (isForbiddenStoreKey(key) || val.includes('\x00')) return { ok: false, changed: false };
+  if (key === '__id_pub') return { ok: false, changed: false };
+  if (!ns && (key.startsWith('app:') || key.startsWith('pack:'))) return { ok: false, changed: false };
+  const kBytes = enc.encode(key).byteLength;
+  const vBytes = enc.encode(val).byteLength;
+  if (kBytes === 0 || kBytes > MAX_STORE_KEY_BYTES) return { ok: false, changed: false };
+  if (vBytes > MAX_STORE_VAL_BYTES) return { ok: false, changed: false };
+  const fullKey = ns ? (ns + key) : key;
+  if (FORBIDDEN_STORE_KEYS.has(fullKey)) return { ok: false, changed: false };
+  const existed = Object.prototype.hasOwnProperty.call(kv, fullKey);
+  if (existed && kv[fullKey] === val) return { ok: true, changed: false };
+  const { total, count } = storeNsStats(kv, ns);
+  const prevBytes = existed ? (kBytes + enc.encode(kv[fullKey]).byteLength) : 0;
+  if (!existed && count >= MAX_STORE_KEYS_PER_NS) return { ok: false, changed: false };
+  if (total - prevBytes + kBytes + vBytes > MAX_STORE_TOTAL_BYTES) return { ok: false, changed: false };
+  kv[fullKey] = val;
+  return { ok: true, changed: true };
+}
+
+export function applyStoreDel(kv, ns, rawKey) {
+  const key = String(rawKey ?? '');
+  if (isForbiddenStoreKey(key)) return { ok: false, changed: false };
+  if (key === '__id_pub') return { ok: false, changed: false };
+  if (!ns && (key.startsWith('app:') || key.startsWith('pack:'))) return { ok: false, changed: false };
+  const fullKey = ns ? (ns + key) : key;
+  if (FORBIDDEN_STORE_KEYS.has(fullKey)) return { ok: false, changed: false };
+  if (!Object.prototype.hasOwnProperty.call(kv, fullKey)) return { ok: true, changed: false };
+  delete kv[fullKey];
+  return { ok: true, changed: true };
+}
+
+export function buildStoreSnapshot(kv, ns, identity) {
+  const snap = Object.create(null);
+  if (ns) {
+    for (const [rk, rv] of Object.entries(kv)) {
+      if (typeof rv !== 'string' || !rk.startsWith(ns)) continue;
+      const lk = rk.slice(ns.length);
+      if (!lk || lk === '__id_pub' || FORBIDDEN_STORE_KEYS.has(lk)) continue;
+      snap[lk] = rv;
+    }
+  } else {
+    for (const [rk, rv] of Object.entries(kv)) {
+      if (typeof rv !== 'string') continue;
+      if (rk.startsWith('app:') || rk.startsWith('pack:') || FORBIDDEN_STORE_KEYS.has(rk)) continue;
+      snap[rk] = rv;
+    }
+    snap.__id_pub = identity.pub;
+    const curH = String(snap.__id_handle || '').trim();
+    if (!curH || /^id-[0-9a-f]{4}$/i.test(curH)) {
+      snap.__id_handle = defaultPigmentHandle(identity.pub);
+    }
+  }
+  return snap;
 }
 
 async function loadOrMintIdentity(storePath) {
@@ -419,14 +513,21 @@ async function loadOrMintIdentity(storePath) {
   return { pub: pubHex, alg: 'ed25519', machineId, idPath };
 }
 
-function loadLocalStore(storePath, identity) {
-  const kv = {};
+export function loadLocalStore(storePath, identity) {
+  const kv = Object.create(null);
+  kv.__id_pub = identity.pub;
   try {
     if (fs.existsSync(storePath)) {
       const parsed = JSON.parse(fs.readFileSync(storePath, 'utf8'));
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         for (const [k, v] of Object.entries(parsed)) {
-          if (k && typeof v === 'string') kv[k] = v;
+          if (typeof v !== 'string' || isForbiddenStoreKey(k) || v.includes('\x00')) continue;
+          const appM = /^app:([0-9a-f]{64}):(.+)$/.exec(k);
+          if (appM) {
+            applyStorePut(kv, `app:${appM[1]}:`, appM[2], v);
+          } else if (!k.startsWith('app:') && !k.startsWith('pack:') && k !== '__id_pub') {
+            applyStorePut(kv, '', k, v);
+          }
         }
       }
     }
@@ -436,8 +537,111 @@ function loadLocalStore(storePath, identity) {
   if (!curH || /^id-[0-9a-f]{4}$/i.test(curH)) {
     kv.__id_handle = defaultPigmentHandle(identity.pub);
   }
-  writeJsonAtomic(storePath, kv);
+  writeJsonAtomic(storePath, kv, 0o600);
   return kv;
+}
+
+export function pruneDiskCasDir(casDir, maxBytes = MAX_DISK_CAS_BYTES, keepHash = '') {
+  let names;
+  try { names = fs.readdirSync(casDir); } catch (_) { return 0; }
+  const entries = [];
+  let total = 0;
+  for (const name of names) {
+    if (!/^[0-9a-f]{64}$/.test(name)) continue;
+    const full = path.join(casDir, name);
+    try {
+      const st = fs.lstatSync(full);
+      if (!st.isFile()) continue;
+      entries.push({ name, full, size: st.size, mtimeMs: st.mtimeMs });
+      total += st.size;
+    } catch (_) {}
+  }
+  if (total <= maxBytes) return total;
+  entries.sort((a, b) => (a.mtimeMs - b.mtimeMs) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  for (const e of entries) {
+    if (total <= maxBytes) break;
+    if (keepHash && e.name === keepHash) continue;
+    try {
+      fs.unlinkSync(e.full);
+      total = Math.max(0, total - e.size);
+    } catch (_) {}
+  }
+  return total;
+}
+
+export function createDiskCas(casDir, maxDiskBytes = MAX_DISK_CAS_BYTES) {
+  const casMap = new Map();
+  let diskBytes = -1;
+
+  function casPutDisk(h, txt) {
+    if (!/^[0-9a-f]{64}$/.test(h) || typeof txt !== 'string') return false;
+    casMap.set(h, txt);
+    const bytes = enc.encode(txt).byteLength;
+    if (bytes > MAX_CAS_BYTES) return false;
+    fs.mkdirSync(casDir, { recursive: true });
+    const dst = path.join(casDir, h);
+    if (fs.existsSync(dst)) {
+      try {
+        const now = new Date();
+        fs.utimesSync(dst, now, now);
+      } catch (_) {}
+      return true;
+    }
+    const tmp = `${dst}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+    try {
+      fs.writeFileSync(tmp, txt, { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmp, dst);
+    } catch (_) {
+      try { fs.unlinkSync(tmp); } catch (_) {}
+      return false;
+    }
+    if (diskBytes < 0 || (diskBytes + bytes) > maxDiskBytes) {
+      diskBytes = pruneDiskCasDir(casDir, maxDiskBytes, h);
+    } else {
+      diskBytes += bytes;
+    }
+    return true;
+  }
+
+  return { casMap, casPutDisk };
+}
+
+export function resolveGhRefUrl(ref) {
+  const clean = String(ref || '').trim();
+  if (!clean.startsWith('gh:')) return null;
+  const body = clean.slice(3);
+  if (!body || body.length > 512) return null;
+  const low = body.toLowerCase();
+  if (low.includes('..') || low.includes('%2e') || low.includes('%2f') || low.includes('%5c') ||
+      body.includes('\\') || body.includes('?') || body.includes('#') || body.includes('//') ||
+      body.includes('%')) {
+    return null;
+  }
+  const parts = body.split('/');
+  if (parts.length < 3) return null;
+  const owner = parts[0];
+  const repoAt = parts[1];
+  const rest = parts.slice(2);
+  const atIdx = repoAt.indexOf('@');
+  if (atIdx >= 0 && repoAt.indexOf('@', atIdx + 1) >= 0) return null;
+  const repo = atIdx < 0 ? repoAt : repoAt.slice(0, atIdx);
+  const branch = atIdx < 0 ? 'main' : repoAt.slice(atIdx + 1);
+  const ownerRe = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}[A-Za-z0-9])?$/;
+  const segRe = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
+  if (!ownerRe.test(owner) || !segRe.test(repo) || !segRe.test(branch)) return null;
+  for (const seg of rest) {
+    if (!seg || seg === '.' || seg === '..' || !segRe.test(seg)) return null;
+  }
+  const expectedPath = `/${owner}/${repo}/${branch}/${rest.join('/')}`;
+  const rawUrl = `https://raw.githubusercontent.com${expectedPath}`;
+  let u;
+  try { u = new URL(rawUrl); } catch (_) { return null; }
+  if (u.origin !== 'https://raw.githubusercontent.com' || u.protocol !== 'https:' ||
+      u.username || u.password || u.search || u.hash || isPrivateHost(u.hostname)) {
+    return null;
+  }
+  if (!DEFAULT_ORIGINS.includes(u.origin) || u.pathname !== expectedPath) return null;
+  return u.href;
 }
 
 // ---- SSRF-Safe Net Resolver (Matches host/runtime_src.js policy) ----
@@ -541,12 +745,39 @@ async function fetchCappedBytes(url, init = {}, maxBytes = MAX_NET_BYTES, timeou
 }
 
 // ---- Native `desktop_win.shimu` Display Bridge (Zero-Shell POSIX FIFO IPC) ----
+export function createFbShmDir(shmBase = (fs.existsSync('/dev/shm') ? '/dev/shm' : os.tmpdir())) {
+  const fbDir = fs.mkdtempSync(path.join(shmBase, 'spell_fb_'));
+  fs.chmodSync(fbDir, 0o700);
+  const fbPaths = [
+    path.join(fbDir, '0.rgb'),
+    path.join(fbDir, '1.rgb'),
+  ];
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    try { fs.rmSync(fbDir, { recursive: true, force: true }); } catch (_) {}
+  };
+  process.on('exit', cleanup);
+  const dispose = () => {
+    process.off('exit', cleanup);
+    cleanup();
+  };
+  return { fbDir, fbPaths, dispose };
+}
+
 function spawnNativeDisplay(shimuBin, opts, onEvent) {
   const shmBase = fs.existsSync('/dev/shm') ? '/dev/shm' : os.tmpdir();
   const fifoDir = fs.mkdtempSync(path.join(shmBase, 'spell_ipc_'));
+  fs.chmodSync(fifoDir, 0o700);
   const fIn = path.join(fifoDir, 'in.fifo');
   const fOut = path.join(fifoDir, 'out.fifo');
-  execFileSync('mkfifo', ['-m', '0600', fIn, fOut]);
+  try {
+    execFileSync('mkfifo', ['-m', '0600', fIn, fOut]);
+  } catch (err) {
+    try { fs.rmSync(fifoDir, { recursive: true, force: true }); } catch (_) {}
+    throw err;
+  }
 
   const keepIn = fs.openSync(fIn, fs.constants.O_RDWR);
   const keepOut = fs.openSync(fOut, fs.constants.O_RDWR);
@@ -585,10 +816,8 @@ function spawnNativeDisplay(shimuBin, opts, onEvent) {
     if (!opts.headless) process.stderr.write(d);
   });
 
-  const fbPaths = [
-    path.join(shmBase, `spell_fb_${process.pid}_0.rgb`),
-    path.join(shmBase, `spell_fb_${process.pid}_1.rgb`),
-  ];
+  const fbShm = createFbShmDir(shmBase);
+  const { fbDir, fbPaths } = fbShm;
 
   let buf = '';
   let closed = false;
@@ -676,10 +905,10 @@ function spawnNativeDisplay(shimuBin, opts, onEvent) {
       }
     }
     try { outStream.destroy(); } catch (_) {}
-    for (const p of fbPaths) { try { fs.unlinkSync(p); } catch (_) {} }
+    fbShm.dispose();
   }
 
-  return { readyPromise, fbPaths, send, waitAck, close, isClosed: () => closed, lastAck: () => lastAckSeq };
+  return { readyPromise, fbDir, fbPaths, send, waitAck, close, isClosed: () => closed, lastAck: () => lastAckSeq };
 }
 
 // ---- `node:worker_threads` Boot Harness for Exact Production `host/worker_src.js` ----
@@ -821,9 +1050,35 @@ export async function runDesktop(rawArgv = process.argv.slice(2)) {
   fs.mkdirSync(opts.casDir, { recursive: true });
   const identity = await loadOrMintIdentity(opts.storePath);
   const storeKv = loadLocalStore(opts.storePath, identity);
+  const magicHomeSrc = payload.spells['magic-home.spell'] || '';
+  const magicHomeSha = magicHomeSrc ? sha256Hex(magicHomeSrc) : '';
+  let activeStoreNs = '';
+  let needStoreResync = false;
+  let storeDirty = false;
+  let storeFlushTimer = null;
 
-  // Content-addressed store (RAM + disk)
-  const casMap = new Map();
+  function flushStoreSync() {
+    if (storeFlushTimer) {
+      clearTimeout(storeFlushTimer);
+      storeFlushTimer = null;
+    }
+    if (!storeDirty) return;
+    storeDirty = false;
+    try { writeJsonAtomic(opts.storePath, storeKv, 0o600); } catch (_) {}
+  }
+
+  function scheduleStoreFlush() {
+    storeDirty = true;
+    if (storeFlushTimer) return;
+    storeFlushTimer = setTimeout(() => {
+      storeFlushTimer = null;
+      flushStoreSync();
+    }, STORE_FLUSH_DEBOUNCE_MS);
+    storeFlushTimer.unref?.();
+  }
+
+  // Content-addressed store (RAM + 64 MiB LRU disk cache)
+  const { casMap, casPutDisk } = createDiskCas(opts.casDir, MAX_DISK_CAS_BYTES);
   const hashToName = new Map();
   for (const [fn, txt] of Object.entries(payload.spells)) {
     const h = sha256Hex(txt);
@@ -831,22 +1086,16 @@ export async function runDesktop(rawArgv = process.argv.slice(2)) {
     hashToName.set(h, fn);
   }
 
-  function casPutDisk(h, txt) {
-    if (!/^[0-9a-f]{64}$/.test(h)) return;
-    casMap.set(h, txt);
-    const dst = path.join(opts.casDir, h);
-    if (!fs.existsSync(dst)) {
-      const tmp = `${dst}.tmp.${process.pid}`;
-      try { fs.writeFileSync(tmp, txt, 'utf8'); fs.renameSync(tmp, dst); } catch (_) {}
-    }
-  }
-
   async function fetchCasBlob(h) {
     if (casMap.has(h)) return casMap.get(h);
     const diskPath = path.join(opts.casDir, h);
     if (fs.existsSync(diskPath)) {
       const txt = fs.readFileSync(diskPath, 'utf8');
-      if (sha256Hex(txt) === h) { casMap.set(h, txt); return txt; }
+      if (sha256Hex(txt) === h) {
+        try { const now = new Date(); fs.utimesSync(diskPath, now, now); } catch (_) {}
+        casMap.set(h, txt);
+        return txt;
+      }
       try { fs.unlinkSync(diskPath); } catch (_) {}
     }
     if (opts.offline || !opts.remote) return null;
@@ -865,7 +1114,7 @@ export async function runDesktop(rawArgv = process.argv.slice(2)) {
     return null;
   }
 
-  async function fetchRef(ref) {
+  async function fetchRef(ref, allowLocalFile = false) {
     const clean = String(ref || '').trim();
     if (Object.prototype.hasOwnProperty.call(payload.spells, clean)) return { name: clean, raw: payload.spells[clean] };
     if (Object.prototype.hasOwnProperty.call(payload.spells, clean + '.spell')) {
@@ -878,22 +1127,24 @@ export async function runDesktop(rawArgv = process.argv.slice(2)) {
       if (txt !== null) return { name: hashToName.get(h) || `c-${h.slice(0, 10)}.spell`, raw: txt };
       throw new Error(`E_NOT_FOUND: /c/${h}`);
     }
-    if (fs.existsSync(clean) && fs.statSync(clean).isFile()) {
-      return { name: path.basename(clean), raw: fs.readFileSync(clean, 'utf8') };
-    }
-    if (clean.startsWith('gh:') && !opts.offline) {
-      const parts = clean.slice(3).split('/');
-      if (parts.length >= 3) {
-        const [owner, repoAt, ...rest] = parts;
-        const [repo, branch = 'main'] = repoAt.split('@');
-        const url = `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${rest.join('/')}`;
-        const r = await fetchCappedBytes(url, {}, MAX_CAS_BYTES, 10000);
-        if (r.ok) {
-          const raw = dec.decode(r.bytes);
-          casPutDisk(sha256Hex(r.bytes), raw);
-          return { name: rest[rest.length - 1] || 'gh.spell', raw };
-        }
+    if (clean.startsWith('gh:')) {
+      const url = resolveGhRefUrl(clean);
+      if (!url) throw new Error(`E_NET_DENIED: invalid gh: ref ${clean}`);
+      if (opts.offline) throw new Error(`E_NET_DENIED: offline mode blocks ${clean}`);
+      if (!resolveNetUrl(url, 'GET', opts.remote, opts.offline)) {
+        throw new Error(`E_NET_DENIED: blocked gh: URL ${clean}`);
       }
+      const r = await fetchCappedBytes(url, {}, MAX_CAS_BYTES, 10000);
+      if (r.ok) {
+        const raw = dec.decode(r.bytes);
+        casPutDisk(sha256Hex(r.bytes), raw);
+        const tail = clean.slice(3).split('/').pop() || 'gh.spell';
+        return { name: tail, raw };
+      }
+      throw new Error(`E_NOT_FOUND: ${clean}`);
+    }
+    if (allowLocalFile === true && fs.existsSync(clean) && fs.statSync(clean).isFile()) {
+      return { name: path.basename(clean), raw: fs.readFileSync(clean, 'utf8') };
     }
     throw new Error(`E_NOT_FOUND: ${clean}`);
   }
@@ -905,16 +1156,18 @@ export async function runDesktop(rawArgv = process.argv.slice(2)) {
         const t = ln.trim();
         if (/^\/c\/[0-9a-f]{64}$/.test(t) && !seen.has(t)) {
           seen.add(t);
-          const got = await fetchRef(t);
+          const got = await fetchRef(t, false);
           neededCas[sha256Hex(got.raw)] = got.raw;
           await warmChain(got.raw, seen, neededCas, extras);
         } else if (t.startsWith('window ') && t.includes('->')) {
           const tok = t.slice(t.indexOf('->') + 2).trim().split(/\s+/)[0];
           if (tok && (/^\/c\/[0-9a-f]{64}$/.test(tok) || tok.startsWith('gh:')) && !seen.has(tok)) {
             seen.add(tok);
-            const got = await fetchRef(tok);
+            const got = await fetchRef(tok, false);
             neededCas[sha256Hex(got.raw)] = got.raw;
-            if (!Object.prototype.hasOwnProperty.call(payload.spells, got.name)) extras[got.name] = got.raw;
+            if (!Object.prototype.hasOwnProperty.call(payload.spells, got.name) && !isForbiddenStoreKey(got.name)) {
+              extras[got.name] = got.raw;
+            }
             await warmChain(got.raw, seen, neededCas, extras);
           }
         }
@@ -927,9 +1180,11 @@ export async function runDesktop(rawArgv = process.argv.slice(2)) {
       }
       if (!headerRef || seen.has(headerRef)) break;
       seen.add(headerRef);
-      const got = await fetchRef(headerRef);
+      const got = await fetchRef(headerRef, false);
       neededCas[sha256Hex(got.raw)] = got.raw;
-      if (!Object.prototype.hasOwnProperty.call(payload.spells, got.name)) extras[got.name] = got.raw;
+      if (!Object.prototype.hasOwnProperty.call(payload.spells, got.name) && !isForbiddenStoreKey(got.name)) {
+        extras[got.name] = got.raw;
+      }
       cur = got.raw;
     }
   }
@@ -1011,8 +1266,6 @@ export async function runDesktop(rawArgv = process.argv.slice(2)) {
     } catch (_) {}
   }
 
-  connectWs();
-
   // ---- Display, Worker, Input, Framebuffer State ----
   let running = true;
   let dirty = true;
@@ -1037,292 +1290,324 @@ export async function runDesktop(rawArgv = process.argv.slice(2)) {
   let netDeliveries = 0;
   const inputQueue = [];
 
-  const display = spawnNativeDisplay(shimuBin, opts, (ev) => {
-    if (!ev || typeof ev !== 'object') return;
-    if (ev.type === 'close') { running = false; return; }
-    if (ev.type === 'mouse' && (ev.action === 'move' || ev.action === 'drag')) {
-      pendingMove = [
-        Math.floor((Number(ev.x) || 0) * canvasW / Math.max(1, winW)),
-        Math.floor((Number(ev.y) || 0) * canvasH / Math.max(1, winH)),
-      ];
-      return;
-    }
-    inputQueue.push(ev);
-  });
-
-  const readyInfo = await display.readyPromise;
-  winW = Number(readyInfo.w) || winW;
-  winH = Number(readyInfo.h) || winH;
-
-  async function handleAsyncEvent(ev, gen) {
-    if (!ev || gen !== workerClient.getGen()) return;
-    if (ev.type === 'chan_join') {
-      const rawTp = String(ev.topic || '');
-      const tp = rawTp || defaultChanTopic;
-      if (tp) {
-        if (!joinedTopics.has(tp)) {
-          if (joinedTopics.size >= MAX_JOINED_TOPICS) return;
-          joinedTopics.add(tp);
-        }
-        if (rawTp) explicitTopics.add(rawTp);
-        sendWsJson({ type: 'chan_join', topic: tp });
-      }
-      return;
-    }
-    if (ev.type === 'chan_leave') {
-      const rawTp = String(ev.topic || '');
-      if (rawTp) {
-        explicitTopics.delete(rawTp);
-        if (rawTp !== defaultChanTopic) joinedTopics.delete(rawTp);
-      }
-      return;
-    }
-    if (ev.type === 'chan_bcast') {
-      const rawTp = String(ev.topic || '');
-      const tp = rawTp || defaultChanTopic;
-      if (tp && !joinedTopics.has(tp)) {
-        if (joinedTopics.size >= MAX_JOINED_TOPICS) return;
-        joinedTopics.add(tp);
-      }
-      if (rawTp) explicitTopics.add(rawTp);
-      if (tp) sendWsJson({ type: 'chan', topic: tp, msg: String(ev.msg) });
-      return;
-    }
-    if (ev.type === 'net_req') {
-      let status = 0, body = '', err = null;
-      const method = String(ev.method || 'GET').toUpperCase();
-      const rawUrl = String(ev.url || '');
-      const blobMatch = method === 'GET' ? BLOB_REL_RE.exec(rawUrl) : null;
-      const resolved = resolveNetUrl(rawUrl, method, opts.remote, opts.offline);
-      const nowMs = performance.now();
-      if (!blobMatch && !resolved) {
-        err = 'E_NET_DENIED: blocked URL ' + rawUrl;
-      } else if (method === 'POST' && (nowMs - lastGestureMs) >= 5000) {
-        err = 'E_NET_DENIED: POST requires recent user gesture';
-      } else if (method === 'POST' && (nowMs - lastNetPostMs) < 3000) {
-        err = 'E_NET_DENIED: POST cooldown active';
-      } else if (inflightNet >= MAX_INFLIGHT_NET) {
-        err = 'E_FUEL: concurrent net_req cap exceeded';
-      } else {
-        if (method === 'POST') lastNetPostMs = nowMs;
-        inflightNet++;
-        try {
-          let satisfied = false;
-          if (blobMatch) {
-            const txt = await fetchCasBlob(blobMatch[1]);
-            if (txt !== null) {
-              if (enc.encode(txt).byteLength > MAX_NET_BYTES) throw new Error('E_FUEL: blob exceeds limit');
-              status = 200; body = txt; satisfied = true;
-            }
-          }
-          if (!satisfied && resolved) {
-            const init = { method };
-            if (method === 'POST') {
-              init.headers = { 'Content-Type': 'application/json' };
-              init.body = String(ev.body || '');
-            }
-            const r = await fetchCappedBytes(resolved, init, MAX_NET_BYTES, 10000);
-            status = r.status;
-            body = dec.decode(r.bytes);
-            if (blobMatch && r.ok && sha256Hex(r.bytes) === blobMatch[1]) casPutDisk(blobMatch[1], body);
-          } else if (!satisfied) {
-            status = 404; err = 'E_NOT_FOUND: ' + rawUrl;
-          }
-        } catch (e) {
-          err = String(e && e.message || e);
-        } finally {
-          inflightNet = Math.max(0, inflightNet - 1);
-        }
-      }
-      if (!running || gen !== workerClient.getGen()) return;
-      try {
-        await workerClient.call({
-          cmd: 'deliver_net',
-          epoch: ev.epoch,
-          replyCh: ev.replyCh,
-          rid: ev.rid,
-          url: ev.url,
-          status,
-          body,
-          err,
-        }, 2000);
-        netDeliveries++;
-        dirty = true;
-      } catch (_) {}
-    }
-  }
-
-  const workerClient = createWorkerClient(
-    { engineJs: assets.engineJs, wasmHostJs: assets.wasmHostJs, sha256Js, workerSrcJs },
-    handleAsyncEvent,
-  );
-
-  function presentFrame(beeps) {
-    if (!canvasRgba) return;
-    const rgbLen = canvasW * canvasH * 3;
-    if (!rgbBuf || rgbBuf.length !== rgbLen) rgbBuf = new Uint8Array(rgbLen);
-    for (let i = 0, j = 0; i < canvasRgba.length; i += 4, j += 3) {
-      rgbBuf[j] = canvasRgba[i];
-      rgbBuf[j + 1] = canvasRgba[i + 1];
-      rgbBuf[j + 2] = canvasRgba[i + 2];
-    }
-    const fpath = display.fbPaths[fbSlot];
-    fbSlot ^= 1;
-    fs.writeFileSync(fpath, rgbBuf);
-    frameSeq++;
-    display.send({
-      op: 'frame',
-      seq: frameSeq,
-      path: fpath,
-      w: canvasW,
-      h: canvasH,
-      title: curTitle,
-      beeps: Array.isArray(beeps) && beeps.length > 0 ? beeps : undefined,
-    });
-  }
-
-  let pendingBootOp = null;
-
-  function applyWorkerResult(res) {
-    if (!res) return;
-    const drawOps = [];
-    let frameChanged = false;
-    for (const op of (res.ops || [])) {
-      if (op.kind === 'surface_draw' && op.sid === 's0') drawOps.push(op);
-      else if (op.kind === 'surface_filter' && op.sid === 's0') rootRamp = op.ramp;
-      else if (op.kind === 'surface_title' && op.sid === 's0') curTitle = String(op.title || 'SPELL');
-      else if (op.kind === 'cas_put') casPutDisk(op.hash, op.text);
-      else if (op.kind === 'store_put' && op.key !== '__id_pub') {
-        storeKv[op.key] = op.val;
-        writeJsonAtomic(opts.storePath, storeKv);
-      } else if (op.kind === 'store_del' && op.key !== '__id_pub') {
-        delete storeKv[op.key];
-        writeJsonAtomic(opts.storePath, storeKv);
-      } else if (op.kind === 'surface_boot' && op.ref) {
-        pendingBootOp = { kind: 'ref', ref: String(op.ref) };
-      } else if (op.kind === 'surface_boot_src' && op.source) {
-        pendingBootOp = { kind: 'src', source: String(op.source), name: String(op.name || 'sketch.spell') };
-      } else if (op.kind === 'surface_back') {
-        pendingBootOp = { kind: 'back' };
-      }
-    }
-    for (const f of (res.frames || [])) {
-      if (f.sid !== 's0' || !(f.buf instanceof ArrayBuffer)) continue;
-      const wantW = (f.w > 640 || f.h > 400) ? f.w : 640;
-      const wantH = (f.w > 640 || f.h > 400) ? f.h : 400;
-      if (!canvasRgba || canvasW !== wantW || canvasH !== wantH) {
-        canvasW = wantW;
-        canvasH = wantH;
-        canvasRgba = new Uint8ClampedArray(canvasW * canvasH * 4);
-      }
-      const src = new Uint8ClampedArray(f.buf);
-      if (f.w === canvasW && f.h === canvasH) {
-        canvasRgba.set(src);
-      } else {
-        const s32 = new Uint32Array(f.buf);
-        const d32 = new Uint32Array(canvasRgba.buffer);
-        for (let py = 0; py < canvasH; py++) {
-          const sRow = Math.min(f.h - 1, ((py * f.h) / canvasH) | 0) * f.w;
-          const dRow = py * canvasW;
-          for (let px = 0; px < canvasW; px++) {
-            d32[dRow + px] = s32[sRow + Math.min(f.w - 1, ((px * f.w) / canvasW) | 0)];
-          }
-        }
-      }
-      workerClient.recycle(f.buf);
-      frameChanged = true;
-    }
-    if (drawOps.length > 0) {
-      if (!canvasRgba) {
-        canvasW = winW; canvasH = winH;
-        canvasRgba = new Uint8ClampedArray(canvasW * canvasH * 4);
-      }
-      for (const op of drawOps) draw2dOntoRgba(canvasRgba, canvasW, canvasH, op.cmds, rootRamp);
-      frameChanged = true;
-    }
-    const beeps = Array.isArray(res.beeps) ? res.beeps : [];
-    if (frameChanged || beeps.length > 0) presentFrame(beeps);
-  }
-
-  async function bootSpell(source, name, pushParent = false) {
-    const prev = curWorld;
-    const h = sha256Hex(source);
-    casPutDisk(h, source);
-    const neededCas = { [h]: source };
-    const extras = {};
-    if (!Object.prototype.hasOwnProperty.call(payload.spells, name)) extras[name] = source;
-    await warmChain(source, new Set([h, `/c/${h}`]), neededCas, extras);
-
-    defaultChanTopic = `app:${h}`;
-    joinedTopics.clear();
-    explicitTopics.clear();
-    joinedTopics.add(defaultChanTopic);
-    sendWsJson({ type: 'chan_join', topic: defaultChanTopic });
-
-    rootRamp = null;
-    curTitle = name === 'magic-home.spell' ? 'SPELL/OS' : `SPELL — ${name.replace(/(\.c)?\.spell$/i, '')}`;
-    const res = await workerClient.call({
-      cmd: 'boot',
-      source,
-      name,
-      extraSpells: extras,
-      cas: neededCas,
-      store: storeKv,
-      viewport: { w: winW, h: winH },
-    }, 15000);
-    const meta = res.meta || {};
-    const errs = Array.isArray(meta.errors) ? meta.errors.filter(Boolean) : [];
-    if (errs.length > 0) throw new Error('E_BOOT_ERRORS: ' + errs.join('; '));
-    hasTickLoop = Boolean(meta.tick);
-    targetFps = (meta.fps && meta.fps >= 60) ? 60 : 30;
-    if (pushParent && prev) {
-      bootStack.push(prev);
-      if (bootStack.length > 16) bootStack.shift();
-    }
-    curWorld = { name, source, sha256: h, meta };
-    applyWorkerResult(res);
-    dirty = true;
-  }
-
-  function normKeyEvent(ev) {
-    let k = String(ev.key || '').toLowerCase();
-    if (k === 'page-up') k = 'pageup';
-    else if (k === 'page-down') k = 'pagedown';
-    const act = ev.action === 'up' ? 'up' : 'down';
-    const mods = (ev.shift ? 1 : 0) | (ev.ctrl ? 2 : 0) | (ev.alt ? 4 : 0);
-    const txt = (!ev.ctrl && !ev.alt && typeof ev.text === 'string') ? ev.text : '';
-    return { key: k, action: act, text: txt, mods };
-  }
-
-  async function typeShellCommand(cmd) {
-    lastGestureMs = performance.now();
-    for (let i = 0; i < cmd.length; i++) {
-      const ch = cmd[i];
-      let r;
-      if (ch === '\n') r = await workerClient.call({ cmd: 'key', key: 'enter', action: 'down', text: '', mods: 0 });
-      else if (ch === ' ') r = await workerClient.call({ cmd: 'key', key: 'space', action: 'down', text: ' ', mods: 0 });
-      else r = await workerClient.call({ cmd: 'key', key: ch.toLowerCase(), action: 'down', text: ch, mods: 0 });
-      applyWorkerResult(r);
-    }
-    const er = await workerClient.call({ cmd: 'key', key: 'enter', action: 'down', text: '', mods: 0 });
-    applyWorkerResult(er);
-    dirty = true;
-  }
-
+  let display = null;
+  let workerClient = null;
   const tStart = performance.now();
   const cleanup = async () => {
     running = false;
     wsClosed = true;
-    if (wsTimer) clearTimeout(wsTimer);
-    if (ws) { try { ws.close(); } catch (_) {} }
-    workerClient.terminate();
-    await display.close();
+    if (wsTimer) { clearTimeout(wsTimer); wsTimer = null; }
+    if (ws) { try { ws.close(); } catch (_) {} ws = null; }
+    if (workerClient) workerClient.terminate();
+    flushStoreSync();
+    if (display) await display.close();
   };
   const onSig = () => { running = false; };
+  const onExitFlush = () => { flushStoreSync(); };
   process.on('SIGINT', onSig);
   process.on('SIGTERM', onSig);
+  process.on('exit', onExitFlush);
 
   try {
+    connectWs();
+    display = spawnNativeDisplay(shimuBin, opts, (ev) => {
+      if (!ev || typeof ev !== 'object') return;
+      if (ev.type === 'close') { running = false; return; }
+      if (ev.type === 'mouse' && (ev.action === 'move' || ev.action === 'drag')) {
+        pendingMove = [
+          Math.floor((Number(ev.x) || 0) * canvasW / Math.max(1, winW)),
+          Math.floor((Number(ev.y) || 0) * canvasH / Math.max(1, winH)),
+        ];
+        return;
+      }
+      inputQueue.push(ev);
+    });
+
+    const readyInfo = await display.readyPromise;
+    winW = Number(readyInfo.w) || winW;
+    winH = Number(readyInfo.h) || winH;
+
+    async function handleAsyncEvent(ev, gen) {
+      if (!ev || !workerClient || gen !== workerClient.getGen()) return;
+      if (ev.type === 'chan_join') {
+        const rawTp = String(ev.topic || '');
+        const tp = rawTp || defaultChanTopic;
+        if (tp) {
+          if (!joinedTopics.has(tp)) {
+            if (joinedTopics.size >= MAX_JOINED_TOPICS) return;
+            joinedTopics.add(tp);
+          }
+          if (rawTp) explicitTopics.add(rawTp);
+          sendWsJson({ type: 'chan_join', topic: tp });
+        }
+        return;
+      }
+      if (ev.type === 'chan_leave') {
+        const rawTp = String(ev.topic || '');
+        if (rawTp) {
+          explicitTopics.delete(rawTp);
+          if (rawTp !== defaultChanTopic) joinedTopics.delete(rawTp);
+        }
+        return;
+      }
+      if (ev.type === 'chan_bcast') {
+        const rawTp = String(ev.topic || '');
+        const tp = rawTp || defaultChanTopic;
+        if (tp && !joinedTopics.has(tp)) {
+          if (joinedTopics.size >= MAX_JOINED_TOPICS) return;
+          joinedTopics.add(tp);
+        }
+        if (rawTp) explicitTopics.add(rawTp);
+        if (tp) sendWsJson({ type: 'chan', topic: tp, msg: String(ev.msg) });
+        return;
+      }
+      if (ev.type === 'net_req') {
+        let status = 0, body = '', err = null;
+        const method = String(ev.method || 'GET').toUpperCase();
+        const rawUrl = String(ev.url || '');
+        const blobMatch = method === 'GET' ? BLOB_REL_RE.exec(rawUrl) : null;
+        const resolved = resolveNetUrl(rawUrl, method, opts.remote, opts.offline);
+        const nowMs = performance.now();
+        if (!blobMatch && !resolved) {
+          err = 'E_NET_DENIED: blocked URL ' + rawUrl;
+        } else if (method === 'POST' && (nowMs - lastGestureMs) >= 5000) {
+          err = 'E_NET_DENIED: POST requires recent user gesture';
+        } else if (method === 'POST' && (nowMs - lastNetPostMs) < 3000) {
+          err = 'E_NET_DENIED: POST cooldown active';
+        } else if (inflightNet >= MAX_INFLIGHT_NET) {
+          err = 'E_FUEL: concurrent net_req cap exceeded';
+        } else {
+          if (method === 'POST') lastNetPostMs = nowMs;
+          inflightNet++;
+          try {
+            let satisfied = false;
+            if (blobMatch) {
+              const txt = await fetchCasBlob(blobMatch[1]);
+              if (txt !== null) {
+                if (enc.encode(txt).byteLength > MAX_NET_BYTES) throw new Error('E_FUEL: blob exceeds limit');
+                status = 200; body = txt; satisfied = true;
+              }
+            }
+            if (!satisfied && resolved) {
+              const init = { method };
+              if (method === 'POST') {
+                init.headers = { 'Content-Type': 'application/json' };
+                init.body = String(ev.body || '');
+              }
+              const r = await fetchCappedBytes(resolved, init, MAX_NET_BYTES, 10000);
+              status = r.status;
+              body = dec.decode(r.bytes);
+              if (blobMatch && r.ok && sha256Hex(r.bytes) === blobMatch[1]) casPutDisk(blobMatch[1], body);
+            } else if (!satisfied) {
+              status = 404; err = 'E_NOT_FOUND: ' + rawUrl;
+            }
+          } catch (e) {
+            err = String(e && e.message || e);
+          } finally {
+            inflightNet = Math.max(0, inflightNet - 1);
+          }
+        }
+        if (!running || !workerClient || gen !== workerClient.getGen()) return;
+        try {
+          await workerClient.call({
+            cmd: 'deliver_net',
+            epoch: ev.epoch,
+            replyCh: ev.replyCh,
+            rid: ev.rid,
+            url: ev.url,
+            status,
+            body,
+            err,
+          }, 2000);
+          netDeliveries++;
+          dirty = true;
+        } catch (_) {}
+      }
+    }
+
+    workerClient = createWorkerClient(
+      { engineJs: assets.engineJs, wasmHostJs: assets.wasmHostJs, sha256Js, workerSrcJs },
+      handleAsyncEvent,
+    );
+
+    function presentFrame(beeps) {
+      if (!canvasRgba) return;
+      const rgbLen = canvasW * canvasH * 3;
+      if (!rgbBuf || rgbBuf.length !== rgbLen) rgbBuf = new Uint8Array(rgbLen);
+      for (let i = 0, j = 0; i < canvasRgba.length; i += 4, j += 3) {
+        rgbBuf[j] = canvasRgba[i];
+        rgbBuf[j + 1] = canvasRgba[i + 1];
+        rgbBuf[j + 2] = canvasRgba[i + 2];
+      }
+      const fpath = display.fbPaths[fbSlot];
+      fbSlot ^= 1;
+      fs.writeFileSync(fpath, rgbBuf, { mode: 0o600 });
+      frameSeq++;
+      display.send({
+        op: 'frame',
+        seq: frameSeq,
+        path: fpath,
+        w: canvasW,
+        h: canvasH,
+        title: curTitle,
+        beeps: Array.isArray(beeps) && beeps.length > 0 ? beeps : undefined,
+      });
+    }
+
+    let pendingBootOp = null;
+
+    function applyWorkerResult(res) {
+      if (!res) return;
+      const drawOps = [];
+      let frameChanged = false;
+      for (const op of (res.ops || [])) {
+        if (op.kind === 'surface_draw' && op.sid === 's0') drawOps.push(op);
+        else if (op.kind === 'surface_filter' && op.sid === 's0') rootRamp = op.ramp;
+        else if (op.kind === 'surface_title' && op.sid === 's0') curTitle = String(op.title || 'SPELL');
+        else if (op.kind === 'cas_put') casPutDisk(op.hash, op.text);
+        else if (op.kind === 'store_put') {
+          const r = applyStorePut(storeKv, activeStoreNs, op.key, op.val);
+          if (!r.ok) needStoreResync = true;
+          else if (r.changed) scheduleStoreFlush();
+        } else if (op.kind === 'store_del') {
+          const r = applyStoreDel(storeKv, activeStoreNs, op.key);
+          if (!r.ok) needStoreResync = true;
+          else if (r.changed) scheduleStoreFlush();
+        } else if (op.kind === 'surface_boot' && op.ref) {
+          pendingBootOp = { kind: 'ref', ref: String(op.ref) };
+        } else if (op.kind === 'surface_boot_src' && op.source) {
+          pendingBootOp = { kind: 'src', source: String(op.source), name: String(op.name || 'sketch.spell') };
+        } else if (op.kind === 'surface_back') {
+          pendingBootOp = { kind: 'back' };
+        }
+      }
+      for (const f of (res.frames || [])) {
+        if (f.sid !== 's0' || !(f.buf instanceof ArrayBuffer)) continue;
+        const wantW = (f.w > 640 || f.h > 400) ? f.w : 640;
+        const wantH = (f.w > 640 || f.h > 400) ? f.h : 400;
+        if (!canvasRgba || canvasW !== wantW || canvasH !== wantH) {
+          canvasW = wantW;
+          canvasH = wantH;
+          canvasRgba = new Uint8ClampedArray(canvasW * canvasH * 4);
+        }
+        const src = new Uint8ClampedArray(f.buf);
+        if (f.w === canvasW && f.h === canvasH) {
+          canvasRgba.set(src);
+        } else {
+          const s32 = new Uint32Array(f.buf);
+          const d32 = new Uint32Array(canvasRgba.buffer);
+          for (let py = 0; py < canvasH; py++) {
+            const sRow = Math.min(f.h - 1, ((py * f.h) / canvasH) | 0) * f.w;
+            const dRow = py * canvasW;
+            for (let px = 0; px < canvasW; px++) {
+              d32[dRow + px] = s32[sRow + Math.min(f.w - 1, ((px * f.w) / canvasW) | 0)];
+            }
+          }
+        }
+        workerClient.recycle(f.buf);
+        frameChanged = true;
+      }
+      if (drawOps.length > 0) {
+        if (!canvasRgba) {
+          canvasW = winW; canvasH = winH;
+          canvasRgba = new Uint8ClampedArray(canvasW * canvasH * 4);
+        }
+        for (const op of drawOps) draw2dOntoRgba(canvasRgba, canvasW, canvasH, op.cmds, rootRamp);
+        frameChanged = true;
+      }
+      const beeps = Array.isArray(res.beeps) ? res.beeps : [];
+      if (frameChanged || beeps.length > 0) presentFrame(beeps);
+    }
+
+    async function flushStoreResync() {
+      if (!needStoreResync || !workerClient) return;
+      needStoreResync = false;
+      try {
+        await workerClient.call({
+          cmd: 'sync_store',
+          store: buildStoreSnapshot(storeKv, activeStoreNs, identity),
+        }, 2000);
+      } catch (_) {}
+    }
+
+    async function bootSpell(source, name, pushParent = false, allowPersonalRoot = false) {
+      const prev = curWorld;
+      const h = sha256Hex(source);
+      casPutDisk(h, source);
+      const neededCas = Object.create(null);
+      neededCas[h] = source;
+      const extras = Object.create(null);
+      if (!Object.prototype.hasOwnProperty.call(payload.spells, name) && !isForbiddenStoreKey(name)) {
+        extras[name] = source;
+      }
+      await warmChain(source, new Set([h, `/c/${h}`]), neededCas, extras);
+
+      const isPersonalRoot = Boolean(allowPersonalRoot) &&
+        name === 'magic-home.spell' &&
+        h === magicHomeSha &&
+        source === magicHomeSrc;
+      const nextStoreNs = isPersonalRoot ? '' : `app:${h}:`;
+      const bootStoreSnap = buildStoreSnapshot(storeKv, nextStoreNs, identity);
+
+      defaultChanTopic = `app:${h}`;
+      joinedTopics.clear();
+      explicitTopics.clear();
+      joinedTopics.add(defaultChanTopic);
+      sendWsJson({ type: 'chan_join', topic: defaultChanTopic });
+
+      rootRamp = null;
+      curTitle = isPersonalRoot ? 'SPELL/OS' : `SPELL — ${name.replace(/(\.c)?\.spell$/i, '')}`;
+      const res = await workerClient.call({
+        cmd: 'boot',
+        source,
+        name,
+        extraSpells: extras,
+        cas: neededCas,
+        store: bootStoreSnap,
+        viewport: { w: winW, h: winH },
+      }, 15000);
+      const meta = res.meta || {};
+      const errs = Array.isArray(meta.errors) ? meta.errors.filter(Boolean) : [];
+      if (errs.length > 0) throw new Error('E_BOOT_ERRORS: ' + errs.join('; '));
+      activeStoreNs = nextStoreNs;
+      hasTickLoop = Boolean(meta.tick);
+      targetFps = (meta.fps && meta.fps >= 60) ? 60 : 30;
+      if (pushParent && prev) {
+        bootStack.push(prev);
+        if (bootStack.length > 16) bootStack.shift();
+      }
+      curWorld = { name, source, sha256: h, meta, isPersonalRoot };
+      applyWorkerResult(res);
+      await flushStoreResync();
+      dirty = true;
+    }
+
+    function normKeyEvent(ev) {
+      let k = String(ev.key || '').toLowerCase();
+      if (k === 'page-up') k = 'pageup';
+      else if (k === 'page-down') k = 'pagedown';
+      const act = ev.action === 'up' ? 'up' : 'down';
+      const mods = (ev.shift ? 1 : 0) | (ev.ctrl ? 2 : 0) | (ev.alt ? 4 : 0);
+      const txt = (!ev.ctrl && !ev.alt && typeof ev.text === 'string') ? ev.text : '';
+      return { key: k, action: act, text: txt, mods };
+    }
+
+    async function typeShellCommand(cmd) {
+      lastGestureMs = performance.now();
+      for (let i = 0; i < cmd.length; i++) {
+        const ch = cmd[i];
+        let r;
+        if (ch === '\n') r = await workerClient.call({ cmd: 'key', key: 'enter', action: 'down', text: '', mods: 0 });
+        else if (ch === ' ') r = await workerClient.call({ cmd: 'key', key: 'space', action: 'down', text: ' ', mods: 0 });
+        else r = await workerClient.call({ cmd: 'key', key: ch.toLowerCase(), action: 'down', text: ch, mods: 0 });
+        applyWorkerResult(r);
+      }
+      const er = await workerClient.call({ cmd: 'key', key: 'enter', action: 'down', text: '', mods: 0 });
+      applyWorkerResult(er);
+      await flushStoreResync();
+      dirty = true;
+    }
+
     const initRes = await workerClient.call({
       cmd: 'init',
       payload,
@@ -1330,12 +1615,16 @@ export async function runDesktop(rawArgv = process.argv.slice(2)) {
       forceJs: opts.forceJs,
       allowLayerOverride: false,
       viewport: { w: winW, h: winH },
-      store: storeKv,
+      store: {},
     }, 20000);
     const runtime = initRes.runtime || 'js';
 
-    const initial = await fetchRef(opts.target);
-    await bootSpell(initial.raw, initial.name, false);
+    const initial = await fetchRef(opts.target, true);
+    const cleanTarget = String(opts.target || '').trim();
+    const isDirectMagicHome = (cleanTarget === 'magic-home.spell' || cleanTarget === 'magic-home') &&
+      initial.name === 'magic-home.spell' &&
+      sha256Hex(initial.raw) === magicHomeSha;
+    await bootSpell(initial.raw, initial.name, false, isDirectMagicHome);
 
     let stepCount = 0;
     let execSent = false;
@@ -1355,6 +1644,7 @@ export async function runDesktop(rawArgv = process.argv.slice(2)) {
           }
           const r = await workerClient.call({ cmd: 'key', ...nk }, 4000);
           applyWorkerResult(r);
+          await flushStoreResync();
           dirty = true;
         } else if (ev.type === 'mouse') {
           const act = ev.action === 'drag' ? 'move' : String(ev.action || 'move');
@@ -1364,6 +1654,7 @@ export async function runDesktop(rawArgv = process.argv.slice(2)) {
             const my = Math.floor((Number(ev.y) || 0) * canvasH / Math.max(1, winH));
             const r = await workerClient.call({ cmd: 'mouse', action: act, button: Number(ev.button) || 1, x: mx, y: my }, 4000);
             applyWorkerResult(r);
+            await flushStoreResync();
             dirty = true;
           }
         } else if (ev.type === 'resize') {
@@ -1385,15 +1676,19 @@ export async function runDesktop(rawArgv = process.argv.slice(2)) {
         try {
           if (op.kind === 'back' && bootStack.length > 0) {
             const prev = bootStack.pop();
-            await bootSpell(prev.source, prev.name, false);
+            await bootSpell(prev.source, prev.name, false, Boolean(prev.isPersonalRoot));
           } else if (op.kind === 'ref') {
-            const got = await fetchRef(op.ref);
-            await bootSpell(got.raw, got.name, true);
+            const got = await fetchRef(op.ref, false);
+            await bootSpell(got.raw, got.name, true, false);
           } else if (op.kind === 'src') {
-            await bootSpell(op.source, op.name, true);
+            await bootSpell(op.source, op.name, true, false);
           }
         } catch (e) {
-          storeKv.__last_err = String(e && e.message || e).slice(0, 240);
+          const errStr = String(e && e.message || e).slice(0, 240);
+          const r = applyStorePut(storeKv, activeStoreNs, '__last_err', errStr);
+          if (r.ok && r.changed) scheduleStoreFlush();
+          needStoreResync = true;
+          await flushStoreResync();
         }
       }
 
@@ -1405,6 +1700,7 @@ export async function runDesktop(rawArgv = process.argv.slice(2)) {
         if (mv) stepMsg.mouseMove = mv;
         const res = await workerClient.call(stepMsg, 4000);
         applyWorkerResult(res);
+        await flushStoreResync();
         stepCount++;
       } else {
         stepCount++;
@@ -1447,6 +1743,7 @@ export async function runDesktop(rawArgv = process.argv.slice(2)) {
   } finally {
     process.off('SIGINT', onSig);
     process.off('SIGTERM', onSig);
+    process.off('exit', onExitFlush);
     await cleanup();
   }
 }
