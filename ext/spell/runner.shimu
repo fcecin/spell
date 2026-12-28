@@ -62,7 +62,15 @@
             (fn (cmd av)
               (cond
                 ((and (= cmd "compile-c") (> (len av) 0))
-                 (cc/compile (to-str (nth av 0)) (map "target" "wasm32" "preamble" false)))
+                 (let ((csrc (to-str (nth av 0))))
+                   (try (cc/compile csrc (map "target" "wasm32" "preamble" false "c99" true "long64" true))
+                        (catch e
+                          (let ((em (to-str e)))
+                            ; Each Stage-2 message contains `stage2:`. Guest text in it must not select Stage-0.
+                            (if (and (or (str/contains? em "unknown option") (str/contains? em "requires native C99"))
+                                     (not (str/contains? em "stage2:")))
+                              (cc/compile csrc (map "target" "wasm32" "preamble" false))
+                              (error e)))))))
                 ((= cmd "has-exec?") false)
                 (else (error (str "compute pin: unsupported native command '" cmd "'"))))))
           p)))

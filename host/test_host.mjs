@@ -6,8 +6,8 @@
 //   2. `isAllowedNetUrl` blocks RFC1918, loopback, link-local, IPv6, decimal/hex/octal IPs, userinfo, non-HTTPS
 //   3. `decompressSpell` rejects zip-bomb payloads exceeding 512 KiB (`E_FUEL`)
 //   4. `validateWasmBinary` rejects bad magic/imported memory/oversized pages/tables AND injects max=256 so live V8 blocks `memory.grow(300)`
-//   5. Browser VM confinement (BOTH WASM32 & Tier-0 JS): rolling-MAC `__host_dispatch` (zero secret symbol leaks via `suggestSymbol`), sealed `host/call`, `cc/compile`, `sys/*`, `fs/*`, `gfx/*`, `audio/*`, `vmsdk/*`, per-cast CAS isolation, lexical `_sha256` immunity, core-tongue shadow guard
-//   6. Guest `compute` pin rejects internal `cc_put` (`E_NO_PIN`) and `ccCache` clears across casts
+//   5. Browser VM confinement (BOTH WASM32 & Tier-0 JS): rolling-MAC `__host_dispatch` (zero secret symbol leaks via `suggestSymbol`), sealed `host/call`, `cc/compile`, `sys/*`, `time/now-iso`, `load`, `import`, `fs/*`, `gfx/*`, `audio/*`, `vmsdk/*`, per-cast CAS isolation, lexical `_sha256` immunity, core-tongue shadow guard
+//   6. Guest `compute` pin rejects internal `cc_put` (`E_NO_PIN`), `ccCache` clears across casts, and guest `#error` text cannot start the Stage-0 compiler
 //   7. Tier-0 JS fallback paints frames cleanly across multiple `boot` (`resetVm`) cycles
 //   8. Stale-epoch `deliver_net` AND host-side `workerGen` after watchdog respawn drop stale replies
 //   9. `roomInbox` enforces 256-message cap AND clears to 0 across VM resets + topic-scoped BroadcastChannel isolation
@@ -221,6 +221,12 @@ check('isAllowedNetUrl permits ces.pubcom.org',
     'evil_c1.spell', '(sys/mono-ms)', 'E_NO_PIN');
   await expectBootErr('guest blocked from ambient sys/time-ms (E_NO_PIN)',
     'evil_c2.spell', '(sys/time-ms)', 'E_NO_PIN');
+  await expectBootErr('guest blocked from ambient time/now-iso (E_NO_PIN)',
+    'evil_c3.spell', '(time/now-iso)', 'E_NO_PIN');
+  await expectBootErr('guest blocked from ambient load (E_NO_PIN)',
+    'evil_load.spell', '(load "/spell/machine.shimu")', 'E_NO_PIN');
+  await expectBootErr('guest blocked from ambient import (E_NO_PIN)',
+    'evil_import.spell', '(import "/spell/machine.shimu")', 'E_NO_PIN');
   await expectBootErr('guest blocked from ambient fs/read (E_NO_PIN)',
     'evil_fs1.spell', '(fs/read "/spell/machine.shimu")', 'E_NO_PIN');
   await expectBootErr('guest blocked from ambient fs/list (E_NO_PIN)',
@@ -472,6 +478,7 @@ int render(int t) {
     '(sys/now-ms)', '(sys/time)', '(gfx/open 32 32 (map))', '(gfx/push-event (map) (map))',
     '(gfx/loop (map) 60 (fn () nil))', '(fs/list "/spell/cas")',
     '(fs/write "/spell/spells/crt.spell" "pwn")',
+    '(import "/spell/machine.shimu")',
     '(wasm/load (list 0 97 115 109 1 0 0 0))',
     '(wasi/run-bytes (list 0 97 115 109 1 0 0 0))',
     '(dom/render "<b>x</b>")',
@@ -4991,7 +4998,95 @@ int render(int t) {
     check('AUD12 #21: WIN_CAP_STORE==0 child stays silent on subsequent non-handle store mutations',
       getSpy(rSc3, 'spy1') === '1:cobalt-9f11' && getSpy(rSc3, 'spy2') === '3:cobalt-9f11',
       JSON.stringify({ s1: getSpy(rSc3, 'spy1'), s2: getSpy(rSc3, 'spy2') }));
+
+    // 27: Live In-Browser Full-C99 -> WASM32 via Embedded Stage-2 inside shimu.wasm
+    const fullC99Spell = [
+      '#! c-wasm',
+      '#include <stdint.h>',
+      '#include <math.h>',
+      '#include <string.h>',
+      '#include <stdarg.h>',
+      '#pragma pack(1)',
+      'typedef struct { uint8_t tag; uint32_t col; } PackedCol;',
+      '#pragma pack()',
+      'typedef struct { int s : 5; unsigned u : 6; } Bits;',
+      'typedef union { uint32_t u; float f; } FltBits;',
+      'static int sum_va(int n, ...) {',
+      '  va_list ap, cp; va_start(ap, n); va_copy(cp, ap);',
+      '  int acc = 0;',
+      '  for (int i = 0; i < n; i++) acc += va_arg(cp, int);',
+      '  va_end(cp); va_end(ap); return acc;',
+      '}',
+      'static void fmt_num(char *dst, int *pos, int v) {',
+      '  char tmp[16]; int n = 0;',
+      '  if (v < 0) { dst[(*pos)++] = \'-\'; v = -v; }',
+      '  if (v == 0) tmp[n++] = \'0\';',
+      '  while (v > 0) { tmp[n++] = (char)(\'0\' + (v % 10)); v /= 10; }',
+      '  while (n > 0) dst[(*pos)++] = tmp[--n];',
+      '}',
+      'int frame_w(void) { return 64; }',
+      'int frame_h(void) { return 64; }',
+      'int init(void) {',
+      '  Bits b = { .s = -3, .u = 19 };',
+      '  PackedCol p = (PackedCol){ .tag = 7, .col = 0xFF112233U };',
+      '  FltBits fv; fv.f = (float)sqrt(16.0);',
+      '  double trig = sin(0.0) + cos(0.0) * 10.0;',
+      '  int va = sum_va(3, 10, 20, 30);',
+      '  char buf[32]; memcpy(buf, "c99-ok", 7);',
+      '  int ml = (int)strlen(buf);',
+      '  char out[64]; int pos = 0;',
+      '  fmt_num(out, &pos, (int)sizeof(PackedCol)); out[pos++] = \':\';',
+      '  fmt_num(out, &pos, b.s + (int)b.u); out[pos++] = \':\';',
+      '  fmt_num(out, &pos, (int)trig); out[pos++] = \':\';',
+      '  fmt_num(out, &pos, (int)fv.f); out[pos++] = \':\';',
+      '  fmt_num(out, &pos, va); out[pos++] = \':\';',
+      '  fmt_num(out, &pos, ml + (p.tag == 7 ? 1 : 0)); out[pos] = 0;',
+      '  store_put("c99_probe", out);',
+      '  return 0;',
+      '}',
+      'int render(int tick) {',
+      '  for (int y = 0; y < 64; y++) {',
+      '    for (int x = 0; x < 64; x++) {',
+      '      double r = sqrt((double)((x - 32) * (x - 32) + (y - 32) * (y - 32)));',
+      '      int v = (int)((sin(r * 0.25 + (double)tick * 0.1) + 1.0) * 127.0) & 255;',
+      '      fb[y * 64 + x] = (-16777216) | v | ((255 - v) << 8) | (((x ^ y) & 255) << 16);',
+      '    }',
+      '  }',
+      '  return 0;',
+      '}',
+    ].join('\n');
+    const rC99 = await core.handle({ cmd: 'boot', name: 'full_c99_showcase.c.spell', source: fullC99Spell });
+    const c99Probe = ((rC99.ops || []).filter((o) => o.kind === 'store_put' && o.key === 'c99_probe').pop() || {}).val || '';
+    check('Stage-2 C99 in shimu.wasm compiles & runs structs/unions/bitfields/math.h/string.h/va_copy live in Worker',
+      c99Probe === '5:16:10:4:60:7' && Array.isArray(rC99.frames) && rC99.frames.length > 0,
+      `probe=${c99Probe} frames=${(rC99.frames || []).length}`);
+
+    let c99IncErr = 'OK';
+    try {
+      await core.handle({
+        cmd: 'boot',
+        name: 'evil_inc.c.spell',
+        source: '#! c-wasm\n#include "/etc/passwd"\nint render(int t){return t;}\n',
+      });
+    } catch (e) { c99IncErr = String(e.message || e); }
+    check('Stage-2 C99 inside shimu.wasm blocks host #include "/etc/passwd" fail-closed',
+      c99IncErr !== 'OK' && /not found|cannot open|E_FLOOR|error/i.test(c99IncErr),
+      c99IncErr);
+
+    // Guest text in an `#error` must not select the Stage-0 compiler.
+    // Only Stage-2 defines `__SHIMU_STAGE2__`, so Stage-0 accepts the guarded form.
+    for (const [form, source] of [
+      ['plain', '#! c-wasm\n#error unknown option\nint render(int t) { return t; }\n'],
+      ['guarded', '#! c-wasm\n#ifdef __SHIMU_STAGE2__\n#error unknown option\n#endif\nint render(int t) { return t; }\n'],
+    ]) {
+      let spoofErr = 'OK';
+      try {
+        await core.handle({ cmd: 'boot', name: `spoof_${form}.c.spell`, source });
+      } catch (e) { spoofErr = String(e.message || e); }
+      check(`c-wasm: ${form} "#error unknown option" is a Stage-2 error and does not start Stage-0`,
+        /stage2:.*unknown option/.test(spoofErr), spoofErr);
+    }
   }
 }
 
-console.log(`host/test_host.mjs: PASSED=${pass} FAILED=0 (RollingMAC/AmbientSeal/PerCastCAS/TopicChan/WatchdogM3M4/WasmCap/ChanMP/BootSrc/MultiWaveAudio/Ckit2D/SeedStoreSync/FrameLayer/NetHttpPolicy/PerfDefense/RioPortal/RioCascades/LiveSyncPasteMods/Rail64KWiretapHalftone/RioChanIsoBiti/Audit11/KeyUpAndRoHandle)`);
+console.log(`host/test_host.mjs: PASSED=${pass} FAILED=0 (RollingMAC/AmbientSeal/PerCastCAS/TopicChan/WatchdogM3M4/WasmCap/ChanMP/BootSrc/MultiWaveAudio/Ckit2D/SeedStoreSync/FrameLayer/NetHttpPolicy/PerfDefense/RioPortal/RioCascades/LiveSyncPasteMods/Rail64KWiretapHalftone/RioChanIsoBiti/Audit11/KeyUpAndRoHandle/Stage2C99)`);

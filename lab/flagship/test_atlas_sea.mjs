@@ -100,7 +100,7 @@ function compileSpellToWasm(spellPath) {
   "compute" (fn (cmd av)
     (cond
       ((= cmd "compile-c")
-       (let ((bs (cc/compile (to-str (nth av 0)) (map "target" "wasm32" "preamble" false))))
+       (let ((bs (cc/compile (to-str (nth av 0)) (map "target" "wasm32" "preamble" false "c99" true "long64" true))))
          (set! wasm-out bs)
          bs))
       ((= cmd "has-exec?") false)

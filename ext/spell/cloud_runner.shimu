@@ -60,7 +60,15 @@
                         (fn (cmd av)
                           (cond ((= cmd "has-exec?") false)
                                 ((and (= cmd "compile-c") (> (len av) 0))
-                                 (cc/compile (to-str (nth av 0)) (map "target" "wasm32" "preamble" false)))
+                                 (let ((csrc (to-str (nth av 0))))
+                                   (try (cc/compile csrc (map "target" "wasm32" "preamble" false "c99" true "long64" true))
+                                        (catch e
+                                          (let ((em (to-str e)))
+                                            ; Each Stage-2 message contains `stage2:`. Guest text in it must not select Stage-0.
+                                            (if (and (or (str/contains? em "unknown option") (str/contains? em "requires native C99"))
+                                                     (not (str/contains? em "stage2:")))
+                                              (cc/compile csrc (map "target" "wasm32" "preamble" false))
+                                              (error e)))))))
                                 (else (error (str "compute pin: unknown command '" cmd "'")))))
                         nil)))
         (try
@@ -89,7 +97,7 @@
                     (root-surf "present" (list))
                     (set! fn-idx (+ fn-idx 1))
                     (when (not (= backend "headless"))
-                      (sys/sleep-ms (/ 1000 (max 1 fps))))))
+                      (sys/sleep (/ 1000 (max 1 fps))))))
                 (when (fn? (get inst "dispose!" nil)) ((get inst "dispose!")))
                 (when (= backend "headless")
                   (println (json/encode (map "ok" true "frames" fn-idx "backend" backend "target" target)))))))

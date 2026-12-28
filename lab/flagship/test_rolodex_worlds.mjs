@@ -55,7 +55,7 @@ function compileSpellToWasm(spellPath) {
 (def HW_REF (map "get" (fn () HW) "set" (fn (nh) (set! HW nh) nh)))
 (def COMP_PIN (fn (cmd args)
   (cond ((and (= cmd "compile-c") (> (len args) 0))
-         (cc/compile (to-str (nth args 0)) (map "target" "wasm32" "preamble" false)))
+         (cc/compile (to-str (nth args 0)) (map "target" "wasm32" "preamble" false "c99" true "long64" true)))
         ((= cmd "has-exec?") false)
         (else (error (str "compute pin: " cmd))))))
 (def CLOCK_PIN (fn (cmd _args)

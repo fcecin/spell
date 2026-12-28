@@ -35,7 +35,7 @@
 (def HW_REF (map "get" (fn () HW) "set" (fn (nh) (set! HW nh) nh)))
 (def COMP_PIN (fn (cmd args)
                 (cond ((and (= cmd "compile-c") (> (len args) 0))
-                       (cc/compile (to-str (nth args 0)) (map "target" "wasm32" "preamble" false)))
+                       (cc/compile (to-str (nth args 0)) (map "target" "wasm32" "preamble" false "c99" true "long64" true)))
                       ((= cmd "has-exec?") false)
                       (else (error (str "compute pin: unknown command '" cmd "'"))))))
 (def CLOCK_PIN (fn (cmd _args)
@@ -67,7 +67,7 @@
 (let ((m (boot/load "mandelbrot_hd.c.spell" PINS SPELLS))
       (bs ((get m "reg") "wasm_bytes")))
   (check "c-wasm compiles mandelbrot_hd.c.spell to valid \\x00asm" (valid-wasm? bs))
-  (check "c-wasm binary is compact (< 16 KiB)" (< (len bs) 16384))
+  (check "c-wasm binary is compact (< 32 KiB)" (< (len bs) 32768))
   (check "c-wasm exposes 60 FPS clock hint" (= (get m "fps" 0) 60))
   ((get m "hook!") "draw" (list))
   (let ((r (node-exec-wasm bs
@@ -172,7 +172,7 @@
       (mock-proc (fn (cmd args) nil))
       (exec-comp (fn (cmd args)
                    (cond ((= cmd "has-exec?") true)
-                         ((= cmd "compile-c") (let ((bs (cc/compile (to-str (nth args 0)) (map "target" "wasm32" "preamble" false)))) (set! h-wasm bs) bs))
+                         ((= cmd "compile-c") (let ((bs (cc/compile (to-str (nth args 0)) (map "target" "wasm32" "preamble" false "c99" true "long64" true)))) (set! h-wasm bs) bs))
                          ((= cmd "compile") (map "id" "h1" "bytes" (len (nth args 0)) "exports" (list "get_fb" "fb_bytes" "frame_w" "render" "ckit_set_dim" "ckit_mouse" "ckit_end_frame")))
                          ((= cmd "call") (if (= (nth args 1) "fb_bytes") 4194304 0))
                          (else nil)))))
@@ -197,7 +197,52 @@
       (let ((r (node-exec-wasm h-wasm
                  "const fs=require('fs');const b=fs.readFileSync(process.argv[1]);const inst=new WebAssembly.Instance(new WebAssembly.Module(b),{wasi_snapshot_preview1:{proc_exit:()=>{},fd_write:()=>0,fd_read:()=>0,fd_close:()=>0,fd_seek:()=>0}});const e=inst.exports;e.ckit_set_dim(640,400);if(e.init)e.init();e.render(0);const p=e.get_fb();const fb=new Uint32Array(e.memory.buffer,p,640*400);let diff=0;for(let i=0;i<fb.length;i++)if(fb[i]!==fb[0])diff++;console.log(diff>100?'OK':'BAD:'+diff);")))
         (check (str "magic-home SPELL/OS executes in real WebAssembly and paints UI (" r ")")
-               (or (= r "OK") (= r "SKIP")))))))
+               (or (= r "OK") (= r "SKIP"))))))
+
+; 11. Full C99 (`#! c-wasm` with <stdint.h>/<math.h>/<string.h>, packed struct, union, bitfields, float/double, va_copy)
+(let ((c99-tape (str "#! c-wasm\n"
+                     "#include <stdint.h>\n"
+                     "#include <math.h>\n"
+                     "#include <string.h>\n"
+                     "#include <stdarg.h>\n"
+                     "#pragma pack(1)\n"
+                     "typedef struct { uint8_t tag; uint32_t col; } PackedCol;\n"
+                     "#pragma pack()\n"
+                     "typedef struct { int s : 5; unsigned u : 6; } Bits;\n"
+                     "typedef union { uint32_t u; float f; } FltBits;\n"
+                     "static int sum_va(int n, ...) {\n"
+                     "  va_list ap, cp; va_start(ap, n); va_copy(cp, ap);\n"
+                     "  int acc = 0;\n"
+                     "  for (int i = 0; i < n; i++) acc += va_arg(cp, int);\n"
+                     "  va_end(cp); va_end(ap); return acc;\n"
+                     "}\n"
+                     "int frame_w(void) { return 64; }\n"
+                     "int frame_h(void) { return 64; }\n"
+                     "int c99_probe(void) {\n"
+                     "  Bits b = { .s = -3, .u = 19 };\n"
+                     "  PackedCol p = (PackedCol){ .tag = 7, .col = 0xFF112233U };\n"
+                     "  FltBits fbv; fbv.f = (float)sqrt(16.0);\n"
+                     "  double trig = sin(0.0) + cos(0.0) * 10.0;\n"
+                     "  int va = sum_va(3, 10, 20, 30);\n"
+                     "  return (int)sizeof(PackedCol) * 1000 + (b.s + (int)b.u) * 10 + (int)trig + (int)fbv.f + va + (p.tag == 7 ? 1 : 0);\n"
+                     "}\n"
+                     "int render(int tick) {\n"
+                     "  for (int y = 0; y < 64; y++) {\n"
+                     "    for (int x = 0; x < 64; x++) {\n"
+                     "      double r = sqrt((double)((x - 32) * (x - 32) + (y - 32) * (y - 32)));\n"
+                     "      int v = (int)((sin(r * 0.25 + (double)tick * 0.1) + 1.0) * 127.0) & 255;\n"
+                     "      fb[y * 64 + x] = (-16777216) | v | ((255 - v) << 8) | (((x ^ y) & 255) << 16);\n"
+                     "    }\n"
+                     "  }\n"
+                     "  return 0;\n"
+                     "}\n"))
+      (m (boot/run c99-tape "c99_showcase.c.spell" PINS SPELLS))
+      (bs ((get m "reg") "wasm_bytes")))
+  (check "full-C99 c-wasm compiles structs/unions/bitfields/math.h/va_copy to valid \\x00asm" (valid-wasm? bs))
+  (let ((r (node-exec-wasm bs
+             "const fs=require('fs');const b=fs.readFileSync(process.argv[1]);const inst=new WebAssembly.Instance(new WebAssembly.Module(b),{});const e=inst.exports;const pr=e.c99_probe();e.render(1);const p=e.get_fb();const fb=new Uint32Array(e.memory.buffer,p,64*64);let diff=0;for(let i=0;i<fb.length;i++)if(fb[i]!==fb[0])diff++;console.log(pr===5235&&diff>500?'OK':'BAD:'+pr+':'+diff);")))
+    (check (str "full-C99 c-wasm executes zero-import in V8 with exact probe=5235 and painted trig frame (" r ")")
+           (or (= r "OK") (= r "SKIP"))))))
 
 (vmsdk/close! HW)
 (println (str "exp18_wasm_jit.shimu: PASSED=" PASS " FAILED=" FAIL " (Spell->Shimu->C99->WASM32, runtime=" (sys/runtime) ")"))

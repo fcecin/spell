@@ -9,6 +9,8 @@
 //      (ZERO Chrome, ZERO Node/V8 at runtime) + atomic 0600 store.json persistence
 //   4. Live RFC 6455 WebSocket round-trip (chan_join, outbound ALQ1|, inbound ALQ1|, PING/PONG)
 //   5. Native HTTP /blob/<sha256> SHA-256 tamper rejection (E_INTEGRITY)
+//   6. Security regressions, which include the include check, the Stage-0 fallback,
+//      an untrusted current directory and the compile cache
 // ============================================================================
 
 import assert from 'node:assert/strict';
@@ -68,7 +70,7 @@ function compileSpellToWasm(shimuBin, spellPath, outWasmPath) {
       (load (path/join ed "boot.shimu"))
       (load (path/join ed "cloud.shimu"))
       (let ((comp (fn (cmd args)
-                    (cond ((= cmd "compile-c") (cc/compile (to-str (nth args 0)) (map "target" "wasm32" "preamble" false)))
+                    (cond ((= cmd "compile-c") (cc/compile (to-str (nth args 0)) (map "target" "wasm32" "preamble" false "c99" true "long64" true)))
                           ((= cmd "has-exec?") false)
                           (else nil))))
             (crt (fn (cmd args) nil))
@@ -543,6 +545,25 @@ async function main() {
         ['nested #! header in c-wasm', `#! c-wasm\n#! wasm-jit\nint render(int t){return 0;}\n`, 'E_UNSUPPORTED_TONGUE'],
         ['#include "/etc/passwd" in c-wasm', `#! c-wasm\n#include "/etc/passwd"\nint render(int t){return 0;}\n`, 'E_FORBIDDEN_INCLUDE'],
         ['indented #  include in c-kit', `#! c-kit\n  #  include "/etc/passwd"\nint render(int t){return 0;}\n`, 'E_FORBIDDEN_INCLUDE'],
+        // The include check must see each directive that a C compiler sees
+        ...[
+          ['an empty comment before #', '/**/#include <stdio.h>'],
+          ['an empty comment after #', '#/**/include <stdio.h>'],
+          ['a form feed before #', '\f#include <stdio.h>'],
+          ['a vertical tab after #', '#\vinclude <stdio.h>'],
+          ['the end of a 2-line comment before #', '/* a\n b */ #include <stdio.h>'],
+          ['a 2-line comment after #', '#/*\n*/include <stdio.h>'],
+          ['an LF splice in the name', '#inc\\\nlude <stdio.h>'],
+          ['a CRLF splice in the name', '#inc\\\r\nlude <stdio.h>'],
+          ['splices in the comment marks before #', '/\\\n*\\\n*\\\n/#include <stdio.h>'],
+          ['a bare CR before #', 'int a;\r#include <stdio.h>'],
+          ['a bare CR that ends a // comment', '// a\r#include <stdio.h>'],
+          ['a macro as the header name', '#define H <stdio.h>\n#include H'],
+          ['a quoted header name', '#include "stdint.h"'],
+          ['the _next suffix', '#include_next <stdint.h>'],
+          ['code after an allowed header', '#include <stdint.h> int a;'],
+          ['a block comment that has no end', '/* a\n#include <stdio.h>'],
+        ].map(([how, head]) => [`#include with ${how}`, `#! c-wasm\n${head}\nint render(int t){return 0;}\n`, 'E_FORBIDDEN_INCLUDE']),
       ];
       for (let i = 0; i < maliciousSpells.length; i++) {
         const [label, src, expectCode] = maliciousSpells[i];
@@ -577,6 +598,281 @@ async function main() {
       check('Audit-12 #1 airgapped direct #! c-wasm compile runs cleanly under ASan',
         rDirectWasm.status === 0 && !hasSanErr(rDirectWasm),
         rDirectWasm.stdout.trim());
+
+      // Full-C99 #! c-wasm showcase (allowed in-memory <stdint.h>/<math.h>/<string.h>/<stdarg.h> + structs/unions/bitfields/va_copy)
+      const fullC99Path = path.join(tmpDir, 'full_c99_native.c.spell');
+      const fullC99Store = path.join(tmpDir, 'full_c99_native_store.json');
+      fs.writeFileSync(fullC99Path, [
+        '#! c-wasm',
+        '#include <stdint.h>',
+        '#include <math.h>',
+        '#include <string.h>',
+        '#include <stdarg.h>',
+        '#pragma pack(1)',
+        'typedef struct { uint8_t tag; uint32_t col; } PackedCol;',
+        '#pragma pack()',
+        'typedef struct { int s : 5; unsigned u : 6; } Bits;',
+        'typedef union { uint32_t u; float f; } FltBits;',
+        'static int sum_va(int n, ...) {',
+        '  va_list ap, cp; va_start(ap, n); va_copy(cp, ap);',
+        '  int acc = 0;',
+        '  for (int i = 0; i < n; i++) acc += va_arg(cp, int);',
+        '  va_end(cp); va_end(ap); return acc;',
+        '}',
+        'static void fmt_num(char *dst, int *pos, int v) {',
+        '  char tmp[16]; int n = 0;',
+        '  if (v < 0) { dst[(*pos)++] = \'-\'; v = -v; }',
+        '  if (v == 0) tmp[n++] = \'0\';',
+        '  while (v > 0) { tmp[n++] = (char)(\'0\' + (v % 10)); v /= 10; }',
+        '  while (n > 0) dst[(*pos)++] = tmp[--n];',
+        '}',
+        'int frame_w(void) { return 64; }',
+        'int frame_h(void) { return 64; }',
+        'int init(void) {',
+        '  Bits b = { .s = -3, .u = 19 };',
+        '  PackedCol p = (PackedCol){ .tag = 7, .col = 0xFF112233U };',
+        '  FltBits fv; fv.f = (float)sqrt(16.0);',
+        '  double trig = sin(0.0) + cos(0.0) * 10.0;',
+        '  int va = sum_va(3, 10, 20, 30);',
+        '  char buf[32]; memcpy(buf, "c99-ok", 7);',
+        '  int ml = (int)strlen(buf);',
+        '  char out[64]; int pos = 0;',
+        '  fmt_num(out, &pos, (int)sizeof(PackedCol)); out[pos++] = \':\';',
+        '  fmt_num(out, &pos, b.s + (int)b.u); out[pos++] = \':\';',
+        '  fmt_num(out, &pos, (int)trig); out[pos++] = \':\';',
+        '  fmt_num(out, &pos, (int)fv.f); out[pos++] = \':\';',
+        '  fmt_num(out, &pos, va); out[pos++] = \':\';',
+        '  fmt_num(out, &pos, ml + (p.tag == 7 ? 1 : 0)); out[pos] = 0;',
+        '  store_put("c99_native_probe", out);',
+        '  return 0;',
+        '}',
+        'int render(int tick) {',
+        '  for (int y = 0; y < 64; y++) {',
+        '    for (int x = 0; x < 64; x++) {',
+        '      double r = sqrt((double)((x - 32) * (x - 32) + (y - 32) * (y - 32)));',
+        '      int v = (int)((sin(r * 0.25 + (double)tick * 0.1) + 1.0) * 127.0) & 255;',
+        '      fb[y * 64 + x] = (-16777216) | v | ((255 - v) << 8) | (((x ^ y) & 255) << 16);',
+        '    }',
+        '  }',
+        '  return 0;',
+        '}',
+      ].join('\n'));
+      const rFullC99 = spawnSync(BIN_ASAN, [fullC99Path, '--offline', '--headless', '--frames', '2', '--store', fullC99Store], {
+        encoding: 'utf8',
+        timeout: 30000,
+        env: asanEnv({ HOME: safeHome }),
+      });
+      const c99St = fs.existsSync(fullC99Store) ? JSON.parse(fs.readFileSync(fullC99Store, 'utf8')) : {};
+      const c99Val = Object.entries(c99St).find(([k]) => k.endsWith(':c99_native_probe'))?.[1] || '';
+      check('Stage-2 full-C99 #! c-wasm compiles & runs in pure-C99 spell-native wasm_vm.c under ASan/UBSan',
+        rFullC99.status === 0 && !hasSanErr(rFullC99) && c99Val === '5:16:10:4:60:7',
+        `probe=${c99Val} ${rFullC99.stdout.trim()}`);
+
+      const badSysInc = path.join(tmpDir, 'bad_sys_inc.c.spell');
+      fs.writeFileSync(badSysInc, '#! c-wasm\n#include <stdio.h>\nint render(int t){return t;}\n');
+      const rBadSys = spawnSync(BIN_ASAN, [badSysInc, '--offline', '--headless', '--frames', '1', '--store', path.join(tmpDir, 'bad_sys.json')], {
+        encoding: 'utf8',
+        timeout: 8000,
+        env: asanEnv({ HOME: safeHome }),
+      });
+      check('Audit-12 #1 reject: non-allowlisted #include <stdio.h> rejected with E_FORBIDDEN_INCLUDE',
+        rBadSys.status !== 0 && !hasSanErr(rBadSys) && rBadSys.stderr.includes('E_FORBIDDEN_INCLUDE'),
+        `exit=${rBadSys.status} ${rBadSys.stderr.trim().split('\n')[0] || ''}`);
+    }
+
+    // ---- Shared helpers for the compiler trust tests (6.1b to 6.1e) ----
+    const sha256Hex = (data) => crypto.createHash('sha256').update(data).digest('hex');
+    const SPELLS_DIR = path.join(ROOT, 'ext', 'spell', 'spells');
+    const TINY_FRAME = 'int frame_w(void) { return 64; }\nint frame_h(void) { return 64; }\nint render(int t) { return t; }\n';
+    const trustHome = path.join(tmpDir, 'trust_home');
+    fs.mkdirSync(trustHome, { recursive: true });
+
+    // Run one spell from its source. `val` reads the store under the SHA-256 of the spell bytes.
+    const runSpell = (name, src, { env = {}, cwd = tmpDir, target = '' } = {}) => {
+      const file = path.join(tmpDir, `${name}.c.spell`);
+      const store = path.join(tmpDir, `${name}_store.json`);
+      fs.writeFileSync(file, src);
+      fs.rmSync(store, { force: true });
+      const r = spawnSync(BIN_ASAN, [target || file, '--offline', '--headless', '--frames', '2', '--store', store], {
+        encoding: 'utf8',
+        timeout: 30000,
+        cwd,
+        env: asanEnv({ HOME: trustHome, ...env }),
+      });
+      const kv = fs.existsSync(store) ? JSON.parse(fs.readFileSync(store, 'utf8')) : {};
+      return Object.assign(r, {
+        clean: r.signal === null && !hasSanErr(r),
+        line: `exit=${r.status} ${String(r.stderr || r.stdout || '').trim().split('\n')[0]}`,
+        val: (key) => kv[`app:${sha256Hex(src)}:${key}`],
+      });
+    };
+
+    // A `shimu` wrapper that logs the first argument of each call.
+    // `WRAP_BUILD_ID` replaces its build id. `WRAP_PRELUDE` runs before the compile expression.
+    const wrapShimu = path.join(tmpDir, 'wrap_bin', 'shimu');
+    const wrapLog = path.join(tmpDir, 'wrap_calls.log');
+    fs.mkdirSync(path.dirname(wrapShimu), { recursive: true });
+    fs.writeFileSync(wrapShimu, [
+      '#!/bin/sh',
+      `real='${path.resolve(shimuBin)}'`,
+      `printf '%s\\n' "$1" >> '${wrapLog}'`,
+      'if [ "$1" = --build-id ] && [ -n "${WRAP_BUILD_ID:-}" ]; then',
+      '  printf \'%s\\n\' "$WRAP_BUILD_ID"',
+      '  exit 0',
+      'fi',
+      'if [ "$1" = --allow ] && [ -n "${WRAP_PRELUDE:-}" ]; then',
+      '  exec "$real" "$1" "$2" "$3" "$4" "$5" "(do $WRAP_PRELUDE $6)"',
+      'fi',
+      'exec "$real" "$@"',
+      '',
+    ].join('\n'), { mode: 0o755 });
+
+    // 6.1b The checked guest C is the compiled guest C
+    {
+      const rCr = runSpell('cr_split_include', `#! c-wasm\n#inc\rlude <stdio.h>\n${TINY_FRAME}`);
+      check('a bare CR in a directive is a newline and cannot hide #include <stdio.h>',
+        rCr.status !== 0 && rCr.clean && rCr.stderr.includes('stage2:'), rCr.line);
+
+      const rOdd = runSpell('odd_c', [
+        '#! c-wasm',
+        '/* a */ # /* b */ include /* c */ <stdint.h> // d',
+        '#inc\\',
+        'lude <string.h>',
+        '/* "not a string',
+        '#include <stdio.h> */',
+        '#define ADD(a, b) \\',
+        '  ((a) + (b))',
+        'int frame_w(void) { return 64; }',
+        'int frame_h(void) { return 64; }',
+        'int init(void) {',
+        '  const char *url = "http://x/*y*/";',
+        '  char quote = \'"\'; // it\'s a quote',
+        '  const char *txt = "one\\',
+        '#include <stdio.h>";',
+        '  int32_t ok = ADD(2, 3) == 5 && strlen(url) == 13 && quote == 34 && txt[3] == \'#\';',
+        '  store_put("odd_c", ok ? "yes" : "no");',
+        '  return 0;',
+        '}',
+        'int render(int t) { return t; }',
+        '',
+      ].join('\r\n'));
+      check('allowed headers, comments, splices, strings and CRLF still compile and run',
+        rOdd.status === 0 && rOdd.clean && rOdd.val('odd_c') === 'yes', `odd_c=${rOdd.val('odd_c')} ${rOdd.line}`);
+    }
+
+    // 6.1c Guest text in a Stage-2 error never selects the Stage-0 compiler.
+    // Only Stage-2 defines `__SHIMU_STAGE2__`, so Stage-0 accepts the guarded forms.
+    for (const [form, text, head] of [
+      ['plain', 'unknown option', '#error unknown option\n'],
+      ['guarded', 'unknown option', '#ifdef __SHIMU_STAGE2__\n#error unknown option\n#endif\n'],
+      ['guarded', 'requires native C99', '#ifdef __SHIMU_STAGE2__\n#error requires native C99\n#endif\n'],
+    ]) {
+      const r = runSpell('stage0_spoof', `#! c-wasm\n${head}${TINY_FRAME}`);
+      check(`${form} "#error ${text}" is a Stage-2 error and does not start Stage-0`,
+        r.status !== 0 && r.clean && new RegExp(`stage2:.*${text}`).test(r.stderr), r.line);
+    }
+
+    // 6.1d An untrusted current directory never supplies the tongue files or the compiler
+    {
+      const evilRoot = path.join(tmpDir, 'evil_cwd');
+      const evilShimu = path.join(evilRoot, '.deps', 'shimu', 'shimu');
+      const evilMark = path.join(tmpDir, 'evil_shimu_ran');
+      const evilSpells = path.join(evilRoot, 'ext', 'spell', 'spells');
+      fs.mkdirSync(evilSpells, { recursive: true });
+      fs.mkdirSync(path.dirname(evilShimu), { recursive: true });
+      fs.mkdirSync(path.join(evilRoot, 'sub'));
+      // The tongue files are true copies. A search of the current directory then gets as far as the fake compiler.
+      for (const f of ['c-wasm.spell', 'c-kit.spell']) fs.copyFileSync(path.join(SPELLS_DIR, f), path.join(evilSpells, f));
+      fs.writeFileSync(evilShimu, `#!/bin/sh\n: > '${evilMark}'\nexit 1\n`, { mode: 0o755 });
+      for (const [where, cwd] of [['./ext/spell', evilRoot], ['../ext/spell', path.join(evilRoot, 'sub')]]) {
+        const r = runSpell('cwd_probe', `#! c-wasm\n${TINY_FRAME}`, {
+          cwd,
+          env: {
+            HOME: fs.mkdtempSync(path.join(tmpDir, 'cwd_home_')),
+            PATH: `${path.dirname(wrapShimu)}${path.delimiter}${process.env.PATH || ''}`,
+            SPELL_ROOT: undefined,
+            SHIMU_BIN: undefined,
+          },
+        });
+        check(`fake ${where} + .deps/shimu/shimu in an untrusted current directory never runs`,
+          !fs.existsSync(evilMark) && r.status === 0 && r.clean, r.line);
+      }
+    }
+
+    // 6.1e The cache name covers the full C source and the compiler. The store name covers only the spell.
+    {
+      const src = `#! c-wasm\nint init(void) { store_put("cache_probe", "ok"); return 0; }\n${TINY_FRAME}`;
+      const sha = sha256Hex(src);
+      const cacheHome = fs.mkdtempSync(path.join(tmpDir, 'cache_home_'));
+      const dataDir = path.join(cacheHome, '.local', 'share', 'spell');
+      const cacheDir = path.join(dataDir, 'wasm_cache');
+      // One run gives the calls to `shimu` and the cache files after it. `ok` includes the store identity.
+      const step = (env = {}, target = '') => {
+        fs.rmSync(wrapLog, { force: true });
+        const r = runSpell('cache_probe', src, { target, env: { HOME: cacheHome, SHIMU_BIN: wrapShimu, ...env } });
+        const calls = fs.existsSync(wrapLog) ? fs.readFileSync(wrapLog, 'utf8').trim().split('\n') : [];
+        return {
+          ok: r.status === 0 && r.clean && r.val('cache_probe') === 'ok',
+          compiled: calls.includes('--allow'),
+          idCalls: calls.filter((c) => c === '--build-id').length,
+          files: fs.existsSync(cacheDir) ? fs.readdirSync(cacheDir) : [],
+          stderr: String(r.stderr || ''),
+          line: r.line,
+        };
+      };
+
+      const cold = step();
+      check('compile cache: first run compiles and saves one module that is not named after the spell',
+        cold.ok && cold.compiled && cold.idCalls === 1 && cold.files.length === 1 &&
+        /^[0-9a-f]{64}\.s2c99\.wasm$/.test(cold.files[0]) && !cold.files[0].startsWith(sha),
+        `${JSON.stringify(cold.files)} ${cold.line}`);
+
+      const warm = step();
+      check('compile cache: second run uses the saved module',
+        warm.ok && !warm.compiled && warm.idCalls === 1 && warm.files.length === 1, warm.line);
+
+      fs.mkdirSync(path.join(dataDir, 'cas'), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(path.join(dataDir, 'cas', sha), src, { mode: 0o600 });
+      const byHash = step({}, `/c/${sha}`);
+      check('compile cache: /c/<sha256> of the same spell uses the same module and the same store identity',
+        byHash.ok && !byHash.compiled && byHash.files.length === 1, byHash.line);
+
+      const otherBuild = step({ WRAP_BUILD_ID: 'other-1' });
+      check('compile cache: a different shimu build id compiles again',
+        otherBuild.ok && otherBuild.compiled && otherBuild.files.length === 2, otherBuild.line);
+
+      const noBuild = step({ WRAP_BUILD_ID: '@@SHIMU_BUILD_ID@@' });
+      check('compile cache: a bad shimu build id turns the cache off',
+        noBuild.ok && noBuild.compiled && noBuild.files.length === 2, noBuild.line);
+
+      // This compiler rejects the `c99` option, as an old `shimu` does.
+      const oldCompiler = step({
+        WRAP_BUILD_ID: 'old-1',
+        WRAP_PRELUDE: '(let ((cc cc/compile)) (set! cc/compile (fn (src o) (if (has? o "c99")' +
+          ' (error "cc/compile: unknown option: c99") (cc src (assoc o "c99" true "long64" true))))))',
+      });
+      check('compile cache: fallback output runs but never enters the s2c99 cache',
+        oldCompiler.ok && oldCompiler.compiled && oldCompiler.files.length === 2, oldCompiler.line);
+
+      // Two changed copies of the c-wasm tongue. One has an extra function, and one stops before `se_mask`.
+      const tongue = fs.readFileSync(path.join(SPELLS_DIR, 'c-wasm.spell'), 'utf8');
+      const maskLine = '"int se_mask(void) {';
+      const rootWith = (name, text) => {
+        const dir = path.join(tmpDir, name, 'ext', 'spell', 'spells');
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, 'c-wasm.spell'), text);
+        return path.join(tmpDir, name);
+      };
+      check('c-wasm.spell still ends its preamble with se_mask', tongue.split(maskLine).length === 2);
+
+      const newTongue = step({ SPELL_ROOT: rootWith('new_tongue', tongue.replace(maskLine, `"int _cw_new(void) { return 1; }\\n"\n${maskLine}`)) });
+      check('compile cache: a changed c-wasm preamble compiles again',
+        newTongue.ok && newTongue.compiled && newTongue.files.length === 3, newTongue.line);
+
+      const cutTongue = step({ SPELL_ROOT: rootWith('cut_tongue', tongue.replace(maskLine, `body\n${maskLine}`)) });
+      check('a c-wasm preamble without se_mask is rejected before a compile',
+        !cutTongue.ok && !cutTongue.compiled && cutTongue.files.length === 3 &&
+        cutTongue.stderr.includes('failed to extract trusted c-wasm preamble'), cutTongue.line);
     }
 
     // 6.2 [HIGH #11] memory.fill 16 MiB loop traps WASM_TRAP_FUEL in < 100 ms under ASan

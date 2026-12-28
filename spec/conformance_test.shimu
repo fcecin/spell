@@ -184,7 +184,7 @@
 (let ((hw (vmsdk/new (map "backend" "headless" "audio" false))))
   (let ((href (map "get" (fn () hw) "set" (fn (nh) (set! hw nh) nh)))
         (comp-pin (fn (cmd av)
-                    (cond ((= cmd "compile-c") (cc/compile (to-str (nth av 0)) (map "target" "wasm32" "preamble" false)))
+                    (cond ((= cmd "compile-c") (cc/compile (to-str (nth av 0)) (map "target" "wasm32" "preamble" false "c99" true "long64" true)))
                           ((= cmd "has-exec?") false)
                           (else (error (str "compute pin: unknown command '" cmd "'")))))))
     (let ((pins (map "crt" (vmsdk/pin href) "compute" comp-pin)))

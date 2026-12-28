@@ -685,17 +685,16 @@ static int dir_exists(const char *p) {
     return p && p[0] && stat(p, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
+/*
+ * Find `ext/spell` from `$SPELL_ROOT`, then next to this executable.
+ * The result also selects the `shimu` that runs. Never look in the current directory,
+ * because an untrusted one could then run its own program.
+ */
 static int find_ext_spell_dir(char out[PATH_MAX]) {
     const char *env_root = getenv("SPELL_ROOT");
     if (env_root && env_root[0]) {
         snprintf(out, PATH_MAX, "%s/ext/spell", env_root);
         if (dir_exists(out)) return 1;
-    }
-    if (dir_exists("ext/spell")) {
-        if (realpath("ext/spell", out)) return 1;
-    }
-    if (dir_exists("../ext/spell")) {
-        if (realpath("../ext/spell", out)) return 1;
     }
     char exe[PATH_MAX];
     ssize_t elen = readlink("/proc/self/exe", exe, sizeof(exe) - 1u);
@@ -714,8 +713,156 @@ static int find_ext_spell_dir(char out[PATH_MAX]) {
     return 0;
 }
 
-static int validate_spell_source(const uint8_t *raw, size_t slen,
-                                 int *is_ckit_out, size_t *body_off_out,
+/* ---- Guest C Validation ---- */
+
+/* LF, CRLF and a bare CR each count as one newline. Returns its length, or 0 if there is none at `s[i]`. */
+static size_t newline_len(const char *s, size_t i, size_t n) {
+    if (i >= n) return 0;
+    if (s[i] == '\n') return 1u;
+    if (s[i] == '\r') return (i + 1u < n && s[i + 1u] == '\n') ? 2u : 1u;
+    return 0;
+}
+
+/* A spell has one `#!` header. Returns 1 if a later source line starts with another one. */
+static int has_nested_header(const char *s, size_t pos, size_t n) {
+    while (pos < n) {
+        size_t q = pos;
+        while (q < n && (s[q] == ' ' || s[q] == '\t')) q++;
+        if (q + 1u < n && s[q] == '#' && s[q + 1u] == '!') return 1;
+        while (pos < n && newline_len(s, pos, n) == 0) pos++;
+        pos += newline_len(s, pos, n);
+    }
+    return 0;
+}
+
+/* Read position in guest C. It never stops on a line splice. */
+typedef struct {
+    const char *s;
+    size_t      i, n;
+    size_t      held;  /* newlines taken out of the current logical line */
+} GuestCursor;
+
+static void guest_advance(GuestCursor *g, size_t step) {
+    g->i += step;
+    while (g->i < g->n && g->s[g->i] == '\\') {
+        size_t nl = newline_len(g->s, g->i + 1u, g->n);
+        if (nl == 0) break;
+        g->i += 1u + nl;
+        g->held++;
+    }
+}
+
+/* Move to the newline that ends a line comment. */
+static void skip_line_comment(GuestCursor *g) {
+    while (g->i < g->n && newline_len(g->s, g->i, g->n) == 0) guest_advance(g, 1u);
+}
+
+/* Move past the end of a block comment. Returns 0 if the comment has no end. */
+static int skip_block_comment(GuestCursor *g) {
+    char prev = 0;
+    while (g->i < g->n) {
+        char c = g->s[g->i];
+        size_t nl = newline_len(g->s, g->i, g->n);
+        if (nl > 0) g->held++;
+        guest_advance(g, nl > 0 ? nl : 1u);
+        if (prev == '*' && c == '/') return 1;
+        prev = c;
+    }
+    return 0;
+}
+
+/*
+ * Write guest C in one canonical form. A comment becomes a space, a splice is removed,
+ * and each newline is LF. The line count stays the same, so compiler messages name the right line.
+ * `out` needs `n + 2` bytes. Returns 0 if a block comment has no end.
+ */
+static int canonicalize_guest_c(const char *src, size_t n, char *out, size_t *out_len) {
+    GuestCursor g = { src, 0, n, 0 };
+    size_t o = 0;
+    char quote = 0;
+
+    guest_advance(&g, 0);
+    while (g.i < n) {
+        char c = src[g.i];
+        size_t nl = newline_len(src, g.i, n);
+        if (nl > 0) {
+            if (o > 0 && out[o - 1u] == '\\') out[o++] = ' ';  /* do not make a new splice */
+            out[o++] = '\n';
+            for (; g.held > 0; g.held--) out[o++] = '\n';
+            quote = 0;
+            guest_advance(&g, nl);
+            continue;
+        }
+        guest_advance(&g, 1u);
+        char next = g.i < n ? src[g.i] : '\0';
+        if (quote) {
+            out[o++] = c;
+            if (c == quote) {
+                quote = 0;
+            } else if (c == '\\' && g.i < n && newline_len(src, g.i, n) == 0) {
+                out[o++] = next;
+                guest_advance(&g, 1u);
+            }
+        } else if (c == '/' && next == '/') {
+            out[o++] = ' ';
+            skip_line_comment(&g);
+        } else if (c == '/' && next == '*') {
+            out[o++] = ' ';
+            guest_advance(&g, 1u);
+            if (!skip_block_comment(&g)) return 0;
+        } else {
+            if (c == '"' || c == '\'') quote = c;
+            out[o++] = c;
+        }
+    }
+    if (o > 0 && out[o - 1u] == '\\') out[o++] = ' ';
+    out[o] = '\0';
+    *out_len = o;
+    return 1;
+}
+
+static int is_c_blank(char c) {
+    return c == ' ' || c == '\t' || c == '\f' || c == '\v';
+}
+
+/* Check each `#include` in canonical guest C. The compiler has these headers built in, so it reads no host file. */
+static int guest_includes_allowed(const char *c, size_t n) {
+    static const char *const ALLOWED[] = {
+        "<stdint.h>", "<stddef.h>", "<stdbool.h>", "<stdarg.h>", "<limits.h>",
+        "<inttypes.h>", "<string.h>", "<stdlib.h>", "<math.h>", NULL
+    };
+    size_t pos = 0;
+    while (pos < n) {
+        const char *nl = (const char *)memchr(c + pos, '\n', n - pos);
+        size_t end = nl ? (size_t)(nl - c) : n;
+        size_t p = pos;
+        pos = end + 1u;
+
+        while (p < end && is_c_blank(c[p])) p++;
+        if (p >= end || c[p] != '#') continue;
+        p++;
+        while (p < end && is_c_blank(c[p])) p++;
+        if (end - p < 7u || memcmp(c + p, "include", 7u) != 0) continue;
+        p += 7u;
+        while (p < end && is_c_blank(c[p])) p++;
+        while (end > p && is_c_blank(c[end - 1u])) end--;
+
+        int ok = 0;
+        for (int i = 0; !ok && ALLOWED[i]; i++) {
+            ok = strlen(ALLOWED[i]) == end - p && memcmp(c + p, ALLOWED[i], end - p) == 0;
+        }
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
+/*
+ * Check the tongue and the guest C of a spell before any `fork()`.
+ * On success the caller owns `*guest_c_out`. This canonical text is the text that was checked,
+ * so it is the only guest text that may go to the compiler.
+ */
+static int validate_spell_source(const uint8_t *raw, size_t slen, int *is_ckit_out,
+                                 char **guest_c_out, size_t *guest_len_out,
                                  char *err_buf, size_t err_cap) {
     if (!raw || slen < 2 || memchr(raw, 0, slen) != NULL) {
         snprintf(err_buf, err_cap, "E_UNSUPPORTED_TONGUE: spell-native compiles only #! c-wasm and #! c-kit");
@@ -756,55 +903,33 @@ static int validate_spell_source(const uint8_t *raw, size_t slen,
         return 0;
     }
 
-    /* Scan guest C body: zero nested #! lines and zero #include directives */
-    size_t pos = body_off;
-    while (pos < slen) {
-        size_t line_start = pos;
-        while (pos < slen && s[pos] != '\n' && s[pos] != '\r') pos++;
-        size_t line_end = pos;
-        if (pos < slen) {
-            if (s[pos] == '\r' && pos + 1u < slen && s[pos + 1u] == '\n') pos += 2u;
-            else pos++;
-        }
-
-        size_t q = line_start;
-        while (q < line_end && (s[q] == ' ' || s[q] == '\t')) q++;
-        if (q < line_end && s[q] == '#') {
-            if (q + 1u < line_end && s[q + 1u] == '!') {
-                snprintf(err_buf, err_cap, "E_UNSUPPORTED_TONGUE: spell-native compiles only #! c-wasm and #! c-kit");
-                return 0;
-            }
-            /* Read directive keyword past optional spaces/tabs and backslash-newline splices */
-            size_t k = q + 1u;
-            char kw[16];
-            size_t kw_len = 0;
-            while (k < slen) {
-                if (s[k] == ' ' || s[k] == '\t') { k++; continue; }
-                if (s[k] == '\\' && k + 1u < slen && s[k + 1u] == '\n') { k += 2u; continue; }
-                if (s[k] == '\\' && k + 2u < slen && s[k + 1u] == '\r' && s[k + 2u] == '\n') { k += 3u; continue; }
-                break;
-            }
-            while (k < slen && kw_len + 1u < sizeof(kw)) {
-                if (s[k] == '\\' && k + 1u < slen && s[k + 1u] == '\n') { k += 2u; continue; }
-                if (s[k] == '\\' && k + 2u < slen && s[k + 1u] == '\r' && s[k + 2u] == '\n') { k += 3u; continue; }
-                unsigned char c = (unsigned char)s[k];
-                if (isalnum(c) || c == '_') {
-                    kw[kw_len++] = (char)c;
-                    k++;
-                } else {
-                    break;
-                }
-            }
-            kw[kw_len] = '\0';
-            if (strncmp(kw, "include", 7u) == 0) {
-                snprintf(err_buf, err_cap, "E_FORBIDDEN_INCLUDE: #include directives are not permitted");
-                return 0;
-            }
-        }
+    if (has_nested_header(s, body_off, slen)) {
+        snprintf(err_buf, err_cap, "E_UNSUPPORTED_TONGUE: spell-native compiles only #! c-wasm and #! c-kit");
+        return 0;
     }
 
-    if (is_ckit_out) *is_ckit_out = is_ckit;
-    if (body_off_out) *body_off_out = body_off;
+    size_t body_len = slen - body_off;
+    size_t guest_len = 0;
+    char *guest_c = (char *)malloc(body_len + 2u);
+    if (!guest_c) {
+        snprintf(err_buf, err_cap, "out of memory reading guest C");
+        return 0;
+    }
+    const char *fault = NULL;
+    if (!canonicalize_guest_c(s + body_off, body_len, guest_c, &guest_len)) {
+        fault = "unterminated block comment";
+    } else if (!guest_includes_allowed(guest_c, guest_len)) {
+        fault = "#include directives are not permitted";
+    }
+    if (fault) {
+        free(guest_c);
+        snprintf(err_buf, err_cap, "E_FORBIDDEN_INCLUDE: %s", fault);
+        return 0;
+    }
+
+    *is_ckit_out = is_ckit;
+    *guest_c_out = guest_c;
+    *guest_len_out = guest_len;
     return 1;
 }
 
@@ -861,145 +986,121 @@ static int set_fd_nonblock(int fd) {
     return fcntl(fd, F_SETFL, fl | O_NONBLOCK) == 0;
 }
 
-static int compile_spell_via_shimu(const char *spell_path, const char *wasm_out_path,
-                                   char *err_buf, size_t err_cap) {
-    /* Layer 1: Read & strictly validate .spell source BEFORE any fork() */
-    size_t slen = 0;
-    uint8_t *spell_raw = read_file_capped(spell_path, MAX_SPELL_BYTES, &slen);
-    if (!spell_raw) {
-        snprintf(err_buf, err_cap, "cannot read spell source '%s'", spell_path);
-        return 0;
+/*
+ * Read the C text of a trusted tongue. The caller owns it.
+ * `first` and `last` are text from its start and its end. A cut preamble can still compile, so check both.
+ */
+static char *load_tongue_c(const char *ext_dir, const char *file, const char *marker,
+                           const char *first, const char *last, size_t *len_out) {
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/spells/%s", ext_dir, file) >= (int)sizeof(path)) return NULL;
+    size_t flen = 0;
+    uint8_t *raw = read_file_capped(path, 262144u, &flen);
+    if (!raw) return NULL;
+    char *text = NULL;
+    int ok = extract_shimu_str_block((const char *)raw, flen, marker, &text, len_out) &&
+             strstr(text, first) != NULL && strstr(text, last) != NULL;
+    free(raw);
+    if (!ok) {
+        free(text);
+        return NULL;
     }
-    int is_ckit = 0;
-    size_t body_off = 0;
-    if (!validate_spell_source(spell_raw, slen, &is_ckit, &body_off, err_buf, err_cap)) {
-        free(spell_raw);
-        return 0;
-    }
+    return text;
+}
 
-    char ext_dir[PATH_MAX];
-    if (!find_ext_spell_dir(ext_dir)) {
-        free(spell_raw);
-        snprintf(err_buf, err_cap, "cannot locate ext/spell directory for one-time shimu compile");
-        return 0;
-    }
-
-    /* Layer 2: Assemble C99 source directly in C from trusted local preambles (NEVER boot/run guest!) */
-    char cwasm_path[PATH_MAX], ckit_path[PATH_MAX];
-    if (snprintf(cwasm_path, sizeof(cwasm_path), "%s/spells/c-wasm.spell", ext_dir) >= (int)sizeof(cwasm_path) ||
-        snprintf(ckit_path, sizeof(ckit_path), "%s/spells/c-kit.spell", ext_dir) >= (int)sizeof(ckit_path)) {
-        free(spell_raw);
-        snprintf(err_buf, err_cap, "ext/spell path too long");
-        return 0;
-    }
-
-    size_t cwasm_flen = 0;
-    uint8_t *cwasm_file = read_file_capped(cwasm_path, 262144u, &cwasm_flen);
-    char *cwasm_pre = NULL;
-    size_t cwasm_pre_len = 0;
-    if (!cwasm_file || !extract_shimu_str_block((const char *)cwasm_file, cwasm_flen, "(full-c (str", &cwasm_pre, &cwasm_pre_len) ||
-        !strstr(cwasm_pre, "get_fb")) {
-        free(cwasm_file);
-        free(cwasm_pre);
-        free(spell_raw);
-        snprintf(err_buf, err_cap, "failed to extract trusted c-wasm preamble");
-        return 0;
-    }
-    free(cwasm_file);
-
-    char *ckit_pre = NULL;
-    size_t ckit_pre_len = 0;
-    if (is_ckit) {
-        size_t ckit_flen = 0;
-        uint8_t *ckit_file = read_file_capped(ckit_path, 262144u, &ckit_flen);
-        if (!ckit_file || !extract_shimu_str_block((const char *)ckit_file, ckit_flen, "(stdlib-c (str", &ckit_pre, &ckit_pre_len) ||
-            !strstr(ckit_pre, "ckit_set_dim")) {
-            free(ckit_file);
-            free(ckit_pre);
-            free(cwasm_pre);
-            free(spell_raw);
-            snprintf(err_buf, err_cap, "failed to extract trusted c-kit preamble");
-            return 0;
-        }
-        free(ckit_file);
-    }
-
-    const char *guest_body = (const char *)spell_raw + body_off;
-    size_t guest_len = slen - body_off;
+/* Join the trusted preambles and the canonical guest C in memory. The caller owns the result. */
+static char *assemble_spell_c(const char *ext_dir, int is_ckit,
+                              const char *guest_c, size_t guest_len, size_t *len_out,
+                              char *err_buf, size_t err_cap) {
     static const char MAIN_STUB[] = "\nint main(void) { return 0; }\n";
-    int need_main = (strstr(guest_body, "int main(") == NULL);
-    size_t combined_len = cwasm_pre_len + ckit_pre_len + guest_len + (need_main ? (sizeof(MAIN_STUB) - 1u) : 0u);
-    if (combined_len > 512u * 1024u) {
-        free(ckit_pre);
-        free(cwasm_pre);
-        free(spell_raw);
-        snprintf(err_buf, err_cap, "assembled C source exceeds 512 KiB compiler limit");
-        return 0;
+    size_t wasm_len = 0, kit_len = 0;
+    char *kit_c = NULL;
+    char *wasm_c = load_tongue_c(ext_dir, "c-wasm.spell", "(full-c (str",
+                                 "get_fb", "int se_mask(void)", &wasm_len);
+    if (!wasm_c) {
+        snprintf(err_buf, err_cap, "failed to extract trusted c-wasm preamble");
+        return NULL;
     }
-    char *combined_c = (char *)malloc(combined_len + 1u);
-    if (!combined_c) {
-        free(ckit_pre);
-        free(cwasm_pre);
-        free(spell_raw);
-        snprintf(err_buf, err_cap, "out of memory assembling C source");
-        return 0;
+    if (is_ckit) {
+        kit_c = load_tongue_c(ext_dir, "c-kit.spell", "(stdlib-c (str",
+                              "ckit_set_dim", "end c-kit stdlib", &kit_len);
+        if (!kit_c) {
+            free(wasm_c);
+            snprintf(err_buf, err_cap, "failed to extract trusted c-kit preamble");
+            return NULL;
+        }
     }
-    size_t cp = 0;
-    memcpy(combined_c + cp, cwasm_pre, cwasm_pre_len); cp += cwasm_pre_len;
-    if (ckit_pre && ckit_pre_len > 0) { memcpy(combined_c + cp, ckit_pre, ckit_pre_len); cp += ckit_pre_len; }
-    if (guest_len > 0) { memcpy(combined_c + cp, guest_body, guest_len); cp += guest_len; }
-    if (need_main) { memcpy(combined_c + cp, MAIN_STUB, sizeof(MAIN_STUB) - 1u); cp += sizeof(MAIN_STUB) - 1u; }
-    combined_c[cp] = '\0';
-    free(ckit_pre);
-    free(cwasm_pre);
-    free(spell_raw);
 
-    char shimu_bin[PATH_MAX] = { 0 };
+    size_t stub_len = strstr(guest_c, "int main(") ? 0u : sizeof(MAIN_STUB) - 1u;
+    size_t total = wasm_len + kit_len + guest_len + stub_len;
+    char *out = NULL;
+    if (total > 512u * 1024u) {
+        snprintf(err_buf, err_cap, "assembled C source exceeds 512 KiB compiler limit");
+    } else if ((out = (char *)malloc(total + 1u)) == NULL) {
+        snprintf(err_buf, err_cap, "out of memory assembling C source");
+    } else {
+        size_t pos = 0;
+        memcpy(out + pos, wasm_c, wasm_len);
+        pos += wasm_len;
+        if (kit_c) {
+            memcpy(out + pos, kit_c, kit_len);
+            pos += kit_len;
+        }
+        memcpy(out + pos, guest_c, guest_len);
+        pos += guest_len;
+        memcpy(out + pos, MAIN_STUB, stub_len);
+        pos += stub_len;
+        out[pos] = '\0';
+        *len_out = pos;
+    }
+    free(kit_c);
+    free(wasm_c);
+    return out;
+}
+
+/* ---- Shimu Child Process ---- */
+
+static void resolve_shimu_bin(const char *ext_dir, char out[PATH_MAX]) {
     const char *env_shimu = getenv("SHIMU_BIN");
     if (file_exists_exec(env_shimu)) {
-        snprintf(shimu_bin, sizeof(shimu_bin), "%s", env_shimu);
-    } else {
-        char cand[PATH_MAX];
-        if (snprintf(cand, sizeof(cand), "%s/../../.deps/shimu/shimu", ext_dir) < (int)sizeof(cand) &&
-            file_exists_exec(cand)) {
-            snprintf(shimu_bin, sizeof(shimu_bin), "%s", cand);
-        } else {
-            snprintf(shimu_bin, sizeof(shimu_bin), "shimu");
-        }
+        snprintf(out, PATH_MAX, "%s", env_shimu);
+        return;
     }
+    if (snprintf(out, PATH_MAX, "%s/../../.deps/shimu/shimu", ext_dir) < PATH_MAX && file_exists_exec(out)) return;
+    snprintf(out, PATH_MAX, "shimu");
+}
 
-    /* Layer 3: Spawn airgapped zero-capability shimu (--allow "" --deny all host caps) over pipes */
+typedef struct {
+    uint8_t *out;        /* stdout of the child. NULL if it was too large or did not reach its end */
+    size_t   out_len;
+    int      status;     /* exit code, or -1 if the child did not exit by itself */
+    int      timed_out;
+    char     err[256];   /* start of stderr, in printable ASCII */
+} ChildRun;
+
+static void close_pipe(const int fds[2]) {
+    if (fds[0] >= 0) close(fds[0]);
+    if (fds[1] >= 0) close(fds[1]);
+}
+
+/*
+ * Run `argv[0]` over pipes and wait for its end. The caller frees `run->out`.
+ * Returns 0 if the child did not start.
+ */
+static int run_child(char *const argv[], const char *in, size_t in_len,
+                     size_t out_max, uint64_t timeout_ns, ChildRun *run) {
+    memset(run, 0, sizeof(*run));
+    run->status = -1;
+
     int in_pipe[2] = { -1, -1 };
     int out_pipe[2] = { -1, -1 };
     int err_pipe[2] = { -1, -1 };
-    if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0 || pipe(err_pipe) != 0) {
-        if (in_pipe[0] >= 0) close(in_pipe[0]);
-        if (in_pipe[1] >= 0) close(in_pipe[1]);
-        if (out_pipe[0] >= 0) close(out_pipe[0]);
-        if (out_pipe[1] >= 0) close(out_pipe[1]);
-        if (err_pipe[0] >= 0) close(err_pipe[0]);
-        if (err_pipe[1] >= 0) close(err_pipe[1]);
-        free(combined_c);
-        snprintf(err_buf, err_cap, "pipe() failed for shimu compile");
-        return 0;
-    }
-
-    static const char *COMPILE_EXPR =
-        "(let ((bs (cc/compile (io/read-stdin) (map \"target\" \"wasm32\" \"preamble\" false))))"
-        "  (if (and (list? bs) (>= (len bs) 8))"
-        "    (io/write-stdout-bytes bs)"
-        "    (do (eprintln \"spell-native: cc/compile did not emit wasm\") (sys/exit 1))))";
-
-    static const char *DENY_ALL_CAPS =
-        "fs-read,fs-write,exec,net,env,http,c-compiler,crypto-hash,base64";
-
-    pid_t pid = fork();
+    pid_t pid = -1;
+    if (pipe(in_pipe) == 0 && pipe(out_pipe) == 0 && pipe(err_pipe) == 0) pid = fork();
     if (pid < 0) {
-        close(in_pipe[0]); close(in_pipe[1]);
-        close(out_pipe[0]); close(out_pipe[1]);
-        close(err_pipe[0]); close(err_pipe[1]);
-        free(combined_c);
-        snprintf(err_buf, err_cap, "fork() failed for shimu compile");
+        close_pipe(in_pipe);
+        close_pipe(out_pipe);
+        close_pipe(err_pipe);
         return 0;
     }
     if (pid == 0) {
@@ -1012,14 +1113,7 @@ static int compile_spell_via_shimu(const char *spell_path, const char *wasm_out_
         if (out_pipe[1] > 2) close(out_pipe[1]);
         if (err_pipe[0] > 2) close(err_pipe[0]);
         if (err_pipe[1] > 2) close(err_pipe[1]);
-        char *argv[] = {
-            shimu_bin,
-            "--allow", "",
-            "--deny", (char *)DENY_ALL_CAPS,
-            "-e", (char *)COMPILE_EXPR,
-            NULL
-        };
-        execvp(shimu_bin, argv);
+        execvp(argv[0], argv);
         _exit(127);
     }
 
@@ -1033,22 +1127,18 @@ static int compile_spell_via_shimu(const char *spell_path, const char *wasm_out_
     (void)set_fd_nonblock(in_fd);
     (void)set_fd_nonblock(out_fd);
     (void)set_fd_nonblock(err_fd);
+    if (in_len == 0) { close(in_fd); in_fd = -1; }
 
     size_t in_off = 0;
-    size_t wasm_cap = 65536u;
-    size_t wasm_len = 0;
-    uint8_t *wasm_buf = (uint8_t *)malloc(wasm_cap);
-    int wasm_overflow = 0;
-    char child_err[256];
-    size_t child_err_len = 0;
-    child_err[0] = '\0';
+    size_t cap = out_max < 65536u ? out_max : 65536u;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    int overflow = 0;
+    size_t err_len = 0;
+    uint64_t deadline = mono_ns() + timeout_ns;
 
-    uint64_t deadline = mono_ns() + 30000000000ULL; /* 30 s compile cap */
-    int timed_out = 0;
-
-    while (wasm_buf && (in_fd >= 0 || out_fd >= 0 || err_fd >= 0)) {
+    while (buf && (in_fd >= 0 || out_fd >= 0 || err_fd >= 0)) {
         uint64_t now = mono_ns();
-        if (now >= deadline) { timed_out = 1; break; }
+        if (now >= deadline) { run->timed_out = 1; break; }
         int rem_ms = (int)((deadline - now) / 1000000ULL);
         if (rem_ms < 1) rem_ms = 1;
         if (rem_ms > 500) rem_ms = 500;
@@ -1086,10 +1176,10 @@ static int compile_spell_via_shimu(const char *spell_path, const char *wasm_out_
         if (pr == 0) continue;
 
         if (idx_in >= 0 && (pfds[idx_in].revents & (POLLOUT | POLLERR | POLLHUP))) {
-            ssize_t w = write(in_fd, combined_c + in_off, combined_len - in_off);
+            ssize_t w = write(in_fd, in + in_off, in_len - in_off);
             if (w > 0) {
                 in_off += (size_t)w;
-                if (in_off >= combined_len) { close(in_fd); in_fd = -1; }
+                if (in_off >= in_len) { close(in_fd); in_fd = -1; }
             } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
                 /* retry */
             } else {
@@ -1101,23 +1191,17 @@ static int compile_spell_via_shimu(const char *spell_path, const char *wasm_out_
             uint8_t tmpb[16384];
             ssize_t r = read(out_fd, tmpb, sizeof(tmpb));
             if (r > 0) {
-                if (!wasm_overflow) {
-                    if (wasm_len + (size_t)r > MAX_WASM_FILE_BYTES) {
-                        wasm_overflow = 1;
-                    } else {
-                        while (wasm_len + (size_t)r > wasm_cap) {
-                            size_t nc = wasm_cap * 2u;
-                            if (nc > MAX_WASM_FILE_BYTES) nc = MAX_WASM_FILE_BYTES;
-                            uint8_t *nb = (uint8_t *)realloc(wasm_buf, nc);
-                            if (!nb) { wasm_overflow = 1; break; }
-                            wasm_buf = nb;
-                            wasm_cap = nc;
-                        }
-                        if (!wasm_overflow) {
-                            memcpy(wasm_buf + wasm_len, tmpb, (size_t)r);
-                            wasm_len += (size_t)r;
-                        }
-                    }
+                if (run->out_len + (size_t)r > out_max) overflow = 1;
+                while (!overflow && run->out_len + (size_t)r > cap) {
+                    size_t nc = cap * 2u > out_max ? out_max : cap * 2u;
+                    uint8_t *nb = (uint8_t *)realloc(buf, nc);
+                    if (!nb) { overflow = 1; break; }
+                    buf = nb;
+                    cap = nc;
+                }
+                if (!overflow) {
+                    memcpy(buf + run->out_len, tmpb, (size_t)r);
+                    run->out_len += (size_t)r;
                 }
             } else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
                 close(out_fd);
@@ -1128,11 +1212,11 @@ static int compile_spell_via_shimu(const char *spell_path, const char *wasm_out_
             char eb[512];
             ssize_t r = read(err_fd, eb, sizeof(eb));
             if (r > 0) {
-                for (ssize_t i = 0; i < r && child_err_len + 1u < sizeof(child_err); i++) {
+                for (ssize_t i = 0; i < r && err_len + 1u < sizeof(run->err); i++) {
                     unsigned char c = (unsigned char)eb[i];
-                    child_err[child_err_len++] = (c == '\n' || c == '\r') ? ' ' : ((c >= 0x20 && c < 0x7F) ? (char)c : '?');
+                    run->err[err_len++] = (c == '\n' || c == '\r') ? ' ' : ((c >= 0x20 && c < 0x7F) ? (char)c : '?');
                 }
-                child_err[child_err_len] = '\0';
+                run->err[err_len] = '\0';
             } else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
                 close(err_fd);
                 err_fd = -1;
@@ -1140,37 +1224,171 @@ static int compile_spell_via_shimu(const char *spell_path, const char *wasm_out_
         }
     }
 
+    /* A pipe that is still open means that the loop stopped before the end of the output. */
+    int cut_off = in_fd >= 0 || out_fd >= 0 || err_fd >= 0;
+    if (cut_off) (void)kill(pid, SIGKILL);
     if (in_fd >= 0) close(in_fd);
     if (out_fd >= 0) close(out_fd);
     if (err_fd >= 0) close(err_fd);
-    free(combined_c);
 
-    if (timed_out) (void)kill(pid, SIGKILL);
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    int wstatus = 0;
+    pid_t waited;
+    do { waited = waitpid(pid, &wstatus, 0); } while (waited < 0 && errno == EINTR);
+    if (waited == pid && !cut_off && WIFEXITED(wstatus)) run->status = WEXITSTATUS(wstatus);
 
-    if (timed_out || !wasm_buf || wasm_overflow ||
-        !WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
-        wasm_len < 8u || memcmp(wasm_buf, "\0asm\x01\0\0\0", 8) != 0) {
-        free(wasm_buf);
-        if (timed_out) {
-            snprintf(err_buf, err_cap, "shimu sandboxed compile timed out");
-        } else if (child_err[0]) {
-            snprintf(err_buf, err_cap, "shimu compile failed: %.180s", child_err);
-        } else {
-            snprintf(err_buf, err_cap, "shimu compile failed (exit %d)",
-                     WIFEXITED(status) ? WEXITSTATUS(status) : -1);
-        }
-        return 0;
+    if (cut_off || overflow) {
+        free(buf);
+        buf = NULL;
+        run->out_len = 0;
     }
-
-    int ok = write_file_atomic(wasm_out_path, wasm_buf, wasm_len, 0600);
-    free(wasm_buf);
-    if (!ok) {
-        snprintf(err_buf, err_cap, "failed to write compiled wasm into cache");
-        return 0;
-    }
+    run->out = buf;
     return 1;
+}
+
+/*
+ * Build id of the compiler. It stays empty if `shimu` does not print exactly one clean line.
+ * The cache is then off, because an old module could come from a different compiler.
+ */
+static void read_shimu_build_id(const char *shimu_bin, char id[65]) {
+    id[0] = '\0';
+    char *argv[] = { (char *)shimu_bin, (char *)"--build-id", NULL };
+    ChildRun run;
+    if (!run_child(argv, NULL, 0, 256u, 5000000000ULL, &run)) return;
+    if (run.out && run.status == 0) {
+        size_t n = 0;
+        while (n < run.out_len && n < 64u &&
+               (isalnum(run.out[n]) || run.out[n] == '-' || run.out[n] == '.' || run.out[n] == '_')) {
+            id[n] = (char)run.out[n];
+            n++;
+        }
+        if (n + 1u != run.out_len || run.out[n] != '\n') n = 0;
+        id[n] = '\0';
+    }
+    free(run.out);
+}
+
+/* ---- Compile Cache ---- */
+
+static int is_wasm_module(const uint8_t *b, size_t n) {
+    return b && n >= 8u && memcmp(b, "\0asm\x01\0\0\0", 8) == 0;
+}
+
+/*
+ * Cache file of one module. The name covers everything that sets its bytes. These are the full C source,
+ * the compiler build and the `s2c99` tier. Returns 0 if the compiler has no build id.
+ */
+static int wasm_cache_path(const char *cache_dir, const char *shimu_bin,
+                           const char *c_src, size_t c_len, char out[PATH_MAX]) {
+    char build_id[65], c_sha[65], key[65], tag[160];
+    read_shimu_build_id(shimu_bin, build_id);
+    if (!build_id[0] || !spell_sha256_hex((const uint8_t *)c_src, c_len, c_sha)) return 0;
+    int n = snprintf(tag, sizeof(tag), "s2c99:%s:%s", build_id, c_sha);
+    if (n <= 0 || (size_t)n >= sizeof(tag) || !spell_sha256_hex((const uint8_t *)tag, (size_t)n, key)) return 0;
+    n = snprintf(out, PATH_MAX, "%s/%s.s2c99.wasm", cache_dir, key);
+    return n > 0 && n < PATH_MAX;
+}
+
+/* Compile C in a `shimu` child that has no host capability. The caller owns the module. */
+static uint8_t *compile_c_via_shimu(const char *shimu_bin, const char *c_src, size_t c_len,
+                                    int *is_stage2, size_t *wasm_len_out,
+                                    char *err_buf, size_t err_cap) {
+    /*
+     * The exit code gives the compiler tier. 0 is Stage-2 and 3 is the older Stage-0.
+     * Each Stage-2 message contains `stage2:`. Guest text in such a message, for example
+     * from `#error unknown option`, must not select Stage-0.
+     */
+    static const char COMPILE_EXPR[] =
+        "(let ((src (io/read-stdin)))"
+        "  (let ((r (try (list 0 (cc/compile src (map \"target\" \"wasm32\" \"preamble\" false \"c99\" true \"long64\" true)))"
+        "                (catch e (let ((em (to-str e)))"
+        "                           (if (and (or (str/contains? em \"unknown option\") (str/contains? em \"requires native C99\"))"
+        "                                    (not (str/contains? em \"stage2:\")))"
+        "                             (list 3 (cc/compile src (map \"target\" \"wasm32\" \"preamble\" false)))"
+        "                             (error e))))))"
+        "        (bs (nth r 1)))"
+        "    (if (and (list? bs) (>= (len bs) 8))"
+        "      (do (io/write-stdout-bytes bs) (sys/exit (nth r 0)))"
+        "      (do (eprintln \"spell-native: cc/compile did not emit wasm\") (sys/exit 1)))))";
+    static const char DENY_ALL_CAPS[] =
+        "fs-read,fs-write,exec,net,env,http,c-compiler,crypto-hash,base64";
+    char *argv[] = {
+        (char *)shimu_bin,
+        (char *)"--allow", (char *)"",
+        (char *)"--deny", (char *)DENY_ALL_CAPS,
+        (char *)"-e", (char *)COMPILE_EXPR,
+        NULL
+    };
+
+    ChildRun run;
+    if (!run_child(argv, c_src, c_len, MAX_WASM_FILE_BYTES, 30000000000ULL /* 30 s */, &run)) {
+        snprintf(err_buf, err_cap, "cannot start shimu compile");
+        return NULL;
+    }
+    if ((run.status == 0 || run.status == 3) && is_wasm_module(run.out, run.out_len)) {
+        *is_stage2 = run.status == 0;
+        *wasm_len_out = run.out_len;
+        return run.out;
+    }
+    free(run.out);
+    if (run.timed_out) {
+        snprintf(err_buf, err_cap, "shimu sandboxed compile timed out");
+    } else if (run.err[0]) {
+        snprintf(err_buf, err_cap, "shimu compile failed: %.180s", run.err);
+    } else {
+        snprintf(err_buf, err_cap, "shimu compile failed (exit %d)", run.status);
+    }
+    return NULL;
+}
+
+/*
+ * Build the module of a spell that is already in memory, or get it from the cache.
+ * No step reads the spell file again, so the hashed bytes, the checked bytes and the compiled bytes agree.
+ */
+static uint8_t *build_spell_wasm(const uint8_t *raw, size_t slen, size_t *wasm_len_out,
+                                 char *err_buf, size_t err_cap) {
+    if (slen > MAX_SPELL_BYTES) {
+        snprintf(err_buf, err_cap, "spell file exceeds 1 MiB limit");
+        return NULL;
+    }
+    int is_ckit = 0;
+    char *guest_c = NULL;
+    size_t guest_len = 0;
+    if (!validate_spell_source(raw, slen, &is_ckit, &guest_c, &guest_len, err_buf, err_cap)) return NULL;
+
+    char cache_dir[PATH_MAX] = { 0 }, ext_dir[PATH_MAX] = { 0 };
+    char *c_src = NULL;
+    size_t c_len = 0;
+    if (!ensure_safe_data_dir(cache_dir, "wasm_cache")) {
+        snprintf(err_buf, err_cap, "E_UNSAFE_DIR: unsafe or unwritable wasm_cache directory");
+    } else if (!find_ext_spell_dir(ext_dir)) {
+        snprintf(err_buf, err_cap, "cannot locate ext/spell directory for one-time shimu compile");
+    } else {
+        c_src = assemble_spell_c(ext_dir, is_ckit, guest_c, guest_len, &c_len, err_buf, err_cap);
+    }
+    free(guest_c);
+    if (!c_src) return NULL;
+
+    char shimu_bin[PATH_MAX] = { 0 }, cache_path[PATH_MAX] = { 0 };
+    resolve_shimu_bin(ext_dir, shimu_bin);
+    int cacheable = wasm_cache_path(cache_dir, shimu_bin, c_src, c_len, cache_path);
+    uint8_t *wasm = NULL;
+    if (cacheable) {
+        wasm = read_file_capped_nofollow(cache_path, MAX_WASM_FILE_BYTES, wasm_len_out);
+        if (wasm && !is_wasm_module(wasm, *wasm_len_out)) {
+            free(wasm);
+            wasm = NULL;
+        }
+    }
+    if (!wasm) {
+        int is_stage2 = 0;
+        wasm = compile_c_via_shimu(shimu_bin, c_src, c_len, &is_stage2, wasm_len_out, err_buf, err_cap);
+        /* The file name promises Stage-2 output, so a Stage-0 module never goes into the cache. */
+        if (wasm && is_stage2 && cacheable && !write_file_atomic(cache_path, wasm, *wasm_len_out, 0600)) {
+            fprintf(stderr, "spell-native: warning: cannot write the compile cache\n");
+        }
+    }
+    free(c_src);
+    return wasm;
 }
 
 /* ---- c-wasm / c-kit Runtime Host ABI ---- */
@@ -1743,25 +1961,7 @@ static uint8_t *load_target_wasm(const CliOpts *o, char app_sha256[65], size_t *
 
     if (hash_part) {
         snprintf(app_sha256, 65, "%s", hash_part);
-        char cache_dir[PATH_MAX], wasm_cache[PATH_MAX], cas_path[PATH_MAX];
-        if (!ensure_safe_data_dir(cache_dir, "wasm_cache")) {
-            snprintf(err_buf, err_cap, "E_UNSAFE_DIR: unsafe or unwritable wasm_cache directory");
-            return NULL;
-        }
-        if (snprintf(wasm_cache, sizeof(wasm_cache), "%s/%s.wasm", cache_dir, hash_part) >= (int)sizeof(wasm_cache)) {
-            snprintf(err_buf, err_cap, "wasm cache path too long");
-            return NULL;
-        }
-
-        size_t wlen = 0;
-        uint8_t *cached = read_file_capped_nofollow(wasm_cache, MAX_WASM_FILE_BYTES, &wlen);
-        if (cached && wlen >= 8 && memcmp(cached, "\0asm\x01\0\0\0", 8) == 0) {
-            *wasm_len_out = wlen;
-            return cached;
-        }
-        free(cached);
-
-        char cas_dir[PATH_MAX];
+        char cas_dir[PATH_MAX], cas_path[PATH_MAX];
         if (!ensure_safe_data_dir(cas_dir, "cas")) {
             snprintf(err_buf, err_cap, "E_UNSAFE_DIR: unsafe or unwritable cas directory");
             return NULL;
@@ -1805,21 +2005,13 @@ static uint8_t *load_target_wasm(const CliOpts *o, char app_sha256[65], size_t *
             }
             (void)write_file_atomic(cas_path, src, slen, 0600);
         }
-        if (slen >= 8 && memcmp(src, "\0asm\x01\0\0\0", 8) == 0) {
+        if (is_wasm_module(src, slen)) {
             *wasm_len_out = slen;
             return src;
         }
+        uint8_t *built = build_spell_wasm(src, slen, wasm_len_out, err_buf, err_cap);
         free(src);
-        if (!compile_spell_via_shimu(cas_path, wasm_cache, err_buf, err_cap)) {
-            return NULL;
-        }
-        uint8_t *wb = read_file_capped_nofollow(wasm_cache, MAX_WASM_FILE_BYTES, &wlen);
-        if (!wb) {
-            snprintf(err_buf, err_cap, "failed to read compiled wasm from cache");
-            return NULL;
-        }
-        *wasm_len_out = wlen;
-        return wb;
+        return built;
     }
 
     /* Case 2: local file (.wasm direct OR .spell cached compile) */
@@ -1834,57 +2026,21 @@ static uint8_t *load_target_wasm(const CliOpts *o, char app_sha256[65], size_t *
     /* Direct .wasm execution (or explicit .wasm filename even if malformed for fuzzing) */
     size_t tlen = strlen(o->target);
     int is_wasm_ext = (tlen >= 5 && strcmp(o->target + tlen - 5, ".wasm") == 0);
-    if (is_wasm_ext || (flen >= 8 && memcmp(raw, "\0asm\x01\0\0\0", 8) == 0)) {
+    if (is_wasm_ext || is_wasm_module(raw, flen)) {
         *wasm_len_out = flen;
         return raw;
     }
 
-    /* Local .spell file -> strictly validate tongue & body BEFORE cache/compile */
-    if (flen > MAX_SPELL_BYTES) {
-        free(raw);
-        snprintf(err_buf, err_cap, "spell file exceeds 1 MiB limit");
-        return NULL;
-    }
-    if (!validate_spell_source(raw, flen, NULL, NULL, err_buf, err_cap)) {
-        free(raw);
-        return NULL;
-    }
+    uint8_t *built = build_spell_wasm(raw, flen, wasm_len_out, err_buf, err_cap);
     free(raw);
-
-    char cache_dir[PATH_MAX], wasm_cache[PATH_MAX];
-    if (!ensure_safe_data_dir(cache_dir, "wasm_cache")) {
-        snprintf(err_buf, err_cap, "E_UNSAFE_DIR: unsafe or unwritable wasm_cache directory");
-        return NULL;
-    }
-    if (snprintf(wasm_cache, sizeof(wasm_cache), "%s/%s.wasm", cache_dir, app_sha256) >= (int)sizeof(wasm_cache)) {
-        snprintf(err_buf, err_cap, "wasm cache path too long");
-        return NULL;
-    }
-
-    size_t wlen = 0;
-    uint8_t *cached = read_file_capped_nofollow(wasm_cache, MAX_WASM_FILE_BYTES, &wlen);
-    if (cached && wlen >= 8 && memcmp(cached, "\0asm\x01\0\0\0", 8) == 0) {
-        *wasm_len_out = wlen;
-        return cached;
-    }
-    free(cached);
-
-    if (!compile_spell_via_shimu(o->target, wasm_cache, err_buf, err_cap)) {
-        return NULL;
-    }
-    uint8_t *wb = read_file_capped_nofollow(wasm_cache, MAX_WASM_FILE_BYTES, &wlen);
-    if (!wb) {
-        snprintf(err_buf, err_cap, "failed to read compiled wasm from cache");
-        return NULL;
-    }
-    *wasm_len_out = wlen;
-    return wb;
+    return built;
 }
 
 int main(int argc, char **argv) {
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
     signal(SIGPIPE, SIG_IGN);
+    signal(SIGCHLD, SIG_DFL);  /* an inherited `SIG_IGN` hides the exit code of the compiler */
 
     CliOpts opts;
     if (!parse_cli(argc, argv, &opts)) return 1;

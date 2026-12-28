@@ -6,8 +6,8 @@
 ;     per-cast Shimu VM and exposes ONE rolling-MAC entrypoint `__host_dispatch`.
 ;   - One-shot init: `__host_init_harness` clears itself to `nil` immediately on
 ;     invocation and seals ALL ambient side-effecting globals before any guest
-;     tape executes (`host/call`, `cc/compile`, `sys/*`, `fs/*`, `gfx/*`,
-;     `audio/*`, `vmsdk/*`, `_VMSDK_MOD`).
+;     tape executes (`host/call`, `cc/compile`, `sys/*`, `time/now-iso`,
+;     `load`, `import`, `fs/*`, `gfx/*`, `audio/*`, `vmsdk/*`, `_VMSDK_MOD`).
 ;   - Auth: strictly monotonic `seq` + `SHA-256(secret:seq:op)` verified with
 ;     closure-captured `_lte`, `_eq`, `_not`, `_sha`, `_str`, `_error`.
 ;   - Checked statically via `shimu --check host/harness.shimu` in `./dev.sh test`.
@@ -158,12 +158,22 @@
                   ((_eq cmd "has-exec?") true)
                   ((and (_eq cmd "compile-c") (_gt (_len av) 0))
                    (let ((csrc (_to-str (_nth av 0))))
-                     (let ((ck (_sha csrc)))
+                     (let ((ck (_sha (_str "s2c99:" csrc))))
                        (let ((hit (try (_hc "compute" "cc_get" (_list ck)) (catch _ nil))))
                          (if (_list? hit)
                            hit
-                           (let ((bs (_cc csrc (_map "target" "wasm32" "preamble" false))))
-                             (try (_hc "compute" "cc_put" (_list ck bs)) (catch _ nil))
+                           ; `r` holds a Stage-2 flag and the module bytes. Each Stage-2 message
+                           ; contains `stage2:`, so guest text in it must not select Stage-0.
+                           ; Only Stage-2 output goes into the `s2c99:` cache.
+                           (let ((r (try (_list true (_cc csrc (_map "target" "wasm32" "preamble" false "c99" true "long64" true)))
+                                         (catch e
+                                           (let ((em (_to-str e)))
+                                             (if (and (or (_str-contains? em "unknown option") (_str-contains? em "requires native C99"))
+                                                      (_not (_str-contains? em "stage2:")))
+                                               (_list false (_cc csrc (_map "target" "wasm32" "preamble" false)))
+                                               (_error e))))))
+                                 (bs (_nth r 1)))
+                             (when (_nth r 0) (try (_hc "compute" "cc_put" (_list ck bs)) (catch _ nil)))
                              bs))))))
                   ((or (_eq cmd "compile") (_eq cmd "call") (_eq cmd "read") (_eq cmd "write-i32") (_eq cmd "write-bytes") (_eq cmd "drop"))
                    (_hc "compute" cmd av))
@@ -360,6 +370,7 @@
       (when (defined? sys/time-ms)       (set! sys/time-ms (_seal "sys/time-ms")))
       (when (defined? sys/now-ms)        (set! sys/now-ms (_seal "sys/now-ms")))
       (when (defined? sys/time)          (set! sys/time (_seal "sys/time")))
+      (when (defined? time/now-iso)      (set! time/now-iso (_seal "time/now-iso")))
       (when (defined? sys/exit)          (set! sys/exit (_seal "sys/exit")))
       (when (defined? sys/cwd)           (set! sys/cwd (_seal "sys/cwd")))
       (when (defined? sys/home)          (set! sys/home (_seal "sys/home")))
@@ -368,6 +379,8 @@
       (when (defined? sys/disk)          (set! sys/disk (_seal "sys/disk")))
       (when (defined? sys/mem)           (set! sys/mem (_seal "sys/mem")))
       (when (defined? sys/cpu-count)     (set! sys/cpu-count (_seal "sys/cpu-count")))
+      (when (defined? load)              (set! load (_seal "load")))
+      (when (defined? import)            (set! import (_seal "import")))
       (when (defined? fs/read)           (set! fs/read (_seal "fs/read")))
       (when (defined? fs/read-bytes)     (set! fs/read-bytes (_seal "fs/read-bytes")))
       (when (defined? fs/exists?)        (set! fs/exists? (_seal "fs/exists?")))

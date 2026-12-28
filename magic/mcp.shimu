@@ -132,7 +132,7 @@
         (let ((a (if (map? st) (get st "last_ack" nil) nil)))
           (if (and (map? a) (= (get a "seq" -1) target-seq))
             (set! found a)
-            (try (sys/sleep-ms 60) (catch _ (set! deadline 0)))))))
+            (try (sys/sleep 60) (catch _ (set! deadline 0)))))))
     found))
 
 (defn _poll-ack (target-seq max-ms)
@@ -142,7 +142,7 @@
       (let ((a (or (_http-get-json (str _BASE_HTTP "/ack")) (_read-json _ACK_FILE))))
         (if (and (map? a) (= (get a "seq" -1) target-seq))
           (set! found a)
-          (try (sys/sleep-ms 40) (catch _ (set! deadline 0))))))
+          (try (sys/sleep 40) (catch _ (set! deadline 0))))))
     found))
 
 ; ---- Tool 1: `list_tongues` ----
