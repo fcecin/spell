@@ -2,6 +2,11 @@
 
 > **STOP:** Do **NOT** read `docs/philosophy/`, `docs/audits/`, or `lab/` unless the user explicitly asks for history. Everything you need to connect, discover, build, inspect, and publish live 60 FPS `.spell` browser programs is on this page (canonical architecture map: [`docs/CURRENT.md`](docs/CURRENT.md)).
 
+## 0. Counterfactuals First (The Rule of Five Alternatives & `AND` Over `OR`)
+- `spell` is a **counterfactuals-driven, fragmentation-oriented language platform**: `/c/<sha256>` is cheap collision-free glass, and Line 0 (`#!`) is a counterfactual swap operator (same body + different Line 0 = another universe). Reviewers attach alternatives (`AND`) alongside existing `/c/<sha256>` nodes rather than litigating replacements (`OR`).
+- **Rule of Five Alternatives:** Whenever browsing `/c/`, reading the Atlas (`./dev.sh atlas gaps`), or answering a request, ideate **at least five genuinely distinct counterfactual alternatives** (different tongues, seam bindings, capability envelopes, or computational models) before locking into one path.
+- **Refuse the Floor Escape Hatch:** Do not write giant monolithic floor scripts wearing a `.spell` extension when a tiny `#!` tongue, `#! loom` open-seam composition, or `#! prism` counterfactual comparison fits cleaner. When a new tongue or seam works, codify it back into `spell`.
+
 ---
 
 ## 1. Three Ways to Connect
@@ -61,11 +66,11 @@ Every page embeds `<script type="application/json" id="magic-agent-manifest">` w
 
 ---
 
-## 2. MCP Tools (13), Bidirectional Mind Bridge & Web-of-Search Atlas
+## 2. MCP Tools (13 Local / 14 on CES), Bidirectional Mind Bridge & Web-of-Search Atlas
 
 Nothing is first class on `/`: every program, tongue, and composable layer is an equal immutable `/c/<sha256>` node discovered through the World Map.
 
-Streamable HTTP (`/m/<machine-id>/mcp`) implements MCP `2025-03-26` (`tools/*`, `resources/*` for `spell://guide/*`, and `prompts/*`) and exposes **13 tools**:
+Streamable HTTP (`/m/<machine-id>/mcp`) implements MCP `2025-03-26` (`tools/*`, `resources/*` for `spell://guide/*`, and `prompts/*`) and exposes **13 tools** on local `magic/serve.mjs` (**14** on CES `ces/spell_service.lua`, which adds `discover_peers`):
 - `read_guide` — `{ topic? }`: exact verified tongue ABIs, integer-only compiler rules, keycodes, and runnable examples (`overview`, `c-kit`, `c-wasm`, `lua-wasm`, `coral-room`, `tracker`, `classic`, `all`). Start with `topic: "c-kit"`.
 - `cast` — `{ source?, ref?, name?, title?, caption?, extra_spells? }`: validate inline `#!` source (<= 192 KiB) or boot an immutable `/c/<sha256>` via `ref` live onto this machine over WebSocket (ephemeral RAM cable, 0 KV rent; persisted in the user's browser `IndexedDB`).
 - `publish` — `{ source?, name?, title?, caption? }`: store inline `source` (or this machine's currently cast program) in the bounded 64-entry rolling Sea ring + World Map Atlas (owner-pinned entries preserved; permanent immutable blobs live in `/c/<sha256>`), returning a shareable `/#c=<sha256>` `share_url`.
@@ -75,12 +80,12 @@ Streamable HTTP (`/m/<machine-id>/mcp`) implements MCP `2025-03-26` (`tools/*`, 
 - `machine_drive` — `{ actions: [{ type: "key"|"text"|"paste"|"mouse", key?, text?, x?, y?, button?, action?, mods? }], include_casefile?, include_image? }`: execute bounded (`1..32`) live input actions directly against the running OS/program without rebooting it, returning the resulting Case File and optional fresh JPEG screenshot.
 - `sea` — `{ limit?, latest_only? }`: list published immutable programs in the bounded 64-entry catalog (newest first, with `share_url`; `latest_only: true` keeps newest per filename).
 - `fetch_blob` — `{ sha256 }`: read raw `.spell` text stored under a 64-hex SHA-256 (or pack `guide_topic` + `pack_url` pointer).
-- `list_tongues` — `{}`: list built-in AOT compilers, multiplayer tongues, composable layers (`frame`, `rio`, `wiretap`, `halftone`, `biti`, `amber-crt`, `profile`, `wasm-jit`, `interp`, `alias`, `sea`), OCap pins, `/atlas`, and mounted `/c/<pack>` URL.
-- `atlas_search` — `{ query?, kind?, parent?, pin?, latest_only?, limit? }`: search the merged `spell-atlas/1` World Map (mounted `spell-pack/1` + published programs) by tokens, `kind` (`tongue|layer|program|catalog`), `parent`, or OCap `pin` (`surface|crt|compute|chan|cas|store|net|clock|proc`).
+- `list_tongues` — `{}`: list built-in AOT compilers, multiplayer tongues, composable layers (`loom`, `prism`, `shard`, `frame`, `rio`, `wiretap`, `halftone`, `biti`, `amber-crt`, `profile`, `wasm-jit`, `interp`, `alias`, `sea`), OCap pins, `/atlas`, and mounted `/c/<pack>` URL.
+- `atlas_search` — `{ query?, kind?, parent?, pin?, latest_only?, limit? }`: search the merged `spell-atlas/1` World Map (mounted `spell-pack/1` + published programs) by tokens, `kind` (`tongue|layer|shard|program|catalog`), `parent`, or OCap `pin` (`surface|crt|compute|chan|cas|store|net|clock|proc`).
 - `atlas_inspect` — `{ ref }`: inspect any node by name or `/c/<sha256>` (metadata, `#!` parents, reverse `used_by` backlinks, `share_url`, sourcing URLs, and source or `guide_topic`).
 - `atlas_packs` — `{}`: list mounted immutable `/c/<sha256>` URLs (`wasm`, `host`, `pack`), `/atlas` URL, and mirrors.
 
-Local CLI tools: `./dev.sh atlas [build|search|inspect|closure|verify|pack|merge]` builds, searches, merges, and verifies `spell-atlas/1` catalogs and deterministic `spell-pack/1` bundles offline.
+Local CLI tools: `./dev.sh atlas [build|search|inspect|closure|gaps|verify|pack|merge]` builds, searches, merges, inspects negative-space counterfactual gaps, and verifies `spell-atlas/1` catalogs and deterministic `spell-pack/1` bundles offline.
 
 Browser terminal invariants:
 - **Sovereign Ed25519 Identity:** On `/`, the browser mints a persistent keypair in `IndexedDB` (`spell_id_v1`, private key never leaves IDB) and injects read-only `__id_pub` (64-hex) and default `__id_handle` (`<pigment>-<first4hex>`, e.g. `cobalt-a1b2`, preserving any customized `__id_handle` in `IDB_KV`) into `store_*`. Immutable links (`#c=`, `#play=`, `#gh=`) isolate `store_*` under `app:<sha256>:` and never see personal keys or `__id_pub`.
@@ -98,7 +103,7 @@ Browser terminal invariants:
    - Hardware primitives (available in both `#! c-kit` and `#! c-wasm`):
      - **Persistent browser disk:** `store_get(key, out, cap)`, `store_put(key, val)`, `store_del(key)`.
      - **Zero-room 60 FPS multiplayer:** `chan_send(msg)`, `chan_recv(out, cap)` (automatically scoped to `app:<sha256>` across all tabs running the same hash).
-     - **Async HTTPS networking:** `net_get(url)`, `net_post(url, body)`, `net_poll(req_id, out, cap)` (JS host origin allowlist & SSRF guard).
+     - **Async HTTPS networking:** `net_get(url)`, `net_post(url, body)`, `net_poll(&status, out, cap)` (returns `rid >= 1` or `0` when idle; JS host origin allowlist & SSRF guard).
      - **Multi-wave polyphonic WebAudio:** `snd_play(hz, ms, wave, vol)` (`wave`: `0=square 1=sine 2=triangle 3=sawtooth 4=noise`; up to 16 voices/frame) and `snd_beep(hz, ms)`.
      - **Self-bootstrapping & clipboard:** `sys_boot("/c/<sha256>")`, `sys_boot_src(src, name)` (compile errors bounce back to parent with `__last_err`), `sys_back()`, `sys_copy(text)`.
      - **Full input:** `on_char(int ch)` (ASCII `32..126` + `8/9/13/27/127`), `on_key(int code)`, `on_mouse` / `on_mouse_btn`.
@@ -120,7 +125,9 @@ Browser terminal invariants:
 4. **Multiplayer Shared Pixel Board (`#! coral-room`) & Synth (`#! tracker`):**
    - `#! coral-room` body lines: `x y #rrggbb` (`0..39`, `0..19`), auto-synced across peers by app SHA-256 over WebSocket `chan`.
    - `#! tracker`: 4-channel 16-step WebAudio chiptune sequencer.
-5. **Composable `#!` Layers:**
+5. **Composable `#!` Layers & Counterfactual Anti-Modules:**
+   - `#! loom` / `#! shard` — Polyglot open-seam content-addressed weaver (`use slot = ref`, `set slot = val`, single-pass `@{slot}` textual transclusion, topological preamble dedup by True Name, `tongue =`, `wrap =`, monotonic `deny <pin>`) AND 3-line counterfactual re-binder (`#! loom /c/<sha256>` overrides any transitive seam, tongue, wrapper, or pin without editing the original).
+   - `#! prism` — Live counterfactual multi-world runner (`world "Label" ...`) flipping between 1..16 alternative universes live on canvas (`1..9`, `[`/`]`, click) or evaluating all branches in headless `mode = all`.
    - `#! frame` (pure-canvas `<- BACK` return frame layer stackable above any inline spell or `/c/<sha256>` ref), `#! rio` (Plan-9 spatial portal compositor with attenuated capabilities), `#! biti` (serigraph pixel familiar OCap overlay wrapping `surface`, `chan`, and `clock`), `#! wiretap` (live transparent OCap/FPS/chan HUD overlay), `#! halftone` (real-time serigraph halftone/edge filter), `#! amber-crt`, `#! profile`, `#! wasm-jit`, `#! interp`, `#! alias`, `#! sea` (multi-window Local Cloud).
 
 For exact `SPELL/1` syntax & error rules, read [`spec/SPELL-1.md`](spec/SPELL-1.md) only if needed.

@@ -1,0 +1,662 @@
+; ============================================================================
+; spells/loom.spell — Polyglot Open-Seam Weaver & Counterfactual Re-Binder
+;
+; The anti-module for SPELL/1: works identically across C99 (`c-kit`/`c-wasm`),
+; integer Lua (`lua-wasm`), Forth, Scheme, Markdown, CSV, Shimu, or any unborn
+; `#!` tongue — zero changes to SPELL/1 Line-0 syntax.
+;
+; Modes:
+;   1. Open-seam weaving (`#! loom`):
+;        tongue = <ref> [param]       ; base `#!` language
+;        wrap   = <ref> [param]       ; outer `#!` layer (repeatable, outer->inner)
+;        use <slot> = <ref>           ; content-addressed shard seam (preamble or @{slot})
+;        set <slot> = <text>          ; inline @{slot} value (\n, \t, \\)
+;        alias <name> = <ref>         ; scoped non-/c/ resolver alias
+;        deny <pin>                   ; monotonic OCap attenuation (dissoc pin)
+;        ---
+;        <body in ANY tongue; optional single-pass inline @{slot} transclusion>
+;
+;   2. Counterfactual re-binding (`#! loom <target-ref>`):
+;      Re-weaves ANY existing `#! loom` DAG OR legacy `#!` spell by name or
+;      `/c/<sha256>` without editing a byte of the original:
+;        - `use <slot> = <alt>` / `set <slot> = <val>` / `drop <slot>`
+;          propagate transitively through nested shards in the target DAG!
+;        - `tongue = <alt>` swaps the base `#!` tongue (works on legacy spells!)
+;        - `wrap = <layer>` / `nowrap` adds or strips outer `#!` layers
+;        - `deny <pin>` monotonically attenuates capabilities (union across DAG)
+;        - optional `---` appends extra body lines
+;
+; Hard invariants:
+;   - Topological preamble deduplication by rendered True Name (emitted ONCE)
+;   - Single-pass (non-recursive) `@{slot}` textual transclusion (NOT AST-hygienic)
+;   - Lexical scoping for local seams (only `#! loom <target>` overrides propagate)
+;   - Monotonic `deny` union across reweave chains AND nested `use` loom shards
+;   - Reserved `/c/` cannot be aliased; every resolve verified for `E_INTEGRITY`
+;   - Fail-closed E_INTEGRITY, E_CYCLE, E_DEPTH (16), E_BAD_HEADER, E_FLOOR,
+;     E_FUEL (1 MiB woven cap, 128-node cap against billion-laughs bombs)
+; ============================================================================
+
+(fn (ctx)
+  (let ((_eq           =)
+        (_neq          !=)
+        (_add          +)
+        (_sub          -)
+        (_lt           <)
+        (_lte          <=)
+        (_gt           >)
+        (_gte          >=)
+        (_not          not)
+        (_nil?         nil?)
+        (_str?         str?)
+        (_list?        list?)
+        (_map?         map?)
+        (_fn?          fn?)
+        (_str          str)
+        (_to-str       to-str)
+        (_str-len      str/len)
+        (_str-slice    str/slice)
+        (_str-trim     str/trim)
+        (_str-split    str/split)
+        (_str-join     str/join)
+        (_str-starts?  str/starts-with?)
+        (_str-idx      str/index-of)
+        (_str-bytes    str/to-bytes)
+        (_list         list)
+        (_len          len)
+        (_nth          nth)
+        (_push         push)
+        (_concat       concat)
+        (_lslice       list/slice)
+        (_lhas?        list/contains?)
+        (_lsort        list/sort)
+        (_map          map)
+        (_get          get)
+        (_has?         has?)
+        (_assoc        assoc)
+        (_dissoc       dissoc)
+        (_keys         keys)
+        (_error        error)
+        (_true-name    boot/true-name)
+        (_parse-hdr    boot/parse-header)
+        (_cas-hex      boot/cas-hex)
+        (_v-resolve    boot/verified-resolve)
+        (_d-max        (min 16 BOOT_D_MAX))
+        (LOOM_MAX_BYTES 1048576)
+        (LOOM_MAX_NODES 128)
+        (pins          (get ctx "pins"))
+        (body          (get ctx "body"))
+        (name          (get ctx "name" "loom.spell"))
+        (param         (str/trim (to-str (get ctx "param" ""))))
+        (root-tid      (get ctx "true_name" ""))
+        (self-tid      (get ctx "parent_true_name" ""))
+        (base-resolve  (get ctx "resolve"))
+        (sub-boot      (get ctx "boot")))
+
+    (when (_not (_fn? base-resolve))
+      (_error "E_FLOOR: loom.spell requires resolve capability"))
+    (when (_not (_fn? sub-boot))
+      (_error "E_FLOOR: loom.spell requires sub-boot capability"))
+    (when (_list? body)
+      (_error "E_FLOOR: loom.spell does not support binary body tapes"))
+
+    (defn valid-slot? (s)
+      (let ((n (_str-len s)))
+        (if (_eq n 0)
+          false
+          (let ((bs (_str-bytes s)) (i 0) (ok true))
+            (while (and (_lt i n) ok)
+              (let ((b (_nth bs i)))
+                (when (_not (or (and (_gte b 65) (_lte b 90))
+                                (and (_gte b 97) (_lte b 122))
+                                (and (_gte b 48) (_lte b 57))
+                                (_eq b 95) (_eq b 45) (_eq b 46)))
+                  (set! ok false)))
+              (set! i (_add i 1)))
+            ok))))
+
+    (defn unescape-val (s)
+      (let ((n (_str-len s)) (i 0) (out (_list)))
+        (while (_lt i n)
+          (let ((ch (_str-slice s i (_add i 1))))
+            (if (and (_eq ch "\\") (_lt (_add i 1) n))
+              (let ((nx (_str-slice s (_add i 1) (_add i 2))))
+                (cond
+                  ((_eq nx "n")  (set! out (_push out "\n")))
+                  ((_eq nx "t")  (set! out (_push out "\t")))
+                  ((_eq nx "\\") (set! out (_push out "\\")))
+                  (else          (set! out (_push out (_str "\\" nx)))))
+                (set! i (_add i 2)))
+              (do
+                (set! out (_push out ch))
+                (set! i (_add i 1))))))
+        (_str-join out "")))
+
+    (defn split-kv (rest)
+      (let ((eq (_str-idx rest "=")))
+        (if (_lte eq 0)
+          nil
+          (_list (_str-trim (_str-slice rest 0 eq))
+                 (_str-trim (_str-slice rest (_add eq 1)))))))
+
+    (defn split-kv-raw (rest)
+      (let ((eq (_str-idx rest "=")))
+        (if (_lte eq 0)
+          nil
+          (let ((k (_str-trim (_str-slice rest 0 eq)))
+                (v (_str-slice rest (_add eq 1))))
+            (_list k (if (and (_gt (_str-len v) 0) (_eq (_str-slice v 0 1) " "))
+                       (_str-slice v 1)
+                       v))))))
+
+    (defn is-loom-ref? (ref)
+      (let ((r (_str-trim (_to-str ref))))
+        (or (_eq r "loom")
+            (_eq r "loom.spell")
+            (and (_gt (_str-len self-tid) 0)
+                 (_eq (_cas-hex r) self-tid)))))
+
+    ; Parse a `#! loom` body into structured directives + optional body after `---`.
+    (defn parse-loom-doc (src-body has-target)
+      (let ((lines (_str-split (_to-str src-body) "\n"))
+            (sep -1)
+            (i 0)
+            (n 0))
+        (set! n (_len lines))
+        (while (and (_lt i n) (_lt sep 0))
+          (when (_eq (_str-trim (_nth lines i)) "---")
+            (set! sep i))
+          (set! i (_add i 1)))
+        (when (and (_lt sep 0) (_not has-target))
+          (_error "E_BAD_HEADER: loom.spell requires '---' separator (or a target ref on line 0)"))
+        (let ((hdr-end (if (_gte sep 0) sep n))
+              (has-body (_gte sep 0))
+              (doc-body (if (_gte sep 0) (_str-join (_lslice lines (_add sep 1) n) "\n") ""))
+              (tongue "")
+              (wraps (_list))
+              (nowrap false)
+              (seams (_list))
+              (aliases (_map))
+              (denies (_list))
+              (j 0))
+          (while (_lt j hdr-end)
+            (let ((raw-ln (_nth lines j))
+                  (ln (_str-trim raw-ln)))
+              (cond
+                ((or (_eq (_str-len ln) 0)
+                     (_str-starts? ln ";")
+                     (_str-starts? ln "//")
+                     (_str-starts? ln "#"))
+                 nil)
+                ((_eq ln "nowrap")
+                 (set! nowrap true))
+                ((_str-starts? ln "tongue")
+                 (let ((kv (split-kv ln)))
+                   (when (or (_nil? kv) (_neq (_nth kv 0) "tongue") (_eq (_str-len (_nth kv 1)) 0))
+                     (_error (_str "E_BAD_HEADER: loom bad tongue directive: " ln)))
+                   (set! tongue (_nth kv 1))))
+                ((_str-starts? ln "wrap")
+                 (let ((kv (split-kv ln)))
+                   (if (and (_not (_nil? kv)) (_eq (_nth kv 0) "wrap"))
+                     (do
+                       (when (_eq (_str-len (_nth kv 1)) 0)
+                         (_error (_str "E_BAD_HEADER: loom empty wrap directive: " ln)))
+                       (set! wraps (_push wraps (_nth kv 1))))
+                     (let ((rest (_str-trim (_str-slice ln 4))))
+                       (when (or (_not (_str-starts? ln "wrap ")) (_eq (_str-len rest) 0) (_str-starts? rest "="))
+                         (_error (_str "E_BAD_HEADER: loom bad wrap directive: " ln)))
+                       (set! wraps (_push wraps rest))))))
+                ((_str-starts? ln "use ")
+                 (let ((kv (split-kv (_str-slice ln 4))))
+                   (when (or (_nil? kv) (_not (valid-slot? (_nth kv 0))) (_eq (_str-len (_nth kv 1)) 0))
+                     (_error (_str "E_BAD_HEADER: loom bad use directive: " ln)))
+                   (set! seams (_push seams (_map "slot" (_nth kv 0) "kind" "use" "val" (_nth kv 1))))))
+                ((_str-starts? ln "set ")
+                 (let ((kv (split-kv-raw (_str-slice ln 4))))
+                   (when (or (_nil? kv) (_not (valid-slot? (_nth kv 0))))
+                     (_error (_str "E_BAD_HEADER: loom bad set directive: " ln)))
+                   (set! seams (_push seams (_map "slot" (_nth kv 0) "kind" "set" "val" (unescape-val (_nth kv 1)))))))
+                ((_str-starts? ln "drop ")
+                 (let ((sl (_str-trim (_str-slice ln 5))))
+                   (when (_not (valid-slot? sl))
+                     (_error (_str "E_BAD_HEADER: loom bad drop directive: " ln)))
+                   (set! seams (_push seams (_map "slot" sl "kind" "drop" "val" "")))))
+                ((_str-starts? ln "alias ")
+                 (let ((kv (split-kv (_str-slice ln 6))))
+                   (when (or (_nil? kv) (_eq (_str-len (_nth kv 0)) 0) (_eq (_str-len (_nth kv 1)) 0))
+                     (_error (_str "E_BAD_HEADER: loom bad alias directive: " ln)))
+                   ; Reserved `/c/` namespace MUST NEVER be shadowed by an alias (SPELL/1 §4.1)!
+                   (when (_str-starts? (_nth kv 0) "/c/")
+                     (_error (_str "E_BAD_HEADER: loom cannot alias reserved /c/ ref: " (_nth kv 0))))
+                   (set! aliases (_assoc aliases (_nth kv 0) (_nth kv 1)))))
+                ((_str-starts? ln "deny ")
+                 (let ((pn (_str-trim (_str-slice ln 5))))
+                   (when (_eq (_str-len pn) 0)
+                     (_error (_str "E_BAD_HEADER: loom bad deny directive: " ln)))
+                   (when (_not (_lhas? denies pn))
+                     (set! denies (_push denies pn)))))
+                (else
+                 (_error (_str "E_BAD_HEADER: loom unknown directive: " ln)))))
+            (set! j (_add j 1)))
+          (_map "tongue" tongue
+                "wraps" wraps
+                "nowrap" nowrap
+                "seams" seams
+                "aliases" aliases
+                "denies" denies
+                "has_body" has-body
+                "body" doc-body))))
+
+    ; Scoped alias resolver: NEVER intercepts `/c/...` (always verified directly
+    ; through `boot/verified-resolve` for `E_BAD_HEADER` and `E_INTEGRITY`!).
+    (defn make-alias-resolver (al-map parent-res)
+      (fn (r)
+        (let ((k (_str-trim (_to-str r))))
+          (if (_str-starts? k "/c/")
+            (_v-resolve parent-res k)
+            (if (and (_gt (_len (_keys al-map)) 0) (_has? al-map k))
+              (_v-resolve parent-res (_get al-map k))
+              (_v-resolve parent-res k))))))
+
+    ; Extract all leading `#! ...` lines from a legacy (non-loom) tape so
+    ; `#! loom <legacy>` can swap `tongue`, strip `nowrap`, or stack `wrap`!
+    (defn split-legacy-stack (raw-str)
+      (let ((cur raw-str)
+            (hdrs (_list))
+            (done false))
+        (while (_not done)
+          (if (_str-starts? cur "#!")
+            (let ((h (_parse-hdr cur)))
+              (let ((line (if (_gt (_str-len (_get h "param")) 0)
+                            (_str (_get h "ref") " " (_get h "param"))
+                            (_get h "ref"))))
+                (set! hdrs (_push hdrs line))
+                (set! cur (_get h "body"))))
+            (set! done true)))
+        (let ((hn (_len hdrs)))
+          (if (_eq hn 0)
+            (_map "wraps" (_list) "tongue" "" "body" cur)
+            (_map "wraps" (_lslice hdrs 0 (_sub hn 1))
+                  "tongue" (_nth hdrs (_sub hn 1))
+                  "body" cur)))))
+
+    ; Single-pass (non-recursive) `@{slot}` textual scan:
+    ; Returns (map "text" expanded "used" (list of slot names consumed inline)).
+    (defn expand-slots (txt slot-vals)
+      (let ((rem txt)
+            (out (_list))
+            (used (_list))
+            (total-bytes 0)
+            (done false))
+        (while (_not done)
+          (let ((i (_str-idx rem "@{")))
+            (if (_lt i 0)
+              (do
+                (set! total-bytes (_add total-bytes (_str-len rem)))
+                (when (_gt total-bytes LOOM_MAX_BYTES)
+                  (_error (_str "E_FUEL: loom woven output exceeded " LOOM_MAX_BYTES " bytes")))
+                (set! out (_push out rem))
+                (set! done true))
+              (let ((pre (_str-slice rem 0 i))
+                    (after (_str-slice rem (_add i 2))))
+                (set! total-bytes (_add total-bytes (_str-len pre)))
+                (when (_gt total-bytes LOOM_MAX_BYTES)
+                  (_error (_str "E_FUEL: loom woven output exceeded " LOOM_MAX_BYTES " bytes")))
+                (set! out (_push out pre))
+                (let ((close (_str-idx after "}")))
+                  (if (_lt close 0)
+                    (do
+                      (set! total-bytes (_add total-bytes 2))
+                      (set! out (_push out "@{"))
+                      (set! rem after))
+                    (let ((sl (_str-slice after 0 close)))
+                      (if (and (valid-slot? sl) (_has? slot-vals sl))
+                        (let ((val (_get slot-vals sl)))
+                          (set! total-bytes (_add total-bytes (_str-len val)))
+                          (when (_gt total-bytes LOOM_MAX_BYTES)
+                            (_error (_str "E_FUEL: loom woven output exceeded " LOOM_MAX_BYTES " bytes")))
+                          (set! out (_push out val))
+                          (when (_not (_lhas? used sl))
+                            (set! used (_push used sl)))
+                          (set! rem (_str-slice after (_add close 1))))
+                        (do
+                          (set! total-bytes (_add total-bytes 2))
+                          (set! out (_push out "@{"))
+                          (set! rem after))))))))))
+        (_map "text" (_str-join out "") "used" used)))
+
+    ; Detect which slots appear inline as `@{slot}` in `txt` (matches `expand-slots`
+    ; byte-for-byte, advancing to `after` on invalid inner tokens like `@{bad@{real}}`!).
+    (defn find-inline-slots (txt)
+      (let ((rem txt) (found (_list)) (done false))
+        (while (_not done)
+          (let ((i (_str-idx rem "@{")))
+            (if (_lt i 0)
+              (set! done true)
+              (let ((after (_str-slice rem (_add i 2))))
+                (let ((close (_str-idx after "}")))
+                  (if (_lt close 0)
+                    (set! done true)
+                    (let ((sl (_str-slice after 0 close)))
+                      (if (valid-slot? sl)
+                        (do
+                          (when (_not (_lhas? found sl))
+                            (set! found (_push found sl)))
+                          (set! rem (_str-slice after (_add close 1))))
+                        (set! rem after)))))))))
+        found))
+
+    ; Global weave state for this boot:
+    ;   - emitted-tids: True Names of preamble chunks already emitted (diamond dedup)
+    ;   - preamble-parts: ordered preamble fragments emitted before root body
+    ;   - preamble-bytes: running size guard (E_FUEL)
+    ;   - node-count: running node guard (E_FUEL)
+    ;   - extra-denies: monotonic union of `deny` pins from nested `use` loom shards
+    ;   - seam-log: provenance list of resolved seams for inspection
+    (let ((emitted-tids (_list))
+          (preamble-parts (_list))
+          (preamble-bytes 0)
+          (node-count 0)
+          (extra-denies (_list))
+          (seam-log (_list)))
+
+      (defn emit-preamble! (chunk)
+        (when (_gt (_str-len chunk) 0)
+          (let ((ctid (_true-name chunk)))
+            (when (_not (_lhas? emitted-tids ctid))
+              (set! preamble-bytes (_add preamble-bytes (_str-len chunk)))
+              (when (_gt preamble-bytes LOOM_MAX_BYTES)
+                (_error (_str "E_FUEL: loom preamble exceeded " LOOM_MAX_BYTES " bytes")))
+              (set! emitted-tids (_push emitted-tids ctid))
+              (set! preamble-parts (_push preamble-parts chunk))))))
+
+      (defn bump-node! ()
+        (set! node-count (_add node-count 1))
+        (when (_gt node-count LOOM_MAX_NODES)
+          (_error (_str "E_FUEL: loom weave graph exceeded " LOOM_MAX_NODES " nodes"))))
+
+      (defn record-denies! (ds)
+        (for (x ds)
+          (when (_not (_lhas? extra-denies x))
+            (set! extra-denies (_push extra-denies x)))))
+
+      (defn attach-res (seams res-fn)
+        (let ((out (_list)))
+          (for (s seams)
+            (let ((used false))
+              (set! out (_push out (_assoc s
+                                     "res" res-fn
+                                     "mark!" (fn () (set! used true))
+                                     "used?" (fn () used))))))
+          out))
+
+      (defn merge-ov (ov-inner ov-outer)
+        (let ((res ov-inner))
+          (for (k (_keys ov-outer))
+            (set! res (_assoc res k (_get ov-outer k))))
+          res))
+
+      (defn seams->ov (seams)
+        (let ((m (_map)))
+          (for (s seams)
+            (set! m (_assoc m (_get s "slot") s)))
+          m))
+
+      (defn merge-aliases (inner outer)
+        (let ((res inner))
+          (for (k (_keys outer))
+            (set! res (_assoc res k (_get outer k))))
+          res))
+
+      (defn union-denies (a b)
+        (let ((res a))
+          (for (x b)
+            (when (_not (_lhas? res x))
+              (set! res (_push res x))))
+          res))
+
+      ; Resolve and flatten a loom chain (handling `#! loom <target>` recursively),
+      ; returning effective {tongue, wraps, seams, extra_seams, overrides, aliases,
+      ; denies, body, resolve}.
+      ; Key scoping invariant:
+      ;   - `seams`: target's own declared seams (with caller overrides substituted in place)
+      ;   - `overrides`: explicit counterfactual overrides declared on `#! loom <target>`
+      ;     hops (propagated down to nested `use` loom shards with the author's `res`!)
+      ;   - `extra_seams`: brand-new seams added by caller that were not in target's seams
+      ;     (evaluated at root if used inline via `@{slot}` or if `use` was not consumed by
+      ;     any nested shard; never dumps stray `set` text into preamble!)
+      (defn resolve-plan (doc target-ref cur-res seen depth)
+        (bump-node!)
+        (when (_gte depth _d-max)
+          (_error (_str "E_DEPTH: loom target depth exceeded " _d-max)))
+        (let ((local-res (make-alias-resolver (_get doc "aliases") cur-res)))
+          (let ((doc-seams (attach-res (_get doc "seams") local-res)))
+            (if (_eq (_str-len target-ref) 0)
+              (_map "tongue"      (_get doc "tongue")
+                    "wraps"       (_get doc "wraps")
+                    "seams"       doc-seams
+                    "extra_seams" (_list)
+                    "overrides"   (_map)
+                    "aliases"     (_get doc "aliases")
+                    "denies"      (_get doc "denies")
+                    "body"        (_get doc "body")
+                    "resolve"     local-res)
+              (let ((pr (_v-resolve local-res target-ref)))
+                (let ((t-raw (_nth pr 1)))
+                  (when (_list? t-raw)
+                    (_error (_str "E_FLOOR: loom target '" target-ref "' is binary")))
+                  (let ((t-tid (_true-name t-raw)))
+                    (when (_lhas? seen t-tid)
+                      (_error (_str "E_CYCLE: cyclic loom target involving '" target-ref "' (" t-tid ")")))
+                    (let ((seen2 (_push seen t-tid))
+                          (th (_parse-hdr t-raw)))
+                      (let ((base-plan
+                              (if (and (_eq (_get th "kind") "delegated")
+                                       (is-loom-ref? (_get th "ref")))
+                                (let ((t-param (_str-trim (_to-str (_get th "param" "")))))
+                                  (let ((t-doc (parse-loom-doc (_get th "body") (_gt (_str-len t-param) 0))))
+                                    (resolve-plan t-doc t-param local-res seen2 (_add depth 1))))
+                                (let ((leg (split-legacy-stack t-raw)))
+                                  (_map "tongue"      (_get leg "tongue")
+                                        "wraps"       (_get leg "wraps")
+                                        "seams"       (_list)
+                                        "extra_seams" (_list)
+                                        "overrides"   (_map)
+                                        "aliases"     (_map)
+                                        "denies"      (_list)
+                                        "body"        (_get leg "body")
+                                        "resolve"     local-res)))))
+                        ; Merge caller `doc` on top of `base-plan`
+                        (let ((eff-tongue  (if (_gt (_str-len (_get doc "tongue")) 0)
+                                             (_get doc "tongue")
+                                             (_get base-plan "tongue")))
+                              (eff-wraps   (if (_get doc "nowrap")
+                                             (_get doc "wraps")
+                                             (_concat (_get doc "wraps") (_get base-plan "wraps"))))
+                              (eff-aliases (merge-aliases (_get base-plan "aliases") (_get doc "aliases")))
+                              (eff-denies  (union-denies (_get base-plan "denies") (_get doc "denies")))
+                              (eff-res     (make-alias-resolver (merge-aliases (_get base-plan "aliases") (_get doc "aliases")) cur-res)))
+                          ; Rebind caller's seam resolvers to `eff-res` so caller can reference both its own
+                          ; aliases and inherited target aliases (caller aliases win on collision).
+                          (let ((caller-seams (attach-res (_get doc "seams") eff-res)))
+                            (let ((caller-ov (seams->ov caller-seams))
+                                  (eff-ov    (merge-ov (_get base-plan "overrides") (seams->ov caller-seams)))
+                                  (merged-seams (_list))
+                                  (seen-slots (_list))
+                                  (extra-seams (_get base-plan "extra_seams")))
+                              ; Keep target's seam order, substituting caller overrides in place
+                              (for (s (_get base-plan "seams"))
+                                (let ((sl (_get s "slot")))
+                                  (set! seen-slots (_push seen-slots sl))
+                                  (if (_has? caller-ov sl)
+                                    (set! merged-seams (_push merged-seams (_get caller-ov sl)))
+                                    (set! merged-seams (_push merged-seams s)))))
+                              ; Track caller seams not present in target's direct seam list
+                              (let ((extra-merged (_list)) (extra-seen (_list)))
+                                (for (es extra-seams)
+                                  (let ((sl (_get es "slot")))
+                                    (set! extra-seen (_push extra-seen sl))
+                                    (if (_has? caller-ov sl)
+                                      (set! extra-merged (_push extra-merged (_get caller-ov sl)))
+                                      (set! extra-merged (_push extra-merged es)))))
+                                (for (cs caller-seams)
+                                  (let ((sl (_get cs "slot")))
+                                    (when (and (_not (_lhas? seen-slots sl)) (_not (_lhas? extra-seen sl)))
+                                      (set! extra-seen (_push extra-seen sl))
+                                      (set! extra-merged (_push extra-merged cs)))))
+                                (let ((b0 (_get base-plan "body"))
+                                      (b1 (_get doc "body")))
+                                  (let ((eff-body (if (_not (_get doc "has_body"))
+                                                    b0
+                                                    (if (_eq (_str-len b0) 0)
+                                                      b1
+                                                      (if (_eq (_str-len b1) 0)
+                                                        b0
+                                                        (_str b0 "\n" b1))))))
+                                    (_map "tongue"      eff-tongue
+                                          "wraps"       eff-wraps
+                                          "seams"       merged-seams
+                                          "extra_seams" extra-merged
+                                          "overrides"   eff-ov
+                                          "aliases"     eff-aliases
+                                          "denies"      eff-denies
+                                          "body"        eff-body
+                                          "resolve"     eff-res))))))))))))))))
+
+      ; Render one shard reference (stripping `#! shard` / `#!` or recursively weaving `#! loom`),
+      ; accumulating any transitive `deny` pins monotonically, emitting preamble dependencies
+      ; first, and returning this shard's rendered text.
+      (defn weave-ref (ref cur-res ov-map seen depth)
+        (bump-node!)
+        (when (_gte depth _d-max)
+          (_error (_str "E_DEPTH: loom weave depth exceeded " _d-max)))
+        (let ((pr (_v-resolve cur-res ref)))
+          (let ((s-name (_nth pr 0))
+                (s-raw  (_nth pr 1)))
+            (when (_list? s-raw)
+              (_error (_str "E_FLOOR: loom shard '" ref "' is binary")))
+            (let ((s-tid (_true-name s-raw)))
+              (when (_lhas? seen s-tid)
+                (_error (_str "E_CYCLE: cyclic loom shard involving '" s-name "' (" s-tid ")")))
+              (let ((seen2 (_push seen s-tid))
+                    (sh (_parse-hdr s-raw)))
+                (cond
+                  ; Recursive `#! loom` shard (propagates explicit counterfactual `ov-map` + `denies`!)
+                  ((and (_eq (_get sh "kind") "delegated")
+                        (is-loom-ref? (_get sh "ref")))
+                   (let ((s-param (_str-trim (_to-str (_get sh "param" "")))))
+                     (let ((s-doc (parse-loom-doc (_get sh "body") (_gt (_str-len s-param) 0))))
+                       (let ((s-plan (resolve-plan s-doc s-param cur-res seen2 depth)))
+                         (record-denies! (_get s-plan "denies"))
+                         (let ((eff-child-ov (merge-ov (_get s-plan "overrides") ov-map)))
+                           (weave-node s-plan eff-child-ov seen2 depth false))))))
+                  ; Standard `#! shard` or delegated tape -> strip leading `#!` header(s)
+                  ((_eq (_get sh "kind") "delegated")
+                   (let ((leg (split-legacy-stack s-raw)))
+                     (_get leg "body")))
+                  ; Plain raw floor text fragment
+                  (else s-raw)))))))
+
+      ; Evaluate a single seam declaration into `slot-vals` (and preamble if non-inline `use`).
+      (defn eval-seam! (decl ov-map node-res inline-slots slot-vals seen depth)
+        (let ((sl (_get decl "slot")))
+          (let ((overridden (_has? ov-map sl)))
+            (let ((eff (if overridden (_get ov-map sl) decl)))
+              (when overridden
+                (let ((mk (_get eff "mark!" nil)))
+                  (when (_fn? mk) (mk))))
+              (let ((ek   (_get eff "kind"))
+                    (ev   (_get eff "val"))
+                    (eres (_get eff "res" node-res)))
+                (cond
+                  ((_eq ek "drop")
+                   (set! seam-log (_push seam-log (_map "slot" sl "kind" "drop" "val" "")))
+                   (_assoc slot-vals sl ""))
+                  ((_eq ek "set")
+                   ; `set` binds inline `@{slot}` values strictly — never dumps stray text into preamble!
+                   (set! seam-log (_push seam-log (_map "slot" sl "kind" "set" "bytes" (_str-len ev))))
+                   (_assoc slot-vals sl ev))
+                  ((_eq ek "use")
+                   (let ((rendered (weave-ref ev eres (_dissoc ov-map sl) seen (_add depth 1))))
+                     (set! seam-log (_push seam-log (_map "slot" sl "kind" "use" "ref" ev
+                                                          "true_name" (_true-name rendered)
+                                                          "bytes" (_str-len rendered))))
+                     (when (_not (_lhas? inline-slots sl))
+                       (emit-preamble! rendered))
+                     (_assoc slot-vals sl rendered)))
+                  (else slot-vals)))))))
+
+      ; Weave a resolved plan node:
+      ;   - evaluates its declared seams (honoring explicit counterfactual `ov-map` overrides
+      ;     without leaking local sibling seams into unrelated child shards!)
+      ;   - evaluates any caller `extra_seams` that appear inline in body or are unconsumed `use` shards
+      ;   - expands `@{slot}` in a single non-recursive pass
+      ;   - if `is-root`: prepends accumulated `preamble-parts` before root body!
+      (defn weave-node (plan ov-map seen depth is-root)
+        (let ((node-res (_get plan "resolve"))
+              (node-body (_get plan "body"))
+              (inline-slots (find-inline-slots node-body))
+              (slot-vals (_map)))
+          (for (decl (_get plan "seams"))
+            (set! slot-vals (eval-seam! decl ov-map node-res inline-slots slot-vals seen depth)))
+          ; Evaluate caller-added extra seams (from `#! loom <target>` reweaves) ONLY if
+          ; referenced inline via `@{slot}` OR an unconsumed `use` shard (e.g. prepending onto legacy).
+          (for (ed (_get plan "extra_seams"))
+            (let ((sl (_get ed "slot"))
+                  (ek (_get ed "kind"))
+                  (uf (_get ed "used?" nil)))
+              (let ((was-used (if (_fn? uf) (uf) false)))
+                (when (or (_lhas? inline-slots sl)
+                          (and (_eq ek "use") (_not was-used)))
+                  (set! slot-vals (eval-seam! ed ov-map node-res inline-slots slot-vals seen depth))))))
+          (let ((exp (expand-slots node-body slot-vals)))
+            (let ((body-text (_get exp "text")))
+              (if is-root
+                (let ((all-parts (if (_gt (_str-len body-text) 0)
+                                   (_push preamble-parts body-text)
+                                   preamble-parts)))
+                  (let ((joined (_str-join all-parts "\n")))
+                    (when (_gt (_str-len joined) LOOM_MAX_BYTES)
+                      (_error (_str "E_FUEL: loom woven output exceeded " LOOM_MAX_BYTES " bytes")))
+                    joined))
+                body-text)))))
+
+      ; ---- Execute top-level `#! loom` ----
+      (let ((root-doc (parse-loom-doc body (_gt (_str-len param) 0)))
+            (seen0 (if (_gt (_str-len root-tid) 0) (_list root-tid) (_list))))
+        (let ((plan (resolve-plan root-doc param base-resolve seen0 0)))
+          (let ((woven (weave-node plan (_get plan "overrides") seen0 0 true))
+                (eff-tongue (_get plan "tongue"))
+                (eff-wraps  (_get plan "wraps"))
+                (eff-denies (union-denies (_get plan "denies") extra-denies))
+                (eff-res    (_get plan "resolve"))
+                (atten-pins pins))
+            (for (dp eff-denies)
+              (set! atten-pins (_dissoc atten-pins dp)))
+
+            ; Build final `#!` header stack (wraps outer->inner, then tongue)
+            (let ((hdr-lines (_list)))
+              (for (w eff-wraps)
+                (set! hdr-lines (_push hdr-lines (_str "#! " w))))
+              (when (_gt (_str-len eff-tongue) 0)
+                (set! hdr-lines (_push hdr-lines (_str "#! " eff-tongue))))
+
+              ; Never execute woven text as `#!` unless explicit `tongue` or `wrap` was declared!
+              (if (_eq (_len hdr-lines) 0)
+                (_map "kind"      "loom"
+                      "name"      name
+                      "woven"     woven
+                      "true_name" (_true-name woven)
+                      "seams"     seam-log
+                      "denies"    eff-denies
+                      "pins"      (fn () (_lsort (_keys atten-pins)))
+                      "lineage"   (fn () (_list "loom.spell" name)))
+
+                (let ((final-src (_str (_str-join hdr-lines "\n") "\n" woven)))
+                  (let ((inst (sub-boot final-src name atten-pins (_map "resolve" eff-res))))
+                    (if (_map? inst)
+                      (let ((orig-lin (_get inst "lineage" (fn () (_list name)))))
+                        (_assoc inst
+                          "loom_seams" seam-log
+                          "loom_woven" woven
+                          "lineage" (fn () (_concat (_list "loom.spell") (orig-lin)))))
+                      inst)))))))))))

@@ -445,6 +445,9 @@ function sanitizeRpcSnap(raw) {
 }
 
 const CLASSIC_GUIDE_MAP = {
+  loom: 'classic',
+  prism: 'classic',
+  shard: 'classic',
   frame: 'classic',
   'amber-crt': 'classic',
   profile: 'classic',
@@ -610,7 +613,7 @@ const MCP_TOOLS = [
         query: { type: 'string', description: 'Space-separated search tokens (name, hash prefix, summary, or tongue).' },
         kind: {
           type: 'string',
-          enum: ['tongue', 'layer', 'program', 'catalog'],
+          enum: ['tongue', 'layer', 'shard', 'program', 'catalog'],
           description: 'Optional node kind filter.',
         },
         parent: { type: 'string', description: 'Optional parent tongue name or sha256 (e.g. c-kit, c-wasm, coral-room).' },
@@ -1008,7 +1011,7 @@ function handleMcpHttp(req, res, machineId, port) {
           pack_ref: b.magicPack.ref,
           fast_aot_tongues: ['c-kit', 'c-wasm', 'lua-wasm', 'bf-wasm'],
           multiplayer_tongues: ['coral-room', 'sea'],
-          composable_layers: ['frame', 'rio', 'wiretap', 'halftone', 'biti', 'amber-crt', 'profile', 'wasm-jit', 'interp', 'alias', 'sea'],
+          composable_layers: ['loom', 'prism', 'shard', 'frame', 'rio', 'wiretap', 'halftone', 'biti', 'amber-crt', 'profile', 'wasm-jit', 'interp', 'alias', 'sea'],
           pins: ['surface', 'compute', 'chan', 'cas', 'store', 'net', 'clock', 'proc'],
         }, false);
         return;

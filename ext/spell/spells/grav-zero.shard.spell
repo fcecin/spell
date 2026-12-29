@@ -1,0 +1,11 @@
+#! shard c99
+/* Zero-gravity elastic-wall bounce physics shard (fixed-point x256) */
+int step_body(int *px, int *py, int *vx, int *vy, int w, int h) {
+  *px = *px + *vx;
+  *py = *py + *vy;
+  if (*px < 1024) { *px = 1024; *vx = iabs(*vx); }
+  if (*px > ((w - 4) << 8)) { *px = (w - 4) << 8; *vx = -iabs(*vx); }
+  if (*py < 1024) { *py = 1024; *vy = iabs(*vy); }
+  if (*py > ((h - 4) << 8)) { *py = (h - 4) << 8; *vy = -iabs(*vy); }
+  return 0;
+}

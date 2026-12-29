@@ -1,0 +1,53 @@
+#! loom
+; 60 FPS WASM32 orbital particle field woven from swappable `#! shard` seams
+tongue = c-kit
+use palette = pal-dusk.shard
+use physics = grav-earth.shard
+set TITLE = ORBITAL LOOM // DUSK EARTH
+---
+int ox[24]; int oy[24]; int ovx[24]; int ovy[24];
+int o_inited = 0;
+
+int init(void) {
+  for (int i = 0; i < 24; i++) {
+    int ang = (i * 256) / 24;
+    int rad = 70 + (i % 4) * 28;
+    ox[i]  = (320 + ((kcos(ang) * rad) >> 10)) << 8;
+    oy[i]  = (200 + ((ksin(ang) * rad) >> 10)) << 8;
+    ovx[i] = ((-ksin(ang)) * 3) >> 2;
+    ovy[i] = ((kcos(ang)) * 3) >> 2;
+  }
+  o_inited = 1;
+  return 0;
+}
+
+int tick(void) {
+  if (!o_inited) init();
+  for (int i = 0; i < 24; i++) {
+    step_body(&ox[i], &oy[i], &ovx[i], &ovy[i], CK_W, CK_H);
+  }
+  return 0;
+}
+
+int render(int t) {
+  if (!o_inited) init();
+  clear_fb(pal_bg());
+  draw_grid(0, 0, CK_W, CK_H, 32, pal_grid());
+  fill_circle(CK_W >> 1, CK_H >> 1, 10, pal_accent());
+  for (int i = 0; i < 24; i++) {
+    int x = ox[i] >> 8;
+    int y = oy[i] >> 8;
+    draw_line(x, y, x - (ovx[i] >> 6), y - (ovy[i] >> 6), pal_trail());
+    fill_circle(x, y, 3 + (i % 3), pal_body());
+  }
+  draw_text(14, 12, "@{TITLE}", pal_text(), 1);
+  draw_text(14, 26, "CLICK TO IMPULSE  |  SEAMS: palette + physics + TITLE", pal_accent(), 1);
+  if (mclicked) {
+    for (int i = 0; i < 24; i++) {
+      ovx[i] = ovx[i] + ((mx - (ox[i] >> 8)) << 1);
+      ovy[i] = ovy[i] + ((my - (oy[i] >> 8)) << 1);
+    }
+    snd_beep(520, 45);
+  }
+  return 0;
+}

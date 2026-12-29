@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 export const ATLAS_FORMAT = 'spell-atlas/1';
 export const PACK_FORMAT = 'spell-pack/1';
 
-// Canonical 33-file tongue & runtime pack mounted by `magic` and `ces/spell_service.lua`
+// Canonical 43-file tongue & runtime pack mounted by `magic` and `ces/spell_service.lua`
 export const MAGIC_PACK_ALLOWLIST = new Set([
   'alias.spell',
   'amber-crt.spell',
@@ -43,6 +43,7 @@ export const MAGIC_PACK_ALLOWLIST = new Set([
   'halftone.spell',
   'interp.spell',
   'logo.spell',
+  'loom.spell',
   'lua-wasm.spell',
   'machine05.spell',
   'magic-home.spell',
@@ -51,12 +52,14 @@ export const MAGIC_PACK_ALLOWLIST = new Set([
   'mini-lua-aot.spell',
   'mini-lua.spell',
   'multi-board.spell',
+  'prism.spell',
   'profile.spell',
   'rio.spell',
   'scheme-aot.spell',
   'scheme.spell',
   'scheme-spell0.spell',
   'sea.spell',
+  'shard.spell',
   'spell0.spell',
   'tiny-c.spell',
   'tracker.spell',
@@ -73,9 +76,12 @@ const LAYER_NAMES = new Set([
   'frame.spell',
   'halftone.spell',
   'interp.spell',
+  'loom.spell',
+  'prism.spell',
   'profile.spell',
   'rio.spell',
   'sea.spell',
+  'shard.spell',
   'wasm-jit.spell',
   'wiretap.spell',
 ]);
@@ -84,7 +90,6 @@ const TONGUE_NAMES = new Set([
   'basic.spell',
   'bf.spell',
   'bf-wasm.spell',
-  'biti.spell',
   'cloud-monitor.spell',
   'coral-room.spell',
   'crt-rt.spell',
@@ -131,7 +136,35 @@ function normName(n) {
   return s.endsWith('.spell') ? s : (s ? s + '.spell' : '');
 }
 
-// Parse `#!` header stack, `#! sea` child refs, requested OCap pins, kind, and 1-line summary.
+// Backslash-aware tokenizer matching `prism.spell` `split-world-tokens` (O(N), ReDoS-free).
+function splitWorldTokens(s) {
+  const toks = [];
+  let cur = '';
+  let inq = false;
+  let hadQ = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (inq && ch === '\\' && i + 1 < s.length) {
+      cur += s[i + 1];
+      i++;
+    } else if (ch === '"') {
+      inq = !inq;
+      hadQ = true;
+    } else if (!inq && (ch === ' ' || ch === '\t')) {
+      if (cur.length > 0 || hadQ) {
+        toks.push(cur);
+        cur = '';
+        hadQ = false;
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.length > 0 || hadQ) toks.push(cur);
+  return toks;
+}
+
+// Parse `#!` header stack, `#! sea` child refs, `#! loom`/`#! prism` refs, requested OCap pins, kind, and 1-line summary.
 export function parseSpellMeta(source, opts = {}) {
   const src = String(source || '');
   const bytes = Buffer.byteLength(src, 'utf8');
@@ -141,12 +174,19 @@ export function parseSpellMeta(source, opts = {}) {
 
   // 1. Consecutive `#!` header stack (SPELL/1 §3)
   const stack = [];
+  const stackParams = [];
   let bodyStart = 0;
   for (let i = 0; i < lines.length && i < 16; i++) {
     const ln = lines[i].trim();
     if (!ln.startsWith('#!')) break;
     const rest = ln.slice(2).trim();
-    if (rest) stack.push(rest.split(/[ \t]+/)[0]);
+    if (rest) {
+      const m = rest.match(/^(\S+)(?:\s+(.*))?$/);
+      if (m) {
+        stack.push(m[1]);
+        stackParams.push((m[2] || '').trim());
+      }
+    }
     bodyStart = i + 1;
   }
 
@@ -173,32 +213,126 @@ export function parseSpellMeta(source, opts = {}) {
     }
   }
 
-  // 3. Requested OCap pins (detected cleanly from Shimu `pins` / `pin` lookups, C-ABI helpers, or `#! sea` mounts)
-  const pinSet = new Set();
-  for (const p of KNOWN_PINS) {
-    const re = new RegExp(`(?:get\\s+pins\\s+"${p}"|\\bpin\\s+"${p}"|\\bmount\\s+${p}\\b|with\\s+[^\\n]*\\b${p}\\b)`, 'm');
-    if (re.test(src)) pinSet.add(p);
+  // 2b. `#! loom`, `#! prism`, and `#! alias` multi-parent DAG edges (seams, tongues, wraps, bases)
+  const loomRefs = [];
+  const deniedPins = new Set();
+  const localAliases = new Set();
+  let explicitLoomRef = false;
+  const head0 = stack[0] || '';
+  const isLoom = head0 === 'loom' || head0 === 'loom.spell';
+  const isPrism = head0 === 'prism' || head0 === 'prism.spell';
+  const isAlias = head0 === 'alias' || head0 === 'alias.spell';
+  if ((isLoom || isPrism) && stackParams[0]) {
+    loomRefs.push(stackParams[0].split(/\s+/)[0]);
   }
-  if (stack.includes('c-kit') || stack.includes('c-wasm') || stack.includes('lua-wasm') || stack.includes('bf-wasm') || stack.includes('machine05')) {
+  if (isLoom || isPrism || isAlias) {
+    for (let i = bodyStart; i < lines.length; i++) {
+      const t = lines[i].trim();
+      if (t === '---') break;
+      if (!t || t.startsWith(';') || t.startsWith('//') || t.startsWith('#')) continue;
+      if (isLoom) {
+        let m;
+        if ((m = t.match(/^alias\s+(\S+)\s*=\s*(\S+)/))) {
+          localAliases.add(m[1]);
+          loomRefs.push(m[2]);
+        } else if ((m = t.match(/^deny\s+(\S+)/))) {
+          deniedPins.add(m[1]);
+        } else if ((m = t.match(/^(?:tongue|wrap)\s*=\s*(\S+)/))) {
+          if (!localAliases.has(m[1])) loomRefs.push(m[1]);
+        } else if ((m = t.match(/^wrap\s+(\S+)/))) {
+          if (m[1] !== '=' && !localAliases.has(m[1])) loomRefs.push(m[1]);
+        } else if ((m = t.match(/^use\s+\S+\s*=\s*(\S+)/))) {
+          if (!localAliases.has(m[1])) loomRefs.push(m[1]);
+        }
+      } else if (isPrism) {
+        let m;
+        if ((m = t.match(/^base\s*=\s*(\S+)/))) {
+          loomRefs.push(m[1]);
+        } else if ((m = t.match(/^loom\s*=\s*(\S+)/))) {
+          explicitLoomRef = true;
+          loomRefs.push(m[1]);
+        } else if (t.startsWith('world ')) {
+          const toks = splitWorldTokens(t.slice(6).trim());
+          const worldAliases = new Set();
+          for (let ti = 1; ti < toks.length; ti++) {
+            const tk = toks[ti];
+            const eq = tk.indexOf('=');
+            if (eq <= 0) continue;
+            const k = tk.slice(0, eq);
+            const v = tk.slice(eq + 1).trim();
+            if (k.startsWith('alias:') && v) {
+              worldAliases.add(k.slice(6));
+              loomRefs.push(v.split(/\s+/)[0]);
+            }
+          }
+          for (let ti = 1; ti < toks.length; ti++) {
+            const tk = toks[ti];
+            const eq = tk.indexOf('=');
+            if (eq <= 0) continue;
+            const k = tk.slice(0, eq);
+            const v = tk.slice(eq + 1).trim();
+            if (!v || k === 'deny' || k === 'drop' || k.startsWith('set:') || k.startsWith('alias:')) continue;
+            const firstTok = (k === 'tongue' || k === 'wrap') ? v.split(/\s+/)[0] : v;
+            if (firstTok && !worldAliases.has(firstTok)) loomRefs.push(firstTok);
+          }
+        }
+      } else if (isAlias) {
+        const eq = t.indexOf('=');
+        if (eq > 0) {
+          const tok = t.slice(eq + 1).trim().split(/\s+/)[0];
+          if (tok) loomRefs.push(tok);
+        }
+      }
+    }
+  }
+  if (isPrism && !explicitLoomRef) loomRefs.push('loom');
+
+  // 3. Requested OCap pins (O(N) line-bounded scan — zero ReDoS, skips comment lines)
+  const pinSet = new Set();
+  const nonCommentLines = [];
+  for (let i = bodyStart; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed || trimmed.startsWith(';') || trimmed.startsWith('//')) continue;
+    nonCommentLines.push(trimmed);
+  }
+  const codeText = nonCommentLines.join('\n');
+  const pinWordRes = new Map(KNOWN_PINS.map((p) => [p, new RegExp(`\\b${p}\\b`)]));
+  for (const p of KNOWN_PINS) {
+    if (new RegExp(`(?:get\\s+pins\\s+"${p}"|\\bpin\\s+"${p}"|\\bmount\\s+${p}\\b)`).test(codeText)) {
+      pinSet.add(p);
+    }
+  }
+  for (const ln of nonCommentLines) {
+    const wi = ln.indexOf('with ');
+    if (wi >= 0 && (wi === 0 || /\s/.test(ln[wi - 1]))) {
+      const tail = ln.slice(wi + 5);
+      for (const p of KNOWN_PINS) {
+        if (pinWordRes.get(p).test(tail)) pinSet.add(p);
+      }
+    }
+  }
+  const allHeads = [...stack, ...loomRefs].map((r) => String(r || '').replace(/\.spell$/, ''));
+  if (allHeads.includes('c-kit') || allHeads.includes('c-wasm') || allHeads.includes('lua-wasm') || allHeads.includes('bf-wasm') || allHeads.includes('machine05')) {
     pinSet.add('compute');
     pinSet.add('surface');
   }
-  if (stack.includes('machine05')) {
+  if (allHeads.includes('machine05')) {
     pinSet.add('cas');
   }
-  if (stack.includes('rio') || /\bwin_(?:spawn|portal|place)\b/.test(src)) {
+  if (allHeads.includes('rio') || /\bwin_(?:spawn|portal|place)\b/.test(codeText)) {
     pinSet.add('proc');
     pinSet.add('surface');
     pinSet.add('compute');
   }
-  if (stack.includes('coral-room')) {
+  if (allHeads.includes('coral-room')) {
     pinSet.add('surface');
     pinSet.add('chan');
   }
-  if (/\b(?:chan_send|chan_recv)\b/.test(src)) pinSet.add('chan');
-  if (/\b(?:store_get|store_put|store_del)\b/.test(src)) pinSet.add('store');
-  if (/\b(?:net_get|net_post|net_poll)\b/.test(src)) pinSet.add('net');
-  if (/\b(?:sys_boot|sys_boot_src)\b/.test(src)) pinSet.add('cas');
+  if (/\b(?:chan_send|chan_recv)\b/.test(codeText)) pinSet.add('chan');
+  if (/\b(?:store_get|store_put|store_del)\b/.test(codeText)) pinSet.add('store');
+  if (/\b(?:net_get|net_post|net_poll)\b/.test(codeText)) pinSet.add('net');
+  if (/\b(?:sys_boot|sys_boot_src)\b/.test(codeText)) pinSet.add('cas');
+  for (const dp of deniedPins) pinSet.delete(dp);
   const pins = Array.from(pinSet).sort();
 
   // 4. Kind classification
@@ -207,6 +341,8 @@ export function parseSpellMeta(source, opts = {}) {
     kind = 'catalog';
   } else if (LAYER_NAMES.has(name)) {
     kind = 'layer';
+  } else if (head0 === 'shard' || head0 === 'shard.spell') {
+    kind = 'shard';
   } else if (TONGUE_NAMES.has(name) || stack.length === 0) {
     kind = 'tongue';
   }
@@ -244,6 +380,7 @@ export function parseSpellMeta(source, opts = {}) {
     kind,
     stack,
     sea_refs: uniqSorted(seaRefs),
+    loom_refs: uniqSorted(loomRefs),
     pins,
     summary,
   };
@@ -308,7 +445,7 @@ export function unpackPackBytes(buf, expectedSha = '') {
   return { sha256: actualSha, ref: '/c/' + actualSha, bytes: u8.length, obj };
 }
 
-const KIND_PRECEDENCE = { tongue: 0, layer: 1, catalog: 2, program: 3 };
+const KIND_PRECEDENCE = { tongue: 0, layer: 1, shard: 2, catalog: 3, program: 4 };
 
 function nodeSourceRank(nd) {
   const srcs = Array.isArray(nd && nd.sources) ? nd.sources : [];
@@ -349,7 +486,7 @@ function recomputeGraphLinks(nodes) {
 
   for (const sha of Object.keys(nodes).sort()) {
     const nd = nodes[sha];
-    const rawRefs = [...(nd.stack || []), ...(nd.sea_refs || [])];
+    const rawRefs = [...(nd.stack || []), ...(nd.sea_refs || []), ...(nd.loom_refs || [])];
     const resolvedParents = [];
     const seenP = new Set();
     for (const ref of rawRefs) {
@@ -372,6 +509,23 @@ function recomputeGraphLinks(nodes) {
 
   for (const sha of Object.keys(nodes).sort()) {
     nodes[sha].used_by = Array.from(usedByMap.get(sha)).sort();
+  }
+
+  // Propagate direct target pins into thin `#! prism` / `#! loom` wrappers whose own body has no code
+  for (const sha of Object.keys(nodes).sort()) {
+    const nd = nodes[sha];
+    const h0 = (nd.stack && nd.stack[0]) || '';
+    const isMetaWrap = h0 === 'prism' || h0 === 'prism.spell' || h0 === 'loom' || h0 === 'loom.spell';
+    if (isMetaWrap && (!nd.pins || nd.pins.length === 0)) {
+      const inherited = new Set();
+      for (const p of (nd.parents || [])) {
+        const pn = nodes[p];
+        if (pn && pn.kind === 'program' && Array.isArray(pn.pins)) {
+          for (const pin of pn.pins) inherited.add(pin);
+        }
+      }
+      if (inherited.size > 0) nd.pins = Array.from(inherited).sort();
+    }
   }
 }
 
@@ -402,6 +556,7 @@ export function buildAtlas({
         bytes: meta.bytes,
         stack: meta.stack,
         sea_refs: meta.sea_refs,
+        loom_refs: meta.loom_refs,
         parents: [],
         used_by: [],
         pins: meta.pins,
@@ -460,6 +615,7 @@ export function atlasFromSea(seaJson, sourceBase = '') {
         bytes: Number(e.bytes) || 0,
         stack,
         sea_refs: [],
+        loom_refs: [],
         parents: [],
         used_by: [],
         pins: pinList,
@@ -526,6 +682,7 @@ export function mergeAtlases(...atlases) {
           bytes: Number(nd.bytes) || 0,
           stack: Array.isArray(nd.stack) ? [...nd.stack] : [],
           sea_refs: Array.isArray(nd.sea_refs) ? [...nd.sea_refs] : [],
+          loom_refs: Array.isArray(nd.loom_refs) ? [...nd.loom_refs] : [],
           parents: [],
           used_by: [],
           pins: uniqSorted(nd.pins || []),
@@ -541,6 +698,7 @@ export function mergeAtlases(...atlases) {
           cur.stack = [...nd.stack];
         }
         cur.sea_refs = uniqSorted([...(cur.sea_refs || []), ...(nd.sea_refs || [])]);
+        cur.loom_refs = uniqSorted([...(cur.loom_refs || []), ...(nd.loom_refs || [])]);
         if (!cur.bytes && nd.bytes) cur.bytes = Number(nd.bytes);
         if (cur.kind === 'program' && nd.kind && nd.kind !== 'program') cur.kind = nd.kind;
         if ((!cur.summary || cur.summary.startsWith('#!')) && nd.summary && !nd.summary.startsWith('#!')) {
@@ -637,7 +795,7 @@ export function searchAtlas(atlas, { query = '', kind = '', parent = '', pin = '
     scored.push({ score, nd });
   }
 
-  const kindRank = { tongue: 0, layer: 1, program: 2, catalog: 3 };
+  const kindRank = { tongue: 0, layer: 1, shard: 2, program: 3, catalog: 4 };
   scored.sort((a, b) => {
     if (b.score !== a.score) return b.score - a.score;
     const ka = kindRank[a.nd.kind] ?? 9;
@@ -709,6 +867,110 @@ export function inspectNode(atlas, ref) {
     used_by_nodes: (nd.used_by || []).map(summarize),
     closure: cl.ok ? cl.closure : [],
     missing_parents: cl.ok ? cl.missing : [],
+  };
+}
+
+// Negative-space counterfactual analysis over a `spell-atlas/1` DAG:
+// surfaces what DOESN'T exist yet between the occupied `/c/<sha256>` nodes.
+export function computeCounterfactualGaps(atlas) {
+  const nodes = (atlas && atlas.nodes) || {};
+  const list = Object.values(nodes);
+  const nameOf = (nd) => (nd.names && nd.names[0]) || ('/c/' + nd.sha256.slice(0, 12));
+  const bareOf = (nd) => nameOf(nd).replace(/\.spell$/, '');
+
+  const tongues = list.filter((n) => n.kind === 'tongue');
+  const layers = list.filter((n) => n.kind === 'layer');
+  const shards = list.filter((n) => n.kind === 'shard');
+  const programs = list.filter((n) => n.kind === 'program');
+
+  const orphanTongues = tongues
+    .filter((t) => (t.used_by || []).length === 0)
+    .map((t) => ({ name: nameOf(t), sha256: t.sha256, summary: t.summary }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  const loomSha = (layers.find((l) => bareOf(l) === 'loom') || {}).sha256 || '';
+  const prismSha = (layers.find((l) => bareOf(l) === 'prism') || {}).sha256 || '';
+  const monoliths = programs
+    .filter((p) => {
+      if ((p.bytes || 0) < 2048) return false;
+      const st = (p.stack || []).map((s) => String(s).replace(/\.spell$/, ''));
+      if (st.includes('loom') || st.includes('prism')) return false;
+      const ps = p.parents || [];
+      if ((loomSha && ps.includes(loomSha)) || (prismSha && ps.includes(prismSha))) return false;
+      return true;
+    })
+    .map((p) => ({ name: nameOf(p), sha256: p.sha256, bytes: p.bytes, stack: p.stack }))
+    .sort((a, b) => b.bytes - a.bytes);
+
+  const singleTonguePrograms = programs
+    .filter((p) => (p.stack || []).length === 1 && (p.loom_refs || []).length === 0)
+    .map((p) => ({ name: nameOf(p), sha256: p.sha256, tongue: p.stack[0] }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  // Uncrossed (layer x active tongue) combinations
+  const probeLayers = ['amber-crt', 'halftone', 'wiretap', 'frame', 'profile', 'interp', 'loom', 'prism'];
+  const probeTongues = ['c-kit', 'c-wasm', 'lua-wasm', 'md', 'coral-room', 'forth', 'tracker'];
+  const existingLayerShas = new Map();
+  const existingTongueShas = new Map();
+  for (const l of layers) existingLayerShas.set(bareOf(l), l.sha256);
+  for (const t of tongues) existingTongueShas.set(bareOf(t), t.sha256);
+
+  const progClosures = new Map();
+  for (const p of programs) {
+    const cl = computeClosure(atlas, p.sha256);
+    const s = new Set([...(p.parents || []), ...(p.stack || []), ...(p.loom_refs || [])]);
+    if (cl.ok) {
+      for (const nd of cl.closure) {
+        s.add(nd.sha256);
+        for (const nm of (nd.names || [])) s.add(nm.replace(/\.spell$/, ''));
+      }
+    }
+    progClosures.set(p.sha256, s);
+  }
+
+  const unexploredCrossings = [];
+  for (const lname of probeLayers) {
+    const lsha = existingLayerShas.get(lname);
+    if (!lsha) continue;
+    for (const tname of probeTongues) {
+      const tsha = existingTongueShas.get(tname);
+      if (!tsha) continue;
+      const hit = programs.some((p) => {
+        const ps = progClosures.get(p.sha256);
+        return (ps.has(lsha) || ps.has(lname)) && (ps.has(tsha) || ps.has(tname));
+      });
+      if (!hit) unexploredCrossings.push({ layer: lname, tongue: tname });
+    }
+  }
+
+  // Meaningful OCap pin intersections with 0 resident programs
+  const probePinSets = [
+    ['chan', 'compute'],
+    ['net', 'store'],
+    ['cas', 'chan'],
+    ['compute', 'proc'],
+    ['chan', 'store', 'net'],
+  ];
+  const pinVoids = [];
+  for (const req of probePinSets) {
+    const count = programs.filter((p) => req.every((r) => (p.pins || []).includes(r))).length;
+    if (count === 0) pinVoids.push(req);
+  }
+
+  return {
+    format: 'spell-gaps/1',
+    totals: {
+      nodes: list.length,
+      tongues: tongues.length,
+      layers: layers.length,
+      shards: shards.length,
+      programs: programs.length,
+    },
+    orphan_tongues: orphanTongues,
+    monoliths,
+    single_tongue_programs: singleTonguePrograms,
+    unexplored_crossings: unexploredCrossings,
+    pin_voids: pinVoids,
   };
 }
 
@@ -901,6 +1163,22 @@ async function runCli(argv) {
     return;
   }
 
+  if (cmd === 'gaps') {
+    const atlas = loadAtlasFromArg();
+    const g = computeCounterfactualGaps(atlas);
+    if (hasFlag('--json')) {
+      console.log(JSON.stringify(g, null, 2));
+    } else {
+      console.log(`spell-gaps/1 (negative space across ${g.totals.nodes} nodes: ${g.totals.tongues} tongues, ${g.totals.layers} layers, ${g.totals.shards} shards, ${g.totals.programs} programs)`);
+      console.log(`  orphan tongues (${g.orphan_tongues.length}): ${g.orphan_tongues.map((x) => x.name).join(', ') || '(none)'}`);
+      console.log(`  monoliths >=2KiB without loom seams (${g.monoliths.length}): ${g.monoliths.slice(0, 6).map((x) => `${x.name}(${x.bytes}B)`).join(', ') || '(none)'}`);
+      console.log(`  single-tongue programs (${g.single_tongue_programs.length}): ${g.single_tongue_programs.slice(0, 6).map((x) => `${x.name}[${x.tongue}]`).join(', ') || '(none)'}`);
+      console.log(`  unexplored layer x tongue crossings (${g.unexplored_crossings.length}): ${g.unexplored_crossings.slice(0, 8).map((x) => `${x.layer} x ${x.tongue}`).join(', ') || '(none)'}`);
+      console.log(`  empty OCap pin intersections (${g.pin_voids.length}): ${g.pin_voids.map((x) => x.join('+')).join(', ') || '(none)'}`);
+    }
+    return;
+  }
+
   if (cmd === 'verify') {
     const { atlas, allSpells } = buildRepoAtlas(ROOT);
     const target = getFlag('--file') ? JSON.parse(fs.readFileSync(getFlag('--file'), 'utf8')) : atlas;
@@ -948,6 +1226,7 @@ async function runCli(argv) {
   search  [query] [--kind K] [--parent P] [--pin X] Search nodes by name, hash, summary, parent, or pin
   inspect <name|sha256> [--file atlas.json]         Show node metadata, parents, reverse used_by & closure
   closure <name|sha256> [--file atlas.json]         Compute transitive /c/<sha256> dependency closure
+  gaps    [--file atlas.json] [--json]              Inspect negative-space counterfactual gaps in the Atlas
   verify  [--file atlas.json]                       Verify DAG consistency & SHA-256 content integrity
   pack    [--magic] [--out pack.gz]                 Build deterministic spell-pack/1 gzipped bundle
   merge   <a.json> <b.json> ... [--out merged.json] Merge multiple Atlases and/or CES /sea JSON exports`);

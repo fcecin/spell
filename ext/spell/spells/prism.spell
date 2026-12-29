@@ -1,0 +1,573 @@
+; ============================================================================
+; spells/prism.spell — Live Counterfactual Multi-World Runner (`#! prism`)
+;
+; Holds one base spell (or shared inline body) alongside 1..16 counterfactual
+; worlds — differing in `#! loom` seams, inline values, `#!` tongues, outer
+; wrapper layers, or attenuated capability pins — built directly over `loom`.
+;
+; Modes:
+;   - Interactive visual (`surface` or `crt` present, `mode != all`):
+;     Lazily boots each counterfactual world on demand, draws a thin pure-canvas
+;     world switcher bar at bottom-left (`1..9` direct keys, `[`/`]` across all
+;     1..16 worlds, or click — never colliding with `#! frame` at bottom-right),
+;     and isolates per-world boot errors into a readable diagnostic card so one
+;     failing counterfactual never crashes its sibling worlds.
+;   - Headless / `mode = all`:
+;     Evaluates ALL counterfactual worlds in one boot and returns a structured
+;     comparison map `{kind, count, active, worlds: [{index, label, ok, ...}],
+;     dispose!}`.
+;
+; Syntax:
+;   #! prism [base-ref]
+;   base   = <ref>
+;   loom   = <ref>                 ; default "loom" (auto-sealed by seal-closure)
+;   mode   = switch | all
+;   active = 0
+;   world "Dusk Earth"   palette=pal-dusk.shard  physics=grav-earth.shard
+;   world "Amber Zero-G" palette=pal-amber.shard physics=grav-zero.shard set:TITLE="ZERO G"
+;   world "Halftone"     wrap=halftone
+;   world "No Compute"   deny=compute
+;   ---
+;   <optional shared body when no base ref is given>
+; ============================================================================
+
+(fn (ctx)
+  (let ((_eq          =)
+        (_neq         !=)
+        (_add         +)
+        (_sub         -)
+        (_lt          <)
+        (_lte         <=)
+        (_gt          >)
+        (_gte         >=)
+        (_not         not)
+        (_nil?        nil?)
+        (_str?        str?)
+        (_list?       list?)
+        (_map?        map?)
+        (_fn?         fn?)
+        (_str         str)
+        (_to-str      to-str)
+        (_to-int      to-int)
+        (_str-len     str/len)
+        (_str-slice   str/slice)
+        (_str-trim    str/trim)
+        (_str-split   str/split)
+        (_str-join    str/join)
+        (_str-starts? str/starts-with?)
+        (_str-idx     str/index-of)
+        (_str-bytes   str/to-bytes)
+        (_list        list)
+        (_len         len)
+        (_nth         nth)
+        (_push        push)
+        (_concat      concat)
+        (_lslice      list/slice)
+        (_lsort       list/sort)
+        (_map         map)
+        (_get         get)
+        (_has?        has?)
+        (_assoc       assoc)
+        (_keys        keys)
+        (_min         min)
+        (_max         max)
+        (_error       error)
+        (PRISM_MAX_WORLDS 16)
+        (pins         (get ctx "pins"))
+        (orig-surf    (get pins "surface" nil))
+        (orig-crt     (get pins "crt" nil))
+        (body         (get ctx "body" ""))
+        (name         (get ctx "name" "prism.spell"))
+        (param        (str/trim (to-str (get ctx "param" ""))))
+        (raw          (get ctx "raw" ""))
+        (sub-boot     (get ctx "boot" nil)))
+
+    (when (_not (_fn? sub-boot))
+      (_error "E_FLOOR: prism.spell requires sub-boot capability"))
+    (when (_list? body)
+      (_error "E_FLOOR: prism.spell does not support binary body tapes"))
+
+    (defn parse-nonneg-int (s ctx-label)
+      (let ((t (_str-trim (_to-str s))))
+        (when (_eq (_str-len t) 0)
+          (_error (_str "E_BAD_HEADER: prism " ctx-label " requires an integer")))
+        (let ((bs (_str-bytes t)) (i 0))
+          (while (_lt i (_len bs))
+            (let ((b (_nth bs i)))
+              (when (or (_lt b 48) (_gt b 57))
+                (_error (_str "E_BAD_HEADER: prism invalid integer for " ctx-label ": " t))))
+            (set! i (_add i 1))))
+        (_to-int t)))
+
+    ; Tokenize a `world` line preserving `"quoted strings"` (including `key="val with spaces"`).
+    (defn split-world-tokens (s)
+      (let ((n (_str-len s)) (i 0) (toks (_list)) (cur (_list)) (inq false) (had-q false))
+        (while (_lt i n)
+          (let ((ch (_str-slice s i (_add i 1))))
+            (cond
+              ((and inq (_eq ch "\\") (_lt (_add i 1) n))
+               (let ((nx (_str-slice s (_add i 1) (_add i 2))))
+                 (cond
+                   ((_eq nx "n")  (set! cur (_push cur "\\n")))
+                   ((_eq nx "t")  (set! cur (_push cur "\\t")))
+                   ((_eq nx "\"") (set! cur (_push cur "\"")))
+                   ((_eq nx "\\") (set! cur (_push cur "\\\\")))
+                   (else          (set! cur (_push cur (_str "\\" nx)))))
+                 (set! i (_add i 2))))
+              ((_eq ch "\"")
+               (set! inq (_not inq))
+               (set! had-q true)
+               (set! i (_add i 1)))
+              ((and (_not inq) (or (_eq ch " ") (_eq ch "\t")))
+               (when (or (_gt (_len cur) 0) had-q)
+                 (set! toks (_push toks (_str-join cur "")))
+                 (set! cur (_list))
+                 (set! had-q false))
+               (set! i (_add i 1)))
+              (else
+               (set! cur (_push cur ch))
+               (set! i (_add i 1))))))
+        (when inq
+          (_error (_str "E_BAD_HEADER: prism unterminated quote in: " s)))
+        (when (or (_gt (_len cur) 0) had-q)
+          (set! toks (_push toks (_str-join cur ""))))
+        toks))
+
+    (defn parse-world-line (rest)
+      (let ((toks (split-world-tokens rest)))
+        (when (_eq (_len toks) 0)
+          (_error "E_BAD_HEADER: prism world directive requires a label"))
+        (let ((label (_nth toks 0))
+              (directives (_list))
+              (i 1)
+              (tn (_len toks)))
+          (while (_lt i tn)
+            (let ((tok (_nth toks i)))
+              (cond
+                ((_eq tok "nowrap")
+                 (set! directives (_push directives "nowrap")))
+                (else
+                 (let ((eq (_str-idx tok "=")))
+                   (when (_lte eq 0)
+                     (_error (_str "E_BAD_HEADER: prism bad world token '" tok "'")))
+                   (let ((k (_str-slice tok 0 eq))
+                         (v (_str-slice tok (_add eq 1))))
+                     (cond
+                       ((_eq k "tongue") (set! directives (_push directives (_str "tongue = " v))))
+                       ((_eq k "wrap")   (set! directives (_push directives (_str "wrap = " v))))
+                       ((_eq k "deny")   (set! directives (_push directives (_str "deny " v))))
+                       ((_eq k "drop")   (set! directives (_push directives (_str "drop " v))))
+                       ((_str-starts? k "set:")
+                        (set! directives (_push directives (_str "set " (_str-slice k 4) " = " v))))
+                       ((_str-starts? k "use:")
+                        (set! directives (_push directives (_str "use " (_str-slice k 4) " = " v))))
+                       ((_str-starts? k "alias:")
+                        (set! directives (_push directives (_str "alias " (_str-slice k 6) " = " v))))
+                       (else
+                        (set! directives (_push directives (_str "use " k " = " v))))))))))
+            (set! i (_add i 1)))
+          (_map "label" label "directives" directives))))
+
+    (defn parse-prism-doc ()
+      (let ((lines (_str-split (_to-str body) "\n"))
+            (sep -1)
+            (i 0)
+            (n 0))
+        (set! n (_len lines))
+        (while (and (_lt i n) (_lt sep 0))
+          (when (_eq (_str-trim (_nth lines i)) "---")
+            (set! sep i))
+          (set! i (_add i 1)))
+        (let ((hdr-end (if (_gte sep 0) sep n))
+              (has-body (_gte sep 0))
+              (shared-body (if (_gte sep 0) (_str-join (_lslice lines (_add sep 1) n) "\n") ""))
+              (base-ref param)
+              (loom-ref "loom")
+              (mode "")
+              (active-idx 0)
+              (worlds (_list))
+              (j 0))
+          (while (_lt j hdr-end)
+            (let ((ln (_str-trim (_nth lines j))))
+              (cond
+                ((or (_eq (_str-len ln) 0)
+                     (_str-starts? ln ";")
+                     (_str-starts? ln "//")
+                     (_str-starts? ln "#"))
+                 nil)
+                ((_str-starts? ln "world ")
+                 (set! worlds (_push worlds (parse-world-line (_str-slice ln 6)))))
+                (else
+                 (let ((eq (_str-idx ln "=")))
+                   (when (_lte eq 0)
+                     (_error (_str "E_BAD_HEADER: prism unknown directive: " ln)))
+                   (let ((k (_str-trim (_str-slice ln 0 eq)))
+                         (v (_str-trim (_str-slice ln (_add eq 1)))))
+                     (cond
+                       ((_eq k "base")
+                        (when (_eq (_str-len v) 0)
+                          (_error "E_BAD_HEADER: prism empty base directive"))
+                        (set! base-ref v))
+                       ((_eq k "loom")
+                        (when (_eq (_str-len v) 0)
+                          (_error "E_BAD_HEADER: prism empty loom directive"))
+                        (set! loom-ref v))
+                       ((_eq k "mode")
+                        (when (_not (or (_eq v "switch") (_eq v "all")))
+                          (_error (_str "E_BAD_HEADER: prism invalid mode '" v "' (expected switch or all)")))
+                        (set! mode v))
+                       ((_eq k "active")
+                        (set! active-idx (parse-nonneg-int v "active")))
+                       (else
+                        (_error (_str "E_BAD_HEADER: prism unknown directive: " ln)))))))))
+            (set! j (_add j 1)))
+          (when (_eq (_len worlds) 0)
+            (_error "E_BAD_HEADER: prism requires at least one 'world' declaration"))
+          (when (_gt (_len worlds) PRISM_MAX_WORLDS)
+            (_error (_str "E_BAD_HEADER: prism supports at most " PRISM_MAX_WORLDS " worlds")))
+          (when (and (_eq (_str-len base-ref) 0) (_not has-body))
+            (_error "E_BAD_HEADER: prism requires either 'base = <ref>' or a shared body after '---'"))
+          (let ((clamped-act (_max 0 (_min (_sub (_len worlds) 1) active-idx))))
+            (_map "base" base-ref
+                  "loom" loom-ref
+                  "mode" mode
+                  "active" clamped-act
+                  "worlds" worlds
+                  "has_body" has-body
+                  "body" shared-body)))))
+
+    (let ((doc (parse-prism-doc)))
+      (let ((base-ref   (_get doc "base"))
+            (loom-ref   (_get doc "loom"))
+            (mode-req   (_get doc "mode"))
+            (worlds     (_get doc "worlds"))
+            (wcount     (_len worlds))
+            (has-body   (_get doc "has_body"))
+            (shared-b   (_get doc "body"))
+            (has-disp   (or (_fn? orig-surf) (_fn? orig-crt))))
+
+        (defn build-world-src (wspec)
+          (let ((hdr (if (_gt (_str-len base-ref) 0)
+                       (_str "#! " loom-ref " " base-ref)
+                       (_str "#! " loom-ref)))
+                (dirs (_get wspec "directives")))
+            (let ((lines (_concat (_list hdr) dirs)))
+              (if has-body
+                (_str (_str-join lines "\n") "\n---\n" shared-b)
+                (_str (_str-join lines "\n") "\n")))))
+
+        ; ---- Mode A: Headless or explicit `mode = all` (evaluate ALL counterfactual worlds!) ----
+        (if (or (_eq mode-req "all") (_not has-disp))
+          (let ((results (_list)) (i 0))
+            (while (_lt i wcount)
+              (let ((w (_nth worlds i)))
+                (let ((lbl (_get w "label"))
+                      (wsrc (build-world-src w))
+                      (wname (_str name "#" i ":" lbl)))
+                  (let ((entry
+                          (try
+                            (let ((val (sub-boot wsrc wname pins)))
+                              (let ((lin (if (and (_map? val) (_fn? (_get val "lineage" nil)))
+                                           ((_get val "lineage"))
+                                           (_list wname)))
+                                    (seams (if (_map? val) (_get val "loom_seams" (_get val "seams" nil)) nil)))
+                                (_map "index"   i
+                                      "label"   lbl
+                                      "ok"      true
+                                      "value"   val
+                                      "err"     ""
+                                      "lineage" lin
+                                      "seams"   seams)))
+                            (catch e
+                              (_map "index"   i
+                                    "label"   lbl
+                                    "ok"      false
+                                    "value"   nil
+                                    "err"     (_to-str e)
+                                    "lineage" (_list "prism.spell" wname)
+                                    "seams"   nil)))))
+                    (set! results (_push results entry)))))
+              (set! i (_add i 1)))
+            (_map "kind"    "prism"
+                  "name"    name
+                  "count"   wcount
+                  "active"  (_get doc "active")
+                  "worlds"  results
+                  "dispose!" (fn ()
+                    (for (r results)
+                      (let ((v (_get r "value" nil)))
+                        (when (and (_map? v) (_fn? (_get v "dispose!" nil)))
+                          (try ((_get v "dispose!")) (catch _ nil))))))
+                  "pins"    (fn () (_lsort (_keys pins)))
+                  "lineage" (fn () (_list "prism.spell" name))))
+
+          ; ---- Mode B: Interactive Live Canvas World-Switcher (`1..9`, `[` `]`, click pills) ----
+          (let ((active-idx (_get doc "active"))
+                (cache (_map))
+                (draw-w 640)
+                (draw-h 400)
+                (has-resized false)
+                (vp-w 640)
+                (vp-h 400)
+                (hov-idx -1))
+
+            (defn update-dims! (fw fh)
+              (let ((w (_to-int fw)) (h (_to-int fh)))
+                (if (or (_gt w 640) (_gt h 400))
+                  (do (set! draw-w w) (set! draw-h h))
+                  (do (set! draw-w 640) (set! draw-h 400)))))
+
+            (defn wrap-pins ()
+              (if (_fn? orig-surf)
+                (_assoc pins "surface"
+                  (fn (cmd args)
+                    (when (and (_eq cmd "blit") (_gte (_len args) 4))
+                      (update-dims! (_nth args 2) (_nth args 3)))
+                    (orig-surf cmd args)))
+                pins))
+
+            (defn call-child-hook! (ci h args)
+              (when (and (_map? ci) (_fn? (_get ci "hook!" nil)))
+                (let ((has-fn (_get ci "has-hook?" nil)))
+                  (when (or (_not (_fn? has-fn)) (has-fn h))
+                    ((_get ci "hook!") h args)))))
+
+            (defn ensure-world! (idx)
+              (let ((k (_to-str idx)))
+                (if (_has? cache k)
+                  (_get cache k)
+                  (let ((w (_nth worlds idx)))
+                    (let ((lbl (_get w "label"))
+                          (wsrc (build-world-src w))
+                          (wname (_str name "#" idx ":" lbl)))
+                      (let ((rec
+                              (try
+                                (let ((ci (sub-boot wsrc wname (wrap-pins))))
+                                  (when has-resized
+                                    (try (call-child-hook! ci "resize" (_list vp-w vp-h)) (catch _ nil)))
+                                  (_map "ok" true "label" lbl "inst" ci "err" ""))
+                                (catch e
+                                  (_map "ok" false "label" lbl "inst" nil "err" (_to-str e))))))
+                        (set! cache (_assoc cache k rec))
+                        rec))))))
+
+            (defn short-label (i lbl)
+              (let ((txt (_str (_add i 1) ":" lbl)))
+                (if (_gt (_str-len txt) 14) (_str-slice txt 0 14) txt)))
+
+            ; Window visible pills around `active-idx` so worlds past the bar width
+            ; stay visible and clickable when navigating with `[` / `]`.
+            (defn pill-rects ()
+              (let ((rects (_list))
+                    (x 8)
+                    (y (_sub draw-h 24))
+                    (max-x (_sub draw-w 94))
+                    (start 0))
+                (when (_gt active-idx 0)
+                  (let ((need 8) (k 0))
+                    (while (_lte k active-idx)
+                      (let ((txt (short-label k (_get (_nth worlds k) "label"))))
+                        (set! need (_add need (_add (_add (_to-int (* (_str-len txt) 6)) 12) 4))))
+                      (set! k (_add k 1)))
+                    (while (and (_gt need max-x) (_lt start active-idx))
+                      (let ((txt (short-label start (_get (_nth worlds start) "label"))))
+                        (set! need (_sub need (_add (_add (_to-int (* (_str-len txt) 6)) 12) 4))))
+                      (set! start (_add start 1)))))
+                (let ((i start) (overflow 0))
+                  (while (_lt i wcount)
+                    (let ((w (_nth worlds i)))
+                      (let ((txt (short-label i (_get w "label"))))
+                        (let ((pw (_add (_to-int (* (_str-len txt) 6)) 12)))
+                          (if (_lte (_add x pw) max-x)
+                            (do
+                              (set! rects (_push rects (_map "idx" i "x" x "y" y "w" pw "h" 18 "txt" txt)))
+                              (set! x (_add x (_add pw 4))))
+                            (set! overflow (_add overflow 1))))))
+                    (set! i (_add i 1)))
+                  (_map "rects" rects "start" start "overflow" overflow))))
+
+            (defn hit-pill (mx my)
+              (let ((rects (_get (pill-rects) "rects")) (hit -1) (i 0))
+                (while (and (_lt i (_len rects)) (_lt hit 0))
+                  (let ((r (_nth rects i)))
+                    (let ((rx (_get r "x")) (ry (_get r "y")) (rw (_get r "w")) (rh (_get r "h")))
+                      (when (and (_gte mx rx) (_lt mx (_add rx rw))
+                                 (_gte my ry) (_lt my (_add ry rh)))
+                        (set! hit (_get r "idx")))))
+                  (set! i (_add i 1)))
+                hit))
+
+            (defn draw-bar! ()
+              (let ((pr (pill-rects)))
+                (let ((rects (_get pr "rects"))
+                      (ovf   (_get pr "overflow")))
+                  (if (_fn? orig-surf)
+                    (let ((ops (_list)))
+                      (for (r rects)
+                        (let ((idx (_get r "idx"))
+                              (rx  (_get r "x"))
+                              (ry  (_get r "y"))
+                              (rw  (_get r "w"))
+                              (rh  (_get r "h"))
+                              (txt (_get r "txt"))
+                              (rec (_get cache (_to-str idx) nil)))
+                          (let ((is-act (_eq idx active-idx))
+                                (is-hov (_eq idx hov-idx))
+                                (is-err (and (_map? rec) (_not (_get rec "ok" true)))))
+                            (let ((bg (cond (is-act "#1a384a")
+                                            (is-hov "#1c2434")
+                                            (else   "#0c0f16")))
+                                  (bd (cond (is-err "#f87171")
+                                            (is-act "#5ce1e6")
+                                            (is-hov "#94a3b8")
+                                            (else   "#3c4a62")))
+                                  (fg (cond (is-err "#fca5a5")
+                                            (is-act "#ffffff")
+                                            (else   "#c8d4e4"))))
+                              (set! ops (_push ops (_list "rect" rx ry rw rh bg true)))
+                              (set! ops (_push ops (_list "rect" rx ry rw rh bd false)))
+                              (set! ops (_push ops (_list "text" (_add rx 6) (_add ry 5) txt fg 1 "5x7")))))))
+                      (when (and (_gt ovf 0) (_gt (_len rects) 0))
+                        (let ((last-r (_nth rects (_sub (_len rects) 1))))
+                          (let ((ox (_add (_get last-r "x") (_add (_get last-r "w") 4)))
+                                (oy (_get last-r "y")))
+                            (when (_lte (_add ox 24) (_sub draw-w 88))
+                              (set! ops (_push ops (_list "text" ox (_add oy 5) (_str "+" ovf) "#94a3b8" 1 "5x7")))))))
+                      (when (_gt (_len ops) 0)
+                        (orig-surf "draw" (_list ops))))
+                    (when (_fn? orig-crt)
+                      (let ((bar (_list)) (i 0))
+                        (while (_lt i wcount)
+                          (let ((lbl (short-label i (_get (_nth worlds i) "label"))))
+                            (set! bar (_push bar (if (_eq i active-idx) (_str "[" lbl "]") lbl))))
+                          (set! i (_add i 1)))
+                        (let ((line (_str-join bar "  "))
+                              (cmode (try (orig-crt "info_mode" (_list)) (catch _ "video"))))
+                          (if (_eq cmode "text")
+                            (orig-crt "tputs" (_list 0 24 (if (_gt (_str-len line) 80) (_str-slice line 0 80) line) "#0d1117" "#5ce1e6"))
+                            (let ((cvh (try (_to-int (orig-crt "vh" (_list))) (catch _ draw-h))))
+                              (orig-crt "text" (_list 8 (_max 4 (_sub cvh 12)) line "#5ce1e6" 1 "8x8")))))))))))
+
+            (defn draw-err-card! (rec)
+              (let ((lbl (_get rec "label"))
+                    (err (_get rec "err")))
+                (if (_fn? orig-surf)
+                  (orig-surf "draw"
+                    (_list
+                      (_list
+                        (_list "rect" 0 0 draw-w draw-h "#0d1018" true)
+                        (_list "rect" 36 72 (_sub draw-w 72) 136 "#181d2a" true)
+                        (_list "rect" 36 72 (_sub draw-w 72) 136 "#f87171" false)
+                        (_list "text" 52 90 (_str "COUNTERFACTUAL WORLD FAILED: " lbl) "#fca5a5" 1 "8x8")
+                        (_list "text" 52 118 (if (_gt (_str-len err) 72) (_str-slice err 0 72) err) "#f1f5f9" 1 "5x7")
+                        (_list "text" 52 158 "Click another world tab below or press 1..9 / [ ]" "#94a3b8" 1 "5x7"))))
+                  (when (_fn? orig-crt)
+                    (let ((cmode (try (orig-crt "info_mode" (_list)) (catch _ "video"))))
+                      (if (_eq cmode "text")
+                        (do
+                          (orig-crt "clear" (_list "#0d1018"))
+                          (orig-crt "tputs" (_list 2 4 (_str "WORLD FAILED: " lbl) "#fca5a5" "#0d1018"))
+                          (orig-crt "tputs" (_list 2 6 (if (_gt (_str-len err) 74) (_str-slice err 0 74) err) "#f1f5f9" "#0d1018")))
+                        (do
+                          (orig-crt "clear" (_list "#0d1018"))
+                          (orig-crt "text" (_list 16 40 (_str "WORLD FAILED: " lbl) "#fca5a5" 1 "8x8"))
+                          (orig-crt "text" (_list 16 64 (if (_gt (_str-len err) 70) (_str-slice err 0 70) err) "#f1f5f9" 1 "8x8")))))))))
+
+            (defn switch-to! (nidx)
+              (when (and (_gte nidx 0) (_lt nidx wcount))
+                (set! active-idx nidx)
+                (ensure-world! active-idx)))
+
+            ; Eagerly boot initial active world
+            (ensure-world! active-idx)
+
+            (defn cur-rec () (ensure-world! active-idx))
+            (defn cur-inst () (let ((r (cur-rec))) (if (_get r "ok") (_get r "inst") nil)))
+
+            (_map "kind"    "prism"
+                  "clocks"  (_str "Prism (" wcount " counterfactual worlds)")
+                  "fps"     60
+                  "has-hook?" (fn (h)
+                    (if (or (_eq h "draw") (_eq h "key") (_eq h "mouse") (_eq h "tick") (_eq h "resize") (_eq h "sync_store"))
+                      true
+                      (let ((ci (cur-inst)))
+                        (if (and (_map? ci) (_fn? (_get ci "has-hook?" nil)))
+                          ((_get ci "has-hook?") h)
+                          false))))
+                  "hook!" (fn (h args)
+                    (cond
+                      ((_eq h "draw")
+                       (let ((r (cur-rec)))
+                         (if (_get r "ok")
+                           (call-child-hook! (_get r "inst") "draw" args)
+                           (draw-err-card! r)))
+                       (draw-bar!))
+                      ((_eq h "tick")
+                       (call-child-hook! (cur-inst) "tick" args))
+                      ((_eq h "resize")
+                       (when (_gte (_len args) 2)
+                         (set! has-resized true)
+                         (set! vp-w (_to-int (_nth args 0)))
+                         (set! vp-h (_to-int (_nth args 1)))
+                         (update-dims! vp-w vp-h))
+                       (call-child-hook! (cur-inst) "resize" args))
+                      ((_eq h "key")
+                       (let ((k   (if (_gte (_len args) 1) (_to-str (_nth args 0)) ""))
+                             (act (if (_gte (_len args) 2) (_to-str (_nth args 1)) "down")))
+                         (let ((handled false))
+                           (when (_eq act "down")
+                             (cond
+                               ((_eq k "[")
+                                (switch-to! (if (_gt active-idx 0) (_sub active-idx 1) (_sub wcount 1)))
+                                (set! handled true))
+                               ((_eq k "]")
+                                (switch-to! (if (_lt (_add active-idx 1) wcount) (_add active-idx 1) 0))
+                                (set! handled true))
+                               ((and (_eq (_str-len k) 1) (_gte k "1") (_lte k "9"))
+                                (let ((d (_sub (_to-int k) 1)))
+                                  (when (_lt d wcount)
+                                    (switch-to! d)
+                                    (set! handled true))))
+                               (else nil)))
+                           (when (_not handled)
+                             (call-child-hook! (cur-inst) "key" args)))))
+                      ((_eq h "mouse")
+                       (let ((act (if (_gte (_len args) 1) (_to-str (_nth args 0)) ""))
+                             (vx  (if (_gte (_len args) 3) (_to-int (_nth args 2)) -1))
+                             (vy  (if (_gte (_len args) 4) (_to-int (_nth args 3)) -1)))
+                         (let ((hp (hit-pill vx vy)))
+                           (set! hov-idx hp)
+                           (if (and (_gte hp 0) (_eq act "down"))
+                             (switch-to! hp)
+                             (call-child-hook! (cur-inst) "mouse" args)))))
+                      (else
+                       (call-child-hook! (cur-inst) h args))))
+                  "dispose!" (fn ()
+                    (for (k (_keys cache))
+                      (let ((rec (_get cache k)))
+                        (let ((ci (_get rec "inst" nil)))
+                          (when (and (_map? ci) (_fn? (_get ci "dispose!" nil)))
+                            (try ((_get ci "dispose!")) (catch _ nil)))))))
+                  "root_name" (fn () name)
+                  "tape"      (fn () raw)
+                  "lineage"   (fn ()
+                    (let ((ci (cur-inst)))
+                      (if (and (_map? ci) (_fn? (_get ci "lineage" nil)))
+                        (_concat (_list "prism.spell") ((_get ci "lineage")))
+                        (_list "prism.spell" name))))
+                  "pins"      (fn () (_lsort (_keys pins)))
+                  "readers"   (fn () (_list (_list "prism" (_str wcount " worlds"))))
+                  "user_ops"  (fn () (_list))
+                  "reg_list"  (fn () (_list "active" "count" "label" "err"))
+                  "reg"       (fn (k)
+                    (let ((r (cur-rec)))
+                      (cond
+                        ((_eq k "active") active-idx)
+                        ((_eq k "count")  wcount)
+                        ((_eq k "label")  (_get r "label" ""))
+                        ((_eq k "err")    (_get r "err" ""))
+                        (else
+                         (let ((ci (_get r "inst" nil)))
+                           (if (and (_map? ci) (_fn? (_get ci "reg" nil)))
+                             ((_get ci "reg") k)
+                             nil)))))))))))))

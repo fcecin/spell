@@ -1,0 +1,8 @@
+#! shard c99
+/* Dusk cyan/indigo palette shard for `#! loom` C99/WASM32 spells */
+int pal_bg(void)     { return rgb(11, 14, 22); }
+int pal_grid(void)   { return rgb(22, 28, 42); }
+int pal_accent(void) { return rgb(92, 225, 230); }
+int pal_body(void)   { return rgb(244, 212, 118); }
+int pal_trail(void)  { return rgb(58, 128, 168); }
+int pal_text(void)   { return rgb(214, 226, 240); }

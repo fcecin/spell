@@ -1,0 +1,8 @@
+#! shard c99
+/* Warm P3 phosphor amber palette shard for `#! loom` C99/WASM32 spells */
+int pal_bg(void)     { return rgb(18, 11, 4); }
+int pal_grid(void)   { return rgb(40, 24, 8); }
+int pal_accent(void) { return rgb(255, 178, 48); }
+int pal_body(void)   { return rgb(255, 232, 148); }
+int pal_trail(void)  { return rgb(164, 92, 20); }
+int pal_text(void)   { return rgb(255, 204, 112); }

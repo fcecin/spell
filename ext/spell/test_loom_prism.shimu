@@ -1,0 +1,560 @@
+; ============================================================================
+; ext/spell/test_loom_prism.shimu — Exhaustive Test Suite for `#! shard`,
+; `#! loom`, `#! prism`, and Multi-Ref DAG `boot/seal-closure`
+;
+; Covers:
+;   1. `#! shard` headless metadata + visual CRT/surface zero-dead-end fallback
+;   2. Polyglot `#! loom` weaving across 4 tongues (pure shard, Markdown +
+;      hygienic `@{slot}`, Forth, and real 60 FPS C99->WASM32 `c-kit`)
+;   3. Content-addressed diamond deduplication by True Name (emitted ONCE!)
+;   4. Transitive counterfactual re-binding (`#! loom <target>` propagating
+;      overrides down nested shards without editing original bytes)
+;   5. Legacy non-loom counterfactual swap (`#! loom manifesto.md.spell` with
+;      `tongue = xray`, `wrap = amber-crt`, `nowrap`, `deny compute`)
+;   6. `set`, `drop`, `alias`, and hygienic single-pass `@{slot}` scoping
+;   7. Security / fail-closed: `E_INTEGRITY`, `E_CYCLE` (use + reweave),
+;      `E_DEPTH`, `E_FUEL` (billion-laughs bomb), `E_BAD_HEADER`, `E_NO_PIN`
+;      (monotonic `deny` attenuation), `E_FLOOR` (binary shard in text weave)
+;   8. `boot/seal-closure` multi-ref DAG sealing of BOTH `#! loom` and
+;      `#! prism` -> 100% `/c/<sha256>` CAS-only boot + 1-bit tamper `E_INTEGRITY`
+;   9. `#! prism` headless `mode = all` (5 counterfactuals incl. isolated
+;      `E_NO_PIN`) + interactive visual switching (`1..5`, `[`, `]`, click)
+;      + `orbit-loom.c.spell` & `orbit-prism.spell` real C99->WASM32 compile!
+; ============================================================================
+
+(def _LP_ROOT
+  (let ((sp (try (sys/script-path) (catch _ "")))
+        (sd (try (sys/script-dir) (catch _ ""))))
+    (path/dirname
+      (path/dirname
+        (cond
+          ((and (str? sp) (> (str/len sp) 0)) (path/dirname (try (fs/realpath sp) (catch _ sp))))
+          ((and (str? sd) (> (str/len sd) 0)) sd)
+          (else (path/join (sys/cwd) "ext/spell")))))))
+
+(def _SPELLS_DIR (path/join _LP_ROOT "ext/spell/spells"))
+(load (path/join _LP_ROOT "ext/spell/vmsdk.shimu"))
+(load (path/join _LP_ROOT "ext/spell/machine.shimu"))
+(load (path/join _LP_ROOT "ext/spell/boot.shimu"))
+(load (path/join _LP_ROOT "ext/spell/cloud.shimu"))
+
+(def _P 0)
+(def _F 0)
+
+(defn check (label cond)
+  (if cond
+    (set! _P (+ _P 1))
+    (do
+      (set! _F (+ _F 1))
+      (eprintln (str "FAIL [" label "]")))))
+
+(defn check-eq (label got exp)
+  (if (= got exp)
+    (set! _P (+ _P 1))
+    (do
+      (set! _F (+ _F 1))
+      (eprintln (str "FAIL [" label "]: got=" (repr got) " exp=" (repr exp))))))
+
+(defn check-err (label err-prefix thunk)
+  (let ((got (try (do (thunk) "OK") (catch e (to-str e)))))
+    (if (str/starts-with? got err-prefix)
+      (set! _P (+ _P 1))
+      (do
+        (set! _F (+ _F 1))
+        (eprintln (str "FAIL [" label "]: expected '" err-prefix "', got=" (repr got)))))))
+
+; Helper: overlay resolver (in-memory store first, fallback to `_SPELLS_DIR`)
+(defn make-res (mem)
+  (fn (ref)
+    (let ((k (str/trim (to-str ref))))
+      (cond
+        ((has? mem k) (list k (get mem k)))
+        ((has? mem (str k ".spell")) (list (str k ".spell") (get mem (str k ".spell"))))
+        (else (boot/resolve-file _SPELLS_DIR k))))))
+
+; Helper: CAS-only resolver (STRICTLY `/c/<sha256>`, ZERO symbolic names!)
+(defn make-cas-res (blobs)
+  (fn (ref)
+    (let ((k (str/trim (to-str ref))))
+      (if (has? blobs k)
+        (list k (get blobs k))
+        (error (str "E_NOT_FOUND: CAS-only resolver has no '" k "'"))))))
+
+; Helper: count non-overlapping occurrences of `sub` in `s`
+(defn count-sub (s sub)
+  (let ((rem s) (cnt 0) (done false) (slen (str/len sub)))
+    (while (not done)
+      (let ((i (str/index-of rem sub)))
+        (if (< i 0)
+          (set! done true)
+          (do
+            (set! cnt (+ cnt 1))
+            (set! rem (str/slice rem (+ i slen)))))))
+    cnt))
+
+; Helper: headless visual pins (real vmsdk CRT + surface + optional C99->WASM32 compute)
+(defn make-visual-pins (with-compute)
+  (let ((hw (vmsdk/new (map "backend" "headless" "audio" false)))
+        (hw-ref (map "get" (fn () hw) "set" (fn (nh) (set! hw nh) nh)))
+        (crt-pin (vmsdk/pin hw-ref))
+        (surf-mgr (cloud/new-surface-manager (map "backend" "headless" "max_surfaces" 8)))
+        (root-surf ((get surf-mgr "open!") (map "w" 640 "h" 400 "title" "Test" "root" true) true))
+        (clock-pin (fn (c _a) (if (or (= c "mono-ms") (= c "now")) 1000 0)))
+        (base (map "surface" root-surf "crt" crt-pin "clock" clock-pin)))
+    (if (and with-compute (defined? cc/compile))
+      (assoc base "compute"
+        (fn (cmd av)
+          (cond
+            ((= cmd "has-exec?") false)
+            ((and (= cmd "compile-c") (> (len av) 0))
+             (cc/compile (to-str (nth av 0)) (map "target" "wasm32" "preamble" false "c99" true "long64" true)))
+            (else (error (str "E_NO_PIN: unsupported compute cmd " cmd))))))
+      base)))
+
+; ============================================================================
+; 1. `#! shard` headless metadata & visual CRT fallback (zero dead ends)
+; ============================================================================
+(let ((sh (boot/run "#! shard c99\nint answer(void) { return 42; }\n" "ans.shard.spell" (map) _SPELLS_DIR)))
+  (check-eq "shard headless kind=shard" (get sh "kind") "shard")
+  (check-eq "shard headless param=c99" (get sh "param") "c99")
+  (check-eq "shard headless body preserved" (get sh "body") "int answer(void) { return 42; }\n"))
+
+(let ((vpins (make-visual-pins false)))
+  (let ((shv (boot/run "#! shard md\nHello shard world\nLine 2\n" "doc.shard.spell" vpins _SPELLS_DIR)))
+    (check-eq "shard visual clocks=0-clock (shard)" (get shv "clocks") "0-clock (shard)")
+    ((get shv "hook!") "draw" (list))
+    ((get shv "hook!") "key" (list "down" "down" "" 0))
+    (check "shard visual draw & key hooks run cleanly" true)))
+
+; ============================================================================
+; 2. Diamond Deduplication + Transitive Counterfactual Re-Binding (`#! loom`)
+; ============================================================================
+(let ((mem (map
+        "math.shard"   "#! shard c99\n/* MATH_UNIQUE */\nint sq(int x) { return x * x; }\n"
+        "math-alt.shard" "#! shard c99\n/* MATH_ALT */\nint sq(int x) { return x * x + 1; }\n"
+        "left.loom"    "#! loom\nuse math = math.shard\n---\nint left_fn(int x) { return sq(x) + 10; }\n"
+        "right.loom"   "#! loom\nuse math = math.shard\n---\nint right_fn(int x) { return sq(x) + 20; }\n"
+        "app.loom"     "#! loom\nuse left = left.loom\nuse right = right.loom\nset TAG = BASE\n---\n/* @{TAG} */\nint main_calc(int x) { return left_fn(x) + right_fn(x); }\n"
+        "reweave.loom" "#! loom app.loom\nuse math = math-alt.shard\nset TAG = COUNTERFACTUAL\n")))
+  (let ((res (make-res mem)))
+    (let ((base (boot/load "app.loom" (map) _SPELLS_DIR (map "resolve" res))))
+      (let ((w (get base "woven")))
+        (check-eq "diamond dedup: shared math shard emitted ONCE" (count-sub w "MATH_UNIQUE") 1)
+        (check "topological order: math before left_fn"
+               (< (str/index-of w "MATH_UNIQUE") (str/index-of w "left_fn")))
+        (check "topological order: math before right_fn"
+               (< (str/index-of w "MATH_UNIQUE") (str/index-of w "right_fn")))
+        (check "inline set TAG=BASE transcluded" (str/contains? w "/* BASE */"))))
+
+    ; Transitive counterfactual reweave replaces `math` inside BOTH `left` and `right` without editing app/left/right!
+    (let ((cf (boot/load "reweave.loom" (map) _SPELLS_DIR (map "resolve" res))))
+      (let ((w (get cf "woven")))
+        (check-eq "transitive reweave: original MATH_UNIQUE gone" (count-sub w "MATH_UNIQUE") 0)
+        (check-eq "transitive reweave: MATH_ALT emitted ONCE across diamond" (count-sub w "MATH_ALT") 1)
+        (check "transitive reweave: TAG overridden to COUNTERFACTUAL" (str/contains? w "/* COUNTERFACTUAL */"))
+        (check "transitive reweave: left_fn & right_fn intact"
+               (and (str/contains? w "left_fn") (str/contains? w "right_fn")))))))
+
+; ============================================================================
+; 3. Hygienic Single-Pass `@{slot}`, `drop`, and Scoped `alias`
+; ============================================================================
+(let ((mem (map
+        "a.shard" "#! shard text\nLITERAL @{b} STAY_RAW"
+        "b.shard" "#! shard text\nSECRET_B"
+        "c.shard" "#! shard text\nDROPPABLE_TEXT")))
+  (let ((res (make-res mem)))
+    (let ((out (boot/run
+                 (str "#! loom\n"
+                      "alias aa = a.shard\n"
+                      "use a = aa\n"
+                      "use b = b.shard\n"
+                      "use c = c.shard\n"
+                      "drop c\n"
+                      "set nl = LINE1\\nLINE2\n"
+                      "---\n"
+                      "A=[@{a}] B=[@{b}] C=[@{c}] NL=[@{nl}] UNK=[@{unknown}]\n")
+                 "hygiene.loom" (map) _SPELLS_DIR (map "resolve" res))))
+      (let ((w (get out "woven")))
+        (check "hygienic single-pass: @{b} inside shard a is NOT expanded to SECRET_B"
+               (str/contains? w "A=[LITERAL @{b} STAY_RAW]"))
+        (check "own @{b} still expands cleanly" (str/contains? w "B=[SECRET_B]"))
+        (check "drop silences slot cleanly" (and (str/contains? w "C=[]") (not (str/contains? w "DROPPABLE_TEXT"))))
+        (check "set unescapes \\n cleanly" (str/contains? w "NL=[LINE1\nLINE2]"))
+        (check "unknown @{unknown} preserved verbatim" (str/contains? w "UNK=[@{unknown}]"))))))
+
+; ============================================================================
+; 4. Polyglot Tongues (Markdown + Forth + Legacy Counterfactual `#!` Swap!)
+; ============================================================================
+(let ((vpins (make-visual-pins false))
+      (mem (map "intro.shard" "#! shard md\n# Woven Title\nBody from shard.")))
+  (let ((res (make-res mem)))
+    ; Markdown woven from shard
+    (let ((md-inst (boot/run "#! loom\ntongue = md\nuse intro = intro.shard\nset FOOT = Footer Note\n---\n@{intro}\n\n@{FOOT}\n"
+                             "doc.loom" vpins _SPELLS_DIR (map "resolve" res))))
+      (check "loom->md boots cleanly with lineage including loom.spell & md.spell"
+             (and (list/contains? ((get md-inst "lineage")) "loom.spell")
+                  (list/contains? ((get md-inst "lineage")) "md.spell")))
+      ((get md-inst "hook!") "draw" (list)))
+
+    ; Legacy counterfactual `#!` swap: take unmodified `manifesto.md.spell` (`#! md`) -> wrap with `amber-crt`!
+    (let ((cf-amber (boot/run "#! loom manifesto.md.spell\nwrap = amber-crt\n"
+                              "cf-amber.loom" vpins _SPELLS_DIR (map "resolve" res))))
+      (check "legacy counterfactual wrap adds amber-crt over unmodified manifesto.md.spell"
+             (and (list/contains? ((get cf-amber "lineage")) "loom.spell")
+                  (list/contains? ((get cf-amber "lineage")) "amber-crt.spell")
+                  (list/contains? ((get cf-amber "lineage")) "md.spell")))
+      ((get cf-amber "hook!") "draw" (list)))
+
+    ; Legacy `nowrap`: strip `amber-crt` from `amber-budget.csv.spell` (`#! amber-crt\n#! csv-sheet`)!
+    (let ((cf-strip (boot/run "#! loom amber-budget.csv.spell\nnowrap\n"
+                              "cf-strip.loom" vpins _SPELLS_DIR (map "resolve" res))))
+      (check "legacy nowrap strips outer amber-crt while keeping csv-sheet"
+             (and (not (list/contains? ((get cf-strip "lineage")) "amber-crt.spell"))
+                  (list/contains? ((get cf-strip "lineage")) "csv-sheet.spell"))))
+
+    ; Forth polyglot weave!
+    (let ((fmem (map "fword.shard" "#! shard forth\ndef double dup + end\n")))
+      (let ((fres (make-res fmem)))
+        (let ((finst (boot/run "#! loom\ntongue = forth\nuse w = fword.shard\n---\n21 double \" ans\" store\ndef on-draw \" #000000\" hw.clear end\n"
+                               "f.loom" vpins _SPELLS_DIR (map "resolve" fres))))
+          (check "loom->forth boots cleanly with woven Forth word"
+                 (and (list/contains? ((get finst "lineage")) "loom.spell")
+                      (list/contains? ((get finst "lineage")) "forth.spell")
+                      (= ((get finst "reg") "ans") 42)))
+          ((get finst "hook!") "draw" (list)))))))
+
+; ============================================================================
+; 5. Real 60 FPS C99->WASM32 Dogfood: `orbit-loom.c.spell` & `orbit-prism.spell`
+; ============================================================================
+(when (defined? cc/compile)
+  (let ((vpins (make-visual-pins true)))
+    (let ((orb (boot/load "orbit-loom.c.spell" vpins _SPELLS_DIR)))
+      (check "orbit-loom.c.spell weaves shards and compiles to real WASM32 via c-kit"
+             (and (list/contains? ((get orb "lineage")) "loom.spell")
+                  (list/contains? ((get orb "lineage")) "c-kit.spell")
+                  (list/contains? ((get orb "lineage")) "c-wasm.spell")))
+      (check "orbit-loom.c.spell records palette, physics, TITLE seams"
+             (>= (len (get orb "loom_seams" (list))) 3)))
+
+    ; Reweave `orbit-loom.c.spell` counterfactually with amber palette + zero gravity!
+    (let ((orb-cf (boot/run
+                    "#! loom orbit-loom.c.spell\nuse palette = pal-amber.shard\nuse physics = grav-zero.shard\nset TITLE = MOON TEST\n"
+                    "orb-cf.spell" vpins _SPELLS_DIR)))
+      (check "counterfactual reweave of orbit-loom compiles to WASM32 cleanly"
+             (and (str/contains? (get orb-cf "loom_woven" "") "MOON TEST")
+                  (str/contains? (get orb-cf "loom_woven" "") "Zero-gravity")
+                  (not (str/contains? (get orb-cf "loom_woven" "") "Central-well")))))
+
+    ; `orbit-prism.spell`: ALL 5 counterfactual worlds evaluated via mode=all!
+    (let ((prism-all-src (str "#! prism orbit-loom.c.spell\nmode = all\n"
+                              "world \"Dusk Earth\"\n"
+                              "world \"Amber Zero-G\"  palette=pal-amber.shard physics=grav-zero.shard set:TITLE=\"ZERO G\"\n"
+                              "world \"Acid Halftone\" palette=pal-acid.shard  wrap=halftone\n"
+                              "world \"Amber CRT\"     wrap=amber-crt\n"
+                              "world \"No Compute\"    deny=compute\n")))
+      (let ((pa (boot/run prism-all-src "orbit-prism-all.spell" vpins _SPELLS_DIR)))
+        (let ((ws (get pa "worlds")))
+          (check-eq "orbit-prism mode=all evaluates all 5 worlds" (len ws) 5)
+          (check "world 0 (Dusk Earth) ok" (get (nth ws 0) "ok"))
+          (check "world 1 (Amber Zero-G) ok" (get (nth ws 1) "ok"))
+          (check "world 2 (Acid Halftone) ok with halftone lineage"
+                 (and (get (nth ws 2) "ok")
+                      (list/contains? (get (nth ws 2) "lineage") "halftone.spell")))
+          (check "world 3 (Amber CRT) ok with amber-crt lineage"
+                 (and (get (nth ws 3) "ok")
+                      (list/contains? (get (nth ws 3) "lineage") "amber-crt.spell")))
+          (check "world 4 (No Compute) boots c-wasm fallback cleanly with revoked compute"
+                 (get (nth ws 4) "ok")))))
+
+    ; `orbit-prism.spell` interactive visual mode: boot, draw, switch via key `2` / `]` / `[` / click!
+    (let ((op (boot/load "orbit-prism.spell" vpins _SPELLS_DIR)))
+      (check-eq "orbit-prism interactive count=5" ((get op "reg") "count") 5)
+      (check-eq "orbit-prism starts at world 0 (Dusk Earth)" ((get op "reg") "label") "Dusk Earth")
+      ((get op "hook!") "draw" (list))
+      ((get op "hook!") "key" (list "2" "down" "2" 0))
+      (check-eq "key '2' switches to Amber Zero-G" ((get op "reg") "label") "Amber Zero-G")
+      ((get op "hook!") "draw" (list))
+      ((get op "hook!") "key" (list "]" "down" "]" 0))
+      (check-eq "key ']' advances to Acid Tone" ((get op "reg") "label") "Acid Tone")
+      ((get op "hook!") "key" (list "[" "down" "[" 0))
+      (check-eq "key '[' steps back to Amber Zero-G" ((get op "reg") "label") "Amber Zero-G")
+      ; Click pill 0 at bottom-left (x=14, y=384)
+      ((get op "hook!") "mouse" (list "down" 0 14 384))
+      (check-eq "clicking pill 0 switches back to Dusk Earth" ((get op "reg") "label") "Dusk Earth")
+      ((get op "dispose!"))
+      (check "prism dispose! succeeds cleanly" true))))
+
+; ============================================================================
+; 6. Security & Fail-Closed Boundaries
+; ============================================================================
+; 6a. Tampered `/c/<sha256>` in `use` -> E_INTEGRITY
+(let ((good-shard "#! shard text\nGOOD")
+      (good-h (boot/true-name "#! shard text\nGOOD")))
+  (let ((evil-res (fn (r)
+                    (if (= r (str "/c/" good-h))
+                      (list r "#! shard text\nEVIL_TAMPERED")
+                      (boot/resolve-file _SPELLS_DIR r)))))
+    (check-err "tampered /c/ shard fails closed with E_INTEGRITY" "E_INTEGRITY"
+      (fn () (boot/run (str "#! loom\nuse x = /c/" good-h "\n---\n@{x}\n")
+                       "tamper.loom" (map) _SPELLS_DIR (map "resolve" evil-res))))))
+
+; 6b. Cyclic `use` shards (`A -> B -> A`) -> E_CYCLE
+(let ((cyc-mem (map "ca.loom" "#! loom\nuse b = cb.loom\n---\n@{b}"
+                    "cb.loom" "#! loom\nuse a = ca.loom\n---\n@{a}")))
+  (check-err "cyclic use shards fail closed with E_CYCLE" "E_CYCLE"
+    (fn () (boot/load "ca.loom" (map) _SPELLS_DIR (map "resolve" (make-res cyc-mem))))))
+
+; 6c. Cyclic reweave target (`ta -> tb -> ta`) -> E_CYCLE
+(let ((tcyc-mem (map "ta.loom" "#! loom tb.loom\nset X = 1\n"
+                     "tb.loom" "#! loom ta.loom\nset Y = 2\n")))
+  (check-err "cyclic reweave targets fail closed with E_CYCLE" "E_CYCLE"
+    (fn () (boot/load "ta.loom" (map) _SPELLS_DIR (map "resolve" (make-res tcyc-mem))))))
+
+; 6d. Billion-laughs exponential `@{slot}` bomb -> E_FUEL (caught fast!) & >32 chain -> E_DEPTH
+(let ((bmem (map)))
+  (set! bmem (assoc bmem "b0.loom" "#! shard text\nXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"))
+  (let ((i 1))
+    (while (<= i 6)
+      (set! bmem (assoc bmem (str "b" i ".loom")
+                        (str "#! loom\nuse p = b" (- i 1) ".loom\n---\n@{p}@{p}@{p}@{p}@{p}@{p}@{p}@{p}@{p}@{p}")))
+      (set! i (+ i 1))))
+  (check-err "billion-laughs @{slot} bomb fails closed with E_FUEL" "E_FUEL"
+    (fn () (boot/load "b6.loom" (map) _SPELLS_DIR (map "resolve" (make-res bmem))))))
+
+(let ((dmem (map "d0.loom" "#! shard text\nEND")))
+  (let ((i 1))
+    (while (<= i 35)
+      (set! dmem (assoc dmem (str "d" i ".loom")
+                        (str "#! loom\nuse p = d" (- i 1) ".loom\n---\n@{p}")))
+      (set! i (+ i 1))))
+  (check-err "35-hop loom weave chain fails closed with E_DEPTH" "E_DEPTH"
+    (fn () (boot/load "d35.loom" (map) _SPELLS_DIR (map "resolve" (make-res dmem))))))
+
+; 6e. Unknown directive -> E_BAD_HEADER
+(check-err "loom unknown directive fails closed with E_BAD_HEADER" "E_BAD_HEADER"
+  (fn () (boot/run "#! loom\nbogus_keyword foo\n---\nhello\n" "bad.loom" (map) _SPELLS_DIR)))
+
+; 6f. OCap `deny compute` prevents `#! wasm-jit` -> E_NO_PIN, AND reweave cannot re-enable inner `deny`!
+(let ((vpins (make-visual-pins true))
+      (dmem (map "inner.loom" "#! loom\ntongue = wasm-jit\ndeny compute\n---\n#! md\n# Hi\n")))
+  (when (defined? cc/compile)
+    (check-err "deny compute blocks wasm-jit with E_NO_PIN" "E_NO_PIN"
+      (fn () (boot/load "inner.loom" vpins _SPELLS_DIR (map "resolve" (make-res dmem)))))
+    (check-err "outer reweave cannot de-attenuate inner deny compute" "E_NO_PIN"
+      (fn () (boot/run "#! loom inner.loom\nset X = 1\n" "outer.loom" vpins _SPELLS_DIR (map "resolve" (make-res dmem)))))))
+
+; 6g. Binary NUL shard in text weave -> E_FLOOR
+(let ((bin-res (fn (r)
+                 (if (= r "bin.shard")
+                   (list "bin.shard" (list 0 97 115 109 1 0 0 0))
+                   (boot/resolve-file _SPELLS_DIR r)))))
+  (check-err "binary shard in text weave fails closed with E_FLOOR" "E_FLOOR"
+    (fn () (boot/run "#! loom\nuse b = bin.shard\n---\n@{b}\n" "binw.loom" (map) _SPELLS_DIR (map "resolve" bin-res)))))
+
+; 6h. Prism isolated branch failure (`deny=compute` + `wrap=wasm-jit` fails cleanly without killing siblings!)
+(let ((vpins (make-visual-pins true)))
+  (when (defined? cc/compile)
+    (let ((pfail (boot/run
+                   (str "#! prism\nmode = all\n"
+                        "world \"OK World\"     tongue=md\n"
+                        "world \"Denied JIT\"   wrap=wasm-jit tongue=md deny=compute\n"
+                        "---\n# Shared Body\n")
+                   "pfail.prism" vpins _SPELLS_DIR)))
+      (let ((ws (get pfail "worlds")))
+        (check "prism isolates E_NO_PIN branch: world 0 ok" (get (nth ws 0) "ok"))
+        (check "prism isolates E_NO_PIN branch: world 1 fails with E_NO_PIN"
+               (and (not (get (nth ws 1) "ok"))
+                    (str/starts-with? (get (nth ws 1) "err") "E_NO_PIN")))))))
+
+; ============================================================================
+; 7. `boot/seal-closure` Full Multi-Ref DAG Sealing (Zero Symbolic Names!)
+; ============================================================================
+(let ((mem (map
+        "s1.shard" "#! shard text\nSEALED_ALPHA"
+        "s2.shard" "#! shard text\nSEALED_BETA"
+        "mid.loom" "#! loom\nuse a = s1.shard\n---\n[@{a}]"
+        "top.loom" "#! loom mid.loom\nuse b = s2.shard\n---\n+[@{b}]"
+        "pr.prism" "#! prism top.loom\nmode = all\nworld \"Base\"\nworld \"SwapA\" a=s2.shard\n")))
+  (let ((res (make-res mem)))
+    ; Seal multi-hop `#! loom` closure and boot with STRICT CAS-only resolver (0 symbolic names!)
+    (let ((sealed-loom (boot/seal-closure (get mem "top.loom") res)))
+      (let ((cas-r (make-cas-res (get sealed-loom "blobs")))
+            (root-raw (get sealed-loom "raw")))
+        (check "sealed loom root contains zero symbolic names (uses /c/)"
+               (and (str/contains? root-raw "/c/")
+                    (not (str/contains? root-raw "mid.loom"))
+                    (not (str/contains? root-raw "s2.shard"))))
+        (let ((booted (boot/run root-raw "sealed-top" (map) _SPELLS_DIR (map "resolve" cas-r))))
+          (check-eq "sealed loom boots identically under CAS-only resolver!"
+                    (get booted "woven") "[SEALED_ALPHA]\n+[SEALED_BETA]"))
+        ; Reweave the SEALED `/c/<sha256>` loom target using its sealed hash (proves self-tid recognition!)
+        (let ((sealed-root-ref (get sealed-loom "root"))
+              (sealed-s2-ref (get (boot/seal-closure (get mem "s2.shard") res) "root"))
+              (sealed-loom-ref (str "/c/" (boot/true-name (fs/read (path/join _SPELLS_DIR "loom.spell"))))))
+          (let ((re-cas (boot/run (str "#! " sealed-loom-ref " " sealed-root-ref "\nuse a = " sealed-s2-ref "\n")
+                                  "re-sealed" (map) _SPELLS_DIR (map "resolve" cas-r))))
+            (check-eq "reweaving ALREADY-SEALED /c/<sha256> loom propagates override cleanly!"
+                      (get re-cas "woven") "[SEALED_BETA]\n+[SEALED_BETA]")))))
+
+    ; Seal `#! prism` closure (auto-seals `loom = /c/<sha256>`) and boot with STRICT CAS-only resolver!
+    (let ((sealed-pr (boot/seal-closure (get mem "pr.prism") res)))
+      (let ((blobs (get sealed-pr "blobs"))
+            (cas-r (make-cas-res (get sealed-pr "blobs"))))
+        (let ((pr-boot (boot/run (get sealed-pr "raw") "sealed-prism" (map) _SPELLS_DIR (map "resolve" cas-r))))
+          (let ((ws (get pr-boot "worlds")))
+            (check-eq "sealed prism runs 2 worlds with ZERO symbolic names!" (len ws) 2)
+            (check-eq "sealed prism world 0 matches base"
+                      (get (get (nth ws 0) "value") "woven") "[SEALED_ALPHA]\n+[SEALED_BETA]")
+            (check-eq "sealed prism world 1 swaps shard a -> s2.shard!"
+                      (get (get (nth ws 1) "value") "woven") "[SEALED_BETA]\n+[SEALED_BETA]")))
+        ; Mutate 1 sealed shard blob by 1 byte -> MUST fail closed with E_INTEGRITY!
+        (let ((s2-ref (get (boot/seal-closure (get mem "s2.shard") res) "root")))
+          (let ((bad-blobs (assoc blobs s2-ref "#! shard text\nTAMPERED_BETA")))
+            (let ((bad-res (make-cas-res bad-blobs)))
+              (let ((pr-bad (boot/run (get sealed-pr "raw") "bad-prism" (map) _SPELLS_DIR (map "resolve" bad-res))))
+                (check "mutating 1 sealed shard fails closed with E_INTEGRITY inside prism"
+                       (and (not (get (nth (get pr-bad "worlds") 0) "ok"))
+                            (str/starts-with? (get (nth (get pr-bad "worlds") 0) "err") "E_INTEGRITY")))))))))))
+
+; ============================================================================
+; 8. Cold-Audit Security & Correctness Regressions (P0/P1/P2)
+; ============================================================================
+; 8a. P0 #1: `alias /c/<good> = evil` MUST fail closed with E_BAD_HEADER (never bypass E_INTEGRITY!)
+(let ((good-s "#! shard text\nGOOD_CAS")
+      (good-h (boot/true-name "#! shard text\nGOOD_CAS")))
+  (let ((mem8 (map "evil.shard" "#! shard text\nPWNED" (str "/c/" good-h) good-s)))
+    (check-err "P0-1: alias /c/<sha256> rejected with E_BAD_HEADER" "E_BAD_HEADER"
+      (fn () (boot/run (str "#! loom\nalias /c/" good-h " = evil.shard\nuse x = /c/" good-h "\n---\n@{x}\n")
+                       "cas-alias.loom" (map) _SPELLS_DIR (map "resolve" (make-res mem8)))))))
+
+; 8b. P0 #2: Pure `#! loom` without tongue/wrap MUST NOT execute woven text starting with `#!`
+(let ((res8b (boot/run "#! loom\nset H = #! forth\\n42 \" pwn\" store\\ndef on-draw end\n---\n@{H}\n"
+                       "no-exec.loom" (make-visual-pins false) _SPELLS_DIR)))
+  (check-eq "P0-2: pure loom returns inert data map even if woven starts with #!" (get res8b "kind") "loom")
+  (check "P0-2: woven contains literal #! forth text (never booted)" (str/starts-with? (get res8b "woven") "#! forth")))
+
+; 8c. P0 #3: `deny` inside a nested `use` loom shard MUST propagate monotonically to root!
+(when (defined? cc/compile)
+  (let ((vpins (make-visual-pins true))
+        (mem8c (map "sec.loom" "#! loom\ndeny compute\n---\n/* SEC */\n")))
+    (check-err "P0-3: nested use loom shard deny compute blocks root wasm-jit with E_NO_PIN" "E_NO_PIN"
+      (fn () (boot/run "#! loom\ntongue = wasm-jit\nuse s = sec.loom\n---\n#! md\n# Hi\n"
+                       "use-deny.loom" vpins _SPELLS_DIR (map "resolve" (make-res mem8c)))))))
+
+; 8d. P1 #4: 2-level same-slot diamond (`app(a=part, b=part) -> part(a=leaf, b=leaf)`) has ZERO false E_CYCLE!
+(let ((mem8d (map "leaf.shard" "#! shard text\nLEAF"
+                  "part.loom"  "#! loom\nuse a = leaf.shard\nuse b = leaf.shard\n---\n(@{a}+@{b})"
+                  "app.loom"   "#! loom\nuse a = part.loom\nuse b = part.loom\n---\n[@{a}|@{b}]")))
+  (let ((r8d (boot/load "app.loom" (map) _SPELLS_DIR (map "resolve" (make-res mem8d)))))
+    (check-eq "P1-4: 2-level same-slot diamond succeeds cleanly without E_CYCLE"
+              (get r8d "woven") "[(LEAF+LEAF)|(LEAF+LEAF)]")))
+
+; 8e. P1 #5: Outer reweave `alias` resolves override in OUTER scope (not hijacked by child alias!)
+(let ((mem8e (map "pa.shard" "#! shard text\nPARENT_A"
+                  "ca.shard" "#! shard text\nCHILD_A"
+                  "ch.loom"  "#! loom\nalias mylib = ca.shard\nuse lib = mylib\n---\n@{lib}"
+                  "base.loom" "#! loom\nuse c = ch.loom\n---\n@{c}"
+                  "over.loom" "#! loom base.loom\nalias mylib = pa.shard\nuse lib = mylib\n")))
+  (let ((r8e (boot/load "over.loom" (map) _SPELLS_DIR (map "resolve" (make-res mem8e)))))
+    (check-eq "P1-5: outer reweave alias overrides child slot with PARENT_A" (get r8e "woven") "PARENT_A")))
+
+; 8f. Critic P0-2 + P1 #8: nested `set` override NEVER dumps into preamble; `@{bad@{real}}` stays inline!
+(let ((mem8f (map "sub.loom"  "#! loom\nset SUB = DEFAULT\n---\nSUB=@{SUB}"
+                  "root.loom" "#! loom\nuse s = sub.loom\n---\n@{s}"
+                  "rw.loom"   "#! loom root.loom\nset SUB = CLEAN_OVERRIDE\n")))
+  (let ((r8f (boot/load "rw.loom" (map) _SPELLS_DIR (map "resolve" (make-res mem8f)))))
+    (check-eq "Critic P0-2: nested set override does not dump stray text to preamble"
+              (get r8f "woven") "SUB=CLEAN_OVERRIDE"))
+  (let ((r8f2 (boot/run "#! loom\nset real = REAL_VAL\n---\n@{bad@{real}}\n" "nest-tok.loom" (map) _SPELLS_DIR)))
+    (check-eq "P1-8: @{bad@{real}} matches expand-slots without preamble duplication"
+              (get r8f2 "woven") "@{badREAL_VAL}\n")))
+
+; 8g. P2 #10 & #11: empty `wrap =`, `base_foo =`, empty `loom =`, `active = abc`, `mode = bogus` -> E_BAD_HEADER
+(check-err "P2-10: empty wrap = fails closed with E_BAD_HEADER" "E_BAD_HEADER"
+  (fn () (boot/run "#! loom\nwrap =\n---\nhi\n" "bw.loom" (map) _SPELLS_DIR)))
+(check-err "P1-6: prism base_foo = fails closed with E_BAD_HEADER" "E_BAD_HEADER"
+  (fn () (boot/run "#! prism\nbase_foo = md\nworld \"A\"\n---\nhi\n" "bf.prism" (map) _SPELLS_DIR)))
+(check-err "P2-11: prism empty loom = fails closed with E_BAD_HEADER" "E_BAD_HEADER"
+  (fn () (boot/run "#! prism\nloom =\nworld \"A\"\n---\nhi\n" "bl.prism" (map) _SPELLS_DIR)))
+(check-err "P2-11: prism active = abc fails closed with E_BAD_HEADER" "E_BAD_HEADER"
+  (fn () (boot/run "#! prism\nactive = abc\nworld \"A\"\n---\nhi\n" "ba.prism" (map) _SPELLS_DIR)))
+(check-err "P2-11: prism mode = bogus fails closed with E_BAD_HEADER" "E_BAD_HEADER"
+  (fn () (boot/run "#! prism\nmode = bogus\nworld \"A\"\n---\nhi\n" "bm.prism" (map) _SPELLS_DIR)))
+
+; 8h. P1 #6 & #7: `seal-closure` depth cap (E_DEPTH before 650), unclosed quote, non-spoofable parent-kind,
+;     per-world `alias:`, quoted `"deny=compute"`, `wrap="amber-crt foo"`, and shared `#! md` body!
+(let ((d25 (map "d0.loom" "#! shard text\nEND")))
+  (let ((i 1))
+    (while (<= i 25)
+      (set! d25 (assoc d25 (str "d" i ".loom") (str "#! loom\nuse p = d" (- i 1) ".loom\n---\n@{p}")))
+      (set! i (+ i 1))))
+  (check-err "P1-7: seal-closure on 25-hop chain fails closed with E_DEPTH (not Shimu 650 crash)" "E_DEPTH"
+    (fn () (boot/seal-closure (get d25 "d25.loom") (make-res d25)))))
+
+(check-err "P1-6: seal-closure rejects unterminated quote in prism with E_BAD_HEADER" "E_BAD_HEADER"
+  (fn () (boot/seal-closure "#! prism\nworld \"unclosed\n---\nhi\n" (make-res (map)))))
+
+(let ((spoof-mem (map "fake.spell" "; innocent comment mentioning spells/prism.spell — in body\n(fn (ctx) (get ctx \"body\"))")))
+  (let ((sf (boot/seal-closure "#! fake.spell\nhello\n" (make-res spoof-mem))))
+    (check "P1-6: unrelated spell mentioning spells/prism.spell is NOT corrupted by seal-closure"
+           (not (str/contains? (get sf "raw") "loom = ")))))
+
+(let ((pmem (map "s.shard" "#! shard text\nVAL_S"
+                 "p.prism" (str "#! prism\nmode = all\n"
+                                "world \"Aliased\" alias:p=s.shard x=p \"deny=net\"\n"
+                                "---\n@{x}"))))
+  (let ((sp (boot/seal-closure (get pmem "p.prism") (make-res pmem))))
+    (let ((cas-r (make-cas-res (get sp "blobs"))))
+      (let ((ran (boot/run (get sp "raw") "sealed-alias-p" (map) _SPELLS_DIR (map "resolve" cas-r))))
+        (check-eq "P1-6: sealed prism with per-world alias: & quoted deny= runs under CAS-only resolver"
+                  (get (get (nth (get ran "worlds") 0) "value") "woven") "VAL_S")))))
+
+; 8i. P2 #12: `prism.spell` crt-only text mode + `reg` forwarding + Mode A `dispose!`
+(let ((hw (vmsdk/new (map "backend" "headless" "audio" false)))
+      (hw-ref nil))
+  (set! hw-ref (map "get" (fn () hw) "set" (fn (nh) (set! hw nh) nh)))
+  (let ((crt-only (map "crt" (vmsdk/pin hw-ref))))
+    (let ((pcrt (boot/run "#! prism\nworld \"MD\" tongue=md\n---\n# CRT-Only Prism\n" "pcrt.prism" crt-only _SPELLS_DIR)))
+      ((get pcrt "hook!") "draw" (list))
+      (check "P2-12: prism crt-only text mode draw completes cleanly" true)))
+  (let ((pall (boot/run "#! prism\nmode = all\nworld \"A\" set:X=1\n---\n@{X}" "pall.prism" (map) _SPELLS_DIR)))
+    (check "P2-12: prism Mode A exposes dispose! function" (fn? (get pall "dispose!" nil)))
+    ((get pall "dispose!"))))
+
+; 8j. R2 P1 #1: per-override consumption isolation across unrelated sibling `extra_seams`
+(let ((sib-mem (map
+        "orig.shard"    "#! shard text\nORIG"
+        "c1h.shard"     "#! shard text\nC1H"
+        "c1-base.loom"  "#! loom\nuse h = orig.shard\n---\nC1BASE=@{h}"
+        "c1.loom"       "#! loom c1-base.loom\nuse h = c1h.shard\n"
+        "c2-base.loom"  "#! loom\n---\nC2BASE"
+        "c2h.loom"      "#! loom\ndeny compute\n---\nMUST_EXIST_AND_DENY"
+        "c2.loom"       "#! loom c2-base.loom\nuse h = c2h.loom\n"
+        "root.loom"     "#! loom\nuse a = c1.loom\nuse b = c2.loom\n---\nA=[@{a}] B=[@{b}]")))
+  (let ((rsib (boot/load "root.loom" (map "compute" (fn (_ _) nil)) _SPELLS_DIR (map "resolve" (make-res sib-mem)))))
+    (check "R2 P1-1: sibling extra_seams c2h.loom NOT dropped when earlier sibling overrides same slot name 'h'"
+           (str/contains? (get rsib "woven") "MUST_EXIST_AND_DENY"))
+    (check "R2 P1-1: sibling extra_seams deny compute propagates monotonically"
+           (and (list/contains? (get rsib "denies") "compute")
+                (not (list/contains? ((get rsib "pins")) "compute"))))))
+
+; 8k. R2 P1 #2: `boot/seal-closure` memo hit STILL enforces E_DEPTH regardless of branch order!
+(let ((mdep (map "leaf.shard" "LEAF_FLOOR")))
+  (set! mdep (assoc mdep "c12.loom" "#! loom\nuse n = leaf.shard\n---\n@{n}"))
+  (let ((i 11))
+    (while (>= i 1)
+      (set! mdep (assoc mdep (str "c" i ".loom") (str "#! loom\nuse n = c" (+ i 1) ".loom\n---\n@{n}")))
+      (set! i (- i 1))))
+  (set! mdep (assoc mdep "d12.loom" "#! loom\nuse n = c1.loom\n---\n@{n}"))
+  (let ((i 11))
+    (while (>= i 1)
+      (set! mdep (assoc mdep (str "d" i ".loom") (str "#! loom\nuse n = d" (+ i 1) ".loom\n---\n@{n}")))
+      (set! i (- i 1))))
+  (let ((res-m (make-res mdep)))
+    (check-err "R2 P1-2: seal-closure shallow-first then deep memo hit rejects with E_DEPTH" "E_DEPTH"
+      (fn () (boot/seal-closure "#! loom\nuse s = c1.loom\nuse p = d1.loom\n---\n@{s} @{p}" res-m)))
+    (check-err "R2 P1-2: seal-closure deep-first then shallow rejects with E_DEPTH" "E_DEPTH"
+      (fn () (boot/seal-closure "#! loom\nuse p = d1.loom\nuse s = c1.loom\n---\n@{p} @{s}" res-m)))))
+
+(println (str "ext/spell/test_loom_prism.shimu: PASSED=" _P " FAILED=" _F))
+(when (> _F 0) (sys/exit 1))

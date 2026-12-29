@@ -879,7 +879,7 @@ local t_rg, t_pk, t_as, t_ms, t_md = j_list.result.tools[1], j_list.result.tools
 check("tools/list includes JSON Schema enums on read_guide.topic, peek.detail, atlas_search, machine_state.op, machine_drive",
   type(t_rg.inputSchema.properties.topic.enum) == "table" and #t_rg.inputSchema.properties.topic.enum == 8 and
   type(t_pk.inputSchema.properties.detail.enum) == "table" and #t_pk.inputSchema.properties.detail.enum == 2 and
-  type(t_as.inputSchema.properties.kind.enum) == "table" and #t_as.inputSchema.properties.kind.enum == 4 and
+  type(t_as.inputSchema.properties.kind.enum) == "table" and #t_as.inputSchema.properties.kind.enum == 5 and
   type(t_as.inputSchema.properties.pin.enum) == "table" and #t_as.inputSchema.properties.pin.enum == 9 and
   type(t_ms.inputSchema.properties.op.enum) == "table" and #t_ms.inputSchema.properties.op.enum == 6 and
   t_md.inputSchema.properties.actions.maxItems == 32)
@@ -890,8 +890,8 @@ local _, _, bd_lt = http_req("POST", "/m/" .. MID_A .. "/mcp",
 local lt_j = svc.json_decode(svc.json_decode(bd_lt).result.content[1].text)
 local layer_set = {}
 for i = 1, #lt_j.composable_layers do layer_set[lt_j.composable_layers[i]] = true end
-check("list_tongues.composable_layers includes frame, rio, wiretap, halftone, biti (AUD11-20)",
-  layer_set["frame"] and layer_set["rio"] and layer_set["wiretap"] and layer_set["halftone"] and layer_set["biti"], bd_lt)
+check("list_tongues.composable_layers includes loom, prism, shard, frame, rio, wiretap, halftone, biti (AUD11-20)",
+  layer_set["loom"] and layer_set["prism"] and layer_set["shard"] and layer_set["frame"] and layer_set["rio"] and layer_set["wiretap"] and layer_set["halftone"] and layer_set["biti"], bd_lt)
 
 local st_slim, _, bd_slim = http_req("GET", "/sea?limit=2")
 local slim_j = svc.json_decode(bd_slim)

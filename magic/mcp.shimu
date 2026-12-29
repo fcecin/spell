@@ -172,7 +172,7 @@
       "public_glass_url" _PUBLIC_URL
       "fast_aot_tongues" (list "c-wasm" "lua-wasm" "bf-wasm")
       "self_optimizing_tongues" (list "tiny-c" "mini-lua" "scheme" "bf")
-      "composable_layers" (list "amber-crt" "profile" "wasm-jit" "interp" "alias" "sea")
+      "composable_layers" (list "loom" "prism" "shard" "frame" "rio" "wiretap" "halftone" "biti" "amber-crt" "profile" "wasm-jit" "interp" "alias" "sea")
       "tongues" tongues
       "sample_worlds" worlds)))
 

@@ -1,0 +1,101 @@
+; ============================================================================
+; spells/shard.spell — Content-Addressed Polyglot Building Block (`#! shard`)
+;
+; An inert, language-agnostic fragment (C99 helpers, palettes, physics laws,
+; Lua modules, Forth words, Markdown partials, data tables) designed to be
+; woven by `#! loom` and re-bound counterfactually without copying.
+;
+; - When woven by `#! loom`: its `#! shard` header is stripped cleanly and its
+;   verbatim body is spliced in topological True-Name order.
+; - When booted headlessly: returns an inspectable shard map.
+; - When opened directly on a `surface` or `crt`: renders its True Name and
+;   source lines read-only (zero dead-end blindness).
+; ============================================================================
+
+(fn (ctx)
+  (let ((_get get)
+        (_map map)
+        (_list list)
+        (_fn? fn?)
+        (_nil? nil?)
+        (_str str)
+        (_to-str to-str)
+        (_str-len str/len)
+        (_str-slice str/slice)
+        (_str-split str/split)
+        (_len len)
+        (_nth nth)
+        (_min min)
+        (_keys keys)
+        (_sort list/sort)
+        (pins (get ctx "pins"))
+        (surf (get pins "surface" nil))
+        (crt  (get pins "crt" nil))
+        (name (get ctx "name" "shard.spell"))
+        (param (get ctx "param" ""))
+        (body (get ctx "body" ""))
+        (raw  (get ctx "raw" ""))
+        (tid  (get ctx "true_name" "")))
+
+    (if (and (_nil? surf) (_nil? crt))
+      (_map "kind"      "shard"
+            "name"      name
+            "param"     param
+            "true_name" tid
+            "body"      body
+            "raw"       raw
+            "pins"      (fn () (_sort (_keys pins)))
+            "lineage"   (fn () (_list "shard.spell" name)))
+
+      (let ((disp (fn () (if (_fn? crt) crt (cloud/surface->crt surf))))
+            (lines (_str-split (_to-str body) "\n"))
+            (scroll 0))
+        (defn draw! ()
+          (let ((c (disp)))
+            (c "mode" (_list "text" 80 25))
+            (c "clear" (_list "#0d1117"))
+            (c "tputs" (_list 0 0 (_str " SHARD " name
+                                        (if (> (_str-len param) 0) (_str " [" param "]") "")
+                                        "  /c/" (_str-slice tid 0 12) " ") "#0d1117" "#5ce1e6"))
+            (let ((max-rows 22) (row 0) (total (_len lines)))
+              (while (and (< row max-rows) (< (+ scroll row) total))
+                (let ((ln (_nth lines (+ scroll row))))
+                  (let ((vis (if (> (_str-len ln) 78) (_str-slice ln 0 78) ln)))
+                    (c "tputs" (_list 1 (+ row 2) vis "#d0d8e4" "#0d1117"))))
+                (set! row (+ row 1))))
+            (c "tputs" (_list 0 24 " Up/Down scroll  |  Weave via: #! loom / use <slot> = <ref> " "#8b98ac" "#161b24"))))
+
+        (_map "kind"      "shard"
+              "name"      name
+              "param"     param
+              "true_name" tid
+              "body"      body
+              "clocks"    "0-clock (shard)"
+              "fps"       15
+              "has-hook?" (fn (h) (or (= h "draw") (= h "key")))
+              "hook!"     (fn (h args)
+                (cond
+                  ((= h "draw") (draw!))
+                  ((= h "key")
+                   (let ((k (if (>= (_len args) 1) (_nth args 0) ""))
+                         (act (if (>= (_len args) 2) (_nth args 1) "down")))
+                     (when (= act "down")
+                       (cond
+                         ((or (= k "up") (= k "k"))
+                          (when (> scroll 0) (set! scroll (- scroll 1))))
+                         ((or (= k "down") (= k "j"))
+                          (when (< (+ scroll 22) (_len lines)) (set! scroll (+ scroll 1))))
+                         (else nil)))))
+                  (else nil)))
+              "root_name" (fn () name)
+              "tape"      (fn () raw)
+              "lineage"   (fn () (_list "shard.spell" name))
+              "pins"      (fn () (_sort (_keys pins)))
+              "readers"   (fn () (_list (_list "shard" name)))
+              "user_ops"  (fn () (_list))
+              "reg_list"  (fn () (_list "true_name" "param" "lines"))
+              "reg"       (fn (k)
+                (cond ((= k "true_name") tid)
+                      ((= k "param") param)
+                      ((= k "lines") (_len lines))
+                      (else nil))))))))

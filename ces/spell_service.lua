@@ -2210,6 +2210,9 @@ local function get_guide_map()
 end
 
 local CLASSIC_GUIDE_MAP = {
+  ["loom"] = "classic",
+  ["prism"] = "classic",
+  ["shard"] = "classic",
   ["frame"] = "classic",
   ["amber-crt"] = "classic",
   ["profile"] = "classic",
@@ -2380,7 +2383,7 @@ local MCP_TOOLS = {
         query = { type = "string", description = "Space-separated search tokens (name, hash prefix, summary, or tongue)." },
         kind = {
           type = "string",
-          enum = { "tongue", "layer", "program", "catalog" },
+          enum = { "tongue", "layer", "shard", "program", "catalog" },
           description = "Optional node kind filter.",
         },
         parent = { type = "string", description = "Optional parent tongue name or sha256 (e.g. c-kit, c-wasm, coral-room)." },
@@ -2959,7 +2962,7 @@ local function handle_mcp_request(req, machine_id, origin_base, cas_origin)
         pack_url = (#pack_h == 64) and (cas_origin .. "/c/" .. pack_h) or "",
         fast_aot_tongues = { "c-kit", "c-wasm", "lua-wasm", "bf-wasm" },
         multiplayer_tongues = { "coral-room", "sea" },
-        composable_layers = { "frame", "rio", "wiretap", "halftone", "biti", "amber-crt", "profile", "wasm-jit", "interp", "alias", "sea" },
+        composable_layers = { "loom", "prism", "shard", "frame", "rio", "wiretap", "halftone", "biti", "amber-crt", "profile", "wasm-jit", "interp", "alias", "sea" },
         pins = { "surface", "compute", "chan", "cas", "store", "net", "clock", "proc" },
         c_kit_hint = "RECOMMENDED: Start with `#! c-kit` (C99->WASM32 up to 1,048,576 px: 640x400 default, 1280x720/1280x800, or dynamic native viewport frame_w()==0, plus 95-glyph 5x7 font with descenders, 2D/gradient/round-rect/alpha, buttons/sliders, on_char, multi-wave WebAudio snd_play/snd_beep, zero-room multiplayer chan_send/chan_recv, async HTTPS net_get/net_post/net_poll, persistent store_get/store_put/store_del, and sys_boot/sys_boot_src). Call read_guide({topic:'c-kit'}).",
         c_wasm_hint = "Raw pixel shader mode: `#! c-wasm` with `int render(int t)` writing `fb[y*W+x]` (W*H <= 1048576).",

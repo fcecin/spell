@@ -579,9 +579,9 @@ try {
     body: JSON.stringify({ jsonrpc: '2.0', id: 121, method: 'tools/call', params: { name: 'list_tongues', arguments: {} } }),
   });
   const tonguesTxt = JSON.parse(JSON.parse(rTongues.body).result.content[0].text);
-  check('list_tongues includes frame, rio, wiretap, halftone, biti in composable_layers (AUD11-20)',
+  check('list_tongues includes loom, prism, shard, frame, rio, wiretap, halftone, biti in composable_layers (AUD11-20)',
     Array.isArray(tonguesTxt.composable_layers) &&
-    ['frame', 'rio', 'wiretap', 'halftone', 'biti'].every((l) => tonguesTxt.composable_layers.includes(l)), rTongues.body);
+    ['loom', 'prism', 'shard', 'frame', 'rio', 'wiretap', 'halftone', 'biti'].every((l) => tonguesTxt.composable_layers.includes(l)), rTongues.body);
 
   const rLayers = await rawReq({
     port, method: 'POST', reqPath: `/m/${MID_A}/mcp`,

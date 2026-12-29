@@ -13,6 +13,7 @@ import {
   buildPack,
   buildRepoAtlas,
   computeClosure,
+  computeCounterfactualGaps,
   exportCompactIndex,
   inspectNode,
   mergeAtlases,
@@ -135,8 +136,8 @@ const magicAtlas = buildAtlas({
 });
 const compact = exportCompactIndex(magicAtlas);
 const compactBytes = Buffer.byteLength(JSON.stringify(compact), 'utf8');
-check('exportCompactIndex for 33-file magic pack stays tiny (< 8 KiB) for micro-tier LuaJIT',
-  compact.length === MAGIC_PACK_ALLOWLIST.size && compactBytes < 8192,
+check('exportCompactIndex for magic pack stays tiny (< 12 KiB) for micro-tier LuaJIT',
+  compact.length === MAGIC_PACK_ALLOWLIST.size && compactBytes < 12288,
   `count=${compact.length} bytes=${compactBytes}`);
 
 // 7. parseSpellMeta handles comment-less spells gracefully
@@ -216,4 +217,61 @@ check('atlas_search({ pin: "chan" | "store" | "net" }) finds published Sea progr
   searchAtlas(mergedPins, { pin: 'store' }).results.some((r) => r.sha256 === ckitMeta.sha256) &&
   searchAtlas(mergedPins, { pin: 'net' }).results.some((r) => r.sha256 === ckitMeta.sha256));
 
-console.log(`host/test_atlas.mjs: PASSED=${pass} FAILED=0 (spell-pack/1 + spell-atlas/1 DAG, merge, closure & compact index)`);
+// 11. `#! shard`, `#! loom`, `#! prism` DAG indexing (`loom_refs` -> `parents` & `used_by`) & negative-space `gaps`
+const inspLoom = inspectNode(atlas, 'orbit-loom.c.spell');
+const inspPrism = inspectNode(atlas, 'orbit-prism.spell');
+const inspPal = inspectNode(atlas, 'pal-dusk.shard.spell');
+check('orbit-loom.c.spell indexes loom, c-kit, pal-dusk.shard, grav-earth.shard as DAG parents',
+  inspLoom.ok &&
+  inspLoom.parent_nodes.some((p) => p.names && p.names.includes('loom.spell')) &&
+  inspLoom.parent_nodes.some((p) => p.names && p.names.includes('c-kit.spell')) &&
+  inspLoom.parent_nodes.some((p) => p.names && p.names.includes('pal-dusk.shard.spell')) &&
+  inspLoom.parent_nodes.some((p) => p.names && p.names.includes('grav-earth.shard.spell')),
+  JSON.stringify(inspLoom.parent_nodes));
+
+check('pal-dusk.shard.spell is kind="shard" with reverse used_by pointing to orbit-loom.c.spell',
+  inspPal.ok && inspPal.node.kind === 'shard' &&
+  inspPal.used_by_nodes.some((u) => u.names && u.names.includes('orbit-loom.c.spell')),
+  JSON.stringify(inspPal));
+
+check('orbit-prism.spell indexes prism, loom, orbit-loom, pal-amber, grav-zero, halftone, amber-crt as parents',
+  inspPrism.ok &&
+  inspPrism.parent_nodes.some((p) => p.names && p.names.includes('prism.spell')) &&
+  inspPrism.parent_nodes.some((p) => p.names && p.names.includes('orbit-loom.c.spell')) &&
+  inspPrism.parent_nodes.some((p) => p.names && p.names.includes('pal-amber.shard.spell')) &&
+  inspPrism.parent_nodes.some((p) => p.names && p.names.includes('grav-zero.shard.spell')) &&
+  inspPrism.parent_nodes.some((p) => p.names && p.names.includes('halftone.spell')) &&
+  inspPrism.parent_nodes.some((p) => p.names && p.names.includes('amber-crt.spell')),
+  JSON.stringify(inspPrism.parent_nodes));
+
+const gaps = computeCounterfactualGaps(atlas);
+check('computeCounterfactualGaps produces spell-gaps/1 negative-space map (monoliths, crossings, shards)',
+  gaps.format === 'spell-gaps/1' &&
+  gaps.totals.shards >= 5 &&
+  gaps.monoliths.some((m) => m.name === 'magic-home.spell') &&
+  Array.isArray(gaps.unexplored_crossings) &&
+  gaps.unexplored_crossings.length > 0,
+  JSON.stringify(gaps.totals));
+
+// 12. Cold-audit regressions: ReDoS immunity, escaped-quote immunity, transitive prism pins, deny/ext normalization
+const t0 = Date.now();
+const redosMeta = parseSpellMeta('with '.repeat(10000) + 'xyz\n', { name: 'redos.spell' });
+const elapsedMs = Date.now() - t0;
+check('parseSpellMeta is O(N) ReDoS-free on 50 KiB repeated "with " (< 250 ms)',
+  elapsedMs < 250 && Array.isArray(redosMeta.pins), `elapsed=${elapsedMs}ms`);
+
+const escMeta = parseSpellMeta('#! prism\nworld "W" set:TITLE="a \\" evil=pwned \\" b" "deny=compute"\n---\nhi\n', { name: 'esc.prism' });
+check('parseSpellMeta handles escaped quotes & quoted deny without injecting pwned/compute into loom_refs',
+  !escMeta.loom_refs.includes('pwned') && !escMeta.loom_refs.includes('compute'),
+  JSON.stringify(escMeta.loom_refs));
+
+const extPinMeta = parseSpellMeta('#! loom\ntongue = c-kit.spell\ndeny compute\n---\nint render(int t){return 0;}\n', { name: 'deny.loom' });
+check('parseSpellMeta normalizes .spell suffix on tongue and subtracts deny compute from inferred pins',
+  extPinMeta.pins.includes('surface') && !extPinMeta.pins.includes('compute'),
+  JSON.stringify(extPinMeta.pins));
+
+check('orbit-prism.spell inherits compute & surface pins from orbit-loom.c.spell',
+  inspPrism.ok && inspPrism.node.pins.includes('compute') && inspPrism.node.pins.includes('surface'),
+  JSON.stringify(inspPrism.node && inspPrism.node.pins));
+
+console.log(`host/test_atlas.mjs: PASSED=${pass} FAILED=0 (spell-pack/1 + spell-atlas/1 DAG, merge, closure, loom/prism & gaps)`);

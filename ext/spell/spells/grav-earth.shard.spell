@@ -1,0 +1,18 @@
+#! shard c99
+/* Central-well orbital gravity physics shard (fixed-point x256) */
+int step_body(int *px, int *py, int *vx, int *vy, int w, int h) {
+  int cx = (w >> 1) << 8;
+  int cy = (h >> 1) << 8;
+  int dx = cx - (*px);
+  int dy = cy - (*py);
+  int dist2 = (dx >> 8) * (dx >> 8) + (dy >> 8) * (dy >> 8) + 640;
+  *vx = *vx + ((dx * 48) / dist2);
+  *vy = *vy + ((dy * 48) / dist2);
+  *px = *px + *vx;
+  *py = *py + *vy;
+  if (*px < 1024) { *px = 1024; *vx = -(*vx); }
+  if (*px > ((w - 4) << 8)) { *px = (w - 4) << 8; *vx = -(*vx); }
+  if (*py < 1024) { *py = 1024; *vy = -(*vy); }
+  if (*py > ((h - 4) << 8)) { *py = (h - 4) << 8; *vy = -(*vy); }
+  return 0;
+}

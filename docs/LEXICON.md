@@ -36,6 +36,15 @@ Software engineering's inherited vocabulary ("dependencies", "frameworks", "micr
 | **Local Cloud** | multi-window local swarm | A single machine running multiple Spell processes and surfaces side-by-side (`surface`, `compute`, `proc`, `chan`, `cas`, `net`, `clock`), orchestrated by plain-text Spell grammars. |
 | **Black Hole** | gravitational collapse | Spell's structural tendency to suck surrounding administrivia (GH/CES fetching & publishing, aliases, catalogs, Sea graphs, multi-window layouts) out of bespoke host chrome and into plain-text `#!` grammars. |
 | **Event Horizon** | sharp custody boundary | The irreducible perimeter outside untrusted Spell tapes that NEVER falls into the Black Hole: zero in-browser secret/key custody, per-cast Worker VM isolation & wall-clock watchdogs, host-computed pin badges, SSRF/origin gates, and `E_INTEGRITY`. |
+| **counterfactual** | *"what if instead?"* | An unborn tongue, swapped `#!` parent, alternative seam binding, or revoked-pin reality held alongside an existing spell without overwriting its `/c/<sha256>` bytes. |
+| **negative space** | empty space around a figure | What is *absent* between occupied nodes in `/c/` and `spell-atlas/1` — unused tongues, unstacked layer pairs, monoliths with zero seams, and empty capability intersections (`./dev.sh atlas gaps`). |
+| **Rule of Five** | five paths open | The standing operational rule in `AGENTS.md`: ideate at least five genuinely distinct counterfactual alternatives whenever looking at anything in `spell` before locking in. |
+| **Floor Escape Hatch** | slipping into the basement | Writing bare imperative floor code (plain Shimu or monolithic C99) wearing a decorative `.spell` extension, bypassing `#!` tongues and counterfactual composition entirely. |
+| **shard** (`#! shard`) | pottery fragment | An inert, content-addressed polyglot building block (C99 helpers, palettes, physics laws, Forth words, Markdown partials) woven by `#! loom` and inspectable when opened directly. |
+| **seam** | stitched joint that can open | A named, overridable dependency slot (`use slot = ref` or `set slot = val`) inside a `#! loom` spell that any downstream counterfactual can rebind transitively without editing the original `/c/<sha256>`. |
+| **loom** (`#! loom`) | weaving frame | The polyglot anti-module: topological preamble dedup by True Name, single-pass `@{slot}` textual transclusion, monotonic OCap `deny`, and 3-line counterfactual reweaving (`#! loom <target>`) of both loom graphs and legacy `#!` spells. |
+| **prism** (`#! prism`) | splitting one beam into spectra | A live counterfactual multiplexer booting 1..16 alternative worlds over one base spell or shared body — flip live on canvas (`1..9`, `[`/`]`, click) or evaluate all branches headlessly (`mode = all`). |
+| **hypergraph (`AND` over `OR`)** | parallel branches on shared bedrock | Organizing spells as a fragmentation-oriented graph where reviewers and counterfactuals attach `B` alongside `A` (`AND`) over immutable `/c/<sha256>` nodes rather than litigating replacements (`OR`) in one mutable tree. |
 
 ---
 

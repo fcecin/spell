@@ -1,0 +1,7 @@
+#! prism orbit-loom.c.spell
+; Five counterfactual universes of `orbit-loom.c.spell` without copying a byte of it
+world "Dusk Earth"
+world "Amber Zero-G"  palette=pal-amber.shard physics=grav-zero.shard set:TITLE="ORBITAL LOOM // AMBER ZERO-G"
+world "Acid Tone"     palette=pal-acid.shard  wrap=halftone           set:TITLE="ORBITAL LOOM // ACID HALFTONE"
+world "Amber CRT"     wrap=amber-crt                                  set:TITLE="ORBITAL LOOM // P3 AMBER CRT"
+world "No Compute"    deny=compute

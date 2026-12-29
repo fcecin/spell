@@ -1,0 +1,8 @@
+#! shard c99
+/* High-contrast paper & acid-ink palette shard for `#! loom` C99/WASM32 spells */
+int pal_bg(void)     { return rgb(238, 235, 224); }
+int pal_grid(void)   { return rgb(210, 206, 194); }
+int pal_accent(void) { return rgb(214, 38, 92); }
+int pal_body(void)   { return rgb(18, 22, 28); }
+int pal_trail(void)  { return rgb(64, 132, 116); }
+int pal_text(void)   { return rgb(24, 26, 32); }
