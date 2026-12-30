@@ -475,7 +475,7 @@ int render(int t) {
 
   // M5: Tier-0 JS ambient `sys/*`, `gfx/*`, `fs/write*`, `wasm/*`, `dom/render` ALL sealed!
   for (const expr of [
-    '(sys/now-ms)', '(sys/time)', '(gfx/open 32 32 (map))', '(gfx/push-event (map) (map))',
+    '(sys/time-ms)', '(sys/time)', '(gfx/open 32 32 (map))', '(gfx/push-event (map) (map))',
     '(gfx/loop (map) 60 (fn () nil))', '(fs/list "/spell/cas")',
     '(fs/write "/spell/spells/crt.spell" "pwn")',
     '(import "/spell/machine.shimu")',

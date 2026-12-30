@@ -68,7 +68,7 @@ function parseArgs(argv) {
   --build-only          Package 3 immutable /c/ files (wasm, host, pack) & service Lua (default, 0 spend)
   --dry-run             Query live CES server for exact upload/rent cost estimate (0 spend)
   --live                Auto-mine if needed, publish /c/ files & create/upgrade CES service
-  --use-lichen          Publish /c/ files via 'shimu -x lichen share --ttl <ttl>' (default: ces commons put)
+  --use-lichen          Publish /c/ files via 'shimu -x lichen share --public --ttl <ttl>' (default: ces commons put)
   --service <name>      CES service target name (default: spell)
   --ep <host:port>      Optional CES endpoint override (default: wallet home server)
   --alias <name>        Optional unique node-local alias (e.g. --alias my-spell -> /service/my-spell/)
@@ -127,9 +127,9 @@ function preflightCes(shimuBin, opts) {
     try {
       const sj = JSON.parse((st.stdout || '{}').trim());
       if (sj && sj.gear === 'off') {
-        console.warn("Warning: CES PoW mining gear is 'off'. If your wallet lacks credits, run: ./dev.sh shimu -x ces boost");
-      } else if (sj && sj.gear === 'idle') {
-        console.log("Note: CES PoW auto-mining is in 'idle' gear (1 thread). For faster first-time funding, run: ./dev.sh shimu -x ces boost");
+        console.warn("Warning: CES PoW mining level is 'off'. If your wallet lacks credits, run: ./dev.sh shimu -x ces mine full");
+      } else if (sj && sj.gear === 'low') {
+        console.log("Note: CES PoW auto-mining is at level 'low' (1 thread). For faster first-time funding, run: ./dev.sh shimu -x ces mine full");
       }
     } catch {}
   }
@@ -352,12 +352,12 @@ function sealViaCeshCli(ep, localPath, sha) {
   return (seal.stdout || '').trim();
 }
 
-console.log(`\nPublishing 3 immutable /c/<sha256> files (wasm, host, spell-pack/1) via ${opts.useLichen ? 'shimu -x lichen share' : 'shimu -x ces commons put'}...`);
+console.log(`\nPublishing 3 immutable /c/<sha256> files (wasm, host, spell-pack/1) via ${opts.useLichen ? 'shimu -x lichen share --public' : 'shimu -x ces commons put'}...`);
 console.log('(If your wallet needs credits, shimu -x ces auto-mines RandomX PoW automatically; existing /c/ files deduplicate for 0 cr.)');
 for (const [k, h] of Object.entries(manifest.assets)) {
   const fp = path.join(ASSETS_DIR, h);
   const cmd = opts.useLichen
-    ? ['-x', 'lichen', 'share', fp, '--ttl', opts.ttl, '--json']
+    ? ['-x', 'lichen', 'share', fp, '--public', '--ttl', opts.ttl, '--json']
     : ['-x', 'ces', 'commons', 'put', fp, ...epArgs];
   const r = runShimu(shimuBin, cmd, { allowFail: !opts.useLichen, streamStderr: opts.useLichen });
   if (r.status !== 0) {

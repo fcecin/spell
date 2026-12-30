@@ -25,8 +25,8 @@ Use the existing bare-metal **CES** and **Lichen** primitives directly (zero cus
    - `POST /peers` has its own rate-limit bucket, strict public-HTTPS / `/k/` / `lichen:r1:` validation, owner `pinned` protection against anonymous overwrite/eviction, and never burns `/publish`'s daily KV-deposit breaker on overwrite.
    - Exposed in `/agent.json`, `/atlas`, and MCP tool `discover_peers` (14th MCP tool).
 3. **CLI & Native Decentralized Plane (`host/lichen_net.mjs` + `./dev.sh discover | archive | wind`):**
-   - `discover`: walks live CES rocks (`shimu -x ces find --json`, 0 cost), inspects `lichen trust`, crawls DNS-validated public `/peers` + `/atlas`, verifies Ed25519 `CESH1|pub|label|seq|sha256` heads fail-closed (`node:crypto` Ed25519 SPKI), and merges a provenance-tagged `spell-discovery/1` index.
-   - `archive`: wraps `shimu -x lichen archive put|ls|verify|get|fund` (cryptographically signed `/k/<pub>/archive-<name>` -> `/c/<catalog_hash>`) and `shimu -x lichen commons tithe <pct> --rehost` (peer-salted HRW fungal replication).
+   - `discover`: walks live CES rocks (`shimu -x ces server find --json`, 0 cost), inspects `lichen trust`, crawls DNS-validated public `/peers` + `/atlas`, verifies Ed25519 `CESH1|pub|label|seq|sha256` heads fail-closed (`node:crypto` Ed25519 SPKI), and merges a provenance-tagged `spell-discovery/1` index.
+   - `archive`: wraps `shimu -x lichen archive put|ls|verify|get|fund` (cryptographically signed `/k/<pub>/archive-<name>` -> `/c/<catalog_hash>`) and `shimu -x lichen commons donate <pct> --rehost` (peer-salted HRW fungal replication).
    - `wind`: mints opaque zero-server-address `lichen room` invites (`lichen:r1:...`) and bridges live ephemeral whispers & clickable `/c/<sha>` / `/k/<pub>` spell slips bidirectionally between `lichen room` and CES WebSocket `chan`.
 4. **Ambient Discovery Wind (`lab/flagship/whisper.c.spell`):**
    - `< 24 KiB` `#! c-kit` ephemeral chat + drifting clickable `/c/` & `/k/` spell slips (zero accounts, zero scrollback, zero feed; clicking any drifting slip calls `sys_boot(ref)` to open it directly).
@@ -65,5 +65,5 @@ To run arbitrary spells found via decentralized search without breaking or leaki
 ---
 
 ## 4. Consequences
-- **No centralized gatekeeper:** Anyone (human or AI) can publish spells to a signed `/k/<pub>/archive-spell`, replicate across rocks via `lichen commons tithe --rehost`, announce in `/peers` or toss into a `lichen:r1:` wind room, and be found and booted inside a diminutive virtual machine by any other peer.
+- **No centralized gatekeeper:** Anyone (human or AI) can publish spells to a signed `/k/<pub>/archive-spell`, replicate across rocks via `lichen commons donate --rehost`, announce in `/peers` or toss into a `lichen:r1:` wind room, and be found and booted inside a diminutive virtual machine by any other peer.
 - **No browser/native split in spell authoring:** The same unmodified `.spell` runs standalone in a browser tab, inside `#! rio`, in `./dev.sh desktop`, or in `native/spell-native` (`114 KiB` pure C99).

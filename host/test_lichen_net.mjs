@@ -341,7 +341,7 @@ const PUB_B = '0123456789abcdef'.repeat(4);
   const mockRunner = async (args) => {
     cliCalls.push(args);
     const key = args.join(' ');
-    if (args[1] === 'ces' && args[2] === 'find') {
+    if (args[1] === 'ces' && args[2] === 'server' && args[3] === 'find') {
       return {
         ok: true,
         code: 0,
@@ -621,7 +621,7 @@ const PUB_B = '0123456789abcdef'.repeat(4);
         stderr: '',
       };
     }
-    if (args[2] === 'commons' && args[3] === 'tithe') {
+    if (args[2] === 'commons' && args[3] === 'donate') {
       return { ok: true, code: 0, stdout: JSON.stringify({ ok: true, commons_pct: 5, commons_rehost: true }), stderr: '' };
     }
     return { ok: true, code: 0, stdout: JSON.stringify({ ok: true, args }), stderr: '' };
@@ -665,7 +665,7 @@ const PUB_B = '0123456789abcdef'.repeat(4);
     archCalls[2].join(' ') === '-x lichen archive verify me spells --json' &&
     archCalls[3].includes('-o') &&
     archCalls[4].join(' ') === '-x lichen archive fund me spells 100 --json' &&
-    archCalls[5].join(' ') === '-x lichen commons tithe 5 --rehost --json' &&
+    archCalls[5].join(' ') === '-x lichen commons donate 5 --rehost --json' &&
     titheRes.commons_rehost === true,
     JSON.stringify(archCalls));
 

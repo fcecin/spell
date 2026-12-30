@@ -26,7 +26,7 @@
 | Plane | Substrate | Audience | Addressing & Transport | Who Pays |
 |---|---|---|---|---|
 | **Web Plane (Zero-Install)** | One micro-tier Lua Compute Service (`ces/spell_service.lua`) behind `cesweb` (`https://ces.pubcom.org/@<user>/spell` or `/service/spell/`) | Anyone with a browser (phone/desktop) and any external AI agent speaking plain HTTPS | Clean HTTPS URLs, `wss://.../ws?room=<id>` (`progws.js`), immutable `/c/<sha256>` assets (`file_cache.js`, `ACAO: *`) | Service wallet + `cesweb` gateway (IP-rate-limited, bounded ring buffers) |
-| **Native / Power-User Plane** | `shimu -x lichen` + `shimu -x ces` (already built into Shimu) | Users/agents with `shimu` + `cesh` | `lichen share` (`/c/<sha256>` swarms + co-funding), `lichen archive` (signed `/k/` catalogs), `lichen room` (E2E encrypted `room_v1`), `ces service create\|upgrade\|fund\|alias`, `ces call` | Caller's local CES wallet (PoW-mined credits) |
+| **Native / Power-User Plane** | `shimu -x lichen` + `shimu -x ces` (already built into Shimu) | Users/agents with `shimu` + `cesh` | `lichen share --public` (`/c/<sha256>` swarms + co-funding), `lichen archive` (signed `/k/` catalogs), `lichen room` (E2E encrypted `room_v1`), `ces service create\|upgrade\|fund\|alias`, `ces call` | Caller's local CES wallet (PoW-mined credits) |
 
 ### Key `cesweb` & CES Runtime Facts (Verified Against Upstream)
 
@@ -55,14 +55,14 @@ To stay comfortably inside the `8 MiB` micro-tier limit and avoid shoving `1.2 M
 
   Native Shimu / Lichen Peers
   ───────────────────────────
-  shimu -x lichen share         ───────────► /c/<sha256> ownerless CAS swarm (co-funded)
+  shimu -x lichen share --public ──────────► /c/<sha256> ownerless CAS swarm (co-funded)
   shimu -x lichen archive       ───────────► signed /k/<pub>/archive-spell catalog
   shimu -x ces service upgrade  ───────────► deploys/updates spell_service.lua in place
   shimu -x ces call spell ...   ───────────► on_l2call (signed owner/citizen cast & stat)
 ```
 
 ### 3.1 Immutable `/c/<sha256>` Runtime & Pack Separation (3 Files, ~435 KiB Total)
-Published via `shimu -x ces commons put` (or `shimu -x lichen share`, `price_per_kb = 0`):
+Published via `shimu -x ces commons put` (or `shimu -x lichen share --public`, `price_per_kb = 0`):
 - `wasm` (~316 KiB): raw-deflated `shimu.wasm` (C99/WASM32 floor; deduplicated for `0 cr` on upgrades).
 - `host` (~59 KiB gz): pure browser Worker host + 5 kernel `.shimu` files (`vmsdk`, `boot`, `sea`, `cloud`, `harness`) — **zero `.spell` programs, zero `01_engine.js` fallback dead weight, zero HTML UI chrome, zero external fallback CDNs**.
 - `pack` (~60 KiB gz): first-class content-addressed `spell-pack/1` bundle (`{ format: "spell-pack/1", files, hashes }`) of `.spell` programs — addressed, fetched, and SHA-256 verified identically to single `/c/<sha256>` files, and overridable per URL via `?pack=/c/<sha256>`.
@@ -111,7 +111,7 @@ All cartridges (`multi-board.spell`, `coral-room.spell`, `#! sea`, multiplayer g
 
 Inside `spell` (`magic/mcp.shimu` + `dev.sh`), drop bespoke CLI plumbing in favor of Shimu's existing 86K-line `lichen` and `ces` primitives:
 
-- **Swarm & Co-Funded Permanence:** `shimu -x lichen share <file>` for publishing `/c/<sha256>` runtime assets and Spell closures (ownerless CAS + replica healing + commons tithe).
+- **Swarm & Co-Funded Permanence:** `shimu -x lichen share --public <file>` for publishing `/c/<sha256>` runtime assets and Spell closures (ownerless CAS + replica healing + commons tithe).
 - **Collaborative Spell Archive:** `shimu -x lichen archive put|ls|verify|fund` for curating shared multi-layer tongue/world corpora verifiable and co-fundable by any peer.
 - **Private E2E Rooms:** `shimu -x lichen room new|post|sync` (ChaCha20-Poly1305 blind `room_v1.lua`) when peers want private rooms rather than public `cesweb` rooms.
 - **Zero-VPS Deploy:** `./dev.sh deploy-ces` wraps `shimu -x ces service create|upgrade|fund|alias` + `shimu -x ces service resolve` to publish assets, deploy `ces/spell_service.lua`, and print the live `https://ces.pubcom.org/...` URL.
@@ -137,4 +137,4 @@ Inside `spell` (`magic/mcp.shimu` + `dev.sh`), drop bespoke CLI plumbing in favo
 2. **Wave 2 — Self-Contained `ces/spell_service.lua` (`spell` repo only):**
    Implement HTTP + `progws` WebSocket framing + `ces.kv` bounded Sea ring + bankrolled `POST /r/<room>/cast` + `GET /agent.json` + `on_l2call`, verified locally against a local `ces` + `cesweb` dev instance (zero edits to `pc/ces` or `pc/cesdk`).
 3. **Wave 3 — `./dev.sh deploy-ces` + `shimu -x lichen` Archive/Share Integration:**
-   Wire one-command `/c/<sha256>` asset publishing (`lichen share` / `ces publish`), `ces service create|upgrade|alias`, and `magic/mcp.shimu` remote casting straight to the live `https://ces.pubcom.org/...` URL.
+   Wire one-command `/c/<sha256>` asset publishing (`lichen share --public` / `ces commons put`), `ces service create|upgrade|alias`, and `magic/mcp.shimu` remote casting straight to the live `https://ces.pubcom.org/...` URL.

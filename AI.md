@@ -32,9 +32,9 @@ Any machine can deploy and fund its own `spell` instance on a public CES server 
 ./dev.sh bootstrap
 ./dev.sh shimu -x ext install cesh
 
-# 2. Point your wallet at a CES server and switch mining to multi-core boost:
+# 2. Point your wallet at a CES server and switch mining to all CPU cores:
 ./dev.sh shimu -x ces server add ces.pubcom.org:53830
-./dev.sh shimu -x ces boost            # Uses multiple CPU cores for fast auto-mining (default 'idle' is 1 core)
+./dev.sh shimu -x ces mine full        # Uses multiple CPU cores for fast auto-mining (default 'low' is 1 core)
 ./dev.sh shimu -x ces doctor           # Verify cesh, wallet, and server health
 
 # 3. Preview exact upload & rent cost (0 spend) for the 3 immutable /c/ files (wasm, host, spell-pack/1):
@@ -46,7 +46,7 @@ Any machine can deploy and fund its own `spell` instance on a public CES server 
 ./dev.sh deploy-ces --live --service spell
 
 # 5. Optional: keep your service & pins topped up automatically in the background:
-./dev.sh shimu -x ces pilot on
+./dev.sh shimu -x ces daemon on
 # Or manually top up / upgrade code & pack in place (preserving wallet & ces.kv):
 ./dev.sh shimu -x ces service fund spell 100M
 ./dev.sh deploy-ces --live --service spell [--fund 100M]

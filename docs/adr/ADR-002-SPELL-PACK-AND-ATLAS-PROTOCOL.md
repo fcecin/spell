@@ -38,7 +38,7 @@ A bundle of `.spell` files is a first-class immutable file stored at `/c/<pack-s
 **Invariants:**
 1. **Strict Host/Pack Separation:** The browser host (`/c/<host-sha256>`) contains **zero `.spell` programs**. Every built-in or third-party deck is mounted as a `/c/<pack-sha256>` file (and swappable per room URL via `?pack=/c/<sha256>`).
 2. **Dual Indexing on Mount:** Unpacking a verified `spell-pack/1` indexes every file by **both** its logical filename (`c-wasm.spell`) **and** its individual `SHA-256` (`/c/<file-sha256>`), verifying `SHA-256(files[k]) === hashes[k]` when provided.
-3. **Composable with Lichen:** A `spell-pack/1` gzip file is a single opaque blob for `shimu -x ces commons put`, `shimu -x lichen share`, or `shimu -x lichen archive put` — 1 upload, 1 seal, 1 co-fundable `/c/<sha256>`.
+3. **Composable with Lichen:** A `spell-pack/1` gzip file is a single opaque blob for `shimu -x ces commons put`, `shimu -x lichen share --public`, or `shimu -x lichen archive put` — 1 upload, 1 seal, 1 co-fundable `/c/<sha256>`.
 
 ### 2.2 `spell-atlas/1` — The Content-Indexed World Map Database
 

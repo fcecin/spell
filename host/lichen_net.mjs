@@ -4,11 +4,11 @@
 //
 // Zero external dependencies. Bridges SPELL/1 onto real CES + Lichen metal
 // (`shimu -x ces` and `shimu -x lichen`) via safe `execFile` (zero shell):
-//   - `discover`: peer-graph walk (`ces find`), Lichen identity/trust/archives,
+//   - `discover`: peer-graph walk (`ces server find`), Lichen identity/trust/archives,
 //     federated `/peers` + `/atlas` gossip -> unified `spell-discovery/1` index
 //     deduplicated by `sha256` with multi-source provenance.
 //   - `archive`: publish, ls, verify, get, fund signed `/k/<pub>/archive-<name>`
-//     spell catalogs and configure `lichen commons tithe`.
+//     spell catalogs and configure `lichen commons donate`.
 //   - `wind`: mint opaque `lichen:r1:...` rooms (zero server addresses) and run
 //     a bidirectional echo-free bridge between a `lichen room` and a CES WS
 //     `chan` topic (`wind`).
@@ -657,7 +657,7 @@ export async function runDiscover(opts = {}) {
 
   // 1. Run read-only CES peer-graph walk + Lichen identity, status & trust list in parallel
   const [cesFindRes, lichenStatusRes, lichenIdRes, lichenTrustRes] = await Promise.all([
-    runner(['-x', 'ces', 'find', '--walks', String(walks), '--steps', String(steps), '--json'], { timeoutMs: Math.max(timeoutMs, 15000) }),
+    runner(['-x', 'ces', 'server', 'find', '--walks', String(walks), '--steps', String(steps), '--json'], { timeoutMs: Math.max(timeoutMs, 15000) }),
     runner(['-x', 'lichen', 'status', '--json'], { timeoutMs }),
     runner(['-x', 'lichen', 'id', '--json'], { timeoutMs }),
     runner(['-x', 'lichen', 'trust', 'list'], { timeoutMs }),
@@ -682,7 +682,7 @@ export async function runDiscover(opts = {}) {
       }
     }
   } else {
-    warnings.push(`ces find unavailable: ${(cesFindRes.stderr || 'non-JSON output').trim().slice(0, 120)}`);
+    warnings.push(`ces server find unavailable: ${(cesFindRes.stderr || 'non-JSON output').trim().slice(0, 120)}`);
   }
 
   const lichenStatus = lichenStatusRes.ok ? tryParseJson(lichenStatusRes.stdout) : null;
@@ -1113,9 +1113,9 @@ export async function runArchive(subcmd, args, opts = {}) {
     }
     if (pos.length !== 1) throw new Error('usage: archive tithe <pct> [--rehost|--no-rehost] [--json]');
     const pct = validateNonNegInt(pos[0], 'pct', 0, 100, 'archive tithe');
-    const res = await runner(['-x', 'lichen', 'commons', 'tithe', pct, ...extra, '--json'], { timeoutMs: 15000 });
+    const res = await runner(['-x', 'lichen', 'commons', 'donate', pct, ...extra, '--json'], { timeoutMs: 15000 });
     if (!res.ok) {
-      throw new Error(`lichen commons tithe failed: ${(res.stderr || res.stdout || 'exit ' + res.code).trim()}`);
+      throw new Error(`lichen commons donate failed: ${(res.stderr || res.stdout || 'exit ' + res.code).trim()}`);
     }
     return tryParseJson(res.stdout) || { ok: true, raw: res.stdout };
   }

@@ -50,7 +50,7 @@ const reflectionPrelude = `
   (cond
     ((struct-type? x) (get x "__type_name"))
     ((struct? x)      (get x "__type"))
-    (else             (type-of x))))
+    (else             (type x))))
 
 (defn fields (x)
   (let ((schema (cond
@@ -84,7 +84,7 @@ const reflectionPrelude = `
               (ft  (get f "type"))
               (v   (if (has? init-map fnm) (get init-map fnm) (get f "default"))))
           (when (not (_check-field-type ft v))
-            (error (str "struct " (get schema "__type_name") "." fnm ": expected " ft ", got " (type-of v))))
+            (error (str "struct " (get schema "__type_name") "." fnm ": expected " ft ", got " (type v))))
           (set! out (assoc out fnm v))))
       out)))
 

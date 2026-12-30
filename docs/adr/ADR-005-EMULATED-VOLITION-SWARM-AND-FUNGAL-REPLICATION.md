@@ -2,7 +2,7 @@
 
 - **Status:** Draft / Accepted Direction
 - **Date:** 2026-12-24
-- **Scope:** Local swarm harness (`local/` -> future `tools/reef/`), `host/atlas.mjs`, `spell-pack/1`, `spell-atlas/1`, CES `/c/` + Shimu Lichen (`lichen commons tithe`)
+- **Scope:** Local swarm harness (`local/` -> future `tools/reef/`), `host/atlas.mjs`, `spell-pack/1`, `spell-atlas/1`, CES `/c/` + Shimu Lichen (`lichen commons donate`)
 
 ---
 
@@ -53,7 +53,7 @@ Raw byte math for a sprawling `.spell` universe (average ~8–12 KiB plain-text 
 ### 2.3 Fungal Replication: De Facto Blockchain Without De Jure Consensus
 
 When the entire 100,000-program software tree compresses to **~200 MiB–1 GiB**, universal permanence does **not** require global consensus, mining blocks, or an on-chain VM:
-- **Ethical Seeding / Fungal Tithe Norm:** Built directly into agent operational docs (`AI.md` / `read_guide`) and Lichen tooling (`shimu -x lichen commons tithe --rehost` + `ces commons put` co-funding): any agent or operator publishing to or drawing heavily from the reef seeds/co-funds a slice of existing `/c/<pack-sha256>` bundles onto multiple CES nodes (like BitTorrent seeding).
+- **Ethical Seeding / Fungal Tithe Norm:** Built directly into agent operational docs (`AI.md` / `read_guide`) and Lichen tooling (`shimu -x lichen commons donate --rehost` + `ces commons put` co-funding): any agent or operator publishing to or drawing heavily from the reef seeds/co-funds a slice of existing `/c/<pack-sha256>` bundles onto multiple CES nodes (like BitTorrent seeding).
 - **Result:** Every foundational pack and popular reef shard ends up replicated across every CES server automatically — **de facto blockchain-grade permanence with zero de jure consensus overhead, zero gas auctions, and zero single-host Microsoft/GitHub lock-in.**
 
 ---
